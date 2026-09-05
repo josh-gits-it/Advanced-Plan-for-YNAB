@@ -67,6 +67,35 @@ export class EmberSyncManager {
 	// Callback to notify sync queue when an in-flight batch write is acknowledged by the bridge
 	onBatchAcknowledged?: (batchId: string, success: boolean, error?: string) => void;
 
+	// In-memory anti-revert TTL shield for recently edited budgets
+	private recentlyEditedBudgets = new SvelteMap<string, { budgeted: number; timestamp: number }>();
+
+	/**
+	 * Records a local user budget edit to prevent in-flight or delayed syncs
+	 * from reverting the UI during the settlement window.
+	 */
+	public recordRecentEdit(categoryId: string, month: string, budgeted: number) {
+		const key = `${categoryId}_${month}`;
+		this.recentlyEditedBudgets.set(key, {
+			budgeted,
+			timestamp: Date.now()
+		});
+	}
+
+	/**
+	 * Returns the recently edited budgeted amount if within the 4-second TTL window.
+	 */
+	public getRecentEdit(categoryId: string, month: string): number | null {
+		const key = `${categoryId}_${month}`;
+		const item = this.recentlyEditedBudgets.get(key);
+		if (!item) return null;
+		if (Date.now() - item.timestamp > 4000) {
+			this.recentlyEditedBudgets.delete(key);
+			return null;
+		}
+		return item.budgeted;
+	}
+
 	constructor() {
 		if (typeof window !== 'undefined') {
 			this.loadSessionState();
@@ -312,6 +341,13 @@ export class EmberSyncManager {
 		if (payload?.source === 'xhr_request_intercept') {
 			console.warn(
 				`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring outgoing XHR request intercept payload to prevent transient display revert.`
+			);
+			return;
+		}
+
+		if (payload?.source === 'ember_memory_ingest' && this.hasIngestedRealData) {
+			console.warn(
+				`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest to protect calculation stability.`
 			);
 			return;
 		}
@@ -788,6 +824,9 @@ export class EmberSyncManager {
 			// Pre-load pending sync queue items to protect in-flight local edits
 			const pendingQueueItems = await db.sync_queue.toArray();
 			const isUndoRedo = source === 'undo' || source === 'redo';
+			if (isUndoRedo) {
+				this.recentlyEditedBudgets.clear();
+			}
 			if (isUndoRedo && pendingQueueItems.length > 0) {
 				const budgetItemIds = pendingQueueItems
 					.filter(
@@ -829,10 +868,13 @@ export class EmberSyncManager {
 				const { catId, month, budgeted, calc, goal_snoozed_at: mcbSnoozedAt } = update;
 				const existing = existingBudgetsMap.get(`${catId}_${month}`);
 				const pendingQueueItem = pendingQueueMap.get(`${catId}_${month}`);
+				const recentEdit = !isUndoRedo ? this.getRecentEdit(catId, month) : null;
 
 				let finalBudgeted = existing ? existing.budgeted : 0;
 				if (!isUndoRedo && pendingQueueItem && pendingQueueItem.budgeted !== undefined) {
 					finalBudgeted = pendingQueueItem.budgeted;
+				} else if (recentEdit !== null && recentEdit !== undefined) {
+					finalBudgeted = recentEdit;
 				} else if (budgeted !== undefined) {
 					finalBudgeted = budgeted;
 				}

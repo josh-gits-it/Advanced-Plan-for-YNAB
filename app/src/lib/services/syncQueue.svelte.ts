@@ -162,6 +162,7 @@ class SyncManager {
 
 		// 1. Optimistic update in memory (Tier 1)
 		budgetRepository.optimisticUpdate(categoryId, month, parsedBudgeted);
+		emberSync.recordRecentEdit(categoryId, month, parsedBudgeted);
 
 		await db.transaction('rw', [db.monthly_budgets, db.sync_queue], async () => {
 			// 2. Fetch the target monthly budget
@@ -265,6 +266,7 @@ class SyncManager {
 		for (const u of updates) {
 			const parsedBudgeted = isNaN(u.newBudgeted) ? 0 : u.newBudgeted;
 			budgetRepository.optimisticUpdate(u.categoryId, u.month, parsedBudgeted);
+			emberSync.recordRecentEdit(u.categoryId, u.month, parsedBudgeted);
 		}
 
 		// 2. Perform all database writes inside a single transaction
@@ -1367,6 +1369,13 @@ class SyncManager {
 					}
 
 					if (result.success) {
+						// Keep recent edit timestamp fresh so post-write settlement window is fully protected
+						for (const item of pendingItems) {
+							if (item.budgeted !== undefined && item.category_id && item.month) {
+								emberSync.recordRecentEdit(item.category_id, item.month, item.budgeted);
+							}
+						}
+
 						// Delete all acknowledged items from queue in a single transaction
 						await db.sync_queue.bulkDelete(itemIds);
 

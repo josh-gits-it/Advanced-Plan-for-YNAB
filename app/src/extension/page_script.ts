@@ -1469,18 +1469,14 @@ function hookUndoRedoManager(urm: any) {
 						);
 					}
 
-					if (source === 'undo' || source === 'redo' || source === 'closeChangeSet') {
+					if (source === 'undo' || source === 'redo') {
 						const owner = getEmberOwner();
 						const budgetSvc = owner?.lookup('service:budget');
 						const em = budgetSvc?.budgetViewModel?.getEntityManager();
 						if (em) {
 							const extracted = scrapeEmberMemory(em, false);
 							if (extracted) {
-								forwardCatalogResponse(
-									extracted,
-									'',
-									source === 'undo' || source === 'redo' ? source : 'ember_memory_ingest'
-								);
+								forwardCatalogResponse(extracted, '', source);
 							}
 						}
 					}
@@ -1672,8 +1668,8 @@ function handleApplyNativeBatchWrite(payload: any) {
 			return;
 		}
 
-		const mcbColl = em.budgetSourceCollections?.map?.monthlySubCategoryBudgetsCollection;
-		const mcbs = Object.values(mcbColl?.collectionByEntityId?.dictionaryObj || {});
+		const mcbColl = getCollectionByName(em, 'monthlySubCategoryBudgetsCollection');
+		const mcbs = getEntitiesFromCollection(mcbColl);
 		const activeBudgetVersionId = bvm.budgetVersionId || bvm.get?.('budgetVersionId');
 
 		// Wrap all operations inside a single transactional changeset
@@ -1700,11 +1696,40 @@ function handleApplyNativeBatchWrite(payload: any) {
 				if (type === 'budget') {
 					const monthPrefix = month.slice(0, 7);
 					const mcbId = `mcb/${monthPrefix}/${categoryId}`;
-					const target = mcbs.find((m: any) => (m.entityId || m.__entityId) === mcbId);
+
+					let target: any = null;
+					if (typeof em.getMonthlySubCategoryBudgetById === 'function') {
+						target = em.getMonthlySubCategoryBudgetById(mcbId);
+					}
+					if (
+						!target &&
+						typeof em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth === 'function'
+					) {
+						target = em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth(categoryId, monthPrefix);
+					}
+					if (
+						!target &&
+						typeof em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth === 'function'
+					) {
+						target = em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth(
+							categoryId,
+							`${monthPrefix}-01`
+						);
+					}
+					if (!target) {
+						target = mcbs.find(
+							(m: any) =>
+								(m.entityId || m.__entityId || m.id) === mcbId ||
+								((m.subCategoryId || m.sub_category_id) === categoryId &&
+									(m.month === monthPrefix ||
+										m.month === `${monthPrefix}-01` ||
+										m.month?.slice?.(0, 7) === monthPrefix))
+						);
+					}
 
 					if (!target) {
 						console.error('[Advanced Plan Bridge] Target MCB not found for native write:', mcbId);
-						continue;
+						throw new Error(`Target MCB not found: ${mcbId}`);
 					}
 
 					const currentBudgetedMilliunits = (target as any).budgeted || 0;
@@ -1718,44 +1743,26 @@ function handleApplyNativeBatchWrite(payload: any) {
 						continue;
 					}
 
-					const targetMonth = month.length === 7 ? `${month}-01` : month;
-					const originalMonth = bvm.month || bvm.get?.('month');
-
-					try {
-						if (typeof bvm.set === 'function') {
-							bvm.set('month', targetMonth);
-						} else {
-							bvm.month = targetMonth;
+					if (typeof bvm?.moveMoneyBetweenMonthlySubCategoryBudgets === 'function') {
+						try {
+							if (deltaMilliunits > 0) {
+								bvm.moveMoneyBetweenMonthlySubCategoryBudgets(null, target, deltaMilliunits);
+							} else {
+								bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
+							}
+						} catch (e: any) {
+							console.warn(
+								'[Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:',
+								e.message
+							);
 						}
-					} catch (e: any) {
-						console.error('[Advanced Plan Bridge] Failed to set target month on BVM:', e.message);
 					}
 
-					try {
-						if (deltaMilliunits > 0) {
-							bvm.moveMoneyBetweenMonthlySubCategoryBudgets(null, target, deltaMilliunits);
-						} else {
-							bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
-						}
-					} catch (e: any) {
-						console.error(
-							'[Advanced Plan Bridge] Error executing moveMoneyBetweenMonthlySubCategoryBudgets:',
-							e.message,
-							e.stack
-						);
-					}
-
-					try {
-						if (typeof bvm.set === 'function') {
-							bvm.set('month', originalMonth);
-						} else {
-							bvm.month = originalMonth;
-						}
-					} catch (e: any) {
-						console.error(
-							'[Advanced Plan Bridge] Failed to restore original month on BVM:',
-							e.message
-						);
+					// Ensure target.budgeted is explicitly set to targetBudgetedMilliunits on the Ember entity
+					if (typeof (target as any).set === 'function') {
+						(target as any).set('budgeted', targetBudgetedMilliunits);
+					} else {
+						(target as any).budgeted = targetBudgetedMilliunits;
 					}
 				} else if (type === 'note') {
 					const cat = em.getSubCategoryById?.(categoryId);
@@ -2135,16 +2142,6 @@ function handleApplyNativeBatchWrite(payload: any) {
 				},
 				'*'
 			);
-		}
-
-		// Immediately scrape Ember memory to sync updated calculations and MCBs back to Advanced Plan
-		try {
-			const extracted = scrapeEmberMemory(em, false);
-			if (extracted) {
-				forwardCatalogResponse(extracted, '', 'ember_memory_ingest');
-			}
-		} catch (scrapeErr: any) {
-			console.warn('[Advanced Plan Bridge] Post-batch-write scrape failed:', scrapeErr.message);
 		}
 	} catch (e: any) {
 		console.error(

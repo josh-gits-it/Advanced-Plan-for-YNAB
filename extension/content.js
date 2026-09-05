@@ -10666,6 +10666,31 @@ var EmberSyncManager = class {
 	errorMessage = "";
 	onStatusChange;
 	onBatchAcknowledged;
+	recentlyEditedBudgets = new SvelteMap();
+	/**
+	* Records a local user budget edit to prevent in-flight or delayed syncs
+	* from reverting the UI during the settlement window.
+	*/
+	recordRecentEdit(categoryId, month, budgeted) {
+		const key = `${categoryId}_${month}`;
+		this.recentlyEditedBudgets.set(key, {
+			budgeted,
+			timestamp: Date.now()
+		});
+	}
+	/**
+	* Returns the recently edited budgeted amount if within the 4-second TTL window.
+	*/
+	getRecentEdit(categoryId, month) {
+		const key = `${categoryId}_${month}`;
+		const item = this.recentlyEditedBudgets.get(key);
+		if (!item) return null;
+		if (Date.now() - item.timestamp > 4e3) {
+			this.recentlyEditedBudgets.delete(key);
+			return null;
+		}
+		return item.budgeted;
+	}
 	constructor() {
 		if (typeof window !== "undefined") this.loadSessionState();
 	}
@@ -10868,6 +10893,10 @@ var EmberSyncManager = class {
 	async ingestCatalogData(payload) {
 		if (payload?.source === "xhr_request_intercept") {
 			console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring outgoing XHR request intercept payload to prevent transient display revert.`);
+			return;
+		}
+		if (payload?.source === "ember_memory_ingest" && this.hasIngestedRealData) {
+			console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest to protect calculation stability.`);
 			return;
 		}
 		const { masterCategories = [], subcategories = [], mcbs = [], mcbcs = [], monthlyBudgets = [], monthlyBudgetCalculations = [], transactions = [], subtransactions = [], payees = [], accounts = [], budgetVersionId = "", budgetId = "", activeUserId = "", serverKnowledge = 0, deviceKnowledge = void 0, syncType = "delta", source = "", scheduledTransactions = [], scheduledSubtransactions = [] } = payload;
@@ -11143,6 +11172,7 @@ var EmberSyncManager = class {
 			}
 			const pendingQueueItems = await db.sync_queue.toArray();
 			const isUndoRedo = source === "undo" || source === "redo";
+			if (isUndoRedo) this.recentlyEditedBudgets.clear();
 			if (isUndoRedo && pendingQueueItems.length > 0) {
 				const budgetItemIds = pendingQueueItems.filter((item) => item.month !== "target" && item.month !== "note" && item.month !== "month_note").map((item) => item.id).filter((id) => id !== void 0);
 				if (budgetItemIds.length > 0) await db.sync_queue.bulkDelete(budgetItemIds);
@@ -11164,8 +11194,10 @@ var EmberSyncManager = class {
 				const { catId, month, budgeted, calc, goal_snoozed_at: mcbSnoozedAt } = update;
 				const existing = existingBudgetsMap.get(`${catId}_${month}`);
 				const pendingQueueItem = pendingQueueMap.get(`${catId}_${month}`);
+				const recentEdit = !isUndoRedo ? this.getRecentEdit(catId, month) : null;
 				let finalBudgeted = existing ? existing.budgeted : 0;
 				if (!isUndoRedo && pendingQueueItem && pendingQueueItem.budgeted !== void 0) finalBudgeted = pendingQueueItem.budgeted;
+				else if (recentEdit !== null && recentEdit !== void 0) finalBudgeted = recentEdit;
 				else if (budgeted !== void 0) finalBudgeted = budgeted;
 				let activity = existing ? existing.activity : 0;
 				if (calc) {
@@ -12806,6 +12838,7 @@ var SyncManager = class {
 		const parsedBudgeted = isNaN(newBudgeted) ? 0 : newBudgeted;
 		this.addLog(`Local write: Updating "${categoryName}" for ${month} to $${parsedBudgeted.toFixed(2)}`, "info");
 		budgetRepository.optimisticUpdate(categoryId, month, parsedBudgeted);
+		emberSync.recordRecentEdit(categoryId, month, parsedBudgeted);
 		await db.transaction("rw", [db.monthly_budgets, db.sync_queue], async () => {
 			const compositeKey = [categoryId, month];
 			let target = await db.monthly_budgets.get(compositeKey);
@@ -12862,6 +12895,7 @@ var SyncManager = class {
 		for (const u of updates) {
 			const parsedBudgeted = isNaN(u.newBudgeted) ? 0 : u.newBudgeted;
 			budgetRepository.optimisticUpdate(u.categoryId, u.month, parsedBudgeted);
+			emberSync.recordRecentEdit(u.categoryId, u.month, parsedBudgeted);
 		}
 		await db.transaction("rw", [db.monthly_budgets, db.sync_queue], async () => {
 			for (const u of updates) {
@@ -13606,6 +13640,7 @@ var SyncManager = class {
 					break;
 				}
 				if (result.success) {
+					for (const item of pendingItems) if (item.budgeted !== void 0 && item.category_id && item.month) emberSync.recordRecentEdit(item.category_id, item.month, item.budgeted);
 					await db.sync_queue.bulkDelete(itemIds);
 					this._lastRequestTimestamp = Date.now();
 					await this.updateQueueLength();
