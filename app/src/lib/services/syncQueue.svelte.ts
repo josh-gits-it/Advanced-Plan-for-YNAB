@@ -1,9 +1,10 @@
 import { browser } from '$app/environment';
-import { db, type MonthlyBudget, type SyncQueueItem } from '../db';
-import { parseCategoryNote, formatCategoryNote, getGroupBudgetStatus } from '../utils';
+import { db, type MonthlyBudget } from '../db';
+import { parseCategoryNote, getGroupBudgetStatus } from '../utils';
 import { budgetRepository } from './budgetRepository.svelte';
 import { emberSync } from './emberSync.svelte';
 import { ingestYnabBudget } from './ynabSync';
+import { SvelteMap } from 'svelte/reactivity';
 
 function generateUUID(): string {
 	return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
@@ -40,8 +41,25 @@ class SyncManager {
 	_lastRequestTimestamp = 0;
 	_lastDeltaSyncTimestamp = 0;
 
+	private inFlightBatchResolvers = new SvelteMap<
+		string,
+		(result: { success: boolean; error?: string }) => void
+	>();
+
+	acknowledgeBatch(batchId: string, success: boolean, error?: string) {
+		const resolver = this.inFlightBatchResolvers.get(batchId);
+		if (resolver) {
+			resolver({ success, error });
+			this.inFlightBatchResolvers.delete(batchId);
+		}
+	}
+
 	constructor() {
 		if (browser) {
+			emberSync.onBatchAcknowledged = (batchId: string, success: boolean, error?: string) => {
+				this.acknowledgeBatch(batchId, success, error);
+			};
+
 			// Reset any items that were left in 'syncing' state (due to reload/restart) and resume
 			this.resetInterruptedSyncs()
 				.then(() => this.updateQueueLength())
@@ -1345,8 +1363,29 @@ class SyncManager {
 					}
 				});
 
+				const batchId = generateUUID();
+				const itemIds = pendingItems
+					.map((i) => i.id)
+					.filter((id): id is number => id !== undefined);
+
+				const ackPromise = new Promise<{ success: boolean; error?: string }>((resolve) => {
+					this.inFlightBatchResolvers.set(batchId, resolve);
+				});
+
+				const timeoutPromise = new Promise<{ success: boolean; error?: string }>((resolve) => {
+					setTimeout(() => {
+						resolve({
+							success: false,
+							error: 'Timed out waiting for Ember bridge acknowledgement (8s)'
+						});
+					}, 8000);
+				});
+
 				try {
-					await emberSync.applyNativeBatchWrite(batchPayloads);
+					await emberSync.applyNativeBatchWrite({ batchId, items: batchPayloads });
+
+					const result = await Promise.race([ackPromise, timeoutPromise]);
+					this.inFlightBatchResolvers.delete(batchId);
 
 					if (!this._isOnline) {
 						await db.transaction('rw', [db.sync_queue], async () => {
@@ -1362,32 +1401,44 @@ class SyncManager {
 						break;
 					}
 
-					// Delete all processed items from queue in a single transaction
-					const itemIds = pendingItems
-						.map((i) => i.id)
-						.filter((id): id is number => id !== undefined);
-					await db.sync_queue.bulkDelete(itemIds);
+					if (result.success) {
+						// Delete all acknowledged items from queue in a single transaction
+						await db.sync_queue.bulkDelete(itemIds);
 
-					this._lastRequestTimestamp = Date.now();
-					await this.updateQueueLength();
+						this._lastRequestTimestamp = Date.now();
+						await this.updateQueueLength();
 
-					if (pendingItems.length === 1) {
-						const cat = await db.categories.get(pendingItems[0].category_id);
-						const catName = cat ? cat.name : pendingItems[0].category_id;
-						this.addLog(
-							`YNAB API Accepted patch! Synced "${catName}" for ${pendingItems[0].month}.`,
-							'success'
-						);
+						if (pendingItems.length === 1) {
+							const cat = await db.categories.get(pendingItems[0].category_id);
+							const catName = cat ? cat.name : pendingItems[0].category_id;
+							this.addLog(
+								`YNAB API Accepted patch! Synced "${catName}" for ${pendingItems[0].month}.`,
+								'success'
+							);
+						} else {
+							this.addLog(
+								`YNAB API Accepted batch! Synced ${pendingItems.length} category operations in 1 pass.`,
+								'success'
+							);
+						}
 					} else {
-						this.addLog(
-							`YNAB API Accepted batch! Synced ${pendingItems.length} category operations in 1 pass.`,
-							'success'
-						);
+						await db.transaction('rw', [db.sync_queue], async () => {
+							for (const item of pendingItems) {
+								item.status = 'failed';
+								item.errorMessage = result.error;
+								await db.sync_queue.put(item);
+							}
+						});
+						this.addLog(`Sync batch patch failed: ${result.error}`, 'error');
+						this._status = 'error';
+						break;
 					}
 				} catch (err: any) {
+					this.inFlightBatchResolvers.delete(batchId);
 					await db.transaction('rw', [db.sync_queue], async () => {
 						for (const item of pendingItems) {
 							item.status = 'failed';
+							item.errorMessage = err.message;
 							await db.sync_queue.put(item);
 						}
 					});

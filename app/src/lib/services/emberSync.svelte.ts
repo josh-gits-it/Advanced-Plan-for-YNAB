@@ -8,6 +8,7 @@ import {
 } from '../db';
 import { historyManager } from './history.svelte';
 import { budgetRepository } from './budgetRepository.svelte';
+import { SvelteMap } from 'svelte/reactivity';
 
 const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 
@@ -62,6 +63,9 @@ export class EmberSyncManager {
 
 	// Callback to notify Svelte UI of status changes reactively
 	onStatusChange?: (status: EmberSyncStatus, errorMessage: string) => void;
+
+	// Callback to notify sync queue when an in-flight batch write is acknowledged by the bridge
+	onBatchAcknowledged?: (batchId: string, success: boolean, error?: string) => void;
 
 	constructor() {
 		if (typeof window !== 'undefined') {
@@ -229,9 +233,7 @@ export class EmberSyncManager {
 
 			if (syncType === 'bootstrap') {
 				const categoriesCount = await db.categories.count();
-				const isColdBootstrap =
-					!this.hasIngestedRealData ||
-					categoriesCount === 0;
+				const isColdBootstrap = !this.hasIngestedRealData || categoriesCount === 0;
 
 				if (isColdBootstrap) {
 					this.setStatus('loading');
@@ -273,6 +275,16 @@ export class EmberSyncManager {
 			}
 		} else if (type === 'UNDO_REDO_STATE') {
 			historyManager.setUndoRedoState(payload.canUndo, payload.canRedo);
+		} else if (type === 'APPLY_NATIVE_BATCH_WRITE_SUCCESS') {
+			const { batchId } = payload || {};
+			if (batchId && this.onBatchAcknowledged) {
+				this.onBatchAcknowledged(batchId, true);
+			}
+		} else if (type === 'APPLY_NATIVE_BATCH_WRITE_ERROR') {
+			const { batchId, error: batchError } = payload || {};
+			if (batchId && this.onBatchAcknowledged) {
+				this.onBatchAcknowledged(batchId, false, batchError);
+			}
 		}
 	}
 
@@ -789,11 +801,24 @@ export class EmberSyncManager {
 				}
 			}
 
-			const pendingQueueMap = new Map<string, SyncQueueItem>();
+			const pendingQueueMap = new SvelteMap<string, SyncQueueItem>();
+			const pendingSnoozeMap = new SvelteMap<string, string | null>();
 			if (!isUndoRedo) {
 				for (const item of pendingQueueItems) {
-					if (item.month !== 'target' && item.month !== 'note' && item.month !== 'month_note') {
-						pendingQueueMap.set(`${item.category_id}_${item.month}`, item);
+					if (
+						item.month !== 'target' &&
+						item.month !== 'note' &&
+						item.month !== 'month_note' &&
+						!item.month.endsWith('_snooze')
+					) {
+						const key = `${item.category_id}_${item.month}`;
+						const existingPending = pendingQueueMap.get(key);
+						if (!existingPending || (item.timestamp || 0) >= (existingPending.timestamp || 0)) {
+							pendingQueueMap.set(key, item);
+						}
+					} else if (item.month.endsWith('_snooze')) {
+						const realMonth = item.month.replace('_snooze', '');
+						pendingSnoozeMap.set(`${item.category_id}_${realMonth}`, item.goal_snoozed_at ?? null);
 					}
 				}
 			}
@@ -884,6 +909,11 @@ export class EmberSyncManager {
 								: existing
 									? existing.goal_snoozed_at
 									: null;
+
+				const pendingSnooze = pendingSnoozeMap.get(`${catId}_${month}`);
+				if (!isUndoRedo && pendingSnooze !== undefined) {
+					goal_snoozed_at = pendingSnooze;
+				}
 
 				const isDifferent =
 					!existing ||

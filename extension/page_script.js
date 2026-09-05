@@ -1048,28 +1048,57 @@ function tryHookUndoRedo() {
 		console.error("[Advanced Plan Bridge] tryHookUndoRedo error:", e.message, e.stack);
 	}
 }
-function handleApplyNativeBatchWrite(items) {
-	if (!Array.isArray(items) || items.length === 0) return;
+function handleApplyNativeBatchWrite(payload) {
+	let items = [];
+	let batchId = "";
+	if (Array.isArray(payload)) items = payload;
+	else if (payload && Array.isArray(payload.items)) {
+		items = payload.items;
+		batchId = payload.batchId || "";
+	}
+	if (items.length === 0) return;
 	tryHookUndoRedo();
 	try {
 		const owner = getEmberOwner();
 		if (!owner) {
 			console.error("[Advanced Plan Bridge] Ember owner not found for native batch write");
+			if (batchId) window.postMessage({
+				namespace: NAMESPACE,
+				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
+				payload: {
+					batchId,
+					error: "Ember owner not found"
+				}
+			}, "*");
 			return;
 		}
 		const budgetSvc = owner.lookup("service:budget");
 		if (!budgetSvc) {
 			console.error("[Advanced Plan Bridge] Budget service not found for native batch write");
+			if (batchId) window.postMessage({
+				namespace: NAMESPACE,
+				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
+				payload: {
+					batchId,
+					error: "Budget service not found"
+				}
+			}, "*");
 			return;
 		}
 		const bvm = budgetSvc.budgetViewModel;
 		const em = bvm?.getEntityManager();
 		if (!em) {
 			console.error("[Advanced Plan Bridge] EntityManager not found for native batch write");
+			if (batchId) window.postMessage({
+				namespace: NAMESPACE,
+				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
+				payload: {
+					batchId,
+					error: "EntityManager not found"
+				}
+			}, "*");
 			return;
 		}
-		const months = [...new Set(items.map((i) => i.month).filter(Boolean))];
-		for (const m of months) if (m !== "target" && m !== "note" && m !== "month_note") transitionToNativeMonth(m);
 		const mcbColl = em.budgetSourceCollections?.map?.monthlySubCategoryBudgetsCollection;
 		const mcbs = Object.values(mcbColl?.collectionByEntityId?.dictionaryObj || {});
 		const activeBudgetVersionId = bvm.budgetVersionId || bvm.get?.("budgetVersionId");
@@ -1364,6 +1393,14 @@ function handleApplyNativeBatchWrite(items) {
 			}
 		});
 		console.log(`[Advanced Plan Bridge] Applied batch write for ${items.length} operations in single changeset.`);
+		if (batchId) window.postMessage({
+			namespace: NAMESPACE,
+			type: "APPLY_NATIVE_BATCH_WRITE_SUCCESS",
+			payload: {
+				batchId,
+				count: items.length
+			}
+		}, "*");
 		try {
 			const extracted = scrapeEmberMemory(em, false);
 			if (extracted) forwardCatalogResponse(extracted, "", "ember_memory_ingest");
@@ -1372,6 +1409,14 @@ function handleApplyNativeBatchWrite(items) {
 		}
 	} catch (e) {
 		console.error("[Advanced Plan Bridge] Error in handleApplyNativeBatchWrite:", e.message, e.stack);
+		if (batchId) window.postMessage({
+			namespace: NAMESPACE,
+			type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
+			payload: {
+				batchId,
+				error: e.message
+			}
+		}, "*");
 	}
 }
 function handleApplyNativeWrite(payload) {

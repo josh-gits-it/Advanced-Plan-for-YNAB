@@ -1673,19 +1673,47 @@ function tryHookUndoRedo() {
 
 // ─── APPLY_NATIVE_WRITE: write budget edits, notes, and goals back to YNAB natively ───
 
-function handleApplyNativeBatchWrite(items: any[]) {
-	if (!Array.isArray(items) || items.length === 0) return;
+function handleApplyNativeBatchWrite(payload: any) {
+	let items: any[] = [];
+	let batchId = '';
+	if (Array.isArray(payload)) {
+		items = payload;
+	} else if (payload && Array.isArray(payload.items)) {
+		items = payload.items;
+		batchId = payload.batchId || '';
+	}
+	if (items.length === 0) return;
 	tryHookUndoRedo();
 	try {
 		const owner = getEmberOwner();
 		if (!owner) {
 			console.error('[Advanced Plan Bridge] Ember owner not found for native batch write');
+			if (batchId) {
+				window.postMessage(
+					{
+						namespace: NAMESPACE,
+						type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+						payload: { batchId, error: 'Ember owner not found' }
+					},
+					'*'
+				);
+			}
 			return;
 		}
 
 		const budgetSvc = owner.lookup('service:budget');
 		if (!budgetSvc) {
 			console.error('[Advanced Plan Bridge] Budget service not found for native batch write');
+			if (batchId) {
+				window.postMessage(
+					{
+						namespace: NAMESPACE,
+						type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+						payload: { batchId, error: 'Budget service not found' }
+					},
+					'*'
+				);
+			}
 			return;
 		}
 
@@ -1693,15 +1721,17 @@ function handleApplyNativeBatchWrite(items: any[]) {
 		const em = bvm?.getEntityManager();
 		if (!em) {
 			console.error('[Advanced Plan Bridge] EntityManager not found for native batch write');
-			return;
-		}
-
-		// Perform month transitions ONCE for each unique target budget month
-		const months = [...new Set(items.map((i) => i.month).filter(Boolean))];
-		for (const m of months) {
-			if (m !== 'target' && m !== 'note' && m !== 'month_note') {
-				transitionToNativeMonth(m);
+			if (batchId) {
+				window.postMessage(
+					{
+						namespace: NAMESPACE,
+						type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+						payload: { batchId, error: 'EntityManager not found' }
+					},
+					'*'
+				);
 			}
+			return;
 		}
 
 		const mcbColl = em.budgetSourceCollections?.map?.monthlySubCategoryBudgetsCollection;
@@ -2158,6 +2188,17 @@ function handleApplyNativeBatchWrite(items: any[]) {
 			`[Advanced Plan Bridge] Applied batch write for ${items.length} operations in single changeset.`
 		);
 
+		if (batchId) {
+			window.postMessage(
+				{
+					namespace: NAMESPACE,
+					type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
+					payload: { batchId, count: items.length }
+				},
+				'*'
+			);
+		}
+
 		// Immediately scrape Ember memory to sync updated calculations and MCBs back to Advanced Plan
 		try {
 			const extracted = scrapeEmberMemory(em, false);
@@ -2173,6 +2214,16 @@ function handleApplyNativeBatchWrite(items: any[]) {
 			e.message,
 			e.stack
 		);
+		if (batchId) {
+			window.postMessage(
+				{
+					namespace: NAMESPACE,
+					type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+					payload: { batchId, error: e.message }
+				},
+				'*'
+			);
+		}
 	}
 }
 

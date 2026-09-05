@@ -746,7 +746,11 @@
 					(monthlyMetadataMap.size > 0 || budgetRepository.monthlyBudgets.length > 0));
 			if (emberSyncStatus === 'ready' && isDone) {
 				isInitialLoading = false;
-			} else if (categories.length > 0 && groups.length > 0 && budgetRepository.monthlyBudgets.length > 0) {
+			} else if (
+				categories.length > 0 &&
+				groups.length > 0 &&
+				budgetRepository.monthlyBudgets.length > 0
+			) {
 				// We already have categories and monthly budgets in memory; keep UI interactive and avoid splash flicker during background syncs
 				isInitialLoading = false;
 			} else {
@@ -2223,11 +2227,7 @@
 	let previousFirstMonth = $state<string | null>(null);
 	let previousMonthsLength = $state(0);
 	$effect(() => {
-		if (
-			allMonths.length > 0 &&
-			previousFirstMonth &&
-			allMonths[0] !== previousFirstMonth
-		) {
+		if (allMonths.length > 0 && previousFirstMonth && allMonths[0] !== previousFirstMonth) {
 			const prependedCount = allMonths.indexOf(previousFirstMonth);
 			if (prependedCount > 0 && tableScrollContainer) {
 				const shiftPx = prependedCount * $animatedMonthWidth;
@@ -8800,9 +8800,7 @@
 																									>
 																									<span class="text-[11.5px] leading-snug">
 																										Start target in <strong
-																											>{formatMonthHeader(
-																												inspectorMonth
-																											)}</strong
+																											>{formatMonthHeader(inspectorMonth)}</strong
 																										>
 																										<span
 																											class="block text-[10px] text-[var(--labelSecondary,#94a3b8)]"
@@ -8916,9 +8914,7 @@
 																								: 'this month'}.
 																						</p>
 																					</div>
-																					<div
-																						class="mt-1 flex items-center justify-center gap-2"
-																					>
+																					<div class="mt-1 flex items-center justify-center gap-2">
 																						{#if status.goal_creation_month}
 																							<button
 																								type="button"

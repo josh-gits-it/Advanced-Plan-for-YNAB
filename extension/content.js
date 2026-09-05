@@ -10382,6 +10382,196 @@ var HistoryManager = class {
 };
 var historyManager = new HistoryManager();
 //#endregion
+//#region node_modules/svelte/src/reactivity/map.js
+/** @import { Source } from '#client' */
+/**
+* A reactive version of the built-in [`Map`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map) object.
+* Reading contents of the map (by iterating, or by reading `map.size` or calling `map.get(...)` or `map.has(...)` as in the [tic-tac-toe example](https://svelte.dev/playground/0b0ff4aa49c9443f9b47fe5203c78293) below) in an [effect](https://svelte.dev/docs/svelte/$effect) or [derived](https://svelte.dev/docs/svelte/$derived)
+* will cause it to be re-evaluated as necessary when the map is updated.
+*
+* Note that values in a reactive map are _not_ made [deeply reactive](https://svelte.dev/docs/svelte/$state#Deep-state).
+*
+* ```svelte
+* <script>
+* 	import { SvelteMap } from 'svelte/reactivity';
+* 	import { result } from './game.js';
+*
+* 	let board = new SvelteMap();
+* 	let player = $state('x');
+* 	let winner = $derived(result(board));
+*
+* 	function reset() {
+* 		player = 'x';
+* 		board.clear();
+* 	}
+* <\/script>
+*
+* <div class="board">
+* 	{#each Array(9), i}
+* 		<button
+* 			disabled={board.has(i) || winner}
+* 			onclick={() => {
+* 				board.set(i, player);
+* 				player = player === 'x' ? 'o' : 'x';
+* 			}}
+* 		>{board.get(i)}</button>
+* 	{/each}
+* </div>
+*
+* {#if winner}
+* 	<p>{winner} wins!</p>
+* 	<button onclick={reset}>reset</button>
+* {:else}
+* 	<p>{player} is next</p>
+* {/if}
+* ```
+*
+* @template K
+* @template V
+* @extends {Map<K, V>}
+*/
+var SvelteMap = class extends Map {
+	/** @type {Map<K, Source<number>>} */
+	#sources = /* @__PURE__ */ new Map();
+	#version = /* @__PURE__ */ state(0);
+	#size = /* @__PURE__ */ state(0);
+	#update_version = update_version || -1;
+	/**
+	* @param {Iterable<readonly [K, V]> | null | undefined} [value]
+	*/
+	constructor(value) {
+		super();
+		if (value) {
+			for (var [key, v] of value) super.set(key, v);
+			this.#size.v = super.size;
+		}
+	}
+	/**
+	* If the source is being created inside the same reaction as the SvelteMap instance,
+	* we use `state` so that it will not be a dependency of the reaction. Otherwise we
+	* use `source` so it will be.
+	*
+	* @template T
+	* @param {T} value
+	* @returns {Source<T>}
+	*/
+	#source(value) {
+		return update_version === this.#update_version ? /* @__PURE__ */ state(value) : source(value);
+	}
+	/** @param {K} key */
+	has(key) {
+		var sources = this.#sources;
+		var s = sources.get(key);
+		if (s === void 0) if (super.has(key)) {
+			s = this.#source(0);
+			sources.set(key, s);
+		} else {
+			get(this.#version);
+			return false;
+		}
+		get(s);
+		return true;
+	}
+	/**
+	* @param {(value: V, key: K, map: Map<K, V>) => void} callbackfn
+	* @param {any} [this_arg]
+	*/
+	forEach(callbackfn, this_arg) {
+		this.#read_all();
+		super.forEach(callbackfn, this_arg);
+	}
+	/** @param {K} key */
+	get(key) {
+		var sources = this.#sources;
+		var s = sources.get(key);
+		if (s === void 0) if (super.has(key)) {
+			s = this.#source(0);
+			sources.set(key, s);
+		} else {
+			get(this.#version);
+			return;
+		}
+		get(s);
+		return super.get(key);
+	}
+	/**
+	* @param {K} key
+	* @param {V} value
+	* */
+	set(key, value) {
+		var sources = this.#sources;
+		var s = sources.get(key);
+		var prev_res = super.get(key);
+		var res = super.set(key, value);
+		var version = this.#version;
+		if (s === void 0) {
+			s = this.#source(0);
+			sources.set(key, s);
+			set(this.#size, super.size);
+			increment(version);
+		} else if (prev_res !== value) {
+			increment(s);
+			var v_reactions = version.reactions === null ? null : new Set(version.reactions);
+			if (v_reactions === null || !s.reactions?.every((r) => v_reactions.has(r))) increment(version);
+		}
+		return res;
+	}
+	/** @param {K} key */
+	delete(key) {
+		var sources = this.#sources;
+		var s = sources.get(key);
+		var res = super.delete(key);
+		if (s !== void 0) {
+			sources.delete(key);
+			set(s, -1);
+		}
+		if (res) {
+			set(this.#size, super.size);
+			increment(this.#version);
+		}
+		return res;
+	}
+	clear() {
+		if (super.size === 0) return;
+		super.clear();
+		var sources = this.#sources;
+		set(this.#size, 0);
+		for (var s of sources.values()) set(s, -1);
+		increment(this.#version);
+		sources.clear();
+	}
+	#read_all() {
+		get(this.#version);
+		var sources = this.#sources;
+		if (this.#size.v !== sources.size) {
+			for (var key of super.keys()) if (!sources.has(key)) {
+				var s = this.#source(0);
+				sources.set(key, s);
+			}
+		}
+		for ([, s] of this.#sources) get(s);
+	}
+	keys() {
+		get(this.#version);
+		return super.keys();
+	}
+	values() {
+		this.#read_all();
+		return super.values();
+	}
+	entries() {
+		this.#read_all();
+		return super.entries();
+	}
+	[Symbol.iterator]() {
+		return this.entries();
+	}
+	get size() {
+		get(this.#size);
+		return super.size;
+	}
+};
+//#endregion
 //#region \0vite/preload-helper.js
 var scriptRel = "modulepreload";
 var assetsURL = function(dep) {
@@ -10475,6 +10665,7 @@ var EmberSyncManager = class {
 	status = "idle";
 	errorMessage = "";
 	onStatusChange;
+	onBatchAcknowledged;
 	constructor() {
 		if (typeof window !== "undefined") this.loadSessionState();
 	}
@@ -10656,6 +10847,13 @@ var EmberSyncManager = class {
 				this.recentMovesResolver = null;
 			}
 		} else if (type === "UNDO_REDO_STATE") historyManager.setUndoRedoState(payload.canUndo, payload.canRedo);
+		else if (type === "APPLY_NATIVE_BATCH_WRITE_SUCCESS") {
+			const { batchId } = payload || {};
+			if (batchId && this.onBatchAcknowledged) this.onBatchAcknowledged(batchId, true);
+		} else if (type === "APPLY_NATIVE_BATCH_WRITE_ERROR") {
+			const { batchId, error: batchError } = payload || {};
+			if (batchId && this.onBatchAcknowledged) this.onBatchAcknowledged(batchId, false, batchError);
+		}
 	}
 	friendlyError(errorCode) {
 		if (errorCode?.includes("TIMEOUT_WAITING_FOR_YNAB")) return "YNAB is taking longer than expected to load. Please navigate to a budget month in YNAB, then click \"Try Again\".";
@@ -10949,9 +11147,17 @@ var EmberSyncManager = class {
 				const budgetItemIds = pendingQueueItems.filter((item) => item.month !== "target" && item.month !== "note" && item.month !== "month_note").map((item) => item.id).filter((id) => id !== void 0);
 				if (budgetItemIds.length > 0) await db.sync_queue.bulkDelete(budgetItemIds);
 			}
-			const pendingQueueMap = /* @__PURE__ */ new Map();
+			const pendingQueueMap = new SvelteMap();
+			const pendingSnoozeMap = new SvelteMap();
 			if (!isUndoRedo) {
-				for (const item of pendingQueueItems) if (item.month !== "target" && item.month !== "note" && item.month !== "month_note") pendingQueueMap.set(`${item.category_id}_${item.month}`, item);
+				for (const item of pendingQueueItems) if (item.month !== "target" && item.month !== "note" && item.month !== "month_note" && !item.month.endsWith("_snooze")) {
+					const key = `${item.category_id}_${item.month}`;
+					const existingPending = pendingQueueMap.get(key);
+					if (!existingPending || (item.timestamp || 0) >= (existingPending.timestamp || 0)) pendingQueueMap.set(key, item);
+				} else if (item.month.endsWith("_snooze")) {
+					const realMonth = item.month.replace("_snooze", "");
+					pendingSnoozeMap.set(`${item.category_id}_${realMonth}`, item.goal_snoozed_at ?? null);
+				}
 			}
 			const budgetsToPut = [];
 			for (const [_, update] of budgetUpdatesMap) {
@@ -10990,6 +11196,8 @@ var EmberSyncManager = class {
 				let goal_overall_funded = existing ? existing.goal_overall_funded : null;
 				if (calc && calc.goal_overall_funded !== void 0) goal_overall_funded = calc.goal_overall_funded !== null ? calc.goal_overall_funded / 1e3 : null;
 				let goal_snoozed_at = mcbSnoozedAt !== void 0 ? mcbSnoozedAt : calc && calc.goal_snoozed_at !== void 0 ? calc.goal_snoozed_at : calc && calc.goalSnoozedAt !== void 0 ? calc.goalSnoozedAt : existing ? existing.goal_snoozed_at : null;
+				const pendingSnooze = pendingSnoozeMap.get(`${catId}_${month}`);
+				if (!isUndoRedo && pendingSnooze !== void 0) goal_snoozed_at = pendingSnooze;
 				if (!existing || existing.budgeted !== finalBudgeted || existing.activity !== activity || existing.balance !== balance || existing.goal_under_funded !== goal_under_funded || existing.goal_overall_left !== goal_overall_left || existing.goal_percentage_complete !== goal_percentage_complete || existing.goal_target !== goal_target || existing.goal_overall_funded !== goal_overall_funded || existing.goal_snoozed_at !== goal_snoozed_at || existing.cash_outflows !== cash_outflows || existing.credit_outflows !== credit_outflows) budgetsToPut.push({
 					category_id: catId,
 					month,
@@ -12507,6 +12715,12 @@ function generateMockYnabResponse() {
 //#endregion
 //#region src/lib/services/syncQueue.svelte.ts
 var syncQueue_svelte_exports = /* @__PURE__ */ __exportAll({ syncManager: () => syncManager });
+function generateUUID() {
+	return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+		const r = Math.random() * 16 | 0;
+		return (c === "x" ? r : r & 3 | 8).toString(16);
+	});
+}
 /**
 * SyncManager coordinates offline-first operations.
 * Written using Svelte 5 Runes for reactive global state management.
@@ -12564,8 +12778,22 @@ var SyncManager = class {
 	}
 	_lastRequestTimestamp = 0;
 	_lastDeltaSyncTimestamp = 0;
+	inFlightBatchResolvers = new SvelteMap();
+	acknowledgeBatch(batchId, success, error) {
+		const resolver = this.inFlightBatchResolvers.get(batchId);
+		if (resolver) {
+			resolver({
+				success,
+				error
+			});
+			this.inFlightBatchResolvers.delete(batchId);
+		}
+	}
 	constructor() {
 		if (browser) {
+			emberSync.onBatchAcknowledged = (batchId, success, error) => {
+				this.acknowledgeBatch(batchId, success, error);
+			};
 			this.resetInterruptedSyncs().then(() => this.updateQueueLength()).then(() => {
 				if (this._queueLength > 0 && this._isOnline) {
 					this.addLog(`Found ${this._queueLength} pending items in queue on startup. Resuming sync...`, "info");
@@ -13428,8 +13656,26 @@ var SyncManager = class {
 					targetBudgeted: item.budgeted || 0
 				};
 			});
+			const batchId = generateUUID();
+			const itemIds = pendingItems.map((i) => i.id).filter((id) => id !== void 0);
+			const ackPromise = new Promise((resolve) => {
+				this.inFlightBatchResolvers.set(batchId, resolve);
+			});
+			const timeoutPromise = new Promise((resolve) => {
+				setTimeout(() => {
+					resolve({
+						success: false,
+						error: "Timed out waiting for Ember bridge acknowledgement (8s)"
+					});
+				}, 8e3);
+			});
 			try {
-				await emberSync.applyNativeBatchWrite(batchPayloads);
+				await emberSync.applyNativeBatchWrite({
+					batchId,
+					items: batchPayloads
+				});
+				const result = await Promise.race([ackPromise, timeoutPromise]);
+				this.inFlightBatchResolvers.delete(batchId);
 				if (!this._isOnline) {
 					await db.transaction("rw", [db.sync_queue], async () => {
 						for (const item of pendingItems) {
@@ -13440,19 +13686,33 @@ var SyncManager = class {
 					this.addLog("Sync worker aborted: Disconnected during batch patch. Moved items back to queue.", "warn");
 					break;
 				}
-				const itemIds = pendingItems.map((i) => i.id).filter((id) => id !== void 0);
-				await db.sync_queue.bulkDelete(itemIds);
-				this._lastRequestTimestamp = Date.now();
-				await this.updateQueueLength();
-				if (pendingItems.length === 1) {
-					const cat = await db.categories.get(pendingItems[0].category_id);
-					const catName = cat ? cat.name : pendingItems[0].category_id;
-					this.addLog(`YNAB API Accepted patch! Synced "${catName}" for ${pendingItems[0].month}.`, "success");
-				} else this.addLog(`YNAB API Accepted batch! Synced ${pendingItems.length} category operations in 1 pass.`, "success");
+				if (result.success) {
+					await db.sync_queue.bulkDelete(itemIds);
+					this._lastRequestTimestamp = Date.now();
+					await this.updateQueueLength();
+					if (pendingItems.length === 1) {
+						const cat = await db.categories.get(pendingItems[0].category_id);
+						const catName = cat ? cat.name : pendingItems[0].category_id;
+						this.addLog(`YNAB API Accepted patch! Synced "${catName}" for ${pendingItems[0].month}.`, "success");
+					} else this.addLog(`YNAB API Accepted batch! Synced ${pendingItems.length} category operations in 1 pass.`, "success");
+				} else {
+					await db.transaction("rw", [db.sync_queue], async () => {
+						for (const item of pendingItems) {
+							item.status = "failed";
+							item.errorMessage = result.error;
+							await db.sync_queue.put(item);
+						}
+					});
+					this.addLog(`Sync batch patch failed: ${result.error}`, "error");
+					this._status = "error";
+					break;
+				}
 			} catch (err) {
+				this.inFlightBatchResolvers.delete(batchId);
 				await db.transaction("rw", [db.sync_queue], async () => {
 					for (const item of pendingItems) {
 						item.status = "failed";
+						item.errorMessage = err.message;
 						await db.sync_queue.put(item);
 					}
 				});
