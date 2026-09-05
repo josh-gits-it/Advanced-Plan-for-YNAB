@@ -10856,18 +10856,18 @@ var EmberSyncManager = class {
 			if (budgetId && this.activeBudgetId !== budgetId) {
 				console.warn(`[Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`);
 				this.activeBudgetId = budgetId;
-				this.hasIngestedRealData = false;
+				this.hasIngestedRealData = true;
 				this.isInitialBackfillComplete = false;
 				this.recentlyEditedBudgets.clear();
 				if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({
 					ynab_active_budget_id: budgetId,
-					ynab_has_ingested_real_data: false,
+					ynab_has_ingested_real_data: true,
 					ynab_initial_backfill_complete: false
 				});
 				if (typeof localStorage !== "undefined") {
 					localStorage.setItem("ynab_active_budget_id", budgetId);
 					localStorage.setItem("ynab_budget_id", budgetId);
-					localStorage.setItem("ynab_has_ingested_real_data", "false");
+					localStorage.setItem("ynab_has_ingested_real_data", "true");
 					localStorage.setItem("ynab_initial_backfill_complete", "false");
 				}
 				this.setStatus("loading");
@@ -11004,57 +11004,31 @@ var EmberSyncManager = class {
 			return;
 		}
 		const hasCategoryDefinitions = masterCategories.length > 0 || subcategories.length > 0;
-		const shouldClear = !this.hasIngestedRealData && hasCategoryDefinitions;
-		console.warn("[Advanced Plan Ingest] DB Clear Check: " + JSON.stringify({
-			syncType,
-			hasIngestedRealData: this.hasIngestedRealData,
-			isBudgetSwitch,
-			shouldClear
-		}));
-		if (shouldClear) {
+		if (!this.hasIngestedRealData && hasCategoryDefinitions) {
 			this.hasIngestedRealData = true;
-			this.isInitialBackfillComplete = false;
-			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({
-				ynab_has_ingested_real_data: true,
-				ynab_initial_backfill_complete: false
-			});
-			if (typeof localStorage !== "undefined") {
-				localStorage.setItem("ynab_has_ingested_real_data", "true");
-				localStorage.setItem("ynab_initial_backfill_complete", "false");
-			}
+			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ynab_has_ingested_real_data: true });
+			if (typeof localStorage !== "undefined") localStorage.setItem("ynab_has_ingested_real_data", "true");
 			this.clearPromise = (async () => {
-				console.warn("[Advanced Plan] Clearing data from Dexie.");
 				try {
 					await db.transaction("rw", [
 						db.category_groups,
 						db.categories,
 						db.monthly_budgets,
-						db.monthly_metadata,
-						db.transactions,
-						db.subtransactions,
-						db.scheduled_transactions,
-						db.scheduled_subtransactions,
-						db.sync_queue
+						db.monthly_metadata
 					], async () => {
-						await db.category_groups.clear();
-						await db.categories.clear();
-						await db.monthly_budgets.clear();
-						await db.monthly_metadata.clear();
-						await db.transactions.clear();
-						await db.subtransactions.clear();
-						await db.scheduled_transactions.clear();
-						await db.scheduled_subtransactions.clear();
-						await db.sync_queue.clear();
+						await db.category_groups.where("budget_id").equals("mock-ynab-budget-id").delete();
+						await db.categories.where("budget_id").equals("mock-ynab-budget-id").delete();
+						await db.monthly_budgets.where("budget_id").equals("mock-ynab-budget-id").delete();
+						await db.monthly_metadata.where("budget_id").equals("mock-ynab-budget-id").delete();
 					});
-					console.warn("[Advanced Plan] Dexie database cleared successfully.");
-				} finally {
+				} catch (err) {} finally {
 					this.clearPromise = null;
 				}
 			})();
 		}
 		if (this.clearPromise) await this.clearPromise;
 		const isDelta = syncType === "delta";
-		let hasDBChanges = shouldClear;
+		let hasDBChanges = false;
 		const transactionTables = [];
 		if (mcbs.length > 0 || mcbcs.length > 0) {
 			transactionTables.push(db.monthly_budgets);
@@ -11104,13 +11078,15 @@ var EmberSyncManager = class {
 				const existingMetadata = await db.monthly_metadata.where("budget_id").equals(incomingId).toArray();
 				for (const em of existingMetadata) existingMetadataMap.set(em.month, em);
 				const incomingTxIds = transactions.map((t) => t.id).filter(Boolean);
-				if (incomingTxIds.length > 0) {
-					const existingTxs = await db.transactions.where("id").anyOf(incomingTxIds).toArray();
+				if (incomingTxIds.length > 0 && syncType !== "backfill") for (let i = 0; i < incomingTxIds.length; i += 500) {
+					const chunk = incomingTxIds.slice(i, i + 500);
+					const existingTxs = await db.transactions.where("id").anyOf(chunk).toArray();
 					for (const et of existingTxs) existingTxsMap.set(et.id, et);
 				}
 				const incomingSubTxIds = subtransactions.map((st) => st.id).filter(Boolean);
-				if (incomingSubTxIds.length > 0) {
-					const existingSubTxs = await db.subtransactions.where("id").anyOf(incomingSubTxIds).toArray();
+				if (incomingSubTxIds.length > 0 && syncType !== "backfill") for (let i = 0; i < incomingSubTxIds.length; i += 500) {
+					const chunk = incomingSubTxIds.slice(i, i + 500);
+					const existingSubTxs = await db.subtransactions.where("id").anyOf(chunk).toArray();
 					for (const est of existingSubTxs) existingSubTxsMap.set(est.id, est);
 				}
 			}
@@ -11955,7 +11931,7 @@ var BudgetRepository = class {
 			const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-01`;
 			const activeCutoff = adjustMonthStr(currentMonthStr, -24);
 			const activeBudgetId = emberSync.activeBudgetId || (typeof localStorage !== "undefined" ? localStorage.getItem("ynab_active_budget_id") || localStorage.getItem("ynab_budget_id") : "") || "";
-			const [rawCats, rawGroups, rawBudgets, rawMetadata, rawQueue, schedTxs, schedSubtxs, uncatCandidates, uncatSubtxs] = await Promise.all([
+			const [rawCats, rawGroups, rawBudgets, rawMetadata, rawQueue, schedTxs, schedSubtxs, activeWindowTxs, uncatSubtxs] = await Promise.all([
 				activeBudgetId ? db.categories.where("budget_id").equals(activeBudgetId).toArray() : db.categories.toArray(),
 				activeBudgetId ? db.category_groups.where("budget_id").equals(activeBudgetId).toArray() : db.category_groups.toArray(),
 				activeBudgetId ? db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, ""]).toArray() : db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).toArray(),
@@ -11963,7 +11939,7 @@ var BudgetRepository = class {
 				activeBudgetId ? db.sync_queue.filter((item) => !item.budget_id || item.budget_id === activeBudgetId).toArray() : db.sync_queue.toArray(),
 				activeBudgetId ? db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray() : db.scheduled_transactions.toArray(),
 				activeBudgetId ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : db.scheduled_subtransactions.toArray(),
-				activeBudgetId ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, ""]).filter((t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id).toArray() : db.transactions.where("date").aboveOrEqual(activeCutoff).filter((t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id).toArray(),
+				activeBudgetId ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, ""]).toArray() : db.transactions.where("date").aboveOrEqual(activeCutoff).toArray(),
 				activeBudgetId ? db.subtransactions.where("budget_id").equals(activeBudgetId).filter((st) => !st.deleted && !st.category_id).toArray() : db.subtransactions.filter((st) => !st.deleted && !st.category_id).toArray()
 			]);
 			let cats = rawCats;
@@ -12000,6 +11976,16 @@ var BudgetRepository = class {
 			for (const b of allBudgets) {
 				budgetedTotals[b.month] = (budgetedTotals[b.month] || 0) + b.budgeted;
 				if (b.balance < 0) overspendingTotals[b.month] = (overspendingTotals[b.month] || 0) + Math.abs(b.balance);
+			}
+			const hasTxsKeys = /* @__PURE__ */ new Set();
+			const uncatCandidates = [];
+			for (const t of activeWindowTxs) {
+				if (t.deleted || t.is_pending) continue;
+				if (!t.category_id && !t.transfer_account_id) uncatCandidates.push(t);
+				if (t.category_id && t.date) {
+					const month = t.date.slice(0, 7) + "-01";
+					hasTxsKeys.add(`${t.category_id}_${month}`);
+				}
 			}
 			let computedUncategorizedTransactions = [];
 			if (uncatCandidates.length > 0 || uncatSubtxs.length > 0) {
@@ -12146,7 +12132,7 @@ var BudgetRepository = class {
 			this._syncQueue = queue;
 			this._scheduledTransactions = computedScheduledTransactions;
 			this._uncategorizedTransactions = computedUncategorizedTransactions;
-			this._activityHasTransactions = /* @__PURE__ */ new Set();
+			this._activityHasTransactions = hasTxsKeys;
 			this._loading = false;
 			this.hydrateHistoricalBudgetsInBackground(activeCutoff);
 		} catch (err) {
@@ -19013,19 +18999,21 @@ function _page($$anchor, $$props) {
 		const yearMonth = monthStr.slice(0, 7);
 		if (id === "uncategorized") {
 			try {
-				const subtxs = await db.subtransactions.toArray();
+				const curBudgetId = emberSync.activeBudgetId;
+				const subtxs = curBudgetId ? await db.subtransactions.where("budget_id").equals(curBudgetId).toArray() : await db.subtransactions.toArray();
 				const splitParentIds = new Set(subtxs.map((st) => st.transaction_id));
-				const allTxs = await db.transactions.toArray();
-				const txs = allTxs.filter((t) => {
-					if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import" || t.category_id || t.transfer_account_id || splitParentIds.has(t.id) || t.id.includes("_") && splitParentIds.has(t.id.split("_")[0]) || !t.date.startsWith(yearMonth)) return false;
+				const txsInMonth = curBudgetId ? await db.transactions.where("[budget_id+date]").between([curBudgetId, `${yearMonth}-01`], [curBudgetId, `${yearMonth}-31\uffff`]).toArray() : await db.transactions.where("date").between(`${yearMonth}-01`, `${yearMonth}-31\uffff`).toArray();
+				const matchedIdsToFetch = txsInMonth.map((t) => t.matched_transaction_id).filter((id) => Boolean(id));
+				const fetchedMatched = matchedIdsToFetch.length > 0 ? await db.transactions.bulkGet(matchedIdsToFetch) : [];
+				const matchedTxsMap = new Map(fetchedMatched.filter(Boolean).map((t) => [t.id, t]));
+				const txs = txsInMonth.filter((t) => {
+					if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import" || t.category_id || t.transfer_account_id || splitParentIds.has(t.id) || t.id.includes("_") && splitParentIds.has(t.id.split("_")[0])) return false;
 					const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
 					if (meta && !meta.onBudget) return false;
 					if (t.matched_transaction_id) {
-						const matchedTx = allTxs.find((tx) => tx.id === t.matched_transaction_id);
+						const matchedTx = matchedTxsMap.get(t.matched_transaction_id);
 						if (matchedTx && (matchedTx.category_id || splitParentIds.has(matchedTx.id) || matchedTx.id.includes("_") && splitParentIds.has(matchedTx.id.split("_")[0]))) return false;
 					}
-					const incomingMatch = allTxs.find((tx) => tx.matched_transaction_id === t.id);
-					if (incomingMatch && (incomingMatch.category_id || splitParentIds.has(incomingMatch.id) || incomingMatch.id.includes("_") && splitParentIds.has(incomingMatch.id.split("_")[0]))) return false;
 					return true;
 				});
 				const uncatSubtxs = subtxs.filter((st) => !st.deleted && !st.category_id);

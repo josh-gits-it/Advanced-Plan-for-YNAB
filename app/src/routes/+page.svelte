@@ -3932,11 +3932,32 @@
 
 		if (id === 'uncategorized') {
 			try {
-				const subtxs = await db.subtransactions.toArray();
+				const curBudgetId = emberSync.activeBudgetId;
+				const subtxs = curBudgetId
+					? await db.subtransactions.where('budget_id').equals(curBudgetId).toArray()
+					: await db.subtransactions.toArray();
 				const splitParentIds = new Set(subtxs.map((st) => st.transaction_id));
 
-				const allTxs = await db.transactions.toArray();
-				const txs = allTxs.filter((t) => {
+				const txsInMonth = curBudgetId
+					? await db.transactions
+							.where('[budget_id+date]')
+							.between([curBudgetId, `${yearMonth}-01`], [curBudgetId, `${yearMonth}-31\uffff`])
+							.toArray()
+					: await db.transactions
+							.where('date')
+							.between(`${yearMonth}-01`, `${yearMonth}-31\uffff`)
+							.toArray();
+
+				const matchedIdsToFetch = txsInMonth
+					.map((t) => t.matched_transaction_id)
+					.filter((id): id is string => Boolean(id));
+				const fetchedMatched =
+					matchedIdsToFetch.length > 0 ? await db.transactions.bulkGet(matchedIdsToFetch) : [];
+				const matchedTxsMap = new Map<string, any>(
+					fetchedMatched.filter(Boolean).map((t: any) => [t.id, t])
+				);
+
+				const txs = txsInMonth.filter((t) => {
 					if (
 						t.deleted ||
 						t.is_pending ||
@@ -3945,8 +3966,7 @@
 						t.category_id ||
 						t.transfer_account_id ||
 						splitParentIds.has(t.id) ||
-						(t.id.includes('_') && splitParentIds.has(t.id.split('_')[0])) ||
-						!t.date.startsWith(yearMonth)
+						(t.id.includes('_') && splitParentIds.has(t.id.split('_')[0]))
 					) {
 						return false;
 					}
@@ -3955,7 +3975,7 @@
 
 					// Exclude matched transactions where the other side is categorized or is a split parent
 					if (t.matched_transaction_id) {
-						const matchedTx = allTxs.find((tx) => tx.id === t.matched_transaction_id);
+						const matchedTx = matchedTxsMap.get(t.matched_transaction_id);
 						if (
 							matchedTx &&
 							(matchedTx.category_id ||
@@ -3964,16 +3984,6 @@
 						) {
 							return false;
 						}
-					}
-					const incomingMatch = allTxs.find((tx) => tx.matched_transaction_id === t.id);
-					if (
-						incomingMatch &&
-						(incomingMatch.category_id ||
-							splitParentIds.has(incomingMatch.id) ||
-							(incomingMatch.id.includes('_') &&
-								splitParentIds.has(incomingMatch.id.split('_')[0])))
-					) {
-						return false;
 					}
 
 					return true;

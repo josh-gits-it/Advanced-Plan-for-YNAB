@@ -256,20 +256,20 @@ export class EmberSyncManager {
 					`[Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`
 				);
 				this.activeBudgetId = budgetId;
-				this.hasIngestedRealData = false;
+				this.hasIngestedRealData = true;
 				this.isInitialBackfillComplete = false;
 				this.recentlyEditedBudgets.clear();
 				if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
 					chrome.storage.local.set({
 						ynab_active_budget_id: budgetId,
-						ynab_has_ingested_real_data: false,
+						ynab_has_ingested_real_data: true,
 						ynab_initial_backfill_complete: false
 					});
 				}
 				if (typeof localStorage !== 'undefined') {
 					localStorage.setItem('ynab_active_budget_id', budgetId);
 					localStorage.setItem('ynab_budget_id', budgetId);
-					localStorage.setItem('ynab_has_ingested_real_data', 'false');
+					localStorage.setItem('ynab_has_ingested_real_data', 'true');
 					localStorage.setItem('ynab_initial_backfill_complete', 'false');
 				}
 				this.setStatus('loading');
@@ -529,66 +529,33 @@ export class EmberSyncManager {
 			return;
 		}
 
-		// ── On first real ingest, wipe stale mock/old data ────────────────────
-		// bulkPut merges rows by primary key. If Dexie has mock data with
-		// different IDs, it persists alongside real data. We clear once on the
-		// first successful real ingest to get a clean slate.
+		// ── On first real ingest, purge standalone mock data if present ──────
 		const hasCategoryDefinitions = masterCategories.length > 0 || subcategories.length > 0;
-		const shouldClear = !this.hasIngestedRealData && hasCategoryDefinitions;
-
-		console.warn(
-			'[Advanced Plan Ingest] DB Clear Check: ' +
-				JSON.stringify({
-					syncType,
-					hasIngestedRealData: this.hasIngestedRealData,
-					isBudgetSwitch,
-					shouldClear
-				})
-		);
-
-		if (shouldClear) {
+		if (!this.hasIngestedRealData && hasCategoryDefinitions) {
 			this.hasIngestedRealData = true;
-			this.isInitialBackfillComplete = false;
 			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
 				chrome.storage.local.set({
-					ynab_has_ingested_real_data: true,
-					ynab_initial_backfill_complete: false
+					ynab_has_ingested_real_data: true
 				});
 			}
 			if (typeof localStorage !== 'undefined') {
 				localStorage.setItem('ynab_has_ingested_real_data', 'true');
-				localStorage.setItem('ynab_initial_backfill_complete', 'false');
 			}
-			// Trigger clear operation and store the promise
+			// Clean up any standalone mock records without touching real partitioned budget data
 			this.clearPromise = (async () => {
-				console.warn('[Advanced Plan] Clearing data from Dexie.');
 				try {
 					await db.transaction(
 						'rw',
-						[
-							db.category_groups,
-							db.categories,
-							db.monthly_budgets,
-							db.monthly_metadata,
-							db.transactions,
-							db.subtransactions,
-							db.scheduled_transactions,
-							db.scheduled_subtransactions,
-							db.sync_queue
-						],
+						[db.category_groups, db.categories, db.monthly_budgets, db.monthly_metadata],
 						async () => {
-							await db.category_groups.clear();
-							await db.categories.clear();
-							await db.monthly_budgets.clear();
-							await db.monthly_metadata.clear();
-							await db.transactions.clear();
-							await db.subtransactions.clear();
-							await db.scheduled_transactions.clear();
-							await db.scheduled_subtransactions.clear();
-							await db.sync_queue.clear();
+							await db.category_groups.where('budget_id').equals('mock-ynab-budget-id').delete();
+							await db.categories.where('budget_id').equals('mock-ynab-budget-id').delete();
+							await db.monthly_budgets.where('budget_id').equals('mock-ynab-budget-id').delete();
+							await db.monthly_metadata.where('budget_id').equals('mock-ynab-budget-id').delete();
 						}
 					);
-					console.warn('[Advanced Plan] Dexie database cleared successfully.');
+				} catch (err) {
+					// Ignore if mock records don't exist
 				} finally {
 					this.clearPromise = null;
 				}
@@ -601,7 +568,7 @@ export class EmberSyncManager {
 		}
 
 		const isDelta = syncType === 'delta';
-		let hasDBChanges = shouldClear;
+		let hasDBChanges = false;
 
 		// Dynamically construct transaction tables to lock only what is being modified.
 		// This avoids write-locking large tables (like transactions/subtransactions) unnecessarily.
@@ -689,24 +656,27 @@ export class EmberSyncManager {
 					existingMetadataMap.set(em.month, em);
 				}
 
-				// Pre-load existing transactions that are in the incoming payload for performance
+				// Pre-load existing transactions for delta merging (skip during full backfill for speed)
 				const incomingTxIds = transactions.map((t: any) => t.id).filter(Boolean);
-				if (incomingTxIds.length > 0) {
-					const existingTxs = await db.transactions.where('id').anyOf(incomingTxIds).toArray();
-					for (const et of existingTxs) {
-						existingTxsMap.set(et.id, et);
+				if (incomingTxIds.length > 0 && syncType !== 'backfill') {
+					for (let i = 0; i < incomingTxIds.length; i += 500) {
+						const chunk = incomingTxIds.slice(i, i + 500);
+						const existingTxs = await db.transactions.where('id').anyOf(chunk).toArray();
+						for (const et of existingTxs) {
+							existingTxsMap.set(et.id, et);
+						}
 					}
 				}
 
-				// Pre-load existing subtransactions that are in the incoming payload for performance
+				// Pre-load existing subtransactions for delta merging (skip during full backfill for speed)
 				const incomingSubTxIds = subtransactions.map((st: any) => st.id).filter(Boolean);
-				if (incomingSubTxIds.length > 0) {
-					const existingSubTxs = await db.subtransactions
-						.where('id')
-						.anyOf(incomingSubTxIds)
-						.toArray();
-					for (const est of existingSubTxs) {
-						existingSubTxsMap.set(est.id, est);
+				if (incomingSubTxIds.length > 0 && syncType !== 'backfill') {
+					for (let i = 0; i < incomingSubTxIds.length; i += 500) {
+						const chunk = incomingSubTxIds.slice(i, i + 500);
+						const existingSubTxs = await db.subtransactions.where('id').anyOf(chunk).toArray();
+						for (const est of existingSubTxs) {
+							existingSubTxsMap.set(est.id, est);
+						}
 					}
 				}
 			}

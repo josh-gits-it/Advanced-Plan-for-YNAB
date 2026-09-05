@@ -216,7 +216,7 @@ class BudgetRepository {
 				rawQueue,
 				schedTxs,
 				schedSubtxs,
-				uncatCandidates,
+				activeWindowTxs,
 				uncatSubtxs
 			] = await Promise.all([
 				activeBudgetId
@@ -249,17 +249,8 @@ class BudgetRepository {
 					? db.transactions
 							.where('[budget_id+date]')
 							.between([activeBudgetId, activeCutoff], [activeBudgetId, '\uffff'])
-							.filter(
-								(t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id
-							)
 							.toArray()
-					: db.transactions
-							.where('date')
-							.aboveOrEqual(activeCutoff)
-							.filter(
-								(t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id
-							)
-							.toArray(),
+					: db.transactions.where('date').aboveOrEqual(activeCutoff).toArray(),
 				activeBudgetId
 					? db.subtransactions
 							.where('budget_id')
@@ -318,6 +309,20 @@ class BudgetRepository {
 				budgetedTotals[b.month] = (budgetedTotals[b.month] || 0) + b.budgeted;
 				if (b.balance < 0) {
 					overspendingTotals[b.month] = (overspendingTotals[b.month] || 0) + Math.abs(b.balance);
+				}
+			}
+
+			// 1.5 Extract uncategorized candidates and map categories with transactions in active window
+			const hasTxsKeys = new Set<string>();
+			const uncatCandidates: any[] = [];
+			for (const t of activeWindowTxs) {
+				if (t.deleted || t.is_pending) continue;
+				if (!t.category_id && !t.transfer_account_id) {
+					uncatCandidates.push(t);
+				}
+				if (t.category_id && t.date) {
+					const month = t.date.slice(0, 7) + '-01';
+					hasTxsKeys.add(`${t.category_id}_${month}`);
 				}
 			}
 
@@ -538,7 +543,7 @@ class BudgetRepository {
 			this._syncQueue = queue;
 			this._scheduledTransactions = computedScheduledTransactions;
 			this._uncategorizedTransactions = computedUncategorizedTransactions;
-			this._activityHasTransactions = new Set<string>();
+			this._activityHasTransactions = hasTxsKeys;
 			this._loading = false;
 
 			// Phase 2: Asynchronously hydrate remaining historical monthly budgets in background
