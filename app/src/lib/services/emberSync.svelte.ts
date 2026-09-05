@@ -1,0 +1,1483 @@
+import {
+	db,
+	wipeDatabase,
+	type CategoryGroup,
+	type Category,
+	type MonthlyBudget,
+	type MonthlyMetadata
+} from '../db';
+import { historyManager } from './history.svelte';
+import { budgetRepository } from './budgetRepository.svelte';
+
+const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
+
+export type EmberSyncStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+export function cleanPayeeName(payee: any): string {
+	if (!payee) return '';
+	if (typeof payee === 'object') {
+		return (
+			payee.userImportedPayee ||
+			payee.importedPayee ||
+			payee.payeeName ||
+			payee.name ||
+			String(payee)
+		);
+	}
+	if (typeof payee === 'string' && payee.trim().startsWith('{') && payee.trim().endsWith('}')) {
+		try {
+			const parsed = JSON.parse(payee);
+			return parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee;
+		} catch (e) {
+			return payee;
+		}
+	}
+	return String(payee);
+}
+
+export function parseMonthFromId(id: string): string {
+	if (!id) return '';
+	const parts = id.split('/');
+	if (parts.length < 2) return '';
+	const rawMonth = parts[1];
+	if (!rawMonth) return '';
+	const dateParts = rawMonth.split('-');
+	if (dateParts.length >= 2) {
+		return `${dateParts[0]}-${dateParts[1].padStart(2, '0')}-01`;
+	}
+	return rawMonth;
+}
+
+export class EmberSyncManager {
+	private isInitialized = false;
+	private hasIngestedRealData = false;
+	private backfillTimeout: any = null;
+	private clearPromise: Promise<void> | null = null;
+	initPromise: Promise<void> | null = null;
+	private recentMovesResolver: ((value: any) => void) | null = null;
+
+	// Reactive state for the UI
+	status: EmberSyncStatus = 'idle';
+	errorMessage = '';
+
+	// Callback to notify Svelte UI of status changes reactively
+	onStatusChange?: (status: EmberSyncStatus, errorMessage: string) => void;
+
+	constructor() {
+		if (typeof window !== 'undefined') {
+			this.loadSessionState();
+		}
+	}
+
+	private setStatus(newStatus: EmberSyncStatus, errorMsg: string = '') {
+		this.status = newStatus;
+		if (errorMsg) this.errorMessage = errorMsg;
+		if (this.onStatusChange) {
+			this.onStatusChange(newStatus, this.errorMessage);
+		}
+	}
+
+	// Session state for delta writes — populated from intercepted catalog responses
+	activeBudgetId = '';
+	activeBudgetVersionId = '';
+	activeUserId = '';
+	accounts = $state<Record<string, string>>({});
+	accountMeta = $state<Record<string, { onBudget: boolean; closed: boolean; type?: string }>>({});
+	payees = $state<Record<string, string>>({});
+	scheduledTransactions: any[] = [];
+
+	isInitialBackfillComplete = $state(false);
+
+	// ─── Lifecycle ────────────────────────────────────────────────────────────
+
+	loadSessionState(): Promise<void> {
+		if (this.initPromise) return this.initPromise;
+		this.initPromise = (async () => {
+			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+				const data = await new Promise<any>((resolve) => {
+					chrome.storage.local.get(
+						[
+							'ynab_active_budget_id',
+							'ynab_has_ingested_real_data',
+							'ynab_initial_backfill_complete',
+							'ynab_accounts',
+							'ynab_account_meta',
+							'ynab_payees'
+						],
+						resolve
+					);
+				});
+				this.activeBudgetId = data.ynab_active_budget_id || '';
+				this.hasIngestedRealData = !!data.ynab_has_ingested_real_data;
+				this.isInitialBackfillComplete = !!data.ynab_initial_backfill_complete;
+				this.accounts = data.ynab_accounts || {};
+				this.accountMeta = data.ynab_account_meta || {};
+				this.payees = data.ynab_payees || {};
+				console.log(
+					`[Advanced Plan] Loaded session state from chrome.storage.local: activeBudgetId="${this.activeBudgetId}", hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
+				);
+			} else if (typeof localStorage !== 'undefined') {
+				this.activeBudgetId = localStorage.getItem('ynab_active_budget_id') || '';
+				this.hasIngestedRealData = localStorage.getItem('ynab_has_ingested_real_data') === 'true';
+				this.isInitialBackfillComplete =
+					localStorage.getItem('ynab_initial_backfill_complete') === 'true';
+				try {
+					this.accounts = JSON.parse(localStorage.getItem('ynab_accounts') || '{}');
+				} catch (e) {
+					this.accounts = {};
+				}
+				try {
+					this.accountMeta = JSON.parse(localStorage.getItem('ynab_account_meta') || '{}');
+				} catch (e) {
+					this.accountMeta = {};
+				}
+				try {
+					this.payees = JSON.parse(localStorage.getItem('ynab_payees') || '{}');
+				} catch (e) {
+					this.payees = {};
+				}
+				console.log(
+					`[Advanced Plan] Loaded session state from localStorage: activeBudgetId="${this.activeBudgetId}", hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
+				);
+			}
+		})();
+		return this.initPromise;
+	}
+
+	initialize() {
+		if (this.isInitialized) return;
+		this.isInitialized = true;
+
+		this.loadSessionState();
+
+		window.addEventListener(
+			'YNAB_EXT_MESSAGE',
+			this.handleExtensionMessage.bind(this) as EventListener
+		);
+
+		// Two-way handshake:
+		// - If page_script.js loads AFTER us:  it fires PAGE_SCRIPT_READY → we send FETCH_BUDGET
+		// - If page_script.js loaded BEFORE us: we send PING → it responds PAGE_SCRIPT_READY → we send FETCH_BUDGET
+		// Either way, FETCH_BUDGET is only sent after the XHR interceptor is confirmed installed.
+		window.postMessage({ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'PING' }, '*');
+		console.log('[Advanced Plan] emberSync initialized, sent PING to page_script.');
+	}
+
+	/** Called by budgetRepository after page_script signals it is ready */
+	requestBudget() {
+		this.setStatus('loading');
+		this.errorMessage = '';
+		window.postMessage({ namespace: NAMESPACE, type: 'FETCH_BUDGET' }, '*');
+	}
+
+	// ─── Outbound writes ──────────────────────────────────────────────────────
+
+	async applyNativeWrite(payload: any) {
+		window.postMessage({ namespace: NAMESPACE, type: 'APPLY_NATIVE_WRITE', payload }, '*');
+	}
+
+	async applyNativeBatchWrite(payload: any[]) {
+		window.postMessage({ namespace: NAMESPACE, type: 'APPLY_NATIVE_BATCH_WRITE', payload }, '*');
+	}
+
+	requestUndoRedoState() {
+		window.postMessage({ namespace: NAMESPACE, type: 'GET_UNDO_REDO_STATE' }, '*');
+	}
+
+	fetchRecentMoves(): Promise<any> {
+		return new Promise((resolve) => {
+			this.recentMovesResolver = resolve;
+			window.postMessage({ namespace: NAMESPACE, type: 'GET_RECENT_MOVES' }, '*');
+		});
+	}
+
+	// ─── Inbound message routing ──────────────────────────────────────────────
+
+	private hasSentFetchBudget = false;
+
+	private async handleExtensionMessage(e: CustomEvent) {
+		if (this.initPromise) {
+			await this.initPromise;
+		}
+		const { type, payload, error } = e.detail;
+		console.log(
+			'[Advanced Plan] Received extension message:',
+			type,
+			'payload keys:',
+			payload ? Object.keys(payload) : null
+		);
+
+		if (type === 'PAGE_SCRIPT_READY') {
+			if (!this.hasSentFetchBudget) {
+				this.hasSentFetchBudget = true;
+				// console.log('[Advanced Plan] page_script ready — sending FETCH_BUDGET.');
+				this.requestBudget();
+			}
+		} else if (type === 'ACTIVATED') {
+			this.requestUndoRedoState();
+		} else if (type === 'BUDGET_SWITCH_STARTING') {
+			const { budgetId } = payload || {};
+			if (this.activeBudgetId && budgetId && this.activeBudgetId !== budgetId) {
+				console.log(
+					`[Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Setting status to loading.`
+				);
+				this.setStatus('loading');
+			}
+		} else if (type === 'BUDGET_DATA_RESPONSE') {
+			const syncType = payload.syncType || 'delta';
+			await this.ingestCatalogData(payload);
+
+			if (syncType === 'bootstrap') {
+				const categoriesCount = await db.categories.count();
+				const isColdBootstrap =
+					!this.hasIngestedRealData ||
+					categoriesCount === 0;
+
+				if (isColdBootstrap) {
+					this.setStatus('loading');
+					this.isInitialBackfillComplete = false;
+					if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+						chrome.storage.local.set({ ynab_initial_backfill_complete: false });
+					}
+					if (typeof localStorage !== 'undefined') {
+						localStorage.setItem('ynab_initial_backfill_complete', 'false');
+					}
+					if (this.backfillTimeout) clearTimeout(this.backfillTimeout);
+					this.backfillTimeout = setTimeout(() => {
+						if (this.status === 'loading') {
+							this.setStatus('ready');
+						}
+					}, 6000);
+				} else {
+					this.setStatus('ready');
+				}
+			} else if (syncType === 'backfill') {
+				const hasRealBackfillData =
+					payload.mcbs?.length > 0 ||
+					payload.mcbcs?.length > 0 ||
+					(payload.serverKnowledge || 0) > 0;
+				if (hasRealBackfillData) {
+					if (this.backfillTimeout) clearTimeout(this.backfillTimeout);
+					this.setStatus('ready');
+				}
+			} else {
+				this.setStatus('ready');
+			}
+		} else if (type === 'BUDGET_DATA_ERROR') {
+			this.setStatus('error', this.friendlyError(error));
+			console.error('[Advanced Plan] Budget data error:', error);
+		} else if (type === 'GET_RECENT_MOVES_RESPONSE') {
+			if (this.recentMovesResolver) {
+				this.recentMovesResolver(payload);
+				this.recentMovesResolver = null;
+			}
+		} else if (type === 'UNDO_REDO_STATE') {
+			historyManager.setUndoRedoState(payload.canUndo, payload.canRedo);
+		}
+	}
+
+	private friendlyError(errorCode: string): string {
+		if (errorCode?.includes('TIMEOUT_WAITING_FOR_YNAB')) {
+			return 'YNAB is taking longer than expected to load. Please navigate to a budget month in YNAB, then click "Try Again".';
+		}
+		if (errorCode?.includes('BUDGET_VERSION_NOT_FOUND')) {
+			return 'Could not determine your active budget. Please make sure you are on the YNAB budget page and try again.';
+		}
+		if (errorCode?.includes('BOOTSTRAP_FAILED')) {
+			return 'Could not load budget data from YNAB. Please refresh the page and try again.';
+		}
+		return 'Your Advanced Plan data could not be loaded. Please refresh the page and try again.';
+	}
+
+	private getTimestamp(): string {
+		const d = new Date();
+		return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
+	}
+
+	// ─── Data ingestion from intercepted /api/v1/catalog responses ────────────
+
+	private async ingestCatalogData(payload: any) {
+		if (payload?.source === 'xhr_request_intercept') {
+			console.warn(
+				`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring outgoing XHR request intercept payload to prevent transient display revert.`
+			);
+			return;
+		}
+
+		const {
+			masterCategories = [],
+			subcategories = [],
+			mcbs = [],
+			mcbcs = [],
+			monthlyBudgets = [],
+			monthlyBudgetCalculations = [],
+			transactions = [],
+			subtransactions = [],
+			payees = [],
+			accounts = [],
+			budgetVersionId = '',
+			budgetId = '',
+			activeUserId = '',
+			serverKnowledge = 0,
+			deviceKnowledge = undefined,
+			syncType = 'delta',
+			source = '',
+			scheduledTransactions = [],
+			scheduledSubtransactions = []
+		} = payload;
+
+		console.warn(
+			`[${this.getTimestamp()}] [Advanced Plan Ingest] ingestCatalogData start: ` +
+				JSON.stringify({
+					syncType,
+					masterCategories: masterCategories.length,
+					subcategories: subcategories.length,
+					mcbs: mcbs.length,
+					mcbcs: mcbcs.length,
+					monthlyBudgets: monthlyBudgets.length,
+					monthlyBudgetCalculations: monthlyBudgetCalculations.length,
+					transactions: transactions.length,
+					subtransactions: subtransactions.length,
+					budgetVersionId,
+					budgetId,
+					activeUserId,
+					serverKnowledge,
+					deviceKnowledge
+				})
+		);
+
+		// Detect budget switch using budgetVersionId — it is consistent across both the XHR intercept
+		// path (where budgetId carries the budget FAMILY UUID) and the Ember memory scrape path
+		// (where both fields use the budget VERSION UUID). Comparing with budgetId alone caused a
+		// false "budget switch" on every page load, wiping the DB unnecessarily.
+		const incomingId = budgetVersionId || budgetId;
+		const isBudgetSwitch = !!(
+			this.activeBudgetId &&
+			incomingId &&
+			this.activeBudgetId !== incomingId
+		);
+
+		console.warn(
+			'[Advanced Plan Ingest] Switch Check: ' +
+				JSON.stringify({
+					activeBudgetId: this.activeBudgetId,
+					incomingBudgetId: budgetId,
+					isBudgetSwitch,
+					hasIngestedRealData: this.hasIngestedRealData
+				})
+		);
+
+		if (isBudgetSwitch) {
+			console.warn(
+				`[Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Clearing database.`
+			);
+
+			this.activeBudgetId = incomingId;
+			this.hasIngestedRealData = true;
+			this.isInitialBackfillComplete = false;
+			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+				chrome.storage.local.set({
+					ynab_active_budget_id: incomingId,
+					ynab_has_ingested_real_data: true,
+					ynab_initial_backfill_complete: false
+				});
+			}
+			if (typeof localStorage !== 'undefined') {
+				localStorage.setItem('ynab_active_budget_id', incomingId);
+				localStorage.setItem('ynab_has_ingested_real_data', 'true');
+				localStorage.setItem('ynab_initial_backfill_complete', 'false');
+			}
+
+			await wipeDatabase();
+			budgetRepository.refreshAllFromDB();
+
+			// Force a new fetch budget call to populate the database with the new budget's data
+			this.requestBudget();
+		}
+
+		// Update session state — prefer budgetVersionId as the canonical stored ID so it always
+		// matches what extractBudgetVersionFromPage() returns (the URL/version UUID).
+		const idToStore = budgetVersionId || budgetId;
+		if (idToStore) {
+			this.activeBudgetId = idToStore;
+			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+				chrome.storage.local.set({ ynab_active_budget_id: idToStore });
+			}
+			if (typeof localStorage !== 'undefined') {
+				localStorage.setItem('ynab_active_budget_id', idToStore);
+			}
+		}
+		if (budgetVersionId) this.activeBudgetVersionId = budgetVersionId;
+		if (activeUserId) this.activeUserId = activeUserId;
+		if (payload.scheduledTransactions !== undefined)
+			this.scheduledTransactions = scheduledTransactions;
+
+		const hasRealCatalogData =
+			mcbs.length > 0 || mcbcs.length > 0 || masterCategories.length > 0 || serverKnowledge > 0;
+		if (syncType === 'backfill' && hasRealCatalogData) {
+			this.isInitialBackfillComplete = true;
+			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+				chrome.storage.local.set({ ynab_initial_backfill_complete: true });
+			}
+			if (typeof localStorage !== 'undefined') {
+				localStorage.setItem('ynab_initial_backfill_complete', 'true');
+			}
+		}
+
+		const hasEntities =
+			masterCategories.length > 0 ||
+			subcategories.length > 0 ||
+			mcbs.length > 0 ||
+			mcbcs.length > 0 ||
+			monthlyBudgets.length > 0 ||
+			monthlyBudgetCalculations.length > 0 ||
+			transactions.length > 0 ||
+			subtransactions.length > 0 ||
+			payees.length > 0 ||
+			accounts.length > 0 ||
+			scheduledTransactions.length > 0 ||
+			scheduledSubtransactions.length > 0;
+
+		if (!hasEntities) {
+			console.warn(
+				'[Advanced Plan Ingest] Ingest catalog data called with no entities. Skipping DB transaction.'
+			);
+			this.hasIngestedRealData = true;
+			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+				chrome.storage.local.set({ ynab_has_ingested_real_data: true });
+			}
+			if (typeof localStorage !== 'undefined') {
+				localStorage.setItem('ynab_has_ingested_real_data', 'true');
+			}
+			return;
+		}
+
+		// ── On first real ingest, wipe stale mock/old data ────────────────────
+		// bulkPut merges rows by primary key. If Dexie has mock data with
+		// different IDs, it persists alongside real data. We clear once on the
+		// first successful real ingest to get a clean slate.
+		const hasCategoryDefinitions = masterCategories.length > 0 || subcategories.length > 0;
+		const shouldClear = (!this.hasIngestedRealData || isBudgetSwitch) && hasCategoryDefinitions;
+
+		console.warn(
+			'[Advanced Plan Ingest] DB Clear Check: ' +
+				JSON.stringify({
+					syncType,
+					hasIngestedRealData: this.hasIngestedRealData,
+					isBudgetSwitch,
+					shouldClear
+				})
+		);
+
+		if (shouldClear) {
+			this.hasIngestedRealData = true;
+			this.isInitialBackfillComplete = false;
+			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+				chrome.storage.local.set({
+					ynab_has_ingested_real_data: true,
+					ynab_initial_backfill_complete: false
+				});
+			}
+			if (typeof localStorage !== 'undefined') {
+				localStorage.setItem('ynab_has_ingested_real_data', 'true');
+				localStorage.setItem('ynab_initial_backfill_complete', 'false');
+			}
+			// Trigger clear operation and store the promise
+			this.clearPromise = (async () => {
+				console.warn('[Advanced Plan] Clearing data from Dexie.');
+				try {
+					await db.transaction(
+						'rw',
+						[
+							db.category_groups,
+							db.categories,
+							db.monthly_budgets,
+							db.monthly_metadata,
+							db.transactions,
+							db.subtransactions,
+							db.scheduled_transactions,
+							db.scheduled_subtransactions,
+							db.sync_queue
+						],
+						async () => {
+							await db.category_groups.clear();
+							await db.categories.clear();
+							await db.monthly_budgets.clear();
+							await db.monthly_metadata.clear();
+							await db.transactions.clear();
+							await db.subtransactions.clear();
+							await db.scheduled_transactions.clear();
+							await db.scheduled_subtransactions.clear();
+							await db.sync_queue.clear();
+						}
+					);
+					console.warn('[Advanced Plan] Dexie database cleared successfully.');
+				} finally {
+					this.clearPromise = null;
+				}
+			})();
+		}
+
+		// Await clearPromise if one is active
+		if (this.clearPromise) {
+			await this.clearPromise;
+		}
+
+		const isDelta = syncType === 'delta';
+		let hasDBChanges = shouldClear;
+
+		// Dynamically construct transaction tables to lock only what is being modified.
+		// This avoids write-locking large tables (like transactions/subtransactions) unnecessarily.
+		const transactionTables: any[] = [];
+		if (mcbs.length > 0 || mcbcs.length > 0) {
+			transactionTables.push(db.monthly_budgets);
+			transactionTables.push(db.sync_queue);
+		}
+		if (monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0) {
+			transactionTables.push(db.monthly_metadata);
+		}
+		if (masterCategories.length > 0) {
+			transactionTables.push(db.category_groups);
+		}
+		if (subcategories.length > 0) {
+			transactionTables.push(db.categories);
+		}
+		if (transactions.length > 0) {
+			transactionTables.push(db.transactions);
+		}
+		if (subtransactions.length > 0) {
+			transactionTables.push(db.subtransactions);
+		}
+		if (scheduledTransactions.length > 0) {
+			transactionTables.push(db.scheduled_transactions);
+		}
+		if (scheduledSubtransactions.length > 0) {
+			transactionTables.push(db.scheduled_subtransactions);
+		}
+
+		// If no tables need to be updated, we can skip opening the transaction entirely.
+		if (transactionTables.length === 0) {
+			this.hasIngestedRealData = true;
+			return;
+		}
+
+		await db.transaction('rw', transactionTables, async () => {
+			// Pre-load existing data for delta merging only when not doing a cold clear
+			const existingBudgetsMap = new Map<string, MonthlyBudget>();
+			const existingMetadataMap = new Map<string, MonthlyMetadata>();
+			const existingTxsMap = new Map<string, any>();
+			const existingSubTxsMap = new Map<string, any>();
+
+			if (!shouldClear) {
+				// Optimize: Load only the specific budgets referenced in the payload's update collections
+				// using Dexie's compound primary index to avoid scanning/loading the entire monthly_budgets table.
+				const compositeKeysToFetch: [string, string][] = [];
+				for (const mcb of mcbs) {
+					if (!mcb?.id || mcb.is_tombstone) continue;
+					const parts = mcb.id.split('/');
+					if (parts.length < 3) continue;
+					const month = parseMonthFromId(mcb.id);
+					const catId = parts[2];
+					compositeKeysToFetch.push([catId, month]);
+				}
+				for (const calc of mcbcs) {
+					if (!calc?.id || calc.is_tombstone) continue;
+					const parts = calc.id.split('/');
+					if (parts.length < 3) continue;
+					const month = parseMonthFromId(calc.id);
+					const catId = parts[2];
+					compositeKeysToFetch.push([catId, month]);
+				}
+
+				if (compositeKeysToFetch.length > 0) {
+					const uniqueKeysMap = new Map<string, [string, string]>();
+					for (const key of compositeKeysToFetch) {
+						uniqueKeysMap.set(`${key[0]}_${key[1]}`, key);
+					}
+					const uniqueKeys = Array.from(uniqueKeysMap.values());
+					const existingBudgets = (await db.monthly_budgets.bulkGet(uniqueKeys)).filter(
+						Boolean
+					) as MonthlyBudget[];
+					for (const eb of existingBudgets) {
+						existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
+					}
+				}
+
+				// Pre-load existing monthly metadata for performance
+				const existingMetadata = await db.monthly_metadata.toArray();
+				for (const em of existingMetadata) {
+					existingMetadataMap.set(em.month, em);
+				}
+
+				// Pre-load existing transactions that are in the incoming payload for performance
+				const incomingTxIds = transactions.map((t: any) => t.id).filter(Boolean);
+				if (incomingTxIds.length > 0) {
+					const existingTxs = await db.transactions.where('id').anyOf(incomingTxIds).toArray();
+					for (const et of existingTxs) {
+						existingTxsMap.set(et.id, et);
+					}
+				}
+
+				// Pre-load existing subtransactions that are in the incoming payload for performance
+				const incomingSubTxIds = subtransactions.map((st: any) => st.id).filter(Boolean);
+				if (incomingSubTxIds.length > 0) {
+					const existingSubTxs = await db.subtransactions
+						.where('id')
+						.anyOf(incomingSubTxIds)
+						.toArray();
+					for (const est of existingSubTxs) {
+						existingSubTxsMap.set(est.id, est);
+					}
+				}
+			}
+
+			// ── 1. Category groups (be_master_categories) ─────────────────────
+			const groupsToPut: CategoryGroup[] = [];
+			let groupIdx = 0;
+			for (const group of masterCategories) {
+				if (!group?.id || group.is_tombstone) continue;
+				if (group.internal_name) continue; // skip YNAB system groups
+
+				groupsToPut.push({
+					group_id: group.id,
+					name: group.name || 'Unnamed Group',
+					hidden: !!group.is_hidden,
+					deleted: false,
+					sort_order: group.sortable_index ?? null
+				});
+			}
+
+			// ── 2. Categories (be_subcategories) ──────────────────────────────
+			const categoriesToPut: Category[] = [];
+			const groupIdSet = new Set(groupsToPut.map((g) => g.group_id));
+			for (const cat of subcategories) {
+				if (!cat?.id || cat.is_tombstone) continue;
+				if (cat.internal_name === 'Category/__ImmediateIncome__') {
+					localStorage.setItem('ynab_immediate_income_category_id', cat.id);
+				} else if (cat.internal_name === 'Category/__DeferredIncome__') {
+					localStorage.setItem('ynab_deferred_income_category_id', cat.id);
+				}
+				if (!groupIdSet.has(cat.entities_master_category_id)) continue;
+
+				categoriesToPut.push({
+					category_id: cat.id,
+					name: cat.name || 'Unnamed Category',
+					group_id: cat.entities_master_category_id,
+					hidden: !!cat.is_hidden,
+					deleted: false,
+					goal_type: cat.goal_type || null,
+					goal_target: cat.goal_target_amount != null ? cat.goal_target_amount / 1000 : null,
+					goal_creation_month: cat.goal_created_on || cat.goal_creation_month || null,
+					goal_created_on: cat.goal_created_on || cat.goal_creation_month || null,
+					goal_target_month: cat.goal_target_date || cat.goal_target_month || null,
+					goal_day: cat.goal_day ?? null,
+					goal_needs_whole_amount: !!cat.goal_needs_whole_amount,
+					goal_cadence: cat.goal_cadence ?? null,
+					goal_cadence_frequency: cat.goal_cadence_frequency ?? null,
+					goal_snoozed_at:
+						cat.goal_snoozed_at ||
+						cat.goalSnoozedAt ||
+						(cat.isGoalSnoozed || cat.isSnoozed ? new Date().toISOString() : null),
+					note: cat.note || null,
+					sort_order: cat.sortable_index ?? null
+				});
+			}
+
+			if (groupsToPut.length > 0) {
+				if (!shouldClear && isBudgetSwitch) {
+					// Remove any existing category groups not in the incoming active set (only on budget switch)
+					const incomingGroupIds = new Set(groupsToPut.map((g) => g.group_id));
+					const allExistingGroups = await db.category_groups.toArray();
+					const orphanedGroupIds = allExistingGroups
+						.filter((g) => !incomingGroupIds.has(g.group_id))
+						.map((g) => g.group_id);
+					if (orphanedGroupIds.length > 0) {
+						console.warn(
+							`[Advanced Plan Ingest] Purging ${orphanedGroupIds.length} orphaned category groups from previous budget.`
+						);
+						await db.category_groups.bulkDelete(orphanedGroupIds);
+					}
+				}
+				await db.category_groups.bulkPut(groupsToPut);
+				hasDBChanges = true;
+			}
+			if (categoriesToPut.length > 0) {
+				if (!shouldClear && isBudgetSwitch) {
+					// Remove any existing categories not in the incoming active set (only on budget switch)
+					const incomingCatIds = new Set(categoriesToPut.map((c) => c.category_id));
+					const allExistingCats = await db.categories.toArray();
+					const orphanedCatIds = allExistingCats
+						.filter((c) => !incomingCatIds.has(c.category_id))
+						.map((c) => c.category_id);
+					if (orphanedCatIds.length > 0) {
+						console.warn(
+							`[Advanced Plan Ingest] Purging ${orphanedCatIds.length} orphaned categories from previous budget.`
+						);
+						await db.categories.bulkDelete(orphanedCatIds);
+						await db.monthly_budgets.where('category_id').anyOf(orphanedCatIds).delete();
+					}
+				}
+				await db.categories.bulkPut(categoriesToPut);
+				hasDBChanges = true;
+			}
+
+			// ── 3. Monthly assignments: join mcb + mcbc ────────────────────────
+			// We map updates from both mcbs (budget assignments) and mcbcs (budget calculations)
+			// to support partial updates in delta syncs without erasing calculations.
+			const budgetUpdatesMap = new Map<
+				string,
+				{
+					catId: string;
+					month: string;
+					budgeted?: number;
+					calc?: any;
+					goal_snoozed_at?: string | null;
+				}
+			>();
+
+			// Process budgets
+			for (const mcb of mcbs) {
+				if (!mcb?.id || mcb.is_tombstone) continue;
+				const parts = mcb.id.split('/');
+				if (parts.length < 3) continue;
+				const month = parseMonthFromId(mcb.id);
+				const catId = parts[2];
+				const key = `${catId}_${month}`;
+
+				budgetUpdatesMap.set(key, {
+					catId,
+					month,
+					budgeted: (mcb.budgeted || 0) / 1000,
+					goal_snoozed_at: mcb.goal_snoozed_at || mcb.goalSnoozedAt || null
+				});
+			}
+
+			// Process calculations
+			for (const calc of mcbcs) {
+				if (!calc?.id || calc.is_tombstone) continue;
+				const parts = calc.id.split('/');
+				if (parts.length < 3) continue;
+				const month = parseMonthFromId(calc.id);
+				const catId = parts[2];
+				const key = `${catId}_${month}`;
+
+				const existingUpdate = budgetUpdatesMap.get(key);
+				if (existingUpdate) {
+					existingUpdate.calc = calc;
+				} else {
+					budgetUpdatesMap.set(key, {
+						catId,
+						month,
+						calc
+					});
+				}
+			}
+
+			// Pre-load pending sync queue items to protect in-flight local edits
+			const pendingQueueItems = await db.sync_queue.toArray();
+			const isUndoRedo = source === 'undo' || source === 'redo';
+			if (isUndoRedo && pendingQueueItems.length > 0) {
+				const budgetItemIds = pendingQueueItems
+					.filter(
+						(item) =>
+							item.month !== 'target' && item.month !== 'note' && item.month !== 'month_note'
+					)
+					.map((item) => item.id)
+					.filter((id): id is number => id !== undefined);
+				if (budgetItemIds.length > 0) {
+					await db.sync_queue.bulkDelete(budgetItemIds);
+				}
+			}
+
+			const pendingQueueMap = new Map<string, SyncQueueItem>();
+			if (!isUndoRedo) {
+				for (const item of pendingQueueItems) {
+					if (item.month !== 'target' && item.month !== 'note' && item.month !== 'month_note') {
+						pendingQueueMap.set(`${item.category_id}_${item.month}`, item);
+					}
+				}
+			}
+
+			// Perform updates in IndexedDB using read-modify-write merging
+			const budgetsToPut: MonthlyBudget[] = [];
+			for (const [_, update] of budgetUpdatesMap) {
+				const { catId, month, budgeted, calc, goal_snoozed_at: mcbSnoozedAt } = update;
+				const existing = existingBudgetsMap.get(`${catId}_${month}`);
+				const pendingQueueItem = pendingQueueMap.get(`${catId}_${month}`);
+
+				let finalBudgeted = existing ? existing.budgeted : 0;
+				if (!isUndoRedo && pendingQueueItem && pendingQueueItem.budgeted !== undefined) {
+					finalBudgeted = pendingQueueItem.budgeted;
+				} else if (budgeted !== undefined) {
+					finalBudgeted = budgeted;
+				}
+
+				let activity = existing ? existing.activity : 0;
+				if (calc) {
+					if (calc.activity !== undefined) {
+						activity = (calc.activity ?? 0) / 1000;
+					} else if (calc.cash_outflows !== undefined) {
+						activity = (calc.cash_outflows ?? 0) / 1000;
+					} else if (calc.cashOutflows !== undefined) {
+						activity = (calc.cashOutflows ?? 0) / 1000;
+					}
+				}
+
+				let cash_outflows = existing ? (existing.cash_outflows ?? null) : null;
+				if (calc) {
+					if (calc.cash_outflows !== undefined) {
+						cash_outflows = calc.cash_outflows !== null ? calc.cash_outflows / 1000 : null;
+					} else if (calc.cashOutflows !== undefined) {
+						cash_outflows = calc.cashOutflows !== null ? calc.cashOutflows / 1000 : null;
+					}
+				}
+
+				let credit_outflows = existing ? (existing.credit_outflows ?? null) : null;
+				if (calc) {
+					if (calc.credit_outflows !== undefined) {
+						credit_outflows = calc.credit_outflows !== null ? calc.credit_outflows / 1000 : null;
+					} else if (calc.creditOutflows !== undefined) {
+						credit_outflows = calc.creditOutflows !== null ? calc.creditOutflows / 1000 : null;
+					}
+				}
+
+				let balance = existing ? existing.balance : 0;
+				if (calc && calc.balance !== undefined) {
+					balance = (calc.balance ?? 0) / 1000;
+				}
+
+				let goal_under_funded = existing ? existing.goal_under_funded : null;
+				if (calc && calc.goal_under_funded !== undefined) {
+					goal_under_funded =
+						calc.goal_under_funded !== null ? calc.goal_under_funded / 1000 : null;
+				}
+
+				let goal_overall_left = existing ? existing.goal_overall_left : null;
+				if (calc && calc.goal_overall_left !== undefined) {
+					goal_overall_left =
+						calc.goal_overall_left !== null ? calc.goal_overall_left / 1000 : null;
+				}
+
+				let goal_percentage_complete = existing ? existing.goal_percentage_complete : null;
+				if (calc && calc.goal_percentage_complete !== undefined) {
+					goal_percentage_complete = calc.goal_percentage_complete;
+				}
+
+				let goal_target = existing ? existing.goal_target : null;
+				if (calc && calc.goal_target !== undefined) {
+					goal_target = calc.goal_target !== null ? calc.goal_target / 1000 : null;
+				}
+
+				let goal_overall_funded = existing ? existing.goal_overall_funded : null;
+				if (calc && calc.goal_overall_funded !== undefined) {
+					goal_overall_funded =
+						calc.goal_overall_funded !== null ? calc.goal_overall_funded / 1000 : null;
+				}
+
+				let goal_snoozed_at =
+					mcbSnoozedAt !== undefined
+						? mcbSnoozedAt
+						: calc && calc.goal_snoozed_at !== undefined
+							? calc.goal_snoozed_at
+							: calc && calc.goalSnoozedAt !== undefined
+								? calc.goalSnoozedAt
+								: existing
+									? existing.goal_snoozed_at
+									: null;
+
+				const isDifferent =
+					!existing ||
+					existing.budgeted !== finalBudgeted ||
+					existing.activity !== activity ||
+					existing.balance !== balance ||
+					existing.goal_under_funded !== goal_under_funded ||
+					existing.goal_overall_left !== goal_overall_left ||
+					existing.goal_percentage_complete !== goal_percentage_complete ||
+					existing.goal_target !== goal_target ||
+					existing.goal_overall_funded !== goal_overall_funded ||
+					existing.goal_snoozed_at !== goal_snoozed_at ||
+					existing.cash_outflows !== cash_outflows ||
+					existing.credit_outflows !== credit_outflows;
+
+				if (isDifferent) {
+					budgetsToPut.push({
+						category_id: catId,
+						month,
+						budgeted: finalBudgeted,
+						activity,
+						balance,
+						goal_under_funded,
+						goal_overall_left,
+						goal_percentage_complete,
+						goal_target,
+						goal_overall_funded,
+						goal_snoozed_at,
+						cash_outflows,
+						credit_outflows
+					});
+				}
+			}
+			if (budgetsToPut.length > 0) {
+				for (let i = 0; i < budgetsToPut.length; i += 1000) {
+					await db.monthly_budgets.bulkPut(budgetsToPut.slice(i, i + 1000));
+				}
+				hasDBChanges = true;
+			}
+
+			// ── 4. Monthly metadata (be_monthly_budgets & calculations) ───────
+			const metadataToPut: MonthlyMetadata[] = [];
+
+			// Map monthly budget calculations by month string
+			const mbcalMap = new Map<string, any>();
+			for (const cal of monthlyBudgetCalculations) {
+				if (!cal?.id || cal.is_tombstone) continue;
+				const month = parseMonthFromId(cal.id);
+				if (month) mbcalMap.set(month, cal);
+			}
+
+			const mbMap = new Map<string, any>();
+			for (const mb of monthlyBudgets) {
+				if (!mb || mb.is_tombstone) continue;
+				let month = '';
+				if (mb.id) {
+					month = parseMonthFromId(mb.id);
+				}
+				if (!month && mb.month) {
+					month = mb.month.slice(0, 7) + '-01';
+				}
+				if (month) {
+					mbMap.set(month, mb);
+				}
+			}
+
+			const allMonthsSet = new Set<string>([...mbcalMap.keys(), ...mbMap.keys()]);
+
+			for (const month of allMonthsSet) {
+				const mb = mbMap.get(month);
+				const cal = mbcalMap.get(month);
+
+				const existing = existingMetadataMap.get(month);
+
+				let income = existing ? existing.income : 0;
+				if (mb && mb.income !== undefined) {
+					income = (mb.income ?? 0) / 1000;
+				}
+
+				let to_be_budgeted = existing ? existing.to_be_budgeted : 0;
+				if (mb) {
+					const val = mb.to_be_budgeted !== undefined ? mb.to_be_budgeted : mb.toBeBudgeted;
+					if (val !== undefined) {
+						to_be_budgeted = (val ?? 0) / 1000;
+					}
+				}
+				if (cal && cal.available_to_budget !== undefined) {
+					to_be_budgeted = (cal.available_to_budget ?? 0) / 1000;
+				}
+
+				let immediate_income = existing ? existing.immediate_income : undefined;
+				if (cal && cal.immediate_income !== undefined) {
+					immediate_income = (cal.immediate_income ?? 0) / 1000;
+				}
+
+				let budgeted = existing ? existing.budgeted : undefined;
+				if (cal && cal.budgeted !== undefined) {
+					budgeted = (cal.budgeted ?? 0) / 1000;
+				}
+
+				let cash_outflows = existing ? existing.cash_outflows : undefined;
+				if (cal && cal.cash_outflows !== undefined) {
+					cash_outflows = (cal.cash_outflows ?? 0) / 1000;
+				}
+
+				let balance = existing ? existing.balance : undefined;
+				if (cal && cal.balance !== undefined) {
+					balance = (cal.balance ?? 0) / 1000;
+				}
+
+				let over_spent = existing ? existing.over_spent : undefined;
+				if (cal && cal.over_spent !== undefined) {
+					over_spent = (cal.over_spent ?? 0) / 1000;
+				}
+
+				let available_to_budget = existing ? existing.available_to_budget : undefined;
+				if (cal && cal.available_to_budget !== undefined) {
+					available_to_budget = (cal.available_to_budget ?? 0) / 1000;
+				}
+
+				let note = existing ? existing.note : null;
+				if (mb && mb.note !== undefined) {
+					note = mb.note || null;
+				}
+
+				const isDifferent =
+					!existing ||
+					existing.income !== income ||
+					existing.to_be_budgeted !== to_be_budgeted ||
+					existing.immediate_income !== immediate_income ||
+					existing.budgeted !== budgeted ||
+					existing.cash_outflows !== cash_outflows ||
+					existing.balance !== balance ||
+					existing.over_spent !== over_spent ||
+					existing.available_to_budget !== available_to_budget ||
+					existing.note !== note;
+
+				if (isDifferent) {
+					metadataToPut.push({
+						month,
+						income,
+						to_be_budgeted,
+						immediate_income,
+						budgeted,
+						cash_outflows,
+						balance,
+						over_spent,
+						available_to_budget,
+						note
+					});
+				}
+			}
+			if (metadataToPut.length > 0) {
+				for (let i = 0; i < metadataToPut.length; i += 1000) {
+					await db.monthly_metadata.bulkPut(metadataToPut.slice(i, i + 1000));
+				}
+				hasDBChanges = true;
+			}
+
+			// ── 5. Transactions (be_transactions) & Payees ──────────────────────
+			let payeesChanged = false;
+			for (const p of payees) {
+				if (p && p.id) {
+					if (p.is_tombstone) {
+						if (this.payees[p.id]) {
+							delete this.payees[p.id];
+							payeesChanged = true;
+						}
+					} else {
+						const pName = p.name || p.payee_name || p.payeeName || '';
+						if (pName && this.payees[p.id] !== pName) {
+							this.payees[p.id] = pName;
+							payeesChanged = true;
+						}
+					}
+				}
+			}
+			if (payeesChanged) {
+				if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+					chrome.storage.local.set({ ynab_payees: this.payees });
+				} else if (typeof localStorage !== 'undefined') {
+					localStorage.setItem('ynab_payees', JSON.stringify(this.payees));
+				}
+			}
+
+			const payeeMap = new Map<string, string>(Object.entries(this.payees));
+			for (const p of payees) {
+				if (p && p.id && !p.is_tombstone) {
+					const pName = p.name || p.payee_name || p.payeeName || '';
+					if (pName) payeeMap.set(p.id, pName);
+				}
+			}
+
+			// Update the reactive accounts map
+			let accountsChanged = false;
+			for (const a of accounts) {
+				if (a && a.id) {
+					if (a.is_tombstone) {
+						if (this.accounts[a.id]) {
+							delete this.accounts[a.id];
+							delete this.accountMeta[a.id];
+							accountsChanged = true;
+						}
+					} else {
+						const nameVal = a.account_name || a.accountName || a.name || 'Unnamed Account';
+						const onBudgetVal =
+							a.on_budget !== undefined
+								? !!a.on_budget
+								: a.onBudget !== undefined
+									? !!a.onBudget
+									: true;
+						const closedVal =
+							a.closed !== undefined
+								? !!a.closed
+								: a.is_closed !== undefined
+									? !!a.is_closed
+									: false;
+						const typeVal = a.type || a.account_type || '';
+
+						const existingMeta = this.accountMeta[a.id];
+						const metaChanged =
+							!existingMeta ||
+							existingMeta.onBudget !== onBudgetVal ||
+							existingMeta.closed !== closedVal ||
+							existingMeta.type !== typeVal;
+
+						if (this.accounts[a.id] !== nameVal || metaChanged) {
+							this.accounts[a.id] = nameVal;
+							this.accountMeta[a.id] = {
+								onBudget: onBudgetVal,
+								closed: closedVal,
+								type: typeVal
+							};
+							accountsChanged = true;
+						}
+					}
+				}
+			}
+			if (accountsChanged) {
+				if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+					chrome.storage.local.set({
+						ynab_accounts: this.accounts,
+						ynab_account_meta: this.accountMeta
+					});
+				} else if (typeof localStorage !== 'undefined') {
+					localStorage.setItem('ynab_accounts', JSON.stringify(this.accounts));
+					localStorage.setItem('ynab_account_meta', JSON.stringify(this.accountMeta));
+				}
+			}
+			const accountMap = new Map<string, string>(Object.entries(this.accounts));
+
+			const txsToPut = [];
+			const txsToDelete = [];
+			for (const t of transactions) {
+				if (!t?.id) continue;
+				const isPending = t.source === 'Pending';
+				if (t.is_tombstone || isPending) {
+					txsToDelete.push(t.id);
+					continue;
+				}
+
+				const existing = existingTxsMap.get(t.id) || null;
+
+				let category_id = t.entities_subcategory_id;
+				if (category_id === undefined && existing) {
+					category_id = existing.category_id;
+				}
+
+				let date = t.date;
+				if (date === undefined && existing) {
+					date = existing.date;
+				}
+
+				let amount = t.amount !== undefined ? t.amount / 1000 : existing ? existing.amount : 0;
+
+				let payee_id =
+					t.entities_payee_id !== undefined
+						? t.entities_payee_id
+						: existing
+							? existing.payee_id
+							: null;
+
+				let payeeName = '';
+				if (payee_id) {
+					payeeName = payeeMap.get(payee_id) || this.payees[payee_id] || '';
+				}
+				if (!payeeName) {
+					payeeName = t.imported_payee || '';
+				}
+				if (!payeeName && t.transfer_account_id) {
+					const accName = accountMap.get(t.transfer_account_id);
+					payeeName = accName ? `Transfer: ${accName}` : 'Transfer';
+				}
+				if (!payeeName && existing && existing.payee && existing.payee !== 'Transaction') {
+					payeeName = existing.payee;
+				}
+				if (!payeeName) {
+					payeeName = 'Transaction';
+				}
+				payeeName = cleanPayeeName(payeeName);
+
+				let memo = t.memo !== undefined ? t.memo : existing ? existing.memo : '';
+				let transfer_account_id =
+					t.transfer_account_id !== undefined
+						? t.transfer_account_id
+						: existing
+							? existing.transfer_account_id
+							: null;
+				let account_id =
+					t.entities_account_id !== undefined
+						? t.entities_account_id
+						: existing
+							? existing.account_id
+							: null;
+				let matched_transaction_id =
+					t.matched_transaction_id !== undefined
+						? t.matched_transaction_id
+						: existing
+							? existing.matched_transaction_id
+							: null;
+				let source = t.source !== undefined ? t.source : existing ? existing.source : null;
+				let ynab_id = t.ynab_id !== undefined ? t.ynab_id : existing ? existing.ynab_id : null;
+
+				txsToPut.push({
+					id: t.id,
+					category_id,
+					date,
+					amount,
+					payee: payeeName,
+					payee_id,
+					memo,
+					transfer_account_id,
+					deleted: false,
+					account_id,
+					is_pending: isPending,
+					matched_transaction_id,
+					source,
+					ynab_id
+				});
+			}
+
+			if (txsToDelete.length > 0) {
+				await Promise.all(txsToDelete.map((id) => db.transactions.delete(id)));
+				hasDBChanges = true;
+			}
+			if (txsToPut.length > 0) {
+				for (let i = 0; i < txsToPut.length; i += 1000) {
+					await db.transactions.bulkPut(txsToPut.slice(i, i + 1000));
+				}
+				hasDBChanges = true;
+			}
+
+			// ── 6. Subtransactions (be_subtransactions) ──────────────────────────
+			const subTxsToPut = [];
+			const subTxsToDelete = [];
+			for (const st of subtransactions) {
+				if (!st?.id) continue;
+				if (st.is_tombstone || st.deleted || st.is_deleted) {
+					subTxsToDelete.push(st.id);
+					continue;
+				}
+
+				const existing = existingSubTxsMap.get(st.id) || null;
+				const txId =
+					st.entities_transaction_id !== undefined
+						? st.entities_transaction_id
+						: st.transaction_id !== undefined
+							? st.transaction_id
+							: existing
+								? existing.transaction_id
+								: '';
+				const catId =
+					st.entities_subcategory_id !== undefined
+						? st.entities_subcategory_id
+						: st.category_id !== undefined
+							? st.category_id
+							: existing
+								? existing.category_id
+								: null;
+
+				subTxsToPut.push({
+					id: st.id,
+					transaction_id: txId,
+					category_id: catId,
+					amount: st.amount !== undefined ? st.amount / 1000 : existing ? existing.amount : 0,
+					memo: st.memo !== undefined ? st.memo : existing ? existing.memo : '',
+					deleted: false
+				});
+			}
+
+			if (subTxsToDelete.length > 0) {
+				await Promise.all(subTxsToDelete.map((id) => db.subtransactions.delete(id)));
+				hasDBChanges = true;
+			}
+			if (subTxsToPut.length > 0) {
+				await db.subtransactions.bulkPut(subTxsToPut);
+				hasDBChanges = true;
+			}
+
+			// ── 7. Scheduled Transactions (be_scheduled_transactions) ────────────
+			const mappedSchedTxs = [];
+			const schedTxMap = new Map<string, any>();
+			for (const t of scheduledTransactions) {
+				if (!t || t.is_tombstone || t.deleted || t.is_deleted) continue;
+				const categoryId = t.entities_subcategory_id;
+				let parsedUpcoming: string[] = [];
+				if (Array.isArray(t.upcoming_instances)) {
+					parsedUpcoming = t.upcoming_instances;
+				} else if (typeof t.upcoming_instances === 'string') {
+					const cleaned = t.upcoming_instances.replace(/^{|}$/g, '');
+					parsedUpcoming = cleaned ? cleaned.split(',').map((s: string) => s.trim()) : [];
+				}
+
+				const date = parsedUpcoming.length > 0 ? parsedUpcoming[0] : t.date;
+				const amount = (t.amount || 0) / 1000;
+
+				let payeeName = '';
+				if (t.entities_payee_id) {
+					payeeName = payeeMap.get(t.entities_payee_id) || this.payees[t.entities_payee_id] || '';
+				}
+				if (!payeeName && t.transfer_account_id) {
+					const accName = accountMap.get(t.transfer_account_id);
+					payeeName = accName ? `Transfer: ${accName}` : 'Transfer';
+				}
+				if (!payeeName) {
+					payeeName = 'Scheduled Transaction';
+				}
+
+				const item = {
+					id: t.id,
+					category_id: categoryId,
+					date,
+					amount,
+					payee: payeeName,
+					memo: t.memo || '',
+					deleted: false,
+					account_id: t.entities_account_id || null,
+					frequency: t.frequency || null,
+					upcoming_instances: parsedUpcoming
+				};
+				mappedSchedTxs.push(item);
+				schedTxMap.set(t.id, item);
+			}
+
+			// Ingest mapped scheduled transactions into Dexie
+			const schedTxsToDelete = [];
+			const schedTxsToPut = [];
+			const incomingSchedTxIds = new Set<string>();
+
+			for (const t of scheduledTransactions) {
+				if (!t?.id) continue;
+				if (t.is_tombstone || t.deleted || t.is_deleted) {
+					schedTxsToDelete.push(t.id);
+					continue;
+				}
+				const mapped = schedTxMap.get(t.id);
+				if (mapped) {
+					schedTxsToPut.push(mapped);
+					incomingSchedTxIds.add(t.id);
+				}
+			}
+
+			if (!isDelta && scheduledTransactions.length > 0) {
+				const dbKeys = (await db.scheduled_transactions.toCollection().primaryKeys()) as string[];
+				for (const id of dbKeys) {
+					if (!incomingSchedTxIds.has(id) && !schedTxsToDelete.includes(id)) {
+						schedTxsToDelete.push(id);
+					}
+				}
+			}
+
+			if (schedTxsToDelete.length > 0) {
+				await Promise.all(schedTxsToDelete.map((id) => db.scheduled_transactions.delete(id)));
+				hasDBChanges = true;
+			}
+			if (schedTxsToPut.length > 0) {
+				await db.scheduled_transactions.bulkPut(schedTxsToPut);
+				hasDBChanges = true;
+			}
+
+			// ── 8. Scheduled Subtransactions (be_scheduled_subtransactions) ──────
+			const mappedSchedSubTxs = [];
+			for (const st of scheduledSubtransactions) {
+				if (!st || st.is_tombstone || st.deleted || st.is_deleted) continue;
+				const categoryId = st.entities_subcategory_id;
+				const parentId =
+					st.entities_scheduled_transaction_id ||
+					st.entities_transaction_id ||
+					st.scheduled_transaction_id;
+				const parent = schedTxMap.get(parentId);
+				if (!parent) continue;
+
+				mappedSchedSubTxs.push({
+					id: st.id,
+					transaction_id: parentId,
+					category_id: categoryId,
+					amount: (st.amount || 0) / 1000,
+					memo: st.memo || '',
+					deleted: false,
+					date: parent.date
+				});
+			}
+
+			// Ingest mapped scheduled subtransactions into Dexie
+			const schedSubTxsToDelete = [];
+			const schedSubTxsToPut = [];
+			const incomingSchedSubTxIds = new Set<string>();
+
+			for (const st of scheduledSubtransactions) {
+				if (!st?.id) continue;
+				if (st.is_tombstone || st.deleted || st.is_deleted) {
+					schedSubTxsToDelete.push(st.id);
+					continue;
+				}
+				const mapped = mappedSchedSubTxs.find((s) => s.id === st.id);
+				if (mapped) {
+					schedSubTxsToPut.push(mapped);
+					incomingSchedSubTxIds.add(st.id);
+				}
+			}
+
+			if (!isDelta && scheduledSubtransactions.length > 0) {
+				const dbSubKeys = (await db.scheduled_subtransactions
+					.toCollection()
+					.primaryKeys()) as string[];
+				for (const id of dbSubKeys) {
+					if (!incomingSchedSubTxIds.has(id) && !schedSubTxsToDelete.includes(id)) {
+						schedSubTxsToDelete.push(id);
+					}
+				}
+			}
+
+			if (schedSubTxsToDelete.length > 0) {
+				await Promise.all(schedSubTxsToDelete.map((id) => db.scheduled_subtransactions.delete(id)));
+				hasDBChanges = true;
+			}
+			if (schedSubTxsToPut.length > 0) {
+				await db.scheduled_subtransactions.bulkPut(schedSubTxsToPut);
+				hasDBChanges = true;
+			}
+		});
+
+		if (hasDBChanges) {
+			console.warn(
+				`[${this.getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. Dispatching ynab-db-mutated to Svelte.`
+			);
+
+			// Notify budgetRepository (and any other listeners) that DB data changed.
+			// Dexie 4's liveQuery storagemutated event is unreliable in Chrome extension
+			// content scripts, so we dispatch an explicit event after the transaction commits.
+			if (typeof window !== 'undefined') {
+				window.dispatchEvent(new CustomEvent('ynab-db-mutated'));
+			}
+
+			// Directly invoke budgetRepository to refresh to ensure Svelte UI sync works reliably
+			console.warn(
+				`[${this.getTimestamp()}] [Advanced Plan Ingest] Directly invoking budgetRepository.refreshAllFromDB().`
+			);
+			budgetRepository.refreshAllFromDB();
+		} else {
+			console.warn(
+				`[${this.getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. No changes detected. Skipping event dispatch.`
+			);
+		}
+
+		// Refresh sync manager queue length if budget switch occurred
+		if (isBudgetSwitch) {
+			import('./syncQueue.svelte')
+				.then(({ syncManager }) => {
+					syncManager.updateQueueLength();
+				})
+				.catch((err) => {
+					console.warn('[Advanced Plan] Failed to refresh queue length:', err);
+				});
+		}
+
+		// Mark that we have ingested real data successfully
+		this.hasIngestedRealData = true;
+		if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+			chrome.storage.local.set({ ynab_has_ingested_real_data: true });
+		}
+		if (typeof localStorage !== 'undefined') {
+			localStorage.setItem('ynab_has_ingested_real_data', 'true');
+		}
+
+		// status is managed in handleExtensionMessage based on syncType
+
+		const groupCount = masterCategories.filter(
+			(g: any) => !g.is_tombstone && !g.internal_name
+		).length;
+		const catCount = subcategories.filter((c: any) => !c.is_tombstone).length;
+		const mcbCount = mcbs.filter((m: any) => !m.is_tombstone).length;
+		// console.log(`[Advanced Plan] Ingested: ${groupCount} groups, ${catCount} categories, ${mcbCount} mcbs. server_knowledge=${serverKnowledge}`);
+	}
+}
+
+export const emberSync = new EmberSyncManager();

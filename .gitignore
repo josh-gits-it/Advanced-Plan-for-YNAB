@@ -1,0 +1,11 @@
+node_modules/
+**/node_modules/
+.cache/
+**/.cache/
+app/.svelte-kit/
+app/.vite/
+app/build/
+*.log
+**/*.log
+.DS_Store
+Thumbs.db

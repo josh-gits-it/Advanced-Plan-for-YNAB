@@ -1,0 +1,2114 @@
+@import url('https://fonts.googleapis.com/css2?family=Figtree:wght@300;400;500;600;700;800;900&display=swap');
+
+@layer theme, base, components, utilities;
+
+@import 'tailwindcss/theme' layer(theme);
+
+#ynab-advanced-plan-container {
+	@import 'tailwindcss/preflight' layer(base);
+	@import 'tailwindcss/utilities' layer(utilities);
+}
+
+@theme {
+	--font-size-xs: 12px;
+	--font-size-sm: 14px;
+	--font-size-base: 16px;
+	--font-size-lg: 18px;
+	--font-size-xl: 20px;
+	--font-size-2xl: 24px;
+	--font-size-3xl: 30px;
+
+	--color-ynab-bg-current: var(--bg-current-month);
+	--color-ynab-bg-odd: var(--bg-odd-month);
+	--color-ynab-bg-even: var(--bg-even-month);
+
+	--color-ynab-bg-current-header: var(--bg-current-month-header);
+	--color-ynab-bg-odd-header: var(--bg-odd-month-header);
+	--color-ynab-bg-even-header: var(--bg-even-month-header);
+
+	--color-ynab-group-current: var(--bg-group-current);
+	--color-ynab-group-odd: var(--bg-group-odd);
+	--color-ynab-group-even: var(--bg-group-even);
+
+	--color-ynab-cell-odd: var(--bg-cell-odd);
+
+	--color-ynab-sticky-cat: var(--bg-sticky-cat);
+	--color-ynab-sticky-cat-hover: var(--bg-sticky-cat-hover);
+	--color-ynab-sticky-cat-selected: var(--bg-sticky-cat-selected);
+	--color-ynab-sticky-cat-selected-hover: var(--bg-sticky-cat-selected-hover);
+
+	--color-ynab-sticky-group-cat: var(--bg-sticky-group-cat);
+	--color-ynab-sticky-group-cat-hover: var(--bg-sticky-group-cat-hover);
+
+	--color-ynab-bg-inspector: var(--bg-inspector);
+	--color-ynab-bg-popover: var(--bg-popover);
+	--color-ynab-bg-modal: var(--bg-modal);
+
+	--color-ynab-bg-header-bar: var(--bg-header-bar);
+	--color-ynab-border-header-bar: var(--border-header-bar);
+	--color-ynab-bg-cards-container: var(--bg-cards-container);
+	--color-ynab-bg-card: var(--bg-card);
+	--color-ynab-border-card: var(--border-card);
+	--color-ynab-row-hover: var(--bg-row-hover);
+
+	--color-slate-950: var(--slate-950);
+	--color-slate-900: var(--slate-900);
+	--color-slate-850: var(--slate-850);
+	--color-slate-800: var(--slate-800);
+	--color-slate-700: var(--slate-700);
+	--color-slate-600: var(--slate-600);
+	--color-slate-500: var(--slate-500);
+	--color-slate-455: var(--slate-455);
+	--color-slate-450: var(--slate-450);
+	--color-slate-400: var(--slate-400);
+	--color-slate-355: var(--slate-355);
+	--color-slate-350: var(--slate-350);
+	--color-slate-300: var(--slate-300);
+	--color-slate-200: var(--slate-200);
+	--color-slate-100: var(--slate-100);
+	--color-slate-50: var(--slate-50);
+}
+
+.ynab-advanced-plan-root {
+	--font-sans:
+		'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+	--font-mono:
+		'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+	font-family: var(--font-sans) !important;
+	font-variant-numeric: tabular-nums !important;
+	font-size: 14px !important;
+
+	/* YNAB Native Mappings - Fallback to our dark/light theme values if needed */
+	--ynab-bg-primary: var(--backgroundPrimary);
+	--ynab-bg-secondary: var(--backgroundSecondary);
+	--ynab-bg-table-header: var(--backgroundTableHeader);
+	--ynab-bg-table-row: var(--backgroundTableRow);
+	--ynab-bg-table-row-selected: var(--backgroundTableRowSelected);
+
+	--ynab-label-primary: var(--labelPrimary);
+	--ynab-label-heading: var(--labelHeading);
+
+	--ynab-separator-standard: var(--separatorStandard);
+	--ynab-separator-strong: var(--separatorStrong);
+	--ynab-separator-subdued: var(--separatorSubdued);
+
+	/* Dark mode theme variables */
+	/* Dark mode theme variables - We use YNAB vars primarily and fallback to these */
+	--bg-app-bg: var(--ynab-bg-primary, #0b0f19);
+	--bg-header-bar: rgba(2, 6, 23, 0.2);
+	--border-header-bar: rgba(30, 41, 59, 0.4);
+	--bg-cards-container: rgba(2, 6, 23, 0.3);
+	--bg-card: rgba(2, 6, 23, 0.2);
+	--border-card: var(--ynab-separator-standard, #1e293b);
+	--bg-row-hover: var(--fillHover, rgba(26, 34, 56, 0.6));
+
+	--bg-current-month: #12162a;
+	--bg-odd-month: #0d1324;
+	--bg-even-month: #0c101b;
+
+	--bg-current-month-header: #121625;
+	--bg-odd-month-header: #0e1423;
+	--bg-even-month-header: #0b0e1a;
+
+	--bg-group-current: #161c30;
+	--bg-group-odd: #0f1524;
+	--bg-group-even: #111726;
+
+	--bg-cell-odd: rgba(15, 23, 42, 0.15);
+
+	--bg-sticky-cat: var(--ynab-bg-table-row, #080b12);
+	--bg-sticky-cat-hover: var(--ynab-bg-table-row-selected, #131929);
+	--bg-sticky-cat-selected: var(--ynab-bg-table-row-selected, #12162a);
+	--bg-sticky-cat-selected-hover: var(--ynab-bg-table-row-selected, #171d32);
+
+	--bg-sticky-group-cat: var(--ynab-bg-table-header, #111726);
+	--bg-sticky-group-cat-hover: var(--ynab-bg-table-header, #1f2b48);
+
+	--bg-inspector: #0c101a;
+	--bg-popover: #0d1321;
+	--bg-modal: #0e1425;
+
+	/* Map internal tailwind slate custom properties to variables */
+	--slate-50: #f8fafc;
+	--slate-100: #f1f5f9;
+	--slate-200: #e2e8f0;
+	--slate-300: #cbd5e1;
+	--slate-400: #94a3b8;
+	--slate-450: #64748b;
+	--slate-455: #475569;
+	--slate-500: #64748b;
+	--slate-600: #475569;
+	--slate-700: #334155;
+	--slate-800: #1e293b;
+	--slate-850: #1e293b;
+	--slate-900: #0f172a;
+	--slate-950: #020617;
+
+	--color-slate-950: var(--slate-950);
+	--color-slate-900: var(--slate-900);
+	--color-slate-850: var(--slate-850);
+	--color-slate-800: var(--slate-800);
+	--color-slate-700: var(--slate-700);
+	--color-slate-600: var(--slate-600);
+	--color-slate-500: var(--slate-500);
+	--color-slate-455: var(--slate-455);
+	--color-slate-450: var(--slate-450);
+	--color-slate-400: var(--slate-400);
+	--color-slate-355: var(--slate-355);
+	--color-slate-350: var(--slate-350);
+	--color-slate-300: var(--slate-300);
+	--color-slate-200: var(--slate-200);
+	--color-slate-100: var(--slate-100);
+	--color-slate-50: var(--slate-50);
+
+	/* Map Tailwind theme variables locally so they resolve relative to the root class */
+	--color-ynab-bg-current: var(--bg-current-month);
+	--color-ynab-bg-odd: var(--bg-odd-month);
+	--color-ynab-bg-even: var(--bg-even-month);
+
+	--color-ynab-bg-current-header: var(--bg-current-month-header);
+	--color-ynab-bg-odd-header: var(--bg-odd-month-header);
+	--color-ynab-bg-even-header: var(--bg-even-month-header);
+
+	--color-ynab-group-current: var(--bg-group-current);
+	--color-ynab-group-odd: var(--bg-group-odd);
+	--color-ynab-group-even: var(--bg-group-even);
+
+	--color-ynab-cell-odd: var(--bg-cell-odd);
+
+	--color-ynab-sticky-cat: var(--bg-sticky-cat);
+	--color-ynab-sticky-cat-hover: var(--bg-sticky-cat-hover);
+	--color-ynab-sticky-cat-selected: var(--bg-sticky-cat-selected);
+	--color-ynab-sticky-cat-selected-hover: var(--bg-sticky-cat-selected-hover);
+
+	--color-ynab-sticky-group-cat: var(--bg-sticky-group-cat);
+	--color-ynab-sticky-group-cat-hover: var(--bg-sticky-group-cat-hover);
+
+	--color-ynab-bg-inspector: var(--bg-inspector);
+	--color-ynab-bg-popover: var(--bg-popover);
+	--color-ynab-bg-modal: var(--bg-modal);
+
+	--color-ynab-bg-header-bar: var(--bg-header-bar);
+	--color-ynab-border-header-bar: var(--border-header-bar);
+	--color-ynab-bg-cards-container: var(--bg-cards-container);
+	--color-ynab-bg-card: var(--bg-card);
+	--color-ynab-border-card: var(--border-card);
+}
+
+/* Maintain box-shadow borders on active/focus states for sticky border classes */
+.ynab-advanced-plan-root .sticky-border-b:active,
+.ynab-advanced-plan-root .sticky-border-b:focus,
+.ynab-advanced-plan-root :active.sticky-border-b,
+.ynab-advanced-plan-root :focus.sticky-border-b {
+	box-shadow: inset 0 -1px 0 0 var(--separatorStandard) !important;
+}
+.ynab-advanced-plan-root .sticky-border-r-b:active,
+.ynab-advanced-plan-root .sticky-border-r-b:focus,
+.ynab-advanced-plan-root :active.sticky-border-r-b,
+.ynab-advanced-plan-root :focus.sticky-border-r-b {
+	box-shadow: inset -1px -1px 0 0 var(--separatorStandard) !important;
+}
+.ynab-advanced-plan-root .sticky-border-r-b-t-current:active,
+.ynab-advanced-plan-root .sticky-border-r-b-t-current:focus,
+.ynab-advanced-plan-root :active.sticky-border-r-b-t-current,
+.ynab-advanced-plan-root :focus.sticky-border-r-b-t-current {
+	box-shadow:
+		inset -1px -1px 0 0 var(--separatorStandard),
+		inset 0 2px 0 0 #6366f1 !important;
+}
+
+html.light .ynab-advanced-plan-root,
+body.theme-light .ynab-advanced-plan-root {
+	/* Light mode theme variables */
+	--bg-app-bg: var(--ynab-bg-primary, #f4f5f7);
+	--bg-header-bar: #ffffff;
+	--border-header-bar: #cbd5e1;
+	--bg-cards-container: #ffffff;
+	--bg-card: #ffffff;
+	--border-card: var(--ynab-separator-standard, #e2e8f0);
+	--bg-row-hover: var(--fillHover, rgba(99, 102, 241, 0.05));
+
+	--bg-current-month: #e8ebf5;
+	--bg-odd-month: #f4f5f7;
+	--bg-even-month: #ffffff;
+
+	--bg-current-month-header: #e0e4f0;
+	--bg-odd-month-header: #f4f5f7;
+	--bg-even-month-header: #ffffff;
+
+	--bg-group-current: #e0e4f0;
+	--bg-group-odd: #e9ecef;
+	--bg-group-even: #f1f3f5;
+
+	--bg-cell-odd: rgba(0, 0, 0, 0.02);
+
+	--bg-sticky-cat: var(--ynab-bg-table-row, #ffffff);
+	--bg-sticky-cat-hover: var(--ynab-bg-table-row-selected, #f7f7fe);
+	--bg-sticky-cat-selected: var(--ynab-bg-table-row-selected, #e8ebf5);
+	--bg-sticky-cat-selected-hover: var(--ynab-bg-table-row-selected, #e1e4f5);
+
+	--bg-sticky-group-cat: var(--ynab-bg-table-header, #f1f3f5);
+	--bg-sticky-group-cat-hover: var(--ynab-bg-table-header, #e9ecef);
+
+	--bg-inspector: #f6f7f8;
+	--bg-popover: #ffffff;
+	--bg-modal: #ffffff;
+
+	/* Invert standard slate colors for light mode logic */
+	--slate-950: #ffffff;
+	--slate-900: #f6f7f8;
+	--slate-850: #f1f5f9;
+	--slate-800: #e2e8f0;
+	--slate-700: #cbd5e1;
+	--slate-600: #64748b;
+	--slate-500: #475569;
+	--slate-455: #334155;
+	--slate-450: #334155;
+	--slate-400: #475569;
+	--slate-355: #1e293b;
+	--slate-350: #0e1e38;
+	--slate-300: #0e1e38;
+	--slate-200: #0e1e38;
+	--slate-100: #0e1e38;
+	--slate-50: #0e1e38;
+
+	/* Enhance standard colors for legibility/contrast against white bg */
+	--color-emerald-400: #137333;
+	--color-emerald-455: #137333;
+	--color-rose-400: #c5221f;
+	--color-rose-455: #c5221f;
+	--color-rose-450: #c5221f;
+	--color-amber-400: #b06000;
+	--color-amber-450: #b06000;
+	--color-indigo-400: #4f46e5;
+	--color-indigo-300: #3730a3;
+	--color-violet-400: #6d28d9;
+}
+
+/* Custom scrollbars for the dense grid */
+/* Custom scrollbars for the dense grid */
+.ynab-advanced-plan-root ::-webkit-scrollbar {
+	width: 8px;
+	height: 8px;
+}
+
+/* Light mode (default) scrollbar styling */
+.ynab-advanced-plan-root ::-webkit-scrollbar-track {
+	background: var(--backgroundSecondary, #f1f5f9);
+}
+.ynab-advanced-plan-root ::-webkit-scrollbar-thumb {
+	background: #cbd5e1;
+	border-radius: 4px;
+	border: 1.5px solid var(--backgroundSecondary, #f1f5f9);
+}
+.ynab-advanced-plan-root ::-webkit-scrollbar-thumb:hover {
+	background: #94a3b8;
+}
+
+/* Dark mode scrollbar overrides */
+html:not(.light) .ynab-advanced-plan-root ::-webkit-scrollbar-track,
+body:not(.theme-light) .ynab-advanced-plan-root ::-webkit-scrollbar-track {
+	background: var(--backgroundSecondary, #0f172a);
+}
+html:not(.light) .ynab-advanced-plan-root ::-webkit-scrollbar-thumb,
+body:not(.theme-light) .ynab-advanced-plan-root ::-webkit-scrollbar-thumb {
+	background: #475569;
+	border-radius: 4px;
+	border: 1.5px solid var(--backgroundSecondary, #0f172a);
+}
+html:not(.light) .ynab-advanced-plan-root ::-webkit-scrollbar-thumb:hover,
+body:not(.theme-light) .ynab-advanced-plan-root ::-webkit-scrollbar-thumb:hover {
+	background: #64748b;
+}
+
+/* Hide spin buttons for numeric inputs to maximize usable space */
+.ynab-advanced-plan-root input::-webkit-outer-spin-button,
+.ynab-advanced-plan-root input::-webkit-inner-spin-button {
+	-webkit-appearance: none;
+	margin: 0;
+}
+.ynab-advanced-plan-root input[type='number'] {
+	-moz-appearance: textfield;
+}
+
+/* Compact YNAB-style RTA card inside month headers */
+.ynab-advanced-plan-root .budget-header-item.budget-header-totals {
+	width: 100% !important;
+	margin: 0 !important;
+	padding: 0 !important;
+	background: none !important;
+	border: none !important;
+	box-shadow: none !important;
+	position: relative !important;
+}
+
+.ynab-advanced-plan-root .to-be-budgeted {
+	padding: 4px 6px !important;
+	border-radius: 6px !important;
+	display: flex !important;
+	flex-direction: column !important;
+	justify-content: center !important;
+	align-items: center !important;
+	height: 38px !important;
+	min-height: 38px !important;
+	max-height: 38px !important;
+	flex: 1 !important;
+	min-width: 0 !important;
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1) !important;
+	box-sizing: border-box !important;
+	border: none !important;
+	position: relative !important;
+	cursor: pointer !important;
+}
+
+.ynab-advanced-plan-root [data-rta-container] {
+	position: relative !important;
+}
+
+.ynab-advanced-plan-root .to-be-budgeted-heading-wrapper {
+	display: flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	width: 100% !important;
+}
+
+.ynab-advanced-plan-root .to-be-budgeted-heading-wrapper h1 {
+	margin: 0 !important;
+	padding: 0 !important;
+	display: flex !important;
+	flex-direction: column !important;
+	align-items: center !important;
+	justify-content: center !important;
+	line-height: 1.15 !important;
+	border: none !important;
+	background: none !important;
+	cursor: pointer !important;
+	flex: 1 !important;
+}
+
+.ynab-advanced-plan-root .to-be-budgeted-amount {
+	display: flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	font-size: 13px !important;
+	font-weight: 800 !important;
+	font-family: var(--font-sans) !important;
+	line-height: 1.2 !important;
+	margin: 0 !important;
+	padding: 0 !important;
+}
+
+.ynab-advanced-plan-root .to-be-budgeted-amount .ynab-new-icon {
+	margin-left: 4px !important;
+	opacity: 0.7 !important;
+	transition: opacity 0.15s !important;
+	flex-shrink: 0 !important;
+}
+
+.ynab-advanced-plan-root .to-be-budgeted-amount .ynab-new-icon:hover {
+	opacity: 1 !important;
+}
+
+.ynab-advanced-plan-root .to-be-budgeted-label {
+	font-size: 10px !important;
+	font-weight: 700 !important;
+	letter-spacing: 0.3px !important;
+	margin-top: 1px !important;
+	opacity: 0.8 !important;
+	font-family: var(--font-sans) !important;
+	text-align: center !important;
+}
+
+.ynab-advanced-plan-root .ynab-assign-button-standalone {
+	display: inline-flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	height: 22px !important;
+	padding: 4px 12px !important;
+	margin-top: 6px !important;
+	margin-bottom: 2px !important;
+	border-radius: 6px !important;
+	font-size: 10px !important;
+	font-weight: 700 !important;
+	text-transform: uppercase !important;
+	letter-spacing: 0.5px !important;
+	cursor: pointer !important;
+	border: 1px solid rgba(255, 255, 255, 0.15) !important;
+	background-color: rgba(255, 255, 255, 0.12) !important;
+	color: #ffffff !important;
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2) !important;
+	transition: all 0.15s ease !important;
+	width: auto !important;
+}
+
+.ynab-advanced-plan-root .ynab-assign-button-standalone:hover {
+	background-color: rgba(255, 255, 255, 0.2) !important;
+	border-color: rgba(255, 255, 255, 0.3) !important;
+}
+
+.ynab-advanced-plan-root .ynab-assign-button-standalone .ynab-new-icon {
+	margin-left: 6px !important;
+	flex-shrink: 0 !important;
+}
+
+/* Light mode overrides */
+html.light .ynab-advanced-plan-root .ynab-assign-button-standalone,
+body.theme-light .ynab-advanced-plan-root .ynab-assign-button-standalone {
+	background-color: rgba(0, 0, 0, 0.06) !important;
+	color: #1c1a1a !important;
+	border: 1px solid rgba(0, 0, 0, 0.15) !important;
+}
+
+html.light .ynab-advanced-plan-root .ynab-assign-button-standalone:hover,
+body.theme-light .ynab-advanced-plan-root .ynab-assign-button-standalone:hover {
+	background-color: rgba(0, 0, 0, 0.1) !important;
+	border-color: rgba(0, 0, 0, 0.25) !important;
+}
+
+.ynab-advanced-plan-root .to-be-budgeted-button {
+	display: flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	height: 15px !important;
+	padding: 0 6px !important;
+	margin-top: 3px !important;
+	border-radius: 3px !important;
+	font-size: 8px !important;
+	font-weight: 700 !important;
+	text-transform: uppercase !important;
+	letter-spacing: 0.3px !important;
+	cursor: pointer !important;
+	border: none !important;
+	box-shadow: none !important;
+	line-height: 1 !important;
+	width: fit-content !important;
+	align-self: flex-start !important;
+}
+
+.ynab-advanced-plan-root .to-be-budgeted-button .ynab-new-icon {
+	margin-left: 2px !important;
+	flex-shrink: 0 !important;
+}
+
+/* YNAB-style Assign Money Modal overrides */
+.ynab-advanced-plan-root .ynab-assign-modal {
+	position: absolute !important;
+	display: block !important;
+	opacity: 1 !important;
+	visibility: visible !important;
+	top: 100% !important;
+	left: auto !important;
+	right: auto !important;
+	transform: none !important;
+	margin: 0 !important;
+	margin-top: 14px !important;
+	width: 320px !important;
+	z-index: 50 !important;
+	padding: 0 !important;
+	overflow: visible !important;
+}
+
+.ynab-advanced-plan-root .ynab-assign-modal .modal-arrow {
+	position: absolute !important;
+	z-index: 51 !important;
+}
+
+.ynab-advanced-plan-root .ynab-assign-modal .modal-content {
+	padding: 16px !important;
+}
+
+/* Force consistent styling and alignment on editable budget input fields and read-only display values */
+.ynab-advanced-plan-root input.ember-text-field,
+.ynab-advanced-plan-root input.ember-text-field:focus,
+.ynab-advanced-plan-root .ynab-new-currency-input input,
+.ynab-advanced-plan-root .ynab-new-currency-input input:focus,
+.ynab-advanced-plan-root .ynab-multimonth-display-val {
+	text-align: right !important;
+	padding-right: 8px !important;
+	padding-left: 8px !important;
+}
+
+/* Performant standard cell borders to replace box-shadows */
+.border-standard-b {
+	border-bottom: 1px solid var(--separatorStandard) !important;
+}
+.border-standard-r {
+	border-right: 1px solid var(--separatorStandard) !important;
+}
+.border-standard-t-current {
+	border-top: 2px solid #6366f1 !important;
+}
+
+/* Sticky element border utilities (using inset box-shadows to prevent scrolling away) */
+.sticky-border-b {
+	box-shadow: inset 0 -1px 0 0 var(--separatorStandard) !important;
+}
+.sticky-border-r-b {
+	box-shadow: inset -1px -1px 0 0 var(--separatorStandard) !important;
+}
+.sticky-border-r-b-t-current {
+	box-shadow:
+		inset -1px -1px 0 0 var(--separatorStandard),
+		inset 0 2px 0 0 #6366f1 !important;
+}
+
+/* Custom styling for the range slider to match YNAB native themes */
+.ynab-advanced-plan-root input[type='range'].month-scrubber-slider {
+	-webkit-appearance: none;
+	appearance: none;
+	background: transparent;
+	cursor: pointer;
+	width: 100%;
+}
+
+/* Track styling */
+.ynab-advanced-plan-root input[type='range'].month-scrubber-slider::-webkit-slider-runnable-track {
+	background: var(--separatorStrong, #334155);
+	height: 6px;
+	border-radius: 3px;
+	transition: background 0.15s ease-in-out;
+}
+.ynab-advanced-plan-root
+	input[type='range'].month-scrubber-slider:hover::-webkit-slider-runnable-track {
+	background: var(--separatorStandard, #475569);
+}
+.ynab-advanced-plan-root input[type='range'].month-scrubber-slider::-moz-range-track {
+	background: var(--separatorStrong, #334155);
+	height: 6px;
+	border-radius: 3px;
+	transition: background 0.15s ease-in-out;
+}
+.ynab-advanced-plan-root input[type='range'].month-scrubber-slider:hover::-moz-range-track {
+	background: var(--separatorStandard, #475569);
+}
+
+/* Thumb styling */
+.ynab-advanced-plan-root input[type='range'].month-scrubber-slider::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	appearance: none;
+	margin-top: -5px; /* Centers thumb on the track */
+	background-color: var(--buttonPrimaryBg, #6366f1);
+	border: 2px solid var(--backgroundSecondary, #1e293b);
+	height: 16px;
+	width: 16px;
+	border-radius: 50%;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+	transition:
+		transform 0.1s ease,
+		background-color 0.1s ease;
+}
+.ynab-advanced-plan-root input[type='range'].month-scrubber-slider::-webkit-slider-thumb:hover {
+	transform: scale(1.15);
+	background-color: var(--buttonPrimaryHoverBg, #4f46e5);
+}
+.ynab-advanced-plan-root input[type='range'].month-scrubber-slider::-moz-range-thumb {
+	background-color: var(--buttonPrimaryBg, #6366f1);
+	border: 2px solid var(--backgroundSecondary, #1e293b);
+	height: 16px;
+	width: 16px;
+	border-radius: 50%;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+	transition:
+		transform 0.1s ease,
+		background-color 0.1s ease;
+	box-sizing: border-box;
+}
+.ynab-advanced-plan-root input[type='range'].month-scrubber-slider::-moz-range-thumb:hover {
+	transform: scale(1.15);
+	background-color: var(--buttonPrimaryHoverBg, #4f46e5);
+}
+
+/* YNAB native-style activity modal styles */
+.ynab-advanced-plan-root .modal-overlay {
+	position: fixed;
+	top: 0;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	z-index: 1000;
+	background: transparent;
+	pointer-events: none;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .modal {
+	position: absolute;
+	background-color: var(--backgroundPrimary, #ffffff);
+	border: 1px solid var(--separatorStrong, #cbd5e1);
+	border-radius: 8px;
+	box-shadow:
+		0 10px 30px rgba(0, 0, 0, 0.15),
+		0 1px 3px rgba(0, 0, 0, 0.05);
+	color: var(--labelPrimary, #000000);
+	font-family: var(--font-sans), sans-serif;
+	z-index: 1001;
+	pointer-events: auto;
+	display: flex;
+	flex-direction: column;
+	width: 520px;
+	max-height: 400px;
+	overscroll-behavior: contain;
+	overscroll-behavior-y: contain;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .modal-content {
+	padding: 1.25rem;
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	overflow: hidden;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .activity-header {
+	font-size: 1.15rem;
+	font-weight: 700;
+	color: var(--labelPrimary, #090d16);
+	line-height: 1.2;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .activity-subheader {
+	font-size: 0.875rem;
+	color: var(--labelSecondary, #64748b);
+	margin-top: 0.25rem;
+	margin-bottom: 1rem;
+	font-weight: 500;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .ynab-table-wrapper,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-table-wrapper {
+	overflow-y: auto;
+	overflow-x: hidden;
+	max-height: 220px; /* Limits visible table height to ~6 transactions */
+	margin-bottom: 1rem;
+	overscroll-behavior: contain;
+	overscroll-behavior-y: contain;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .ynab-table,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-table {
+	display: table !important;
+	width: 100% !important;
+	border-collapse: collapse;
+	font-size: 0.8125rem; /* 13px */
+	line-height: 1.4;
+	table-layout: fixed !important;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .ynab-table-head,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-table-head {
+	display: table-header-group !important;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .ynab-table-row,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-table-row {
+	display: table-row !important;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity th.ynab-table-col,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover th.ynab-table-col {
+	display: table-cell !important;
+	font-weight: 750;
+	text-transform: uppercase;
+	color: var(--labelSecondary, #64748b);
+	font-size: 0.6875rem; /* 11px */
+	letter-spacing: 0.05em;
+	padding: 0.35rem 0.25rem !important;
+	text-align: left;
+	background-color: var(--backgroundPrimary, #ffffff);
+	position: sticky !important;
+	top: 0 !important;
+	z-index: 10 !important;
+	border-bottom: 1px solid var(--separatorStandard, #cbd5e1) !important;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity th.ynab-table-col.amount-column,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover th.ynab-table-col.amount-column {
+	text-align: right;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .ynab-table-body,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-table-body {
+	display: table-row-group !important;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity td.ynab-table-col,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover td.ynab-table-col {
+	display: table-cell !important;
+	padding: 0.35rem 0.25rem !important;
+	border-bottom: 1px solid var(--separatorSubdued, #f1f5f9);
+	color: var(--labelPrimary, #0f172a);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity tr.budget-activity.ynab-table-row:hover td,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover tr.budget-activity.ynab-table-row:hover td {
+	background-color: var(--backgroundTableRowHover, rgba(0, 0, 0, 0.02));
+}
+
+.ynab-advanced-plan-root .modal-budget-activity td.ynab-table-col.amount-column,
+.ynab-advanced-plan-root .ynab-multimonth-note-popover td.ynab-table-col.amount-column {
+	text-align: right;
+	font-weight: 500;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .modal-arrow {
+	position: absolute;
+	width: 1.875rem;
+	height: 0.9375rem;
+	fill: var(--backgroundPrimary, #ffffff);
+	z-index: 1002;
+	pointer-events: none;
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .modal-arrow.arrow-top {
+	filter: drop-shadow(0 -1px 0 var(--separatorStrong, #cbd5e1));
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .modal-arrow.arrow-bottom {
+	filter: drop-shadow(0 1px 0 var(--separatorStrong, #cbd5e1));
+}
+
+.ynab-advanced-plan-root .modal-budget-activity .modal-actions {
+	display: flex;
+	justify-content: flex-end;
+	margin-top: auto;
+	padding-top: 0.75rem;
+}
+
+/* Maintain border-bottom on th cells during click/active states */
+.ynab-advanced-plan-root .modal-budget-activity th.ynab-table-col:active,
+.ynab-advanced-plan-root .modal-budget-activity th.ynab-table-col:focus,
+.ynab-advanced-plan-root .modal-budget-activity tr.ynab-table-row:active th.ynab-table-col,
+.ynab-advanced-plan-root .modal-budget-activity tr.ynab-table-row:focus th.ynab-table-col {
+}
+
+/* YNAB native-style Move Money Modal styles */
+.ynab-advanced-plan-root .modal-budget-move-money {
+	background-color: var(--scrimInvisible, rgba(0, 0, 0, 0)) !important;
+	position: fixed;
+	inset: 0;
+	z-index: 10001;
+	pointer-events: auto;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .modal {
+	position: absolute;
+	background-color: var(--backgroundPrimaryElevated, #ffffff);
+	border-radius: 0.4rem; /* 6.4px */
+	border: 1px solid var(--separatorStrong, #acaaa5);
+	box-shadow:
+		rgba(0, 0, 0, 0.2) 0px 16px 64px,
+		rgba(0, 0, 0, 0.12) 0px 4px 18px;
+	color: var(--labelPrimary, #191818);
+	font-family:
+		Figtree,
+		-apple-system,
+		BlinkMacSystemFont,
+		'Segoe UI',
+		Roboto,
+		Helvetica,
+		Arial,
+		sans-serif;
+	z-index: 1001;
+	pointer-events: auto;
+	display: flex;
+	flex-direction: column;
+	width: 20rem; /* 320px */
+	max-width: calc(100vw - 20px);
+	padding: 1rem; /* 16px */
+	box-sizing: border-box;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .modal-content {
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .move-header-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	margin-bottom: 4px;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .move-direction-toggle {
+	display: inline-flex;
+	background-color: var(--buttonDisabledBg, #e5e3dc);
+	border-radius: 4px;
+	padding: 2px;
+	gap: 2px;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .move-direction-toggle .direction-btn {
+	border: 0;
+	background: transparent;
+	padding: 2px 8px;
+	font-size: 0.75rem; /* 12px */
+	font-weight: 600;
+	color: var(--labelSecondary, #51504d);
+	border-radius: 3px;
+	cursor: pointer;
+	line-height: 1.2;
+	transition: all 0.15s ease;
+	font-family: inherit;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .move-direction-toggle .direction-btn:hover {
+	color: var(--labelPrimary, #191818);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .move-direction-toggle .direction-btn.is-active {
+	background-color: var(--backgroundPrimaryElevated, #ffffff);
+	color: var(--actionPrimary, #545bfe);
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money label {
+	font-size: 0.875rem; /* 14px */
+	font-weight: 600;
+	line-height: 1.2;
+	color: var(--labelPrimary, #191818);
+	margin: 0 0 2px;
+	user-select: none;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money label[for='move-money-category-input'] {
+	margin-top: 14px;
+	margin-bottom: 2px;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .ynab-new-currency-input {
+	display: flex;
+	position: relative;
+	width: 100%;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .ynab-new-currency-input .input-wrapper {
+	display: flex;
+	flex: 1 1 auto;
+	align-items: center;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .ynab-new-currency-input input {
+	width: 100%;
+	height: 2.25rem; /* 36px */
+	min-height: 2rem;
+	padding: 0 0.5rem; /* 8px */
+	background: var(--backgroundPrimary, #ffffff);
+	border: 1px solid var(--separatorStrong, #acaaa5);
+	border-radius: 0.25rem; /* 4px */
+	color: var(--labelPrimary, #191818);
+	font-family: Figtree, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+	font-size: 0.84375rem; /* 13.5px */
+	font-weight: 500;
+	line-height: 1.2;
+	text-align: left !important;
+	font-variant-numeric: tabular-nums;
+	outline: none;
+	transition: border-color 0.15s;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .ynab-new-currency-input input:focus,
+.ynab-advanced-plan-root .modal-budget-move-money .ynab-new-currency-input.is-editing input {
+	border-color: var(--actionPrimary, #545bfe);
+	outline: none;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-container {
+	display: block;
+	position: relative;
+	width: 100%;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-container {
+	display: flex;
+	position: relative;
+	align-items: center;
+	width: 100%;
+	height: 2.25rem; /* 36px */
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-container input {
+	width: 100%;
+	height: 2.25rem; /* 36px */
+	min-height: 2rem;
+	padding: 0 1.75rem 0 0.5rem; /* 28px 8px */
+	border: 1px solid var(--separatorStrong, #acaaa5);
+	border-radius: 0.25rem; /* 4px */
+	background: var(--backgroundPrimary, #ffffff);
+	color: var(--labelPrimary, #191818);
+	font-family: Figtree, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+	font-size: 0.84375rem; /* 13.5px */
+	font-weight: 400;
+	line-height: 1.2;
+	outline: none;
+	text-align: left !important;
+	transition: border-color 0.15s;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-container input:focus {
+	border-color: var(--actionPrimary, #545bfe);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-button {
+	position: absolute;
+	right: 0px;
+	top: 0px;
+	bottom: 0px;
+	width: 1.75rem; /* 28px */
+	height: 100%;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border: 0;
+	background: transparent;
+	color: var(--labelSecondary, #51504d);
+	cursor: pointer;
+	padding: 0;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-icon {
+	width: 10px;
+	height: 10px;
+	color: var(--separatorStrong, #acaaa5);
+	fill: currentColor;
+}
+
+/* Dropdown Menu Container */
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-modal {
+	background-color: var(--backgroundPrimaryElevated, #ffffff);
+	color: var(--labelPrimary, #191818);
+	position: absolute;
+	top: calc(100% + 2px);
+	left: 0;
+	right: 0;
+	width: 100%;
+	max-height: 320px;
+	padding: 1rem; /* 16px */
+	z-index: 10006;
+	border-radius: 0.25rem; /* 4px */
+	border: 1px solid var(--separatorStrong, #acaaa5);
+	box-shadow:
+		rgba(0, 0, 0, 0.15) 0px 10px 20px,
+		rgba(0, 0, 0, 0.1) 0px 3px 6px;
+	display: flex;
+	flex-direction: column;
+	font-size: 0.8rem;
+	box-sizing: border-box;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-modal .dropdown-modal-header {
+	flex: 0 0 auto;
+	margin-bottom: 0.25rem; /* 4px */
+	font-size: 1rem; /* 16px */
+	font-weight: 600;
+	line-height: 1.2;
+	color: var(--labelPrimary, #191818);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-modal .dropdown-modal-body {
+	border-bottom: 1px solid var(--separatorSubdued, rgba(0, 0, 0, 0.1));
+	border-top: 1px solid var(--separatorSubdued, rgba(0, 0, 0, 0.1));
+	flex: 1 1 auto;
+	overflow-y: auto;
+	max-height: 240px;
+}
+
+.ynab-advanced-plan-root
+	.modal-budget-move-money
+	.dropdown-modal
+	.dropdown-modal-body::-webkit-scrollbar {
+	width: 6px;
+}
+
+.ynab-advanced-plan-root
+	.modal-budget-move-money
+	.dropdown-modal
+	.dropdown-modal-body::-webkit-scrollbar-track {
+	background: transparent;
+}
+
+.ynab-advanced-plan-root
+	.modal-budget-move-money
+	.dropdown-modal
+	.dropdown-modal-body::-webkit-scrollbar-thumb {
+	background: #3f7884;
+	border-radius: 3px;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-list {
+	margin: 0.375rem 0px; /* 6px 0px */
+	padding: 0px;
+	list-style: none;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-list li {
+	display: block;
+	list-style: none;
+	padding: 0px 0.25rem;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-list li.section-item {
+	padding: 0.25rem 0px; /* 4px 0px */
+	font-size: 0.75rem; /* 12px */
+	font-weight: 600;
+	line-height: 1.2;
+	color: var(--labelSecondary, #51504d);
+	user-select: none;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-list-button {
+	display: inline-block;
+	width: 100%;
+	padding: 0.25rem 0.375rem 0.25rem 0.125rem; /* 4px 6px 4px 2px */
+	background: transparent;
+	border: 0;
+	font-size: 0.875rem; /* 14px */
+	font-weight: 500;
+	line-height: 1.2;
+	color: var(--labelPrimary, #191818);
+	text-align: left;
+	cursor: pointer;
+	border-radius: 0.25rem;
+	transition: background-color 0.1s ease;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-list-button:hover,
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-list-button.is-highlighted {
+	background-color: var(--backgroundElementSelected, #e6f1f8);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-list-button.is-selected {
+	background-color: var(--backgroundElementSelected, #e6f1f8);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .category-item-container {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	width: 100%;
+	gap: 8px;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .category-name {
+	flex: 1 2 auto;
+	padding-right: 0.25rem;
+	text-align: left;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 0.875rem; /* 14px */
+	font-weight: 500;
+	color: var(--labelPrimary, #191818);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .category-available {
+	flex: 0 0 auto;
+	text-align: right;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .user-data.currency.tabular-nums {
+	font-variant-numeric: tabular-nums;
+	font-family: Figtree, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+	font-size: 0.875rem; /* 14px */
+	font-weight: 500;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .currency.positive {
+	color: var(--currencyPositive, #107a3e);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .currency.zero {
+	color: var(--currencyZero, #696763);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .currency.negative {
+	color: var(--currencyNegative, #c52818);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-empty-message {
+	padding: 0.75rem 0.25rem;
+	text-align: center;
+	font-size: 0.8125rem;
+	color: var(--labelSecondary, #51504d);
+}
+
+/* Modal Actions & Buttons */
+.ynab-advanced-plan-root .modal-budget-move-money .modal-actions {
+	display: flex;
+	justify-content: flex-end;
+	align-items: center;
+	gap: 0.5rem; /* 8px */
+	margin-top: 0.875rem; /* 14px */
+	height: 2rem; /* 32px */
+	border-top: none;
+	padding-top: 0;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .modal-actions .ynab-button {
+	align-items: center;
+	border-radius: 0.375rem; /* 6px */
+	display: flex;
+	flex-direction: row;
+	justify-content: center;
+	height: 2rem; /* 32px */
+	min-height: 2rem;
+	padding: 0 1rem; /* 16px */
+	border: 0;
+	cursor: pointer;
+	font-family: Figtree, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+	font-size: 0.8125rem; /* 13px */
+	font-weight: 600;
+	line-height: 1.2;
+	text-align: center;
+	transition: background-color 0.15s;
+}
+
+.ynab-advanced-plan-root
+	.modal-budget-move-money
+	.modal-actions
+	.ynab-button.secondary:not([disabled]),
+.ynab-advanced-plan-root .modal-budget-move-money .modal-actions .button-cancel {
+	background-color: var(--buttonSecondaryBg, #eff2fe);
+	color: var(--labelLink, #4355ec);
+	border: 0;
+}
+
+.ynab-advanced-plan-root
+	.modal-budget-move-money
+	.modal-actions
+	.ynab-button.secondary:not([disabled]):hover,
+.ynab-advanced-plan-root .modal-budget-move-money .modal-actions .button-cancel:hover {
+	background-color: rgb(224, 231, 255);
+}
+
+.ynab-advanced-plan-root
+	.modal-budget-move-money
+	.modal-actions
+	.ynab-button.secondary:not([disabled]):active {
+	background-color: var(--buttonSecondaryBackgroundActive, #dbe2fe);
+}
+
+.ynab-advanced-plan-root
+	.modal-budget-move-money
+	.modal-actions
+	.ynab-button.primary:not([disabled]) {
+	background-color: var(--color-indigo-600, #4355ec);
+	color: rgb(255, 255, 255);
+	border: 0;
+}
+
+.ynab-advanced-plan-root
+	.modal-budget-move-money
+	.modal-actions
+	.ynab-button.primary:not([disabled]):hover {
+	background-color: rgb(53, 68, 214);
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .modal-actions .ynab-button[disabled],
+.ynab-advanced-plan-root .modal-budget-move-money .modal-actions .ynab-button.primary:disabled {
+	background-color: var(--buttonDisabledBg, #e5e3dc);
+	color: var(--labelTertiary, #696763);
+	opacity: 1;
+	cursor: not-allowed;
+	border: 0;
+}
+
+/* Modal Arrow */
+.ynab-advanced-plan-root .modal-budget-move-money .modal-arrow {
+	position: absolute;
+	z-index: 1002;
+	pointer-events: none;
+	width: 1.875rem; /* 30px */
+	height: 0.9375rem; /* 15px */
+	fill: var(--backgroundPrimaryElevated, #ffffff);
+	filter: drop-shadow(0px -1px 0px var(--separatorStrong, #acaaa5));
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .modal-arrow.arrow-top {
+	bottom: calc(100% - 1px);
+	top: auto;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .modal-arrow.arrow-bottom {
+	top: calc(100% - 1px);
+	bottom: auto;
+	transform: rotate(180deg);
+	filter: drop-shadow(0px -1px 0px var(--separatorStrong, #acaaa5));
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .modal-arrow path {
+	fill: var(--backgroundPrimaryElevated, #ffffff);
+	stroke: none;
+}
+
+/* Unique Month Note Popover (No conflicts with YNAB's .modal) */
+.ynab-advanced-plan-root .ynab-multimonth-note-popover {
+	position: absolute !important;
+	display: block !important;
+	visibility: visible !important;
+	opacity: 1 !important;
+	top: 100% !important;
+	left: 50% !important;
+	right: auto !important;
+	transform: translateX(-50%) !important;
+	margin-top: 14px !important;
+	width: 288px !important;
+	z-index: 50 !important;
+	background-color: var(--color-ynab-bg-popover, #1c1a1a) !important;
+	border: 1px solid var(--border-card, #e2e8f0) !important;
+	border-radius: 12px !important;
+	padding: 16px !important;
+	box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25) !important;
+	transition: width 0.25s ease-in-out !important;
+	max-height: none !important;
+	overflow: visible !important;
+	overscroll-behavior: contain !important;
+	overscroll-behavior-y: contain !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover.showing-transactions {
+	width: 520px !important;
+	transition: width 0.25s ease-in-out !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-table-wrapper {
+	position: relative !important;
+	scrollbar-gutter: stable;
+	padding-top: 0 !important;
+	padding-bottom: 0 !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-table {
+	border-collapse: separate !important;
+	border-spacing: 0 !important;
+	margin-top: 0 !important;
+	margin-bottom: 0 !important;
+	padding-top: 0 !important;
+	padding-bottom: 0 !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover th.ynab-table-col {
+	background-color: var(--color-ynab-bg-popover, #1c1a1a) !important;
+	border-top: 1px solid var(--border-card, #e2e8f0) !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .modal-arrow {
+	position: absolute !important;
+	width: 1.875rem !important;
+	height: 0.9375rem !important;
+	left: 50% !important;
+	right: auto !important;
+	transform: translateX(-50%) !important;
+	bottom: calc(100% - 1px) !important;
+	fill: var(--color-ynab-bg-popover, #1c1a1a) !important;
+	filter: drop-shadow(0 -1px 0 var(--border-card, #e2e8f0)) !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .modal-content {
+	padding: 0 !important;
+	margin-bottom: 12px !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover textarea.ember-text-area {
+	width: 100% !important;
+	height: 80px !important;
+	min-height: 80px !important;
+	padding: 8px !important;
+	font-size: 13px !important;
+	line-height: 1.4 !important;
+	border-radius: 6px !important;
+	border: 1px solid var(--border-card, #cbd5e1) !important;
+	background-color: var(--bg-app-bg, #ffffff) !important;
+	color: var(--text-slate-100, inherit) !important;
+	outline: none !important;
+	resize: none !important;
+	font-weight: normal !important;
+}
+
+/* Light mode overrides for textarea background/text */
+html.light .ynab-advanced-plan-root .ynab-multimonth-note-popover textarea.ember-text-area,
+body.theme-light .ynab-advanced-plan-root .ynab-multimonth-note-popover textarea.ember-text-area {
+	background-color: #ffffff !important;
+	color: #1c1a1a !important;
+	border-color: rgba(0, 0, 0, 0.15) !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .modal-actions {
+	display: flex !important;
+	justify-content: flex-end !important;
+	gap: 8px !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-button {
+	font-size: 12px !important;
+	font-weight: 600 !important;
+	padding: 6px 12px !important;
+	border-radius: 6px !important;
+	cursor: pointer !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-button.primary {
+	background-color: var(--color-indigo-600, #4f46e5) !important;
+	color: #ffffff !important;
+	border: none !important;
+}
+
+.ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-button.secondary {
+	background-color: transparent !important;
+	color: var(--text-slate-300, #cbd5e1) !important;
+	border: 1px solid var(--border-card, #cbd5e1) !important;
+}
+
+/* Centered popover helper to override YNAB absolute positioning defaults */
+.ynab-advanced-plan-root .centered-popover {
+	left: 50% !important;
+	right: auto !important;
+	transform: translateX(-50%) !important;
+}
+
+/* Custom Header Icon Row */
+.ynab-advanced-plan-root .month-header-icon-row {
+	display: flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	gap: 12px !important; /* Slightly less horizontal spacing: 12px */
+	margin-top: 8px !important;
+	position: relative !important;
+	z-index: 30 !important;
+}
+
+/* Individual Icon Button Wrapper */
+.ynab-advanced-plan-root .header-icon-wrapper {
+	position: relative !important;
+	display: inline-block !important;
+	vertical-align: middle !important;
+}
+
+/* Header Function Icon Button styles */
+.ynab-advanced-plan-root .header-icon-button {
+	display: flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+	padding: 8px !important;
+	border-radius: 50% !important;
+	background: transparent !important;
+	border: none !important;
+	cursor: pointer !important;
+	transition: all 0.15s ease !important;
+
+	/* Stroke color more gray/transparent until hover */
+	color: rgba(255, 255, 255, 0.24) !important;
+}
+
+/* Light mode button stroke color overrides */
+html.light .ynab-advanced-plan-root .header-icon-button,
+body.theme-light .ynab-advanced-plan-root .header-icon-button {
+	color: rgba(0, 0, 0, 0.24) !important;
+}
+
+/* Hover color: change stroke color to var(--actionPrimary) */
+.ynab-advanced-plan-root .header-icon-button:hover {
+	background-color: rgba(255, 255, 255, 0.1) !important;
+	color: var(--actionPrimary, #6366f1) !important;
+	transform: none !important;
+}
+
+.ynab-advanced-plan-root .header-icon-button:hover svg {
+	transform: none !important;
+	scale: none !important;
+}
+
+/* Light mode hover background */
+html.light .ynab-advanced-plan-root .header-icon-button:hover,
+body.theme-light .ynab-advanced-plan-root .header-icon-button:hover {
+	background-color: rgba(0, 0, 0, 0.05) !important;
+	color: var(--actionPrimary, #4f46e5) !important;
+}
+
+/* Active state for function icons (e.g. active month notes or active open modals) */
+.ynab-advanced-plan-root .header-icon-button.active,
+.ynab-advanced-plan-root .header-icon-button.active:hover {
+	color: var(--actionPrimary, #6366f1) !important;
+}
+
+/* Ensure the table header and active month header th cell have a high z-index whenever any child popover is present, even during exit transitions */
+.ynab-advanced-plan-root thead:has(.ynab-multimonth-note-popover),
+.ynab-advanced-plan-root thead:has(.ynab-assign-modal),
+.ynab-advanced-plan-root thead:has([id^='rta-popup-']) {
+	z-index: 50 !important;
+}
+
+.ynab-advanced-plan-root th:has(.ynab-multimonth-note-popover),
+.ynab-advanced-plan-root th:has(.ynab-assign-modal),
+.ynab-advanced-plan-root th:has([id^='rta-popup-']) {
+	z-index: 60 !important;
+}
+
+/* Small dot indicator when month has a note value */
+.ynab-advanced-plan-root .note-indicator-dot {
+	position: absolute !important;
+	top: 4px !important;
+	right: 4px !important;
+	width: 6px !important;
+	height: 6px !important;
+	border-radius: 50% !important;
+	background-color: var(--actionPrimary, #6366f1) !important;
+	border: 1.5px solid var(--ynab-bg-table-row, #12162a) !important;
+	pointer-events: none !important;
+	box-sizing: content-box !important;
+	z-index: 10 !important;
+}
+
+/* Embedded Settings Menu Styles */
+.ynab-advanced-plan-root .settings-modal-overlay {
+	position: absolute !important;
+	top: 0 !important;
+	left: 0 !important;
+	right: 0 !important;
+	bottom: 0 !important;
+	background-color: rgba(2, 6, 23, 0.4) !important;
+	backdrop-filter: blur(4px) !important;
+	z-index: 2000 !important;
+	display: flex !important;
+	align-items: center !important;
+	justify-content: center !important;
+}
+
+.ynab-advanced-plan-root .settings-modal-card {
+	width: 100% !important;
+	max-width: 440px !important;
+	background-color: var(--color-ynab-bg-modal, #0e1425) !important;
+	border: 1px solid var(--color-ynab-border-card, #1e293b) !important;
+	border-radius: 16px !important;
+	box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5) !important;
+	padding: 24px !important;
+	display: flex !important;
+	flex-direction: column !important;
+	gap: 20px !important;
+	color: var(--ynab-label-primary, #f1f5f9) !important;
+}
+
+/* Light mode overrides for modal */
+html.light .ynab-advanced-plan-root .settings-modal-card,
+body.theme-light .ynab-advanced-plan-root .settings-modal-card {
+	background-color: #ffffff !important;
+	border-color: rgba(0, 0, 0, 0.1) !important;
+	box-shadow:
+		0 20px 25px -5px rgba(0, 0, 0, 0.1),
+		0 10px 10px -5px rgba(0, 0, 0, 0.04) !important;
+	color: #191818 !important;
+}
+
+/* Premium toggle switch */
+.ynab-advanced-plan-root .toggle-switch {
+	position: relative !important;
+	display: inline-block !important;
+	width: 38px !important;
+	height: 20px !important;
+	flex-shrink: 0 !important;
+}
+
+.ynab-advanced-plan-root .toggle-switch input {
+	opacity: 0 !important;
+	width: 0 !important;
+	height: 0 !important;
+}
+
+.ynab-advanced-plan-root .toggle-slider {
+	position: absolute !important;
+	cursor: pointer !important;
+	top: 0 !important;
+	left: 0 !important;
+	right: 0 !important;
+	bottom: 0 !important;
+	background-color: var(--ynab-separator-strong, #475569) !important;
+	transition: 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
+	border-radius: 20px !important;
+}
+
+.ynab-advanced-plan-root .toggle-slider:before {
+	position: absolute !important;
+	content: '' !important;
+	height: 14px !important;
+	width: 14px !important;
+	left: 3px !important;
+	bottom: 3px !important;
+	background-color: white !important;
+	transition: 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
+	border-radius: 50% !important;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15) !important;
+}
+
+.ynab-advanced-plan-root .toggle-switch input:checked + .toggle-slider {
+	background-color: var(--color-indigo-600, #4f46e5) !important;
+}
+
+.ynab-advanced-plan-root .toggle-switch input:checked + .toggle-slider:before {
+	transform: translateX(18px) !important;
+}
+
+html.light .ynab-advanced-plan-root .toggle-slider,
+body.theme-light .ynab-advanced-plan-root .toggle-slider {
+	background-color: #cbd5e1 !important;
+}
+
+html.light .ynab-advanced-plan-root .toggle-switch input:checked + .toggle-slider,
+body.theme-light .ynab-advanced-plan-root .toggle-switch input:checked + .toggle-slider {
+	background-color: #4f46e5 !important;
+}
+
+/* Small dot indicator when cell/column contains scheduled transactions */
+.ynab-advanced-plan-root .scheduled-indicator-dot {
+	position: absolute !important;
+	top: 3px !important;
+	right: 3px !important;
+	width: 5px !important;
+	height: 5px !important;
+	border-radius: 50% !important;
+	background-color: #38bdf8 !important; /* Sky blue represents scheduled/planning */
+	pointer-events: none !important;
+	z-index: 10 !important;
+}
+
+html.light .ynab-advanced-plan-root .scheduled-indicator-dot,
+body.theme-light .ynab-advanced-plan-root .scheduled-indicator-dot {
+	background-color: #0284c7 !important; /* Sky blue dark in light theme */
+}
+
+/* Target Progress Icons styling */
+.ynab-advanced-plan-root .icon-circle-progress {
+	display: inline-block !important;
+	vertical-align: middle !important;
+	margin-right: 4px !important;
+	flex-shrink: 0 !important;
+}
+
+.ynab-advanced-plan-root .icon-circle-progress .outer {
+	fill: none !important;
+	stroke: var(--ynab-separator-strong, rgba(255, 255, 255, 0.15)) !important;
+}
+
+.ynab-advanced-plan-root .icon-circle-progress .inner {
+	fill: currentColor !important;
+}
+
+.ynab-advanced-plan-root .icon-circle-progress.complete .inner {
+	fill: currentColor !important;
+}
+
+/* Light mode overrides for icon outer border */
+html.light .ynab-advanced-plan-root .icon-circle-progress .outer,
+body.theme-light .ynab-advanced-plan-root .icon-circle-progress .outer {
+	stroke: rgba(0, 0, 0, 0.12) !important;
+}
+
+.ynab-advanced-plan-root .icon-snooze {
+	display: inline-block !important;
+	vertical-align: middle !important;
+	margin-right: 4px !important;
+	flex-shrink: 0 !important;
+	fill: currentColor !important;
+}
+
+/* ── YNAB-native multi-section progress bar ───────────────────────────────── */
+.ynab-advanced-plan-root .ynab-new-budget-bar-v2 {
+	display: flex !important;
+	width: 100% !important;
+	height: 100% !important;
+	margin: 0 !important;
+	padding: 0 !important;
+	border: none !important;
+	list-style: none !important;
+	overflow: hidden !important; /* prevent section gaps from bleeding past column edge */
+	background: rgba(15, 23, 42, 0.35) !important; /* unfilled track */
+}
+
+.ynab-advanced-plan-root .ynab-new-budget-bar-v2-section {
+	display: flex !important;
+	height: 100% !important;
+	flex-shrink: 0 !important;
+	flex-grow: 0 !important;
+	overflow: hidden !important;
+}
+
+/* Thin 1px separator between sections (right border only, not last child) */
+.ynab-advanced-plan-root .ynab-new-budget-bar-v2-section:not(:last-child) {
+	border-right: 1px solid rgba(15, 23, 42, 0.5) !important;
+	box-sizing: content-box !important;
+}
+
+.ynab-advanced-plan-root .ynab-new-budget-bar-v2-segment {
+	display: block !important;
+	height: 100% !important;
+	flex-shrink: 0 !important;
+}
+
+/* Progress bar segment overrides for dense 3px micro-bar display */
+.ynab-advanced-plan-root
+	.ynab-new-budget-bar-v2.is-visuals-refresh
+	.ynab-new-budget-bar-v2-segment {
+	border: none !important;
+}
+
+.ynab-advanced-plan-root .ynab-new-budget-bar-v2.is-visuals-refresh .is-fully-funded-spending {
+	background: var(--budgetBarV2FundedSpending) !important;
+}
+
+.ynab-advanced-plan-root .ynab-new-budget-bar-v2.is-visuals-refresh .is-partially-funded-spending {
+	background: var(--budgetBarV2PartiallyFundedSpending) !important;
+}
+
+/* Light theme overrides */
+html.light .ynab-advanced-plan-root .ynab-new-budget-bar-v2,
+body.theme-light .ynab-advanced-plan-root .ynab-new-budget-bar-v2 {
+	background: rgba(0, 0, 0, 0.08) !important;
+}
+
+html.light .ynab-advanced-plan-root .ynab-new-budget-bar-v2-section:not(:last-child),
+body.theme-light .ynab-advanced-plan-root .ynab-new-budget-bar-v2-section:not(:last-child) {
+	border-right-color: rgba(0, 0, 0, 0.15) !important;
+}
+
+.ynab-advanced-plan-root .highlighted-message-part {
+	font-weight: 600 !important;
+	color: var(--labelPrimary, #ffffff) !important;
+}
+
+/* Category Notes Card Styling Alignment */
+.ynab-advanced-plan-root .inspector-notes {
+	cursor: pointer !important;
+}
+
+.ynab-advanced-plan-root .inspector-notes.is-editing {
+	cursor: default !important;
+}
+
+/* Restore text selection and caret cursor inside notes card */
+.ynab-advanced-plan-root .inspector-notes,
+.ynab-advanced-plan-root .inspector-notes * {
+	-webkit-user-select: text !important;
+	user-select: text !important;
+}
+
+/* Notes Textarea styling matching native YNAB flat look (read-only mode) */
+.ynab-advanced-plan-root .inspector-category-note textarea {
+	display: block !important;
+	width: 100% !important;
+	background: transparent !important;
+	border: none !important;
+	padding: 0 !important;
+	margin: 0 !important;
+	outline: none !important;
+	resize: none !important;
+	font-family: inherit !important;
+	font-size: inherit !important;
+	line-height: inherit !important;
+	color: inherit !important;
+	box-shadow: none !important;
+	caret-color: currentColor !important;
+	cursor: pointer !important;
+}
+
+/* Edit mode styles for Notes Textarea */
+.ynab-advanced-plan-root .inspector-notes.is-editing .inspector-category-note textarea {
+	resize: vertical !important;
+	cursor: text !important;
+	padding: 4px !important;
+}
+
+/* Hide YNAB Toolkit "Live on Last Month's Income" Card inside Svelte Sidebar */
+.ynab-advanced-plan-root #tk-last-months-income {
+	display: none !important;
+}
+
+/* Prevent YNAB's native horizontal content container from auto-scrolling during inline editing */
+.ynab-u.content {
+	overflow-x: hidden !important;
+}
+
+/* Disable pointer-events on budget grid table rows during note editing to prevent category hover state flicker */
+.ynab-advanced-plan-root.is-editing-note table tr > th:not(.ynab-inspector-cell),
+.ynab-advanced-plan-root.is-editing-note table tr > td:not(.ynab-inspector-cell) {
+	pointer-events: none !important;
+}
+
+/* ── Native YNAB Target Inspector Editor Styles ────────────────────────── */
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-inspector-goals-edit-goal,
+.ynab-advanced-plan-root .target-inspector-card .budget-inspector-goals-edit-section,
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-inspector-goals-edit-goal .goal-body {
+	display: flex;
+	flex-direction: column;
+	margin: 0 !important;
+	padding: 0 !important;
+	border: 0 !important;
+	width: 100% !important;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .segmented-control {
+	background-color: var(--fillSecondary, rgba(255, 255, 255, 0.06));
+	border-radius: 0.5rem;
+	display: flex;
+	flex-wrap: wrap;
+	min-height: 2rem;
+	padding: 0.125rem;
+	margin: 0 0 0.875rem 0 !important;
+	width: 100% !important;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .segmented-control .segmented-control-button {
+	align-items: center;
+	border-radius: 0.375rem;
+	display: flex;
+	flex: 1;
+	gap: 0.5rem;
+	justify-content: center;
+	min-height: 1.75rem;
+	padding: 0.25rem 0.5rem;
+	font-size: 0.75rem;
+	font-weight: 600;
+	color: var(--labelSecondary, #94a3b8);
+	cursor: pointer;
+	border: none;
+	background: transparent;
+	transition: all 0.15s ease;
+}
+
+.ynab-advanced-plan-root
+	.target-inspector-card
+	.segmented-control
+	.segmented-control-button.selected {
+	background-color: var(--backgroundPrimaryElevated, #1e293b);
+	color: var(--labelPrimary, #f8fafc);
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+
+html.light .ynab-advanced-plan-root .target-inspector-card .segmented-control,
+body.theme-light .ynab-advanced-plan-root .target-inspector-card .segmented-control {
+	background-color: #f1f5f9;
+}
+
+html.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.segmented-control
+	.segmented-control-button.selected,
+body.theme-light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.segmented-control
+	.segmented-control-button.selected {
+	background-color: #ffffff;
+	color: #0f172a;
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-inspector-goals-edit-goal dl {
+	margin: 0 0 0.875rem 0 !important;
+	padding: 0 !important;
+	width: 100% !important;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-inspector-goals-edit-goal dd {
+	margin: 0 !important;
+	padding: 0 !important;
+	width: 100% !important;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-inspector-goals-edit-goal dt {
+	font-size: 0.75rem;
+	font-weight: 600;
+	margin-bottom: 0.35rem;
+	color: var(--labelSecondary, #94a3b8);
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-inspector-goals-edit-goal select,
+.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='date'],
+.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='number'],
+.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='text'] {
+	border: 1px solid var(--inputBorder, #334155);
+	background-color: var(--inputBackground, #0f172a);
+	color: var(--labelPrimary, #f8fafc);
+	border-radius: 0.375rem;
+	height: 2.125rem;
+	padding: 0 0.625rem;
+	font-size: 0.8125rem;
+	outline: none;
+	width: 100%;
+}
+
+html.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	select,
+html.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='date'],
+html.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='number'],
+html.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='text'],
+body.theme-light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	select,
+body.theme-light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='date'],
+body.theme-light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='number'],
+body.theme-light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='text'] {
+	border-color: #cbd5e1;
+	background-color: #ffffff;
+	color: #0f172a;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-currency-input {
+	display: flex;
+	align-items: center;
+	border: 1px solid var(--inputBorder, #334155);
+	background-color: var(--inputBackground, #0f172a);
+	border-radius: 0.375rem;
+	padding: 0 0.625rem;
+	height: 2.125rem;
+	width: 100%;
+	transition: border-color 0.15s ease;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-currency-input:focus-within {
+	border-color: var(--actionPrimary, #4f46e5);
+}
+
+html.light .ynab-advanced-plan-root .target-inspector-card .ynab-new-currency-input,
+body.theme-light .ynab-advanced-plan-root .target-inspector-card .ynab-new-currency-input {
+	border-color: #cbd5e1;
+	background-color: #ffffff;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-currency-input .input-wrapper {
+	display: flex;
+	align-items: center;
+	width: 100%;
+	flex: 1;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-new-currency-input .input-wrapper input,
+.ynab-advanced-plan-root .target-inspector .ynab-new-currency-input input,
+.ynab-advanced-plan-root .ynab-new-currency-input.mod-left-aligned input {
+	border: none !important;
+	background: transparent !important;
+	height: 100% !important;
+	padding: 0 !important;
+	font-family: inherit;
+	font-size: 0.8125rem;
+	font-weight: 500;
+	color: var(--labelPrimary, #f8fafc) !important;
+	display: block !important;
+	width: 100% !important;
+	outline: none !important;
+	text-align: left !important;
+}
+
+html.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-currency-input
+	.input-wrapper
+	input,
+body.theme-light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-currency-input
+	.input-wrapper
+	input {
+	color: #0f172a !important;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-switch {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.5rem;
+	font-size: 0.8125rem;
+	font-weight: 500;
+	color: var(--labelPrimary, #f8fafc);
+	background: transparent;
+	border: none;
+	padding: 0;
+	cursor: pointer;
+	line-height: 1.2;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-switch .switch-toggle {
+	flex: 0 0 auto;
+	height: 1.25rem;
+	width: 2.25rem;
+	display: block;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-switch .switch-toggle rect {
+	height: 1.25rem;
+	rx: 0.625rem;
+	width: 2.25rem;
+	fill: var(--buttonPrimaryBackground, #4f46e5);
+	transition: fill 0.15s ease;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-switch .switch-toggle circle {
+	cx: 1.625rem;
+	cy: 0.625rem;
+	r: 0.5rem;
+	fill: var(--labelDarkBackgroundPrimary, #ffffff);
+	transition: cx 0.15s ease;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-switch.off .switch-toggle rect {
+	fill: var(--fillPrimary, #475569);
+}
+
+html.light .ynab-advanced-plan-root .target-inspector-card .ynab-switch.off .switch-toggle rect,
+body.theme-light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-switch.off
+	.switch-toggle
+	rect {
+	fill: var(--fillPrimary, #cbd5e1);
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-switch.off .switch-toggle circle {
+	cx: 0.625rem;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .goal-actions {
+	margin: 0.875rem 0 0 0 !important;
+	padding: 0.75rem 0 0 0 !important;
+	border-top: 1px solid var(--separatorStandard, rgba(255, 255, 255, 0.1)) !important;
+	width: 100% !important;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .goal-actions .actions {
+	display: flex !important;
+	align-items: center !important;
+	justify-content: space-between !important;
+	width: 100% !important;
+	margin: 0 !important;
+	padding: 0 !important;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .goal-actions .actions-left {
+	display: flex !important;
+	align-items: center !important;
+	margin: 0 !important;
+	padding: 0 !important;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .goal-actions .actions-right {
+	display: flex !important;
+	align-items: center !important;
+	gap: 0.5rem !important;
+	margin: 0 !important;
+	padding: 0 !important;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ghost-button {
+	background: transparent;
+	border: none;
+	font-size: 0.8125rem;
+	font-weight: 600;
+	cursor: pointer;
+	padding: 0.375rem 0.75rem;
+	border-radius: 0.375rem;
+	transition: background-color 0.15s ease;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ghost-button.destructive {
+	color: #f43f5e;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ghost-button.destructive:hover {
+	background-color: rgba(244, 63, 94, 0.15);
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ghost-button.primary {
+	color: var(--labelSecondary, #94a3b8);
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ghost-button.primary:hover {
+	color: var(--labelPrimary, #f8fafc);
+	background-color: rgba(255, 255, 255, 0.05);
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-button.primary {
+	background-color: var(--color-indigo-600, #4f46e5);
+	color: #ffffff;
+	font-size: 0.8125rem;
+	font-weight: 600;
+	padding: 0.375rem 0.875rem;
+	border-radius: 0.375rem;
+	border: none;
+	cursor: pointer;
+	transition: background-color 0.15s ease;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-button.primary:hover {
+	background-color: #4338ca;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary {
+	background-color: var(--buttonSecondaryBg, rgba(255, 255, 255, 0.08));
+	color: var(--labelLink, #818cf8);
+	font-size: 0.8125rem;
+	font-weight: 600;
+	padding: 0.375rem 0.875rem;
+	border-radius: 0.375rem;
+	border: 1px solid var(--ynab-separator-standard, rgba(255, 255, 255, 0.12));
+	cursor: pointer;
+	transition: all 0.15s ease;
+}
+
+.ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary:hover {
+	background-color: var(--buttonSecondaryBackgroundActive, rgba(255, 255, 255, 0.14));
+}
+
+html.light .ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary,
+body.theme-light .ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary {
+	background-color: #eff2fe;
+	color: #4355ec;
+	border-color: #dbe2fe;
+}
+
+html.light .ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary:hover,
+body.theme-light .ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary:hover {
+	background-color: #e0e7ff;
+}
+

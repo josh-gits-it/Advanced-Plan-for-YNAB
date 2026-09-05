@@ -1,0 +1,14 @@
+{
+  "name": "advanced-plan-for-ynab-root",
+  "private": true,
+  "scripts": {
+    "dev": "npm run dev --prefix app",
+    "build": "npm run build --prefix app && npm run build:ext --prefix app",
+    "build:ext": "npm run build:ext --prefix app",
+    "check": "npm run check --prefix app",
+    "preview": "npm run preview --prefix app",
+    "lint": "npm run lint --prefix app",
+    "format": "npm run format --prefix app",
+    "profile": "node .agents/skills/performance-profiler/scripts/measure-timings.mjs"
+  }
+}

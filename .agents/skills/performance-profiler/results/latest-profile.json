@@ -1,0 +1,25 @@
+{
+  "payloadCounts": {
+    "groups": 10,
+    "categories": 80,
+    "monthlyBudgets": 2880,
+    "transactions": 3000,
+    "subtransactions": 500
+  },
+  "timings": {
+    "ingestTotalMs": 2076,
+    "dbRefreshMs": 1,
+    "framePaintMs": 59,
+    "totalLoadMs": 2138
+  },
+  "renderedTableRows": 0,
+  "renderedCells": 0,
+  "dbRefreshRuns": 0,
+  "longTasks": [
+    {
+      "name": "self",
+      "startTime": 277,
+      "duration": 55
+    }
+  ]
+}

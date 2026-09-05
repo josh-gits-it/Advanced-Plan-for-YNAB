@@ -1,0 +1,440 @@
+export interface YnabCurrencyFormat {
+	iso_code: string;
+	example_format: string;
+	decimal_digits: number;
+	decimal_separator: string;
+	symbol_first: boolean;
+	group_separator: string;
+	currency_symbol: string;
+	display_symbol: boolean;
+}
+
+export function getCurrencyFormat(): YnabCurrencyFormat {
+	if (typeof window !== 'undefined') {
+		const saved = localStorage.getItem('ynab_currency_format');
+		if (saved) {
+			try {
+				return JSON.parse(saved);
+			} catch {}
+		}
+	}
+	return {
+		iso_code: 'USD',
+		example_format: '123,456.78',
+		decimal_digits: 2,
+		decimal_separator: '.',
+		symbol_first: true,
+		group_separator: ',',
+		currency_symbol: '$',
+		display_symbol: true
+	};
+}
+
+export function safeEvaluate(expr: string): number {
+	let i = 0;
+	function peek() {
+		return expr[i];
+	}
+	function consume() {
+		return expr[i++];
+	}
+
+	function parseExpression(): number {
+		let result = parseTerm();
+		while (peek() === '+' || peek() === '-') {
+			const op = consume();
+			const term = parseTerm();
+			if (op === '+') result += term;
+			else result -= term;
+		}
+		return result;
+	}
+
+	function parseTerm(): number {
+		let result = parseFactor();
+		while (peek() === '*' || peek() === '/') {
+			const op = consume();
+			const factor = parseFactor();
+			if (op === '*') {
+				result *= factor;
+			} else {
+				if (factor === 0) throw new Error('Division by zero');
+				result /= factor;
+			}
+		}
+		return result;
+	}
+
+	function parseFactor(): number {
+		if (peek() === '(') {
+			consume(); // '('
+			const result = parseExpression();
+			if (peek() === ')') consume(); // ')'
+			return result;
+		}
+		let numStr = '';
+		if (peek() === '-') {
+			numStr += consume();
+		} else if (peek() === '+') {
+			consume(); // Skip unary plus
+		}
+		while (peek() !== undefined && /[0-9.]/.test(peek())) {
+			numStr += consume();
+		}
+		const num = parseFloat(numStr);
+		if (isNaN(num)) {
+			throw new Error('Invalid number');
+		}
+		return num;
+	}
+
+	const val = parseExpression();
+	if (i < expr.length) {
+		throw new Error('Invalid character or expression');
+	}
+	return val;
+}
+
+export function evaluateMathExpression(expr: string): number | null {
+	if (!expr) return null;
+	let cleanExpr = expr.replace(/\s+/g, '').replace(/,/g, '').replace(/\$/g, '');
+	if (!/^[0-9.+\-*/()]+$/.test(cleanExpr)) {
+		return null;
+	}
+	// Strip trailing operators so that expressions like "100.00 +" evaluate correctly as "100.00"
+	cleanExpr = cleanExpr.replace(/[\+\-\*\/]+$/, '');
+	if (cleanExpr === '') {
+		return null;
+	}
+	try {
+		const result = safeEvaluate(cleanExpr);
+		if (typeof result === 'number') {
+			if (isNaN(result) || !isFinite(result)) {
+				return NaN; // Explicit math error (e.g. division by zero)
+			}
+			return result;
+		}
+	} catch (e: any) {
+		if (e?.message === 'Division by zero') {
+			return NaN;
+		}
+	}
+	return null;
+}
+
+export function formatCurrency(val: any, minDec?: number, maxDec?: number): string {
+	if (val === null || val === undefined) {
+		val = 0;
+	} else if (typeof val === 'string' && isNaN(Number(val))) {
+		const evaluated = evaluateMathExpression(val);
+		if (evaluated !== null && !isNaN(evaluated)) {
+			val = evaluated;
+		} else {
+			val = 0;
+		}
+	} else if (isNaN(Number(val))) {
+		val = 0;
+	}
+	let num = Number(val);
+	if (Math.abs(num) < 0.005) {
+		num = 0;
+	}
+
+	const fmt = getCurrencyFormat();
+	const decimalDigits = maxDec !== undefined ? maxDec : (fmt.decimal_digits ?? 2);
+
+	let parts = num.toFixed(decimalDigits).split('.');
+	let integerPart = parts[0];
+	const decimalPart = parts[1] || '';
+
+	const absInt = Math.abs(Number(integerPart)).toString();
+	let formattedInt = '';
+	let count = 0;
+	for (let i = absInt.length - 1; i >= 0; i--) {
+		formattedInt = absInt[i] + formattedInt;
+		count++;
+		if (count % 3 === 0 && i > 0) {
+			formattedInt = fmt.group_separator + formattedInt;
+		}
+	}
+	if (num < 0) {
+		formattedInt = '-' + formattedInt;
+	}
+
+	let result = formattedInt;
+	if (decimalDigits > 0 && decimalPart) {
+		result += fmt.decimal_separator + decimalPart;
+	}
+	return result;
+}
+
+export function formatCurrencyWithSymbol(val: any): string {
+	if (val === null || val === undefined || isNaN(Number(val))) {
+		val = 0;
+	}
+	const numVal = Number(val);
+	const isNegative = numVal < 0 || (numVal === 0 && 1 / numVal === -Infinity);
+
+	const fmt = getCurrencyFormat();
+	const formattedNum = formatCurrency(Math.abs(numVal));
+
+	if (!fmt.display_symbol) {
+		return isNegative ? '-' + formattedNum : formattedNum;
+	}
+
+	let result = '';
+	if (fmt.symbol_first) {
+		result = `${fmt.currency_symbol}${formattedNum}`;
+	} else {
+		result = `${formattedNum}${fmt.currency_symbol}`;
+	}
+
+	if (isNegative) {
+		result = '-' + result;
+	}
+	return result;
+}
+
+export function formatMonthHeader(dateStr: string): string {
+	if (!dateStr) return '';
+	const [year, month] = dateStr.split('-');
+	const monthNames = [
+		'Jan',
+		'Feb',
+		'Mar',
+		'Apr',
+		'May',
+		'Jun',
+		'Jul',
+		'Aug',
+		'Sep',
+		'Oct',
+		'Nov',
+		'Dec'
+	];
+	return `${monthNames[parseInt(month) - 1]} ${year}`;
+}
+
+export interface GroupBudgetEvent {
+	type: 'active' | 'disabled';
+	month: string; // YYYY-MM
+	amount?: number; // Only for 'active'
+}
+
+export interface CompanionSettings {
+	events: GroupBudgetEvent[];
+	groupNote?: string;
+	groupTargetType?: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+	groupTargetAmount?: number | null;
+	groupTargetMonth?: string | null;
+	groupTargetNeedsWholeAmount?: boolean | null;
+}
+
+export const START_MARKER = '--- YNAB Advanced Plan Settings ---';
+export const END_MARKER = '-----------------------------------';
+
+export function parseCategoryNote(fullNote: string | null | undefined): {
+	userNote: string;
+	settings: CompanionSettings;
+} {
+	const settings: CompanionSettings = { events: [] };
+	if (!fullNote) {
+		return { userNote: '', settings };
+	}
+
+	let startIdx = fullNote.indexOf(START_MARKER);
+	let markerLength = START_MARKER.length;
+	if (startIdx === -1) {
+		const oldMarker = '--- YNAB Companion App Settings ---';
+		startIdx = fullNote.indexOf(oldMarker);
+		markerLength = oldMarker.length;
+	}
+	const endIdx = fullNote.indexOf(END_MARKER);
+
+	if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+		const userNote = (
+			fullNote.slice(0, startIdx) + fullNote.slice(endIdx + END_MARKER.length)
+		).trim();
+		const settingsBlock = fullNote.slice(startIdx + markerLength, endIdx);
+
+		const lines = settingsBlock.split(/\r?\n/);
+		lines.forEach((line) => {
+			const activeMatch = line.match(
+				/^\s*Group Budget Active\s+(\d{4}-\d{2})\s*:\s*([\d\.]+)\s*$/i
+			);
+			if (activeMatch) {
+				const month = activeMatch[1];
+				const amount = parseFloat(activeMatch[2]);
+				if (!isNaN(amount)) {
+					settings.events.push({ type: 'active', month, amount });
+				}
+				return;
+			}
+
+			const disabledMatch = line.match(/^\s*Group Budget Disabled\s+(\d{4}-\d{2})\s*$/i);
+			if (disabledMatch) {
+				const month = disabledMatch[1];
+				settings.events.push({ type: 'disabled', month });
+				return;
+			}
+
+			const groupNoteMatch = line.match(/^\s*Group Note\s*:\s*(.*)\s*$/i);
+			if (groupNoteMatch) {
+				settings.groupNote = groupNoteMatch[1];
+				return;
+			}
+
+			const groupTargetTypeMatch = line.match(/^\s*Group Target Type\s*:\s*(.*)\s*$/i);
+			if (groupTargetTypeMatch) {
+				settings.groupTargetType = groupTargetTypeMatch[1].trim() as any;
+				return;
+			}
+
+			const groupTargetAmountMatch = line.match(/^\s*Group Target Amount\s*:\s*([\d\.]+)\s*$/i);
+			if (groupTargetAmountMatch) {
+				settings.groupTargetAmount = parseFloat(groupTargetAmountMatch[1]);
+				return;
+			}
+
+			const groupTargetMonthMatch = line.match(/^\s*Group Target Month\s*:\s*(.*)\s*$/i);
+			if (groupTargetMonthMatch) {
+				settings.groupTargetMonth = groupTargetMonthMatch[1].trim();
+				return;
+			}
+
+			const groupTargetNeedsWholeAmountMatch = line.match(
+				/^\s*Group Target Needs Whole Amount\s*:\s*(true|false)\s*$/i
+			);
+			if (groupTargetNeedsWholeAmountMatch) {
+				settings.groupTargetNeedsWholeAmount =
+					groupTargetNeedsWholeAmountMatch[1].toLowerCase() === 'true';
+				return;
+			}
+		});
+
+		settings.events.sort((a, b) => a.month.localeCompare(b.month));
+		return { userNote, settings };
+	}
+
+	return { userNote: fullNote.trim(), settings };
+}
+
+export function formatCategoryNote(userNote: string, settings: CompanionSettings): string {
+	const trimmedUser = userNote.trim();
+	if (
+		settings.events.length === 0 &&
+		!settings.groupNote &&
+		!settings.groupTargetType &&
+		settings.groupTargetAmount === undefined &&
+		!settings.groupTargetMonth &&
+		settings.groupTargetNeedsWholeAmount === undefined
+	) {
+		return trimmedUser;
+	}
+
+	settings.events.sort((a, b) => a.month.localeCompare(b.month));
+
+	const settingsLines = settings.events.map((event) => {
+		if (event.type === 'active') {
+			return `Group Budget Active ${event.month}: ${event.amount!.toFixed(2)}`;
+		} else {
+			return `Group Budget Disabled ${event.month}`;
+		}
+	});
+
+	if (settings.groupNote !== undefined && settings.groupNote !== null) {
+		settingsLines.push(`Group Note: ${settings.groupNote}`);
+	}
+	if (settings.groupTargetType) {
+		settingsLines.push(`Group Target Type: ${settings.groupTargetType}`);
+	}
+	if (settings.groupTargetAmount !== undefined && settings.groupTargetAmount !== null) {
+		settingsLines.push(`Group Target Amount: ${settings.groupTargetAmount.toFixed(2)}`);
+	}
+	if (settings.groupTargetMonth) {
+		settingsLines.push(`Group Target Month: ${settings.groupTargetMonth}`);
+	}
+	if (
+		settings.groupTargetNeedsWholeAmount !== undefined &&
+		settings.groupTargetNeedsWholeAmount !== null
+	) {
+		settingsLines.push(`Group Target Needs Whole Amount: ${settings.groupTargetNeedsWholeAmount}`);
+	}
+
+	const settingsBlock = `\n\n${START_MARKER}\n${settingsLines.join('\n')}\n${END_MARKER}`;
+	return trimmedUser ? `${trimmedUser}${settingsBlock}` : settingsBlock;
+}
+
+export function getGroupBudgetStatus(
+	settings: CompanionSettings,
+	monthDbStr: string
+): { active: boolean; amount: number | null } {
+	const searchMonth = monthDbStr.slice(0, 7); // e.g. "2026-05-01" -> "2026-05"
+	let lastEvent: GroupBudgetEvent | null = null;
+
+	for (const event of settings.events) {
+		if (event.month.localeCompare(searchMonth) <= 0) {
+			lastEvent = event;
+		} else {
+			break;
+		}
+	}
+
+	if (lastEvent && lastEvent.type === 'active') {
+		const isSpecificMonth = lastEvent.month === searchMonth;
+		return {
+			active: true,
+			amount: isSpecificMonth ? (lastEvent.amount !== undefined ? lastEvent.amount : null) : null
+		};
+	}
+	return { active: false, amount: null };
+}
+
+export interface GroupCompanionSettings {
+	groupNote: string;
+	groupTargetType: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+	groupTargetAmount: number | null;
+	groupTargetMonth: string | null;
+	groupTargetNeedsWholeAmount: boolean | null;
+}
+
+export function getGroupCompanionSettings(groupCategories: any[]): GroupCompanionSettings {
+	let groupNote = '';
+	let groupTargetType: 'TB' | 'TBD' | 'MF' | 'NEED' | null = null;
+	let groupTargetAmount: number | null = null;
+	let groupTargetMonth: string | null = null;
+	let groupTargetNeedsWholeAmount: boolean | null = null;
+
+	for (const cat of groupCategories) {
+		const parsed = parseCategoryNote(cat.note);
+		if (parsed.settings.groupNote) {
+			groupNote = parsed.settings.groupNote;
+		}
+		if (parsed.settings.groupTargetType) {
+			groupTargetType = parsed.settings.groupTargetType;
+		}
+		if (
+			parsed.settings.groupTargetAmount !== undefined &&
+			parsed.settings.groupTargetAmount !== null
+		) {
+			groupTargetAmount = parsed.settings.groupTargetAmount;
+		}
+		if (parsed.settings.groupTargetMonth) {
+			groupTargetMonth = parsed.settings.groupTargetMonth;
+		}
+		if (
+			parsed.settings.groupTargetNeedsWholeAmount !== undefined &&
+			parsed.settings.groupTargetNeedsWholeAmount !== null
+		) {
+			groupTargetNeedsWholeAmount = parsed.settings.groupTargetNeedsWholeAmount;
+		}
+	}
+
+	return {
+		groupNote,
+		groupTargetType,
+		groupTargetAmount,
+		groupTargetMonth,
+		groupTargetNeedsWholeAmount
+	};
+}

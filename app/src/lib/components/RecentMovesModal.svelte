@@ -1,0 +1,546 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { db } from '$lib/db';
+	import { emberSync } from '$lib/services/emberSync.svelte';
+	import { syncManager } from '$lib/services/syncQueue.svelte';
+
+	interface Props {
+		sessionStartTime: number;
+		onClose: () => void;
+		onSelectCategory: (categoryId: string, monthStr: string) => void;
+	}
+
+	let { sessionStartTime, onClose, onSelectCategory }: Props = $props();
+
+	// Component State
+	let loading = $state(true);
+	let error = $state('');
+	let rawMovements = $state<any[]>([]);
+	let rawGroups = $state<any[]>([]);
+	let membersMap = $state<Record<string, { name: string; initial: string }>>({});
+
+	let categoryNameMap = $state<Record<string, string>>({});
+	let selectedMemberId = $state('');
+	let activeFilter = $state<'all' | 'moved' | 'assigned'>('all');
+	let activeUserId = $state('');
+
+	let modalStyle = $state('display: none;');
+
+	function calculatePosition() {
+		const rootEl = document.querySelector('.ynab-advanced-plan-root');
+		const btn =
+			document.querySelector('.recent-moves-button') ||
+			document.querySelector('#js-recent-moves-title')?.closest('button') ||
+			document.querySelector('button.budget-toolbar-open-recent-moves');
+		if (rootEl && btn) {
+			const rootRect = rootEl.getBoundingClientRect();
+			const rect = btn.getBoundingClientRect();
+			const modalWidth = 460;
+			const spacing = 8;
+
+			const top = rect.bottom - rootRect.top + spacing;
+			// Align right edge of modal with right edge of button
+			let left = rect.right - rootRect.left - modalWidth;
+
+			// Ensure it doesn't go off screen left
+			if (left < 10) {
+				left = 10;
+			}
+
+			modalStyle = `position: absolute; top: ${top}px; left: ${left}px; margin: 0;`;
+		} else {
+			// Fallback: center in viewport
+			modalStyle = `position: absolute; top: 20%; left: 50%; transform: translate(-50%, 0); margin: 0;`;
+		}
+	}
+
+	// Clean up categories and groups on load
+	async function loadCategoryNames() {
+		try {
+			const cats = await db.categories.toArray();
+			const maps: Record<string, string> = {};
+			cats.forEach((c) => {
+				maps[c.category_id] = c.name;
+			});
+			categoryNameMap = maps;
+		} catch (e: any) {
+			console.error('[RecentMovesModal] Error loading category names:', e);
+		}
+	}
+
+	onMount(async () => {
+		await loadCategoryNames();
+		calculatePosition();
+
+		const handleResize = () => calculatePosition();
+		window.addEventListener('resize', handleResize);
+		window.addEventListener('scroll', handleResize, { passive: true });
+
+		try {
+			loading = true;
+			const payload = await emberSync.fetchRecentMoves();
+			if (payload.error) {
+				error = payload.error;
+			} else {
+				rawMovements = payload.movements || [];
+				rawGroups = payload.groups || [];
+				membersMap = payload.members || {};
+				activeUserId = payload.activeUserId || '';
+			}
+		} catch (e: any) {
+			error = e.message || 'Failed to fetch movements';
+		} finally {
+			loading = false;
+			setTimeout(calculatePosition, 50);
+		}
+
+		return () => {
+			window.removeEventListener('resize', handleResize);
+			window.removeEventListener('scroll', handleResize);
+		};
+	});
+
+	// Helper to format currency
+	function formatCurrency(amountMilliunits: number): string {
+		const val = amountMilliunits / 1000;
+		const sign = val < 0 ? '-' : '';
+		return `${sign}$${Math.abs(val).toFixed(2)}`;
+	}
+
+	// Helper to extract month and category ID from Ember MCB string
+	function parseMcb(mcbId: string | null) {
+		if (!mcbId) return null;
+		// e.g. "mcb/2026-04/00000000-0000-0000-0000-000000000000"
+		const parts = mcbId.split('/');
+		if (parts.length >= 3) {
+			const monthPrefix = parts[1]; // "2026-04"
+			const categoryId = parts[2];
+			return {
+				monthStr: `${monthPrefix}-01`, // "2026-04-01"
+				categoryId,
+				monthLabel: formatMonthLabel(monthPrefix)
+			};
+		}
+		return null;
+	}
+
+	// Format "2026-04" -> "Apr 2026"
+	function formatMonthLabel(monthPrefix: string): string {
+		const [year, month] = monthPrefix.split('-');
+		const d = new Date(parseInt(year), parseInt(month) - 1, 1);
+		return d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+	}
+
+	// Format Date header "2026-07-12" -> "Jul 12, 2026"
+	function formatDateHeader(dateStr: string): string {
+		const d = new Date(dateStr + 'T00:00:00');
+		return d.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' });
+	}
+
+	// Get human-friendly date sublabel (e.g. "Today", "Yesterday")
+	function getDateSublabel(dateStr: string): string {
+		const today = new Date();
+		today.setHours(0, 0, 0, 0);
+
+		const moveDate = new Date(dateStr + 'T00:00:00');
+		moveDate.setHours(0, 0, 0, 0);
+
+		const diffTime = today.getTime() - moveDate.getTime();
+		const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
+
+		if (diffDays === 0) return 'Today';
+		if (diffDays === 1) return 'Yesterday';
+		return `${diffDays} days ago`;
+	}
+
+	// Main Reactive Processing
+	let processedMovements = $derived.by(() => {
+		const list = rawMovements.map((m) => {
+			const toDetails = parseMcb(m.toMonthlySubcategoryBudgetId);
+			const fromDetails = parseMcb(m.fromMonthlySubcategoryBudgetId);
+
+			const dateVal = m.moveStartedAt || m.moveAcceptedAt || '2026-07-12';
+			let dateStr = dateVal.slice(0, 10);
+			if (dateVal.includes('T')) {
+				const d = new Date(dateVal);
+				const year = d.getFullYear();
+				const month = String(d.getMonth() + 1).padStart(2, '0');
+				const day = String(d.getDate()).padStart(2, '0');
+				dateStr = `${year}-${month}-${day}`;
+			}
+
+			const member = membersMap[m.performedByUserId];
+			const userName = member ? member.name : 'Everyone';
+			const userInitial = member ? member.initial : userName.trim().charAt(0).toUpperCase();
+
+			return {
+				id: m.id || m.entityId,
+				amount: m.amount || 0,
+				userName,
+				userInitial,
+				source: m.source || '',
+				type: m.type || '',
+				dateStr,
+				timestamp: new Date(dateVal).getTime(),
+
+				toCategoryId: toDetails?.categoryId || '',
+				toCategoryName: categoryNameMap[toDetails?.categoryId || ''] || 'Category',
+				toMonth: toDetails?.monthStr || '',
+				toMonthLabel: toDetails?.monthLabel || '',
+
+				fromCategoryId: fromDetails?.categoryId || null,
+				fromCategoryName: fromDetails?.categoryId ? categoryNameMap[fromDetails.categoryId] : null,
+				fromMonth: fromDetails?.monthStr || null,
+				fromMonthLabel: fromDetails?.monthLabel || null,
+				performedByUserId: m.performedByUserId
+			};
+		});
+
+		// Sort: newest first
+		return list.sort((a, b) => b.timestamp - a.timestamp);
+	});
+
+	// Filtered Movements
+	let filteredMovements = $derived.by(() => {
+		return processedMovements.filter((m) => {
+			// 1. Member Filter
+			if (selectedMemberId && m.performedByUserId !== selectedMemberId) {
+				return false;
+			}
+			// 2. Type Filter (All, Moved, Assigned)
+			if (activeFilter === 'moved' && m.fromCategoryId === null) {
+				return false;
+			}
+			if (activeFilter === 'assigned' && m.fromCategoryId !== null) {
+				return false;
+			}
+			return true;
+		});
+	});
+
+	// Grouped by Day
+	let groupedDays = $derived.by(() => {
+		const groups: Record<string, typeof filteredMovements> = {};
+		filteredMovements.forEach((m) => {
+			if (!groups[m.dateStr]) {
+				groups[m.dateStr] = [];
+			}
+			groups[m.dateStr].push(m);
+		});
+
+		return Object.keys(groups)
+			.sort((a, b) => b.localeCompare(a))
+			.map((dateStr) => ({
+				dateStr,
+				displayDate: formatDateHeader(dateStr),
+				dateLabel: getDateSublabel(dateStr),
+				rows: groups[dateStr]
+			}));
+	});
+
+	function handleCategoryClick(catId: string, monthStr: string) {
+		onSelectCategory(catId, monthStr);
+		onClose();
+	}
+
+	function isRevertible(row: any): boolean {
+		return row.performedByUserId === activeUserId && row.timestamp >= sessionStartTime;
+	}
+
+	async function handleRevertClick(row: any) {
+		try {
+			if (row.fromCategoryId === null) {
+				// Revert Assignment
+				const budgetRecord = await db.monthlyBudgets
+					.where({
+						category_id: row.toCategoryId,
+						month: row.toMonth
+					})
+					.first();
+				const currentBudgeted = budgetRecord?.budgeted || 0;
+				const targetBudgeted = currentBudgeted - row.amount / 1000;
+
+				await syncManager.updateBudget(
+					row.toCategoryId,
+					row.toMonth,
+					targetBudgeted,
+					row.toCategoryName
+				);
+			} else {
+				// Revert Move/Transfer
+				const toBudgetRecord = await db.monthlyBudgets
+					.where({
+						category_id: row.toCategoryId,
+						month: row.toMonth
+					})
+					.first();
+				const fromBudgetRecord = await db.monthlyBudgets
+					.where({
+						category_id: row.fromCategoryId,
+						month: row.fromMonth
+					})
+					.first();
+
+				const currentToBudgeted = toBudgetRecord?.budgeted || 0;
+				const currentFromBudgeted = fromBudgetRecord?.budgeted || 0;
+
+				const targetToBudgeted = currentToBudgeted - row.amount / 1000;
+				const targetFromBudgeted = currentFromBudgeted + row.amount / 1000;
+
+				await syncManager.bulkUpdateBudgets([
+					{
+						categoryId: row.toCategoryId,
+						month: row.toMonth,
+						newBudgeted: targetToBudgeted,
+						categoryName: row.toCategoryName
+					},
+					{
+						categoryId: row.fromCategoryId,
+						month: row.fromMonth,
+						newBudgeted: targetFromBudgeted,
+						categoryName: row.fromCategoryName || 'Category'
+					}
+				]);
+			}
+
+			onClose();
+		} catch (e: any) {
+			console.error('[RecentMovesModal] Error reverting money movement:', e);
+		}
+	}
+</script>
+
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="custom-modal-overlay" role="presentation" onclick={onClose}>
+	<div
+		class="custom-modal"
+		role="dialog"
+		aria-modal="true"
+		tabindex="-1"
+		style={modalStyle}
+		onclick={(e) => e.stopPropagation()}
+	>
+		<div class="modal-content">
+			<div class="recent-moves-refreshed">
+				<!-- Modal Header -->
+				<div class="recent-moves-header">
+					<div>
+						<h2>Recent Moves</h2>
+						<div class="recent-moves-member-filter-wrapper">
+							<select
+								bind:value={selectedMemberId}
+								name="recent-moves-member-filter"
+								class="recent-moves-member-filter ghost-button primary"
+							>
+								<option value="">Everyone</option>
+								{#each Object.entries(membersMap) as [id, member]}
+									<option value={id}>{member.name}</option>
+								{/each}
+							</select>
+							<svg class="ynab-new-icon recent-moves-member-filter-icon" width="8" height="8">
+								<use href="#icon_sprite_caret_down"></use>
+							</svg>
+						</div>
+					</div>
+
+					<div
+						class="segmented-control textOnlyOption refreshed-recent-moves-filter-options"
+						role="tablist"
+						tabindex="0"
+					>
+						<button
+							onclick={() => (activeFilter = 'all')}
+							class="segmented-control-button {activeFilter === 'all' ? 'selected' : ''}"
+							aria-selected={activeFilter === 'all'}
+							role="tab"
+							tabindex="-1"
+							type="button"
+						>
+							All
+						</button>
+						<button
+							onclick={() => (activeFilter = 'moved')}
+							class="segmented-control-button {activeFilter === 'moved' ? 'selected' : ''}"
+							aria-selected={activeFilter === 'moved'}
+							role="tab"
+							tabindex="-1"
+							type="button"
+						>
+							Moved
+						</button>
+						<button
+							onclick={() => (activeFilter = 'assigned')}
+							class="segmented-control-button {activeFilter === 'assigned' ? 'selected' : ''}"
+							aria-selected={activeFilter === 'assigned'}
+							role="tab"
+							tabindex="-1"
+							type="button"
+						>
+							Assigned
+						</button>
+					</div>
+				</div>
+
+				<!-- Scrollable Content -->
+				<div id="js-recent-moves-day-sections">
+					{#if loading}
+						<div class="flex flex-col items-center justify-center gap-2 py-12 text-slate-400">
+							<div
+								class="h-5 w-5 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent"
+							></div>
+							<div class="text-xs">Loading budget movements...</div>
+						</div>
+					{:else if error}
+						<div class="p-4 py-12 text-center text-xs text-red-400">
+							{error}
+						</div>
+					{:else if groupedDays.length === 0}
+						<div class="py-16 text-center text-xs text-slate-500">
+							No recent money movements found matching filters.
+						</div>
+					{:else}
+						{#each groupedDays as day}
+							<div class="recent-moves-day-section-refreshed">
+								<!-- Day Header -->
+								<div class="recent-moves-date-wrapper">
+									<div class="recent-moves-date">{day.displayDate}</div>
+									{#if day.dateLabel}
+										<div class="recent-moves-date-label">{day.dateLabel}</div>
+									{/if}
+								</div>
+
+								<!-- Rows -->
+								<div class="flex flex-col">
+									{#each day.rows as row, idx (row.id ? `${row.id}-${idx}` : idx)}
+										<div class="refreshed-recent-moves-row-wrapper">
+											<!-- Left Icon -->
+											<div class="recent-moves-row-icon">
+												<svg class="ynab-new-icon" width="16" height="16">
+													<use href="#icon_sprite_plus_circle_fill"></use>
+												</svg>
+											</div>
+
+											<!-- Middle Description -->
+											<div class="recent-moves-row-content">
+												{#if row.fromCategoryId === null}
+													<!-- Assigned -->
+													{row.userName} assigned
+													<strong>{formatCurrency(row.amount)}</strong>
+													<br />
+													<span class="money-movement-direction-label">to</span>
+													<button
+														onclick={() => handleCategoryClick(row.toCategoryId, row.toMonth)}
+														class="recent-moves-category-button toCategoryButton"
+														type="button"
+													>
+														<span class="category-label-name">{row.toCategoryName}</span>
+														<span class="category-label-month">{row.toMonthLabel}</span>
+													</button>
+												{:else}
+													<!-- Moved -->
+													{row.userName} moved
+													<strong>{formatCurrency(row.amount)}</strong>
+													<br />
+													<span class="money-movement-direction-label">from</span>
+													<button
+														onclick={() =>
+															handleCategoryClick(row.fromCategoryId || '', row.fromMonth || '')}
+														class="recent-moves-category-button fromCategoryButton"
+														type="button"
+													>
+														<span class="category-label-name">{row.fromCategoryName}</span>
+														<span class="category-label-month">{row.fromMonthLabel}</span>
+													</button>
+													<span class="money-movement-direction-label">to</span>
+													<button
+														onclick={() => handleCategoryClick(row.toCategoryId, row.toMonth)}
+														class="recent-moves-category-button toCategoryButton"
+														type="button"
+													>
+														<span class="category-label-name">{row.toCategoryName}</span>
+														<span class="category-label-month">{row.toMonthLabel}</span>
+													</button>
+												{/if}
+											</div>
+
+											<!-- Right Member Avatar / Revert Button -->
+											<div class="recent-moves-row-avatar flex items-center gap-2">
+												{#if isRevertible(row)}
+													<button
+														onclick={(e) => {
+															e.stopPropagation();
+															handleRevertClick(row);
+														}}
+														class="recent-moves-revert-button ghost-button primary cursor-pointer"
+														type="button"
+														style="font-size: 10px; font-weight: 500; padding: 2px 6px; margin-right: 4px; border: 1px solid var(--separatorStrong, #cbd5e1); border-radius: 4px; line-height: 1.2;"
+													>
+														Revert
+													</button>
+												{/if}
+												<span
+													class="family-member-avatar avatar-one family-member-avatar-small"
+													role="presentation"
+												>
+													<span class="family-member-avatar-initial avatar-text-manager"
+														>{row.userInitial}</span
+													>
+												</span>
+											</div>
+										</div>
+									{/each}
+								</div>
+							</div>
+						{/each}
+					{/if}
+				</div>
+			</div>
+		</div>
+	</div>
+</div>
+
+<style>
+	.custom-modal-overlay {
+		position: absolute !important;
+		top: 0 !important;
+		left: 0 !important;
+		right: 0 !important;
+		bottom: 0 !important;
+		background-color: var(--scrimDefault, rgba(0, 0, 0, 0.45)) !important;
+		z-index: 2000 !important;
+	}
+	.custom-modal {
+		background: var(--backgroundGroupedPrimary, #ffffff) !important;
+		border: 1px solid var(--separatorStrong, #cbd5e1) !important;
+		border-radius: 8px !important;
+		width: 460px;
+		max-height: 75vh;
+		display: flex;
+		flex-direction: column;
+		box-shadow:
+			0 10px 30px rgba(0, 0, 0, 0.15),
+			0 1px 3px rgba(0, 0, 0, 0.05) !important;
+		overflow: hidden;
+		z-index: 2001 !important;
+	}
+	.custom-modal :global(.modal-content) {
+		display: flex !important;
+		flex-direction: column !important;
+		flex: 1 !important;
+		min-height: 0 !important;
+		max-height: 75vh !important;
+	}
+	.custom-modal :global(.recent-moves-refreshed) {
+		display: flex !important;
+		flex-direction: column !important;
+		flex: 1 !important;
+		min-height: 0 !important;
+	}
+	.custom-modal :global(#js-recent-moves-day-sections) {
+		overflow-y: auto !important;
+		flex: 1 !important;
+		padding: 0 16px 16px 16px;
+	}
+</style>
