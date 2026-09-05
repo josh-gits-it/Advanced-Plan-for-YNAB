@@ -2,6 +2,7 @@ import Dexie, { type Table } from 'dexie';
 
 export interface CategoryGroup {
 	group_id: string;
+	budget_id?: string;
 	name: string;
 	hidden: boolean;
 	deleted: boolean;
@@ -10,6 +11,7 @@ export interface CategoryGroup {
 
 export interface Category {
 	category_id: string;
+	budget_id?: string;
 	name: string;
 	group_id: string;
 	hidden: boolean;
@@ -30,6 +32,7 @@ export interface Category {
 
 export interface MonthlyBudget {
 	category_id: string;
+	budget_id?: string;
 	month: string; // Format: YYYY-MM-DD
 	budgeted: number; // Stored as currency float (e.g. 150.50) for direct grid binding
 	activity: number; // Stored as currency float
@@ -50,6 +53,7 @@ export interface MonthlyBudget {
 
 export interface Transaction {
 	id: string;
+	budget_id?: string;
 	category_id: string; // From entities_subcategory_id
 	date: string; // From date (YYYY-MM-DD)
 	amount: number; // Stored as currency float (divided by 1000)
@@ -69,6 +73,7 @@ export interface Transaction {
 
 export interface Subtransaction {
 	id: string;
+	budget_id?: string;
 	transaction_id: string; // From entities_transaction_id
 	category_id: string; // From entities_subcategory_id
 	amount: number; // Stored as currency float (divided by 1000)
@@ -77,7 +82,9 @@ export interface Subtransaction {
 }
 
 export interface MonthlyMetadata {
-	month: string; // Format: YYYY-MM-DD (primary key)
+	id?: string; // Primary key: `${budget_id}_${month}`
+	budget_id?: string;
+	month: string; // Format: YYYY-MM-DD
 	income: number; // Inflow this month (float dollars)
 	to_be_budgeted: number; // YNAB RTA this month (float dollars)
 
@@ -92,6 +99,7 @@ export interface MonthlyMetadata {
 
 export interface SyncQueueItem {
 	id?: number;
+	budget_id?: string;
 	category_id: string;
 	month: string; // Format: YYYY-MM-DD for budgets, "target" for target config updates
 	budgeted?: number; // Optional for target config updates
@@ -160,6 +168,83 @@ export class AdvancedPlanDB extends Dexie {
 			scheduled_transactions: 'id, category_id, date',
 			scheduled_subtransactions: 'id, transaction_id, category_id'
 		});
+		// Version 6: Safely drops the legacy monthly_metadata store (keyed by 'month') so v7 can recreate it with 'id'
+		this.version(6).stores({
+			monthly_metadata: null
+		});
+		// Version 7: Registers multi-budget partitioning and compound indexes across all stores
+		this.version(7)
+			.stores({
+				category_groups: 'group_id, budget_id',
+				categories: 'category_id, group_id, budget_id',
+				monthly_budgets: '[category_id+month], budget_id, [budget_id+month], category_id, month',
+				sync_queue: '++id, status, [category_id+month], budget_id',
+				monthly_metadata: 'id, budget_id, month, [budget_id+month]',
+				custom_sort_orders: '[budget_id+item_id], budget_id',
+				transactions: 'id, category_id, date, budget_id, [budget_id+date]',
+				subtransactions: 'id, transaction_id, category_id, budget_id',
+				scheduled_transactions: 'id, category_id, date, budget_id, [budget_id+date]',
+				scheduled_subtransactions: 'id, transaction_id, category_id, budget_id'
+			})
+			.upgrade(async (tx) => {
+				const fallbackBudgetId =
+					(typeof localStorage !== 'undefined' &&
+						(localStorage.getItem('ynab_active_budget_id') ||
+							localStorage.getItem('ynab_budget_id'))) ||
+					'';
+				if (fallbackBudgetId) {
+					await Promise.all([
+						tx
+							.table('category_groups')
+							.toCollection()
+							.modify((g: any) => {
+								if (!g.budget_id) g.budget_id = fallbackBudgetId;
+							}),
+						tx
+							.table('categories')
+							.toCollection()
+							.modify((c: any) => {
+								if (!c.budget_id) c.budget_id = fallbackBudgetId;
+							}),
+						tx
+							.table('monthly_budgets')
+							.toCollection()
+							.modify((b: any) => {
+								if (!b.budget_id) b.budget_id = fallbackBudgetId;
+							}),
+						tx
+							.table('transactions')
+							.toCollection()
+							.modify((t: any) => {
+								if (!t.budget_id) t.budget_id = fallbackBudgetId;
+							}),
+						tx
+							.table('subtransactions')
+							.toCollection()
+							.modify((st: any) => {
+								if (!st.budget_id) st.budget_id = fallbackBudgetId;
+							}),
+						tx
+							.table('scheduled_transactions')
+							.toCollection()
+							.modify((st: any) => {
+								if (!st.budget_id) st.budget_id = fallbackBudgetId;
+							}),
+						tx
+							.table('scheduled_subtransactions')
+							.toCollection()
+							.modify((sst: any) => {
+								if (!sst.budget_id) sst.budget_id = fallbackBudgetId;
+							}),
+						tx
+							.table('sync_queue')
+							.toCollection()
+							.modify((sq: any) => {
+								if (!sq.budget_id) sq.budget_id = fallbackBudgetId;
+							})
+					]);
+				}
+			});
 	}
 }
 

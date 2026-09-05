@@ -5,8 +5,7 @@
 		type Category,
 		type MonthlyBudget,
 		type SyncQueueItem,
-		type MonthlyMetadata,
-		wipeDatabase
+		type MonthlyMetadata
 	} from '$lib/db';
 	import { syncManager, type SyncLog } from '$lib/services/syncQueue.svelte';
 	import { historyManager, type HistorySubUpdate } from '$lib/services/history.svelte';
@@ -2717,19 +2716,14 @@
 					const oldBudgetId = localStorage.getItem('ynab_budget_id');
 					if (oldBudgetId && oldBudgetId !== incomingBudgetId) {
 						console.warn(
-							`[Advanced Plan] Budget switch detected in getInitialUserData: ${oldBudgetId} -> ${incomingBudgetId}. Wiping database...`
+							`[Advanced Plan] Budget switch detected in getInitialUserData: ${oldBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`
 						);
-						emberSync.status = 'loading'; // Transition UI state
-						await wipeDatabase();
 						localStorage.setItem('ynab_budget_id', incomingBudgetId);
-						localStorage.setItem('ynab_has_ingested_real_data', 'false');
-						localStorage.setItem('ynab_initial_backfill_complete', 'false');
-
-						// Sync active values in emberSync instance
 						emberSync.activeBudgetId = incomingBudgetId;
-						emberSync.isInitialBackfillComplete = false;
+						await budgetRepository.refreshAllFromDB();
 					} else if (!oldBudgetId) {
 						localStorage.setItem('ynab_budget_id', incomingBudgetId);
+						emberSync.activeBudgetId = incomingBudgetId;
 					}
 				}
 			}

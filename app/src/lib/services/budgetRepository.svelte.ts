@@ -200,33 +200,91 @@ class BudgetRepository {
 			const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
 			// Phase 1 fast-path: query the active 24-month window for instant first paint
 			const activeCutoff = adjustMonthStr(currentMonthStr, -24);
+			const activeBudgetId =
+				emberSync.activeBudgetId ||
+				(typeof localStorage !== 'undefined'
+					? localStorage.getItem('ynab_active_budget_id') || localStorage.getItem('ynab_budget_id')
+					: '') ||
+				'';
 
-			// Batch parallel reads for fast active-window tables
+			// Batch parallel reads for fast active-window tables, scoped to activeBudgetId if present
 			const [
-				cats,
-				groups,
-				allBudgets,
-				metadataList,
-				queue,
+				rawCats,
+				rawGroups,
+				rawBudgets,
+				rawMetadata,
+				rawQueue,
 				schedTxs,
 				schedSubtxs,
 				uncatCandidates,
 				uncatSubtxs
 			] = await Promise.all([
-				db.categories.toArray(),
-				db.category_groups.toArray(),
-				db.monthly_budgets.where('month').aboveOrEqual(activeCutoff).toArray(),
-				db.monthly_metadata.toArray(),
-				db.sync_queue.toArray(),
-				db.scheduled_transactions.toArray(),
-				db.scheduled_subtransactions.toArray(),
-				db.transactions
-					.where('date')
-					.aboveOrEqual(activeCutoff)
-					.filter((t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id)
-					.toArray(),
-				db.subtransactions.filter((st) => !st.deleted && !st.category_id).toArray()
+				activeBudgetId
+					? db.categories.where('budget_id').equals(activeBudgetId).toArray()
+					: db.categories.toArray(),
+				activeBudgetId
+					? db.category_groups.where('budget_id').equals(activeBudgetId).toArray()
+					: db.category_groups.toArray(),
+				activeBudgetId
+					? db.monthly_budgets
+							.where('[budget_id+month]')
+							.between([activeBudgetId, activeCutoff], [activeBudgetId, '\uffff'])
+							.toArray()
+					: db.monthly_budgets.where('month').aboveOrEqual(activeCutoff).toArray(),
+				activeBudgetId
+					? db.monthly_metadata.where('budget_id').equals(activeBudgetId).toArray()
+					: db.monthly_metadata.toArray(),
+				activeBudgetId
+					? db.sync_queue
+							.filter((item) => !item.budget_id || item.budget_id === activeBudgetId)
+							.toArray()
+					: db.sync_queue.toArray(),
+				activeBudgetId
+					? db.scheduled_transactions.where('budget_id').equals(activeBudgetId).toArray()
+					: db.scheduled_transactions.toArray(),
+				activeBudgetId
+					? db.scheduled_subtransactions.where('budget_id').equals(activeBudgetId).toArray()
+					: db.scheduled_subtransactions.toArray(),
+				activeBudgetId
+					? db.transactions
+							.where('[budget_id+date]')
+							.between([activeBudgetId, activeCutoff], [activeBudgetId, '\uffff'])
+							.filter(
+								(t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id
+							)
+							.toArray()
+					: db.transactions
+							.where('date')
+							.aboveOrEqual(activeCutoff)
+							.filter(
+								(t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id
+							)
+							.toArray(),
+				activeBudgetId
+					? db.subtransactions
+							.where('budget_id')
+							.equals(activeBudgetId)
+							.filter((st) => !st.deleted && !st.category_id)
+							.toArray()
+					: db.subtransactions.filter((st) => !st.deleted && !st.category_id).toArray()
 			]);
+
+			// Graceful fallback for unpartitioned legacy rows in existing stores
+			let cats = rawCats;
+			let groups = rawGroups;
+			let allBudgets = rawBudgets;
+			let metadataList = rawMetadata;
+			let queue = rawQueue;
+
+			if (activeBudgetId && cats.length === 0) {
+				const totalCats = await db.categories.count();
+				if (totalCats > 0) {
+					cats = await db.categories.toArray();
+					groups = await db.category_groups.toArray();
+					allBudgets = await db.monthly_budgets.where('month').aboveOrEqual(activeCutoff).toArray();
+					metadataList = await db.monthly_metadata.toArray();
+				}
+			}
 
 			// 1. Sort Categories and Groups
 			cats.sort((a, b) => {
@@ -731,10 +789,19 @@ class BudgetRepository {
 		if (this._isHydratingHistory) return;
 		this._isHydratingHistory = true;
 		try {
-			const historicalBudgets = await db.monthly_budgets
-				.where('month')
-				.below(cutoffMonth)
-				.toArray();
+			const activeBudgetId =
+				emberSync.activeBudgetId ||
+				(typeof localStorage !== 'undefined'
+					? localStorage.getItem('ynab_active_budget_id') || localStorage.getItem('ynab_budget_id')
+					: '') ||
+				'';
+
+			const historicalBudgets = activeBudgetId
+				? await db.monthly_budgets
+						.where('[budget_id+month]')
+						.between([activeBudgetId, ''], [activeBudgetId, cutoffMonth], true, false)
+						.toArray()
+				: await db.monthly_budgets.where('month').below(cutoffMonth).toArray();
 
 			if (historicalBudgets.length === 0) {
 				this._isHydratingHistory = false;
@@ -788,8 +855,20 @@ class BudgetRepository {
 		const isLoaded = this._monthlyBudgets.some((b) => b.month === month);
 		if (isLoaded) return;
 
+		const activeBudgetId =
+			emberSync.activeBudgetId ||
+			(typeof localStorage !== 'undefined'
+				? localStorage.getItem('ynab_active_budget_id') || localStorage.getItem('ynab_budget_id')
+				: '') ||
+			'';
+
 		try {
-			const monthBudgets = await db.monthly_budgets.where('month').equals(month).toArray();
+			const monthBudgets = activeBudgetId
+				? await db.monthly_budgets
+						.where('[budget_id+month]')
+						.equals([activeBudgetId, month])
+						.toArray()
+				: await db.monthly_budgets.where('month').equals(month).toArray();
 			if (monthBudgets.length > 0) {
 				const existingKeySet = new Set(
 					this._monthlyBudgets.map((b) => `${b.category_id}_${b.month}`)

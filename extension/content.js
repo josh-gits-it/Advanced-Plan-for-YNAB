@@ -10027,37 +10027,51 @@ var AdvancedPlanDB = class extends Dexie {
 			scheduled_transactions: "id, category_id, date",
 			scheduled_subtransactions: "id, transaction_id, category_id"
 		});
+		this.version(6).stores({ monthly_metadata: null });
+		this.version(7).stores({
+			category_groups: "group_id, budget_id",
+			categories: "category_id, group_id, budget_id",
+			monthly_budgets: "[category_id+month], budget_id, [budget_id+month], category_id, month",
+			sync_queue: "++id, status, [category_id+month], budget_id",
+			monthly_metadata: "id, budget_id, month, [budget_id+month]",
+			custom_sort_orders: "[budget_id+item_id], budget_id",
+			transactions: "id, category_id, date, budget_id, [budget_id+date]",
+			subtransactions: "id, transaction_id, category_id, budget_id",
+			scheduled_transactions: "id, category_id, date, budget_id, [budget_id+date]",
+			scheduled_subtransactions: "id, transaction_id, category_id, budget_id"
+		}).upgrade(async (tx) => {
+			const fallbackBudgetId = typeof localStorage !== "undefined" && (localStorage.getItem("ynab_active_budget_id") || localStorage.getItem("ynab_budget_id")) || "";
+			if (fallbackBudgetId) await Promise.all([
+				tx.table("category_groups").toCollection().modify((g) => {
+					if (!g.budget_id) g.budget_id = fallbackBudgetId;
+				}),
+				tx.table("categories").toCollection().modify((c) => {
+					if (!c.budget_id) c.budget_id = fallbackBudgetId;
+				}),
+				tx.table("monthly_budgets").toCollection().modify((b) => {
+					if (!b.budget_id) b.budget_id = fallbackBudgetId;
+				}),
+				tx.table("transactions").toCollection().modify((t) => {
+					if (!t.budget_id) t.budget_id = fallbackBudgetId;
+				}),
+				tx.table("subtransactions").toCollection().modify((st) => {
+					if (!st.budget_id) st.budget_id = fallbackBudgetId;
+				}),
+				tx.table("scheduled_transactions").toCollection().modify((st) => {
+					if (!st.budget_id) st.budget_id = fallbackBudgetId;
+				}),
+				tx.table("scheduled_subtransactions").toCollection().modify((sst) => {
+					if (!sst.budget_id) sst.budget_id = fallbackBudgetId;
+				}),
+				tx.table("sync_queue").toCollection().modify((sq) => {
+					if (!sq.budget_id) sq.budget_id = fallbackBudgetId;
+				})
+			]);
+		});
 	}
 };
 var db = new AdvancedPlanDB();
 Dexie.delete("YNABCompanionDB");
-async function wipeDatabase() {
-	console.warn("[Advanced Plan] Wiping database...");
-	await db.transaction("rw", [
-		db.category_groups,
-		db.categories,
-		db.monthly_budgets,
-		db.monthly_metadata,
-		db.sync_queue,
-		db.custom_sort_orders,
-		db.transactions,
-		db.subtransactions,
-		db.scheduled_transactions,
-		db.scheduled_subtransactions
-	], async () => {
-		await db.category_groups.clear();
-		await db.categories.clear();
-		await db.monthly_budgets.clear();
-		await db.monthly_metadata.clear();
-		await db.sync_queue.clear();
-		await db.custom_sort_orders.clear();
-		await db.transactions.clear();
-		await db.subtransactions.clear();
-		await db.scheduled_transactions.clear();
-		await db.scheduled_subtransactions.clear();
-	});
-	console.log("[Advanced Plan] Database wiped successfully.");
-}
 //#endregion
 //#region src/extension/app-env-stub.ts
 var browser = typeof window !== "undefined";
@@ -10671,8 +10685,8 @@ var EmberSyncManager = class {
 	* Records a local user budget edit to prevent in-flight or delayed syncs
 	* from reverting the UI during the settlement window.
 	*/
-	recordRecentEdit(categoryId, month, budgeted) {
-		const key = `${categoryId}_${month}`;
+	recordRecentEdit(categoryId, month, budgeted, budgetId) {
+		const key = `${budgetId || this.activeBudgetId || ""}_${categoryId}_${month}`;
 		this.recentlyEditedBudgets.set(key, {
 			budgeted,
 			timestamp: Date.now()
@@ -10681,8 +10695,8 @@ var EmberSyncManager = class {
 	/**
 	* Returns the recently edited budgeted amount if within the 4-second TTL window.
 	*/
-	getRecentEdit(categoryId, month) {
-		const key = `${categoryId}_${month}`;
+	getRecentEdit(categoryId, month, budgetId) {
+		const key = `${budgetId || this.activeBudgetId || ""}_${categoryId}_${month}`;
 		const item = this.recentlyEditedBudgets.get(key);
 		if (!item) return null;
 		if (Date.now() - item.timestamp > 4e3) {
@@ -10925,10 +10939,11 @@ var EmberSyncManager = class {
 			hasIngestedRealData: this.hasIngestedRealData
 		}));
 		if (isBudgetSwitch) {
-			console.warn(`[Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Clearing database.`);
+			console.warn(`[Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Partitioned switch.`);
 			this.activeBudgetId = incomingId;
 			this.hasIngestedRealData = true;
 			this.isInitialBackfillComplete = false;
+			this.recentlyEditedBudgets.clear();
 			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({
 				ynab_active_budget_id: incomingId,
 				ynab_has_ingested_real_data: true,
@@ -10939,7 +10954,6 @@ var EmberSyncManager = class {
 				localStorage.setItem("ynab_has_ingested_real_data", "true");
 				localStorage.setItem("ynab_initial_backfill_complete", "false");
 			}
-			await wipeDatabase();
 			budgetRepository.refreshAllFromDB();
 			this.requestBudget();
 		}
@@ -10966,7 +10980,7 @@ var EmberSyncManager = class {
 			return;
 		}
 		const hasCategoryDefinitions = masterCategories.length > 0 || subcategories.length > 0;
-		const shouldClear = (!this.hasIngestedRealData || isBudgetSwitch) && hasCategoryDefinitions;
+		const shouldClear = !this.hasIngestedRealData && hasCategoryDefinitions;
 		console.warn("[Advanced Plan Ingest] DB Clear Check: " + JSON.stringify({
 			syncType,
 			hasIngestedRealData: this.hasIngestedRealData,
@@ -11063,7 +11077,7 @@ var EmberSyncManager = class {
 					const existingBudgets = (await db.monthly_budgets.bulkGet(uniqueKeys)).filter(Boolean);
 					for (const eb of existingBudgets) existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
 				}
-				const existingMetadata = await db.monthly_metadata.toArray();
+				const existingMetadata = await db.monthly_metadata.where("budget_id").equals(incomingId).toArray();
 				for (const em of existingMetadata) existingMetadataMap.set(em.month, em);
 				const incomingTxIds = transactions.map((t) => t.id).filter(Boolean);
 				if (incomingTxIds.length > 0) {
@@ -11082,6 +11096,7 @@ var EmberSyncManager = class {
 				if (group.internal_name) continue;
 				groupsToPut.push({
 					group_id: group.id,
+					budget_id: incomingId,
 					name: group.name || "Unnamed Group",
 					hidden: !!group.is_hidden,
 					deleted: false,
@@ -11097,6 +11112,7 @@ var EmberSyncManager = class {
 				if (!groupIdSet.has(cat.entities_master_category_id)) continue;
 				categoriesToPut.push({
 					category_id: cat.id,
+					budget_id: incomingId,
 					name: cat.name || "Unnamed Category",
 					group_id: cat.entities_master_category_id,
 					hidden: !!cat.is_hidden,
@@ -11118,9 +11134,9 @@ var EmberSyncManager = class {
 			if (groupsToPut.length > 0) {
 				if (!shouldClear && isBudgetSwitch) {
 					const incomingGroupIds = new Set(groupsToPut.map((g) => g.group_id));
-					const orphanedGroupIds = (await db.category_groups.toArray()).filter((g) => !incomingGroupIds.has(g.group_id)).map((g) => g.group_id);
+					const orphanedGroupIds = (await db.category_groups.where("budget_id").equals(incomingId).toArray()).filter((g) => !incomingGroupIds.has(g.group_id)).map((g) => g.group_id);
 					if (orphanedGroupIds.length > 0) {
-						console.warn(`[Advanced Plan Ingest] Purging ${orphanedGroupIds.length} orphaned category groups from previous budget.`);
+						console.warn(`[Advanced Plan Ingest] Purging ${orphanedGroupIds.length} orphaned category groups from budget ${incomingId}.`);
 						await db.category_groups.bulkDelete(orphanedGroupIds);
 					}
 				}
@@ -11130,9 +11146,9 @@ var EmberSyncManager = class {
 			if (categoriesToPut.length > 0) {
 				if (!shouldClear && isBudgetSwitch) {
 					const incomingCatIds = new Set(categoriesToPut.map((c) => c.category_id));
-					const orphanedCatIds = (await db.categories.toArray()).filter((c) => !incomingCatIds.has(c.category_id)).map((c) => c.category_id);
+					const orphanedCatIds = (await db.categories.where("budget_id").equals(incomingId).toArray()).filter((c) => !incomingCatIds.has(c.category_id)).map((c) => c.category_id);
 					if (orphanedCatIds.length > 0) {
-						console.warn(`[Advanced Plan Ingest] Purging ${orphanedCatIds.length} orphaned categories from previous budget.`);
+						console.warn(`[Advanced Plan Ingest] Purging ${orphanedCatIds.length} orphaned categories from budget ${incomingId}.`);
 						await db.categories.bulkDelete(orphanedCatIds);
 						await db.monthly_budgets.where("category_id").anyOf(orphanedCatIds).delete();
 					}
@@ -11232,6 +11248,7 @@ var EmberSyncManager = class {
 				if (!isUndoRedo && pendingSnooze !== void 0) goal_snoozed_at = pendingSnooze;
 				if (!existing || existing.budgeted !== finalBudgeted || existing.activity !== activity || existing.balance !== balance || existing.goal_under_funded !== goal_under_funded || existing.goal_overall_left !== goal_overall_left || existing.goal_percentage_complete !== goal_percentage_complete || existing.goal_target !== goal_target || existing.goal_overall_funded !== goal_overall_funded || existing.goal_snoozed_at !== goal_snoozed_at || existing.cash_outflows !== cash_outflows || existing.credit_outflows !== credit_outflows) budgetsToPut.push({
 					category_id: catId,
+					budget_id: incomingId,
 					month,
 					budgeted: finalBudgeted,
 					activity,
@@ -11293,6 +11310,8 @@ var EmberSyncManager = class {
 				let note = existing ? existing.note : null;
 				if (mb && mb.note !== void 0) note = mb.note || null;
 				if (!existing || existing.income !== income || existing.to_be_budgeted !== to_be_budgeted || existing.immediate_income !== immediate_income || existing.budgeted !== budgeted || existing.cash_outflows !== cash_outflows || existing.balance !== balance || existing.over_spent !== over_spent || existing.available_to_budget !== available_to_budget || existing.note !== note) metadataToPut.push({
+					id: `${incomingId}_${month}`,
+					budget_id: incomingId,
 					month,
 					income,
 					to_be_budgeted,
@@ -11400,6 +11419,7 @@ var EmberSyncManager = class {
 				let ynab_id = t.ynab_id !== void 0 ? t.ynab_id : existing ? existing.ynab_id : null;
 				txsToPut.push({
 					id: t.id,
+					budget_id: incomingId,
 					category_id,
 					date,
 					amount,
@@ -11436,6 +11456,7 @@ var EmberSyncManager = class {
 				const catId = st.entities_subcategory_id !== void 0 ? st.entities_subcategory_id : st.category_id !== void 0 ? st.category_id : existing ? existing.category_id : null;
 				subTxsToPut.push({
 					id: st.id,
+					budget_id: incomingId,
 					transaction_id: txId,
 					category_id: catId,
 					amount: st.amount !== void 0 ? st.amount / 1e3 : existing ? existing.amount : 0,
@@ -11473,6 +11494,7 @@ var EmberSyncManager = class {
 				if (!payeeName) payeeName = "Scheduled Transaction";
 				const item = {
 					id: t.id,
+					budget_id: incomingId,
 					category_id: categoryId,
 					date,
 					amount,
@@ -11502,7 +11524,7 @@ var EmberSyncManager = class {
 				}
 			}
 			if (!isDelta && scheduledTransactions.length > 0) {
-				const dbKeys = await db.scheduled_transactions.toCollection().primaryKeys();
+				const dbKeys = await db.scheduled_transactions.where("budget_id").equals(incomingId).primaryKeys();
 				for (const id of dbKeys) if (!incomingSchedTxIds.has(id) && !schedTxsToDelete.includes(id)) schedTxsToDelete.push(id);
 			}
 			if (schedTxsToDelete.length > 0) {
@@ -11522,6 +11544,7 @@ var EmberSyncManager = class {
 				if (!parent) continue;
 				mappedSchedSubTxs.push({
 					id: st.id,
+					budget_id: incomingId,
 					transaction_id: parentId,
 					category_id: categoryId,
 					amount: (st.amount || 0) / 1e3,
@@ -11546,7 +11569,7 @@ var EmberSyncManager = class {
 				}
 			}
 			if (!isDelta && scheduledSubtransactions.length > 0) {
-				const dbSubKeys = await db.scheduled_subtransactions.toCollection().primaryKeys();
+				const dbSubKeys = await db.scheduled_subtransactions.where("budget_id").equals(incomingId).primaryKeys();
 				for (const id of dbSubKeys) if (!incomingSchedSubTxIds.has(id) && !schedSubTxsToDelete.includes(id)) schedSubTxsToDelete.push(id);
 			}
 			if (schedSubTxsToDelete.length > 0) {
@@ -11907,17 +11930,31 @@ var BudgetRepository = class {
 			const today = /* @__PURE__ */ new Date();
 			const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-01`;
 			const activeCutoff = adjustMonthStr(currentMonthStr, -24);
-			const [cats, groups, allBudgets, metadataList, queue, schedTxs, schedSubtxs, uncatCandidates, uncatSubtxs] = await Promise.all([
-				db.categories.toArray(),
-				db.category_groups.toArray(),
-				db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).toArray(),
-				db.monthly_metadata.toArray(),
-				db.sync_queue.toArray(),
-				db.scheduled_transactions.toArray(),
-				db.scheduled_subtransactions.toArray(),
-				db.transactions.where("date").aboveOrEqual(activeCutoff).filter((t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id).toArray(),
-				db.subtransactions.filter((st) => !st.deleted && !st.category_id).toArray()
+			const activeBudgetId = emberSync.activeBudgetId || (typeof localStorage !== "undefined" ? localStorage.getItem("ynab_active_budget_id") || localStorage.getItem("ynab_budget_id") : "") || "";
+			const [rawCats, rawGroups, rawBudgets, rawMetadata, rawQueue, schedTxs, schedSubtxs, uncatCandidates, uncatSubtxs] = await Promise.all([
+				activeBudgetId ? db.categories.where("budget_id").equals(activeBudgetId).toArray() : db.categories.toArray(),
+				activeBudgetId ? db.category_groups.where("budget_id").equals(activeBudgetId).toArray() : db.category_groups.toArray(),
+				activeBudgetId ? db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, ""]).toArray() : db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).toArray(),
+				activeBudgetId ? db.monthly_metadata.where("budget_id").equals(activeBudgetId).toArray() : db.monthly_metadata.toArray(),
+				activeBudgetId ? db.sync_queue.filter((item) => !item.budget_id || item.budget_id === activeBudgetId).toArray() : db.sync_queue.toArray(),
+				activeBudgetId ? db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray() : db.scheduled_transactions.toArray(),
+				activeBudgetId ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : db.scheduled_subtransactions.toArray(),
+				activeBudgetId ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, ""]).filter((t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id).toArray() : db.transactions.where("date").aboveOrEqual(activeCutoff).filter((t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id).toArray(),
+				activeBudgetId ? db.subtransactions.where("budget_id").equals(activeBudgetId).filter((st) => !st.deleted && !st.category_id).toArray() : db.subtransactions.filter((st) => !st.deleted && !st.category_id).toArray()
 			]);
+			let cats = rawCats;
+			let groups = rawGroups;
+			let allBudgets = rawBudgets;
+			let metadataList = rawMetadata;
+			let queue = rawQueue;
+			if (activeBudgetId && cats.length === 0) {
+				if (await db.categories.count() > 0) {
+					cats = await db.categories.toArray();
+					groups = await db.category_groups.toArray();
+					allBudgets = await db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).toArray();
+					metadataList = await db.monthly_metadata.toArray();
+				}
+			}
 			cats.sort((a, b) => {
 				const sa = a.sort_order ?? 0;
 				const sb = b.sort_order ?? 0;
@@ -12279,7 +12316,8 @@ var BudgetRepository = class {
 		if (this._isHydratingHistory) return;
 		this._isHydratingHistory = true;
 		try {
-			const historicalBudgets = await db.monthly_budgets.where("month").below(cutoffMonth).toArray();
+			const activeBudgetId = emberSync.activeBudgetId || (typeof localStorage !== "undefined" ? localStorage.getItem("ynab_active_budget_id") || localStorage.getItem("ynab_budget_id") : "") || "";
+			const historicalBudgets = activeBudgetId ? await db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, ""], [activeBudgetId, cutoffMonth], true, false).toArray() : await db.monthly_budgets.where("month").below(cutoffMonth).toArray();
 			if (historicalBudgets.length === 0) {
 				this._isHydratingHistory = false;
 				return;
@@ -12310,8 +12348,9 @@ var BudgetRepository = class {
 	*/
 	async ensureMonthLoaded(month) {
 		if (this._monthlyBudgets.some((b) => b.month === month)) return;
+		const activeBudgetId = emberSync.activeBudgetId || (typeof localStorage !== "undefined" ? localStorage.getItem("ynab_active_budget_id") || localStorage.getItem("ynab_budget_id") : "") || "";
 		try {
-			const monthBudgets = await db.monthly_budgets.where("month").equals(month).toArray();
+			const monthBudgets = activeBudgetId ? await db.monthly_budgets.where("[budget_id+month]").equals([activeBudgetId, month]).toArray() : await db.monthly_budgets.where("month").equals(month).toArray();
 			if (monthBudgets.length > 0) {
 				const existingKeySet = new Set(this._monthlyBudgets.map((b) => `${b.category_id}_${b.month}`));
 				const missing = monthBudgets.filter((b) => !existingKeySet.has(`${b.category_id}_${b.month}`));
@@ -12764,6 +12803,9 @@ var SyncManager = class {
 			emberSync.onBatchAcknowledged = (batchId, success, error) => {
 				this.acknowledgeBatch(batchId, success, error);
 			};
+			db.sync_queue.hook("creating", (_primKey, obj) => {
+				if (!obj.budget_id && emberSync.activeBudgetId) obj.budget_id = emberSync.activeBudgetId;
+			});
 			this.resetInterruptedSyncs().then(() => this.updateQueueLength()).then(() => {
 				if (this._queueLength > 0 && this._isOnline) {
 					this.addLog(`Found ${this._queueLength} pending items in queue on startup. Resuming sync...`, "info");
@@ -12838,7 +12880,8 @@ var SyncManager = class {
 		const parsedBudgeted = isNaN(newBudgeted) ? 0 : newBudgeted;
 		this.addLog(`Local write: Updating "${categoryName}" for ${month} to $${parsedBudgeted.toFixed(2)}`, "info");
 		budgetRepository.optimisticUpdate(categoryId, month, parsedBudgeted);
-		emberSync.recordRecentEdit(categoryId, month, parsedBudgeted);
+		const currentBudgetId = emberSync.activeBudgetId;
+		emberSync.recordRecentEdit(categoryId, month, parsedBudgeted, currentBudgetId);
 		await db.transaction("rw", [db.monthly_budgets, db.sync_queue], async () => {
 			const compositeKey = [categoryId, month];
 			let target = await db.monthly_budgets.get(compositeKey);
@@ -12848,8 +12891,10 @@ var SyncManager = class {
 				month,
 				budgeted: 0,
 				activity: 0,
-				balance: 0
+				balance: 0,
+				budget_id: currentBudgetId
 			};
+			else if (!target.budget_id && currentBudgetId) target.budget_id = currentBudgetId;
 			target.budgeted = parsedBudgeted;
 			target.balance = (target.balance ?? 0) + movementAmount;
 			if (target.goal_under_funded !== void 0 && target.goal_under_funded !== null) target.goal_under_funded = Math.max(0, parseFloat((target.goal_under_funded - movementAmount).toFixed(2)));
@@ -12859,6 +12904,7 @@ var SyncManager = class {
 				const prevVal = existingItem.budgeted ?? 0;
 				existingItem.movement_amount = (existingItem.movement_amount ?? 0) + movementAmount;
 				existingItem.budgeted = parsedBudgeted;
+				if (!existingItem.budget_id && currentBudgetId) existingItem.budget_id = currentBudgetId;
 				existingItem.timestamp = Date.now();
 				existingItem.status = "pending";
 				await db.sync_queue.put(existingItem);
@@ -12870,7 +12916,8 @@ var SyncManager = class {
 					budgeted: parsedBudgeted,
 					movement_amount: movementAmount,
 					status: "pending",
-					timestamp: Date.now()
+					timestamp: Date.now(),
+					budget_id: currentBudgetId
 				});
 				this.addLog(`Queued mutation for "${categoryName}" (${month}): $${parsedBudgeted.toFixed(2)} (Cell was active in sync)`, "info");
 			}
@@ -12881,7 +12928,8 @@ var SyncManager = class {
 					budgeted: parsedBudgeted,
 					movement_amount: movementAmount,
 					status: "pending",
-					timestamp: Date.now()
+					timestamp: Date.now(),
+					budget_id: currentBudgetId
 				});
 				this.addLog(`Queued mutation for "${categoryName}" (${month}): $${parsedBudgeted.toFixed(2)}`, "info");
 			}
@@ -12892,10 +12940,11 @@ var SyncManager = class {
 	async bulkUpdateBudgets(updates) {
 		if (updates.length === 0) return;
 		this.addLog(`Local write: Performing bulk update of ${updates.length} category budgets`, "info");
+		const currentBudgetId = emberSync.activeBudgetId;
 		for (const u of updates) {
 			const parsedBudgeted = isNaN(u.newBudgeted) ? 0 : u.newBudgeted;
 			budgetRepository.optimisticUpdate(u.categoryId, u.month, parsedBudgeted);
-			emberSync.recordRecentEdit(u.categoryId, u.month, parsedBudgeted);
+			emberSync.recordRecentEdit(u.categoryId, u.month, parsedBudgeted, currentBudgetId);
 		}
 		await db.transaction("rw", [db.monthly_budgets, db.sync_queue], async () => {
 			for (const u of updates) {
@@ -12908,8 +12957,10 @@ var SyncManager = class {
 					month: u.month,
 					budgeted: 0,
 					activity: 0,
-					balance: 0
+					balance: 0,
+					budget_id: currentBudgetId
 				};
+				else if (!target.budget_id && currentBudgetId) target.budget_id = currentBudgetId;
 				target.budgeted = parsedBudgeted;
 				target.balance = (target.balance ?? 0) + movementAmount;
 				if (target.goal_under_funded !== void 0 && target.goal_under_funded !== null) target.goal_under_funded = Math.max(0, parseFloat((target.goal_under_funded - movementAmount).toFixed(2)));
@@ -12918,6 +12969,7 @@ var SyncManager = class {
 				if (existingItem) if (existingItem.status === "pending" || existingItem.status === "failed") {
 					existingItem.movement_amount = (existingItem.movement_amount ?? 0) + movementAmount;
 					existingItem.budgeted = parsedBudgeted;
+					if (!existingItem.budget_id && currentBudgetId) existingItem.budget_id = currentBudgetId;
 					existingItem.timestamp = Date.now();
 					existingItem.status = "pending";
 					await db.sync_queue.put(existingItem);
@@ -12927,7 +12979,8 @@ var SyncManager = class {
 					budgeted: parsedBudgeted,
 					movement_amount: movementAmount,
 					status: "pending",
-					timestamp: Date.now()
+					timestamp: Date.now(),
+					budget_id: currentBudgetId
 				});
 				else await db.sync_queue.add({
 					category_id: u.categoryId,
@@ -12935,7 +12988,8 @@ var SyncManager = class {
 					budgeted: parsedBudgeted,
 					movement_amount: movementAmount,
 					status: "pending",
-					timestamp: Date.now()
+					timestamp: Date.now(),
+					budget_id: currentBudgetId
 				});
 			}
 		});
@@ -13490,7 +13544,12 @@ var SyncManager = class {
 	* Refreshes the Svelte-reactive queueLength property from IndexedDB.
 	*/
 	async updateQueueLength() {
-		this._queueLength = await db.sync_queue.count();
+		const activeId = emberSync.activeBudgetId;
+		if (activeId) {
+			const activeCount = await db.sync_queue.where("budget_id").equals(activeId).count();
+			const untaggedCount = await db.sync_queue.filter((i) => !i.budget_id).count();
+			this._queueLength = activeCount + untaggedCount;
+		} else this._queueLength = await db.sync_queue.count();
 	}
 	/**
 	* Starts the background sync worker if it isn't already running.
@@ -13511,7 +13570,9 @@ var SyncManager = class {
 	runWorkerLoop = async () => {
 		this.addLog("Sync worker loop started.", "info");
 		while (this._isOnline) if (budgetRepository.isEmberSyncMode || typeof window !== "undefined" && window.isEmberSyncMode === true) {
-			const pendingItems = await db.sync_queue.where("status").anyOf("pending", "failed").toArray();
+			const allPending = await db.sync_queue.where("status").anyOf("pending", "failed").toArray();
+			const currentBudgetId = emberSync.activeBudgetId;
+			const pendingItems = currentBudgetId ? allPending.filter((i) => !i.budget_id || i.budget_id === currentBudgetId) : allPending;
 			if (pendingItems.length === 0) {
 				this._status = "idle";
 				this._processingId = void 0;
@@ -13640,7 +13701,7 @@ var SyncManager = class {
 					break;
 				}
 				if (result.success) {
-					for (const item of pendingItems) if (item.budgeted !== void 0 && item.category_id && item.month) emberSync.recordRecentEdit(item.category_id, item.month, item.budgeted);
+					for (const item of pendingItems) if (item.budgeted !== void 0 && item.category_id && item.month) emberSync.recordRecentEdit(item.category_id, item.month, item.budgeted, item.budget_id ?? emberSync.activeBudgetId);
 					await db.sync_queue.bulkDelete(itemIds);
 					this._lastRequestTimestamp = Date.now();
 					await this.updateQueueLength();
@@ -18255,15 +18316,14 @@ function _page($$anchor, $$props) {
 					const incomingBudgetId = budget_version.budget_id;
 					const oldBudgetId = localStorage.getItem("ynab_budget_id");
 					if (oldBudgetId && oldBudgetId !== incomingBudgetId) {
-						console.warn(`[Advanced Plan] Budget switch detected in getInitialUserData: ${oldBudgetId} -> ${incomingBudgetId}. Wiping database...`);
-						emberSync.status = "loading";
-						await wipeDatabase();
+						console.warn(`[Advanced Plan] Budget switch detected in getInitialUserData: ${oldBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`);
 						localStorage.setItem("ynab_budget_id", incomingBudgetId);
-						localStorage.setItem("ynab_has_ingested_real_data", "false");
-						localStorage.setItem("ynab_initial_backfill_complete", "false");
 						emberSync.activeBudgetId = incomingBudgetId;
-						emberSync.isInitialBackfillComplete = false;
-					} else if (!oldBudgetId) localStorage.setItem("ynab_budget_id", incomingBudgetId);
+						await budgetRepository.refreshAllFromDB();
+					} else if (!oldBudgetId) {
+						localStorage.setItem("ynab_budget_id", incomingBudgetId);
+						emberSync.activeBudgetId = incomingBudgetId;
+					}
 				}
 			}
 		};

@@ -60,6 +60,13 @@ class SyncManager {
 				this.acknowledgeBatch(batchId, success, error);
 			};
 
+			// Automatically tag newly created queue items with the active budget ID
+			db.sync_queue.hook('creating', (_primKey, obj) => {
+				if (!obj.budget_id && emberSync.activeBudgetId) {
+					obj.budget_id = emberSync.activeBudgetId;
+				}
+			});
+
 			// Reset any items that were left in 'syncing' state (due to reload/restart) and resume
 			this.resetInterruptedSyncs()
 				.then(() => this.updateQueueLength())
@@ -162,7 +169,8 @@ class SyncManager {
 
 		// 1. Optimistic update in memory (Tier 1)
 		budgetRepository.optimisticUpdate(categoryId, month, parsedBudgeted);
-		emberSync.recordRecentEdit(categoryId, month, parsedBudgeted);
+		const currentBudgetId = emberSync.activeBudgetId;
+		emberSync.recordRecentEdit(categoryId, month, parsedBudgeted, currentBudgetId);
 
 		await db.transaction('rw', [db.monthly_budgets, db.sync_queue], async () => {
 			// 2. Fetch the target monthly budget
@@ -178,8 +186,11 @@ class SyncManager {
 					month,
 					budgeted: 0,
 					activity: 0,
-					balance: 0
+					balance: 0,
+					budget_id: currentBudgetId
 				};
+			} else if (!target.budget_id && currentBudgetId) {
+				target.budget_id = currentBudgetId;
 			}
 
 			target.budgeted = parsedBudgeted;
@@ -206,6 +217,9 @@ class SyncManager {
 					existingItem.movement_amount = prevMovement + movementAmount;
 
 					existingItem.budgeted = parsedBudgeted;
+					if (!existingItem.budget_id && currentBudgetId) {
+						existingItem.budget_id = currentBudgetId;
+					}
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -221,7 +235,8 @@ class SyncManager {
 						budgeted: parsedBudgeted,
 						movement_amount: movementAmount,
 						status: 'pending',
-						timestamp: Date.now()
+						timestamp: Date.now(),
+						budget_id: currentBudgetId
 					});
 					this.addLog(
 						`Queued mutation for "${categoryName}" (${month}): $${parsedBudgeted.toFixed(2)} (Cell was active in sync)`,
@@ -235,7 +250,8 @@ class SyncManager {
 					budgeted: parsedBudgeted,
 					movement_amount: movementAmount,
 					status: 'pending',
-					timestamp: Date.now()
+					timestamp: Date.now(),
+					budget_id: currentBudgetId
 				});
 				this.addLog(
 					`Queued mutation for "${categoryName}" (${month}): $${parsedBudgeted.toFixed(2)}`,
@@ -263,10 +279,11 @@ class SyncManager {
 		);
 
 		// 1. Optimistic updates in memory (Tier 1)
+		const currentBudgetId = emberSync.activeBudgetId;
 		for (const u of updates) {
 			const parsedBudgeted = isNaN(u.newBudgeted) ? 0 : u.newBudgeted;
 			budgetRepository.optimisticUpdate(u.categoryId, u.month, parsedBudgeted);
-			emberSync.recordRecentEdit(u.categoryId, u.month, parsedBudgeted);
+			emberSync.recordRecentEdit(u.categoryId, u.month, parsedBudgeted, currentBudgetId);
 		}
 
 		// 2. Perform all database writes inside a single transaction
@@ -285,8 +302,11 @@ class SyncManager {
 						month: u.month,
 						budgeted: 0,
 						activity: 0,
-						balance: 0
+						balance: 0,
+						budget_id: currentBudgetId
 					};
+				} else if (!target.budget_id && currentBudgetId) {
+					target.budget_id = currentBudgetId;
 				}
 
 				target.budgeted = parsedBudgeted;
@@ -310,6 +330,9 @@ class SyncManager {
 						const prevMovement = existingItem.movement_amount ?? 0;
 						existingItem.movement_amount = prevMovement + movementAmount;
 						existingItem.budgeted = parsedBudgeted;
+						if (!existingItem.budget_id && currentBudgetId) {
+							existingItem.budget_id = currentBudgetId;
+						}
 						existingItem.timestamp = Date.now();
 						existingItem.status = 'pending';
 						await db.sync_queue.put(existingItem);
@@ -320,7 +343,8 @@ class SyncManager {
 							budgeted: parsedBudgeted,
 							movement_amount: movementAmount,
 							status: 'pending',
-							timestamp: Date.now()
+							timestamp: Date.now(),
+							budget_id: currentBudgetId
 						});
 					}
 				} else {
@@ -330,7 +354,8 @@ class SyncManager {
 						budgeted: parsedBudgeted,
 						movement_amount: movementAmount,
 						status: 'pending',
-						timestamp: Date.now()
+						timestamp: Date.now(),
+						budget_id: currentBudgetId
 					});
 				}
 			}
@@ -1171,7 +1196,14 @@ class SyncManager {
 	 * Refreshes the Svelte-reactive queueLength property from IndexedDB.
 	 */
 	async updateQueueLength() {
-		this._queueLength = await db.sync_queue.count();
+		const activeId = emberSync.activeBudgetId;
+		if (activeId) {
+			const activeCount = await db.sync_queue.where('budget_id').equals(activeId).count();
+			const untaggedCount = await db.sync_queue.filter((i) => !i.budget_id).count();
+			this._queueLength = activeCount + untaggedCount;
+		} else {
+			this._queueLength = await db.sync_queue.count();
+		}
 	}
 
 	/**
@@ -1200,10 +1232,12 @@ class SyncManager {
 				(typeof window !== 'undefined' && (window as any).isEmberSyncMode === true);
 
 			if (isEmberSync) {
-				const pendingItems = await db.sync_queue
-					.where('status')
-					.anyOf('pending', 'failed')
-					.toArray();
+				const allPending = await db.sync_queue.where('status').anyOf('pending', 'failed').toArray();
+
+				const currentBudgetId = emberSync.activeBudgetId;
+				const pendingItems = currentBudgetId
+					? allPending.filter((i) => !i.budget_id || i.budget_id === currentBudgetId)
+					: allPending;
 
 				if (pendingItems.length === 0) {
 					this._status = 'idle';
@@ -1372,7 +1406,12 @@ class SyncManager {
 						// Keep recent edit timestamp fresh so post-write settlement window is fully protected
 						for (const item of pendingItems) {
 							if (item.budgeted !== undefined && item.category_id && item.month) {
-								emberSync.recordRecentEdit(item.category_id, item.month, item.budgeted);
+								emberSync.recordRecentEdit(
+									item.category_id,
+									item.month,
+									item.budgeted,
+									item.budget_id ?? emberSync.activeBudgetId
+								);
 							}
 						}
 

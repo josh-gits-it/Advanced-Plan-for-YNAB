@@ -1,6 +1,5 @@
 import {
 	db,
-	wipeDatabase,
 	type CategoryGroup,
 	type Category,
 	type MonthlyBudget,
@@ -74,8 +73,9 @@ export class EmberSyncManager {
 	 * Records a local user budget edit to prevent in-flight or delayed syncs
 	 * from reverting the UI during the settlement window.
 	 */
-	public recordRecentEdit(categoryId: string, month: string, budgeted: number) {
-		const key = `${categoryId}_${month}`;
+	public recordRecentEdit(categoryId: string, month: string, budgeted: number, budgetId?: string) {
+		const bId = budgetId || this.activeBudgetId || '';
+		const key = `${bId}_${categoryId}_${month}`;
 		this.recentlyEditedBudgets.set(key, {
 			budgeted,
 			timestamp: Date.now()
@@ -85,8 +85,9 @@ export class EmberSyncManager {
 	/**
 	 * Returns the recently edited budgeted amount if within the 4-second TTL window.
 	 */
-	public getRecentEdit(categoryId: string, month: string): number | null {
-		const key = `${categoryId}_${month}`;
+	public getRecentEdit(categoryId: string, month: string, budgetId?: string): number | null {
+		const bId = budgetId || this.activeBudgetId || '';
+		const key = `${bId}_${categoryId}_${month}`;
 		const item = this.recentlyEditedBudgets.get(key);
 		if (!item) return null;
 		if (Date.now() - item.timestamp > 4000) {
@@ -417,12 +418,13 @@ export class EmberSyncManager {
 
 		if (isBudgetSwitch) {
 			console.warn(
-				`[Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Clearing database.`
+				`[Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Partitioned switch.`
 			);
 
 			this.activeBudgetId = incomingId;
 			this.hasIngestedRealData = true;
 			this.isInitialBackfillComplete = false;
+			this.recentlyEditedBudgets.clear();
 			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
 				chrome.storage.local.set({
 					ynab_active_budget_id: incomingId,
@@ -436,10 +438,10 @@ export class EmberSyncManager {
 				localStorage.setItem('ynab_initial_backfill_complete', 'false');
 			}
 
-			await wipeDatabase();
+			// Render immediately from Dexie cache if this budget was previously loaded
 			budgetRepository.refreshAllFromDB();
 
-			// Force a new fetch budget call to populate the database with the new budget's data
+			// Force a fetch budget call to populate/update the database with the active budget's data
 			this.requestBudget();
 		}
 
@@ -505,7 +507,7 @@ export class EmberSyncManager {
 		// different IDs, it persists alongside real data. We clear once on the
 		// first successful real ingest to get a clean slate.
 		const hasCategoryDefinitions = masterCategories.length > 0 || subcategories.length > 0;
-		const shouldClear = (!this.hasIngestedRealData || isBudgetSwitch) && hasCategoryDefinitions;
+		const shouldClear = !this.hasIngestedRealData && hasCategoryDefinitions;
 
 		console.warn(
 			'[Advanced Plan Ingest] DB Clear Check: ' +
@@ -651,8 +653,11 @@ export class EmberSyncManager {
 					}
 				}
 
-				// Pre-load existing monthly metadata for performance
-				const existingMetadata = await db.monthly_metadata.toArray();
+				// Pre-load existing monthly metadata for performance, scoped to incomingId
+				const existingMetadata = await db.monthly_metadata
+					.where('budget_id')
+					.equals(incomingId)
+					.toArray();
 				for (const em of existingMetadata) {
 					existingMetadataMap.set(em.month, em);
 				}
@@ -688,6 +693,7 @@ export class EmberSyncManager {
 
 				groupsToPut.push({
 					group_id: group.id,
+					budget_id: incomingId,
 					name: group.name || 'Unnamed Group',
 					hidden: !!group.is_hidden,
 					deleted: false,
@@ -709,6 +715,7 @@ export class EmberSyncManager {
 
 				categoriesToPut.push({
 					category_id: cat.id,
+					budget_id: incomingId,
 					name: cat.name || 'Unnamed Category',
 					group_id: cat.entities_master_category_id,
 					hidden: !!cat.is_hidden,
@@ -733,15 +740,18 @@ export class EmberSyncManager {
 
 			if (groupsToPut.length > 0) {
 				if (!shouldClear && isBudgetSwitch) {
-					// Remove any existing category groups not in the incoming active set (only on budget switch)
+					// Remove any existing category groups not in the incoming active set (scoped to incoming active budget)
 					const incomingGroupIds = new Set(groupsToPut.map((g) => g.group_id));
-					const allExistingGroups = await db.category_groups.toArray();
+					const allExistingGroups = await db.category_groups
+						.where('budget_id')
+						.equals(incomingId)
+						.toArray();
 					const orphanedGroupIds = allExistingGroups
 						.filter((g) => !incomingGroupIds.has(g.group_id))
 						.map((g) => g.group_id);
 					if (orphanedGroupIds.length > 0) {
 						console.warn(
-							`[Advanced Plan Ingest] Purging ${orphanedGroupIds.length} orphaned category groups from previous budget.`
+							`[Advanced Plan Ingest] Purging ${orphanedGroupIds.length} orphaned category groups from budget ${incomingId}.`
 						);
 						await db.category_groups.bulkDelete(orphanedGroupIds);
 					}
@@ -751,15 +761,18 @@ export class EmberSyncManager {
 			}
 			if (categoriesToPut.length > 0) {
 				if (!shouldClear && isBudgetSwitch) {
-					// Remove any existing categories not in the incoming active set (only on budget switch)
+					// Remove any existing categories not in the incoming active set (scoped to incoming active budget)
 					const incomingCatIds = new Set(categoriesToPut.map((c) => c.category_id));
-					const allExistingCats = await db.categories.toArray();
+					const allExistingCats = await db.categories
+						.where('budget_id')
+						.equals(incomingId)
+						.toArray();
 					const orphanedCatIds = allExistingCats
 						.filter((c) => !incomingCatIds.has(c.category_id))
 						.map((c) => c.category_id);
 					if (orphanedCatIds.length > 0) {
 						console.warn(
-							`[Advanced Plan Ingest] Purging ${orphanedCatIds.length} orphaned categories from previous budget.`
+							`[Advanced Plan Ingest] Purging ${orphanedCatIds.length} orphaned categories from budget ${incomingId}.`
 						);
 						await db.categories.bulkDelete(orphanedCatIds);
 						await db.monthly_budgets.where('category_id').anyOf(orphanedCatIds).delete();
@@ -974,6 +987,7 @@ export class EmberSyncManager {
 				if (isDifferent) {
 					budgetsToPut.push({
 						category_id: catId,
+						budget_id: incomingId,
 						month,
 						budgeted: finalBudgeted,
 						activity,
@@ -1095,6 +1109,8 @@ export class EmberSyncManager {
 
 				if (isDifferent) {
 					metadataToPut.push({
+						id: `${incomingId}_${month}`,
+						budget_id: incomingId,
 						month,
 						income,
 						to_be_budgeted,
@@ -1281,6 +1297,7 @@ export class EmberSyncManager {
 
 				txsToPut.push({
 					id: t.id,
+					budget_id: incomingId,
 					category_id,
 					date,
 					amount,
@@ -1338,6 +1355,7 @@ export class EmberSyncManager {
 
 				subTxsToPut.push({
 					id: st.id,
+					budget_id: incomingId,
 					transaction_id: txId,
 					category_id: catId,
 					amount: st.amount !== undefined ? st.amount / 1000 : existing ? existing.amount : 0,
@@ -1386,6 +1404,7 @@ export class EmberSyncManager {
 
 				const item = {
 					id: t.id,
+					budget_id: incomingId,
 					category_id: categoryId,
 					date,
 					amount,
@@ -1419,7 +1438,10 @@ export class EmberSyncManager {
 			}
 
 			if (!isDelta && scheduledTransactions.length > 0) {
-				const dbKeys = (await db.scheduled_transactions.toCollection().primaryKeys()) as string[];
+				const dbKeys = (await db.scheduled_transactions
+					.where('budget_id')
+					.equals(incomingId)
+					.primaryKeys()) as string[];
 				for (const id of dbKeys) {
 					if (!incomingSchedTxIds.has(id) && !schedTxsToDelete.includes(id)) {
 						schedTxsToDelete.push(id);
@@ -1450,6 +1472,7 @@ export class EmberSyncManager {
 
 				mappedSchedSubTxs.push({
 					id: st.id,
+					budget_id: incomingId,
 					transaction_id: parentId,
 					category_id: categoryId,
 					amount: (st.amount || 0) / 1000,
@@ -1479,7 +1502,8 @@ export class EmberSyncManager {
 
 			if (!isDelta && scheduledSubtransactions.length > 0) {
 				const dbSubKeys = (await db.scheduled_subtransactions
-					.toCollection()
+					.where('budget_id')
+					.equals(incomingId)
 					.primaryKeys()) as string[];
 				for (const id of dbSubKeys) {
 					if (!incomingSchedSubTxIds.has(id) && !schedSubTxsToDelete.includes(id)) {
