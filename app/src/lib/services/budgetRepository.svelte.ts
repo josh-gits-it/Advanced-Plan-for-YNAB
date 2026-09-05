@@ -201,27 +201,31 @@ class BudgetRepository {
 			// Phase 1 fast-path: query the active 24-month window for instant first paint
 			const activeCutoff = adjustMonthStr(currentMonthStr, -24);
 
-			// Batch parallel reads for all top-level tables in a single asynchronous pass
+			// Batch parallel reads for fast active-window tables
 			const [
 				cats,
 				groups,
 				allBudgets,
-				subtxs,
-				allTxsList,
 				metadataList,
 				queue,
 				schedTxs,
-				schedSubtxs
+				schedSubtxs,
+				uncatCandidates,
+				uncatSubtxs
 			] = await Promise.all([
 				db.categories.toArray(),
 				db.category_groups.toArray(),
 				db.monthly_budgets.where('month').aboveOrEqual(activeCutoff).toArray(),
-				db.subtransactions.toArray(),
-				db.transactions.toArray(),
 				db.monthly_metadata.toArray(),
 				db.sync_queue.toArray(),
 				db.scheduled_transactions.toArray(),
-				db.scheduled_subtransactions.toArray()
+				db.scheduled_subtransactions.toArray(),
+				db.transactions
+					.where('date')
+					.aboveOrEqual(activeCutoff)
+					.filter((t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id)
+					.toArray(),
+				db.subtransactions.filter((st) => !st.deleted && !st.category_id).toArray()
 			]);
 
 			// 1. Sort Categories and Groups
@@ -255,147 +259,79 @@ class BudgetRepository {
 				}
 			}
 
-			// 2. Build O(1) lookup maps to avoid redundant database reads and nested searches
-			const splitParentIds = new Set(subtxs.map((st) => st.transaction_id));
-			const allTxsById = new Map<string, any>(allTxsList.map((tx) => [tx.id, tx]));
-			const txsByMatchedId = new Map<string, any>();
-			for (const tx of allTxsList) {
-				if (tx.matched_transaction_id) {
-					txsByMatchedId.set(tx.matched_transaction_id, tx);
-				}
-			}
+			// 2. Resolve Uncategorized Transactions using targeted indexed reads
+			let computedUncategorizedTransactions: any[] = [];
+			if (uncatCandidates.length > 0 || uncatSubtxs.length > 0) {
+				const parentIds = [...new Set(uncatSubtxs.map((st) => st.transaction_id))];
+				const matchedIds = uncatCandidates
+					.map((t) => t.matched_transaction_id)
+					.filter((id): id is string => Boolean(id));
+				const idsToFetch = [...new Set([...parentIds, ...matchedIds])];
 
-			const uncatTxs = allTxsList.filter((t) => {
-				if (
-					t.deleted ||
-					t.is_pending ||
-					t.category_id ||
-					t.transfer_account_id ||
-					splitParentIds.has(t.id) ||
-					(t.id.includes('_') && splitParentIds.has(t.id.split('_')[0]))
-				) {
-					return false;
-				}
-				const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
-				if (meta && !meta.onBudget) return false;
-				// If the matched counterpart is categorised or is itself a transfer, this
-				// transaction is also accounted for — exclude it. This covers the delta-sync
-				// timing window where a transfer leg arrives before its own
-				// transfer_account_id field is written.
-				if (t.matched_transaction_id) {
-					const matchedTx = allTxsById.get(t.matched_transaction_id);
+				const fetchedTxsRaw =
+					idsToFetch.length > 0 ? await db.transactions.bulkGet(idsToFetch) : [];
+				const txsMap = new Map<string, any>(
+					fetchedTxsRaw.filter(Boolean).map((t: any) => [t.id, t])
+				);
+
+				const splitParentIds = new Set<string>(parentIds);
+
+				const validUncatTxs = uncatCandidates.filter((t) => {
 					if (
-						matchedTx &&
-						(matchedTx.category_id ||
-							matchedTx.transfer_account_id ||
-							splitParentIds.has(matchedTx.id) ||
-							(matchedTx.id.includes('_') && splitParentIds.has(matchedTx.id.split('_')[0])))
-					)
+						splitParentIds.has(t.id) ||
+						(t.id.includes('_') && splitParentIds.has(t.id.split('_')[0]))
+					) {
 						return false;
-				}
-				const incomingMatch = txsByMatchedId.get(t.id);
-				if (
-					incomingMatch &&
-					(incomingMatch.category_id ||
-						incomingMatch.transfer_account_id ||
-						splitParentIds.has(incomingMatch.id) ||
-						(incomingMatch.id.includes('_') && splitParentIds.has(incomingMatch.id.split('_')[0])))
-				)
-					return false;
-				return true;
-			});
-
-			const uncatSubtxs = subtxs.filter((st) => !st.deleted && !st.category_id);
-
-			const mappedSubTxs = uncatSubtxs
-				.map((st) => {
-					const parent = allTxsById.get(st.transaction_id);
-					return {
-						date: parent ? parent.date : '',
-						amount: st.amount,
-						parentDeleted: parent ? parent.deleted : true,
-						parentPending: parent ? parent.is_pending : false,
-						accountId: parent ? parent.account_id : null
-					};
-				})
-				.filter((st) => {
-					if (st.date === '' || st.parentDeleted || st.parentPending) return false;
-					const meta = st.accountId ? emberSync.accountMeta[st.accountId] : null;
+					}
+					const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
 					if (meta && !meta.onBudget) return false;
+					if (t.matched_transaction_id) {
+						const matched = txsMap.get(t.matched_transaction_id);
+						if (matched && (matched.category_id || matched.transfer_account_id)) {
+							return false;
+						}
+					}
 					return true;
 				});
 
-			const allUncat = [
-				...uncatTxs.map((t) => ({ date: t.date, amount: t.amount })),
-				...mappedSubTxs
-			];
+				const validUncatSubtxs = uncatSubtxs
+					.map((st) => {
+						const parent = txsMap.get(st.transaction_id);
+						return {
+							id: st.id,
+							date: parent ? parent.date : '',
+							amount: st.amount,
+							payee: parent ? parent.payee || 'Split Transaction' : 'Split Transaction',
+							memo: st.memo || (parent ? parent.memo : '') || '',
+							parentDeleted: parent ? parent.deleted : true,
+							parentPending: parent ? parent.is_pending : false,
+							accountId: parent ? parent.account_id : null
+						};
+					})
+					.filter((st) => {
+						if (st.date === '' || st.parentDeleted || st.parentPending) return false;
+						const meta = st.accountId ? emberSync.accountMeta[st.accountId] : null;
+						if (meta && !meta.onBudget) return false;
+						return true;
+					});
 
-			const uncatMonthSums: Record<string, number> = {};
-			for (const u of allUncat) {
-				if (!u.date) continue;
-				const month = u.date.slice(0, 7) + '-01';
-				uncatMonthSums[month] = (uncatMonthSums[month] || 0) + u.amount;
-			}
+				computedUncategorizedTransactions = [
+					...validUncatTxs.map((t) => ({
+						id: t.id,
+						date: t.date,
+						amount: t.amount,
+						payee: t.payee || 'Transaction',
+						memo: t.memo || ''
+					})),
+					...validUncatSubtxs
+				];
 
-			for (const month of Object.keys(uncatMonthSums)) {
-				const sum = uncatMonthSums[month];
-				if (sum < 0) {
-					overspendingTotals[month] = (overspendingTotals[month] || 0) + Math.abs(sum);
-				}
-			}
-
-			// 3.5 Calculate local category activity to cover zero-latency sync and missing server updates
-			const calculatedActivity: Record<string, number> = {};
-			const hasTxsKeys = new Set<string>();
-
-			for (const t of allTxsList) {
-				if (
-					t.deleted ||
-					t.is_pending ||
-					t.source === 'matched_pending' ||
-					t.source === 'matched_import' || // Skip shadow half of matched pairs — the bank-imported counterpart is already counted
-					!t.category_id ||
-					splitParentIds.has(t.id) ||
-					(t.id.includes('_') && splitParentIds.has(t.id.split('_')[0]))
-				)
-					continue;
-				const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
-				if (meta && !meta.onBudget) continue; // Exclude off-budget accounts
-				if (!t.date) continue;
-				const month = t.date.slice(0, 7) + '-01';
-				const key = `${month}_${t.category_id}`;
-				calculatedActivity[key] = (calculatedActivity[key] || 0) + t.amount;
-				hasTxsKeys.add(`${t.category_id}_${month}`);
-			}
-
-			for (const st of subtxs) {
-				if (st.deleted || !st.category_id) continue;
-				const parent = allTxsById.get(st.transaction_id);
-				if (
-					!parent ||
-					parent.deleted ||
-					parent.is_pending ||
-					parent.source === 'matched_pending' ||
-					!parent.date
-				)
-					continue;
-				const meta = parent.account_id ? emberSync.accountMeta[parent.account_id] : null;
-				if (meta && !meta.onBudget) continue; // Exclude off-budget accounts
-				const month = parent.date.slice(0, 7) + '-01';
-				const key = `${month}_${st.category_id}`;
-				calculatedActivity[key] = (calculatedActivity[key] || 0) + st.amount;
-				hasTxsKeys.add(`${st.category_id}_${month}`);
-			}
-
-			for (const b of allBudgets) {
-				const key = `${b.month}_${b.category_id}`;
-				const calcAct = calculatedActivity[key] || 0;
-
-				// Only update if there is a discrepancy.
-				const diff = calcAct - b.activity;
-				if (Math.abs(diff) > 0.001) {
-					b.activity = calcAct;
-					b.balance = b.balance + diff;
+				for (const u of computedUncategorizedTransactions) {
+					if (!u.date) continue;
+					const month = u.date.slice(0, 7) + '-01';
+					if (u.amount < 0) {
+						overspendingTotals[month] = (overspendingTotals[month] || 0) + Math.abs(u.amount);
+					}
 				}
 			}
 
@@ -403,11 +339,6 @@ class BudgetRepository {
 			const uniqueMonthSet = new Set<string>();
 			for (let i = 0; i < metadataList.length; i++) {
 				uniqueMonthSet.add(metadataList[i].month);
-			}
-			for (let i = 0; i < allTxsList.length; i++) {
-				if (allTxsList[i].date) {
-					uniqueMonthSet.add(allTxsList[i].date.slice(0, 7) + '-01');
-				}
 			}
 			for (let i = 0; i < allBudgets.length; i++) {
 				uniqueMonthSet.add(allBudgets[i].month);
@@ -534,39 +465,6 @@ class BudgetRepository {
 
 			const computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
 
-			// 7. Uncategorized Transactions (full objects for UI display using in-memory allTxsById)
-			const mappedUncatSubTxsFull = uncatSubtxs
-				.map((st) => {
-					const parent = allTxsById.get(st.transaction_id);
-					return {
-						id: st.id,
-						date: parent ? parent.date : '',
-						amount: st.amount,
-						payee: parent ? parent.payee || 'Split Transaction' : 'Split Transaction',
-						memo: st.memo || (parent ? parent.memo : '') || '',
-						parentDeleted: parent ? parent.deleted : true,
-						parentPending: parent ? parent.is_pending : false,
-						accountId: parent ? parent.account_id : null
-					};
-				})
-				.filter((st) => {
-					if (st.date === '' || st.parentDeleted || st.parentPending) return false;
-					const meta = st.accountId ? emberSync.accountMeta[st.accountId] : null;
-					if (meta && !meta.onBudget) return false;
-					return true;
-				});
-
-			const computedUncategorizedTransactions = [
-				...uncatTxs.map((t) => ({
-					id: t.id,
-					date: t.date,
-					amount: t.amount,
-					payee: t.payee || 'Transaction',
-					memo: t.memo || ''
-				})),
-				...mappedUncatSubTxsFull
-			];
-
 			// Synchronously assign all reactive properties at once to prevent Svelte UI tearing
 			this._categories = cats;
 			this._groups = groups;
@@ -578,11 +476,11 @@ class BudgetRepository {
 			this._syncQueue = queue;
 			this._scheduledTransactions = computedScheduledTransactions;
 			this._uncategorizedTransactions = computedUncategorizedTransactions;
-			this._activityHasTransactions = hasTxsKeys;
+			this._activityHasTransactions = new Set<string>();
 			this._loading = false;
 
 			// Phase 2: Asynchronously hydrate remaining historical monthly budgets in background
-			this.hydrateHistoricalBudgetsInBackground(activeCutoff, calculatedActivity);
+			this.hydrateHistoricalBudgetsInBackground(activeCutoff);
 		} catch (err) {
 			console.error('[Advanced Plan] refreshAllFromDB error:', err);
 		}
@@ -829,10 +727,7 @@ class BudgetRepository {
 
 	private _isHydratingHistory = false;
 
-	private async hydrateHistoricalBudgetsInBackground(
-		cutoffMonth: string,
-		calculatedActivity: Record<string, number>
-	) {
+	private async hydrateHistoricalBudgetsInBackground(cutoffMonth: string) {
 		if (this._isHydratingHistory) return;
 		this._isHydratingHistory = true;
 		try {
@@ -844,17 +739,6 @@ class BudgetRepository {
 			if (historicalBudgets.length === 0) {
 				this._isHydratingHistory = false;
 				return;
-			}
-
-			// Apply local activity discrepancies to historical budgets if any
-			for (const b of historicalBudgets) {
-				const key = `${b.month}_${b.category_id}`;
-				const calcAct = calculatedActivity[key] || 0;
-				const diff = calcAct - b.activity;
-				if (Math.abs(diff) > 0.001) {
-					b.activity = calcAct;
-					b.balance = b.balance + diff;
-				}
 			}
 
 			// Update budgeted and overspending totals for historical months

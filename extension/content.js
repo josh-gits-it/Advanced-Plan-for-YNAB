@@ -11875,16 +11875,16 @@ var BudgetRepository = class {
 			const today = /* @__PURE__ */ new Date();
 			const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-01`;
 			const activeCutoff = adjustMonthStr(currentMonthStr, -24);
-			const [cats, groups, allBudgets, subtxs, allTxsList, metadataList, queue, schedTxs, schedSubtxs] = await Promise.all([
+			const [cats, groups, allBudgets, metadataList, queue, schedTxs, schedSubtxs, uncatCandidates, uncatSubtxs] = await Promise.all([
 				db.categories.toArray(),
 				db.category_groups.toArray(),
 				db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).toArray(),
-				db.subtransactions.toArray(),
-				db.transactions.toArray(),
 				db.monthly_metadata.toArray(),
 				db.sync_queue.toArray(),
 				db.scheduled_transactions.toArray(),
-				db.scheduled_subtransactions.toArray()
+				db.scheduled_subtransactions.toArray(),
+				db.transactions.where("date").aboveOrEqual(activeCutoff).filter((t) => !t.deleted && !t.is_pending && !t.category_id && !t.transfer_account_id).toArray(),
+				db.subtransactions.filter((st) => !st.deleted && !st.category_id).toArray()
 			]);
 			cats.sort((a, b) => {
 				const sa = a.sort_order ?? 0;
@@ -11907,86 +11907,57 @@ var BudgetRepository = class {
 				budgetedTotals[b.month] = (budgetedTotals[b.month] || 0) + b.budgeted;
 				if (b.balance < 0) overspendingTotals[b.month] = (overspendingTotals[b.month] || 0) + Math.abs(b.balance);
 			}
-			const splitParentIds = new Set(subtxs.map((st) => st.transaction_id));
-			const allTxsById = new Map(allTxsList.map((tx) => [tx.id, tx]));
-			const txsByMatchedId = /* @__PURE__ */ new Map();
-			for (const tx of allTxsList) if (tx.matched_transaction_id) txsByMatchedId.set(tx.matched_transaction_id, tx);
-			const uncatTxs = allTxsList.filter((t) => {
-				if (t.deleted || t.is_pending || t.category_id || t.transfer_account_id || splitParentIds.has(t.id) || t.id.includes("_") && splitParentIds.has(t.id.split("_")[0])) return false;
-				const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
-				if (meta && !meta.onBudget) return false;
-				if (t.matched_transaction_id) {
-					const matchedTx = allTxsById.get(t.matched_transaction_id);
-					if (matchedTx && (matchedTx.category_id || matchedTx.transfer_account_id || splitParentIds.has(matchedTx.id) || matchedTx.id.includes("_") && splitParentIds.has(matchedTx.id.split("_")[0]))) return false;
-				}
-				const incomingMatch = txsByMatchedId.get(t.id);
-				if (incomingMatch && (incomingMatch.category_id || incomingMatch.transfer_account_id || splitParentIds.has(incomingMatch.id) || incomingMatch.id.includes("_") && splitParentIds.has(incomingMatch.id.split("_")[0]))) return false;
-				return true;
-			});
-			const uncatSubtxs = subtxs.filter((st) => !st.deleted && !st.category_id);
-			const mappedSubTxs = uncatSubtxs.map((st) => {
-				const parent = allTxsById.get(st.transaction_id);
-				return {
-					date: parent ? parent.date : "",
-					amount: st.amount,
-					parentDeleted: parent ? parent.deleted : true,
-					parentPending: parent ? parent.is_pending : false,
-					accountId: parent ? parent.account_id : null
-				};
-			}).filter((st) => {
-				if (st.date === "" || st.parentDeleted || st.parentPending) return false;
-				const meta = st.accountId ? emberSync.accountMeta[st.accountId] : null;
-				if (meta && !meta.onBudget) return false;
-				return true;
-			});
-			const allUncat = [...uncatTxs.map((t) => ({
-				date: t.date,
-				amount: t.amount
-			})), ...mappedSubTxs];
-			const uncatMonthSums = {};
-			for (const u of allUncat) {
-				if (!u.date) continue;
-				const month = u.date.slice(0, 7) + "-01";
-				uncatMonthSums[month] = (uncatMonthSums[month] || 0) + u.amount;
-			}
-			for (const month of Object.keys(uncatMonthSums)) {
-				const sum = uncatMonthSums[month];
-				if (sum < 0) overspendingTotals[month] = (overspendingTotals[month] || 0) + Math.abs(sum);
-			}
-			const calculatedActivity = {};
-			const hasTxsKeys = /* @__PURE__ */ new Set();
-			for (const t of allTxsList) {
-				if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import" || !t.category_id || splitParentIds.has(t.id) || t.id.includes("_") && splitParentIds.has(t.id.split("_")[0])) continue;
-				const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
-				if (meta && !meta.onBudget) continue;
-				if (!t.date) continue;
-				const month = t.date.slice(0, 7) + "-01";
-				const key = `${month}_${t.category_id}`;
-				calculatedActivity[key] = (calculatedActivity[key] || 0) + t.amount;
-				hasTxsKeys.add(`${t.category_id}_${month}`);
-			}
-			for (const st of subtxs) {
-				if (st.deleted || !st.category_id) continue;
-				const parent = allTxsById.get(st.transaction_id);
-				if (!parent || parent.deleted || parent.is_pending || parent.source === "matched_pending" || !parent.date) continue;
-				const meta = parent.account_id ? emberSync.accountMeta[parent.account_id] : null;
-				if (meta && !meta.onBudget) continue;
-				const month = parent.date.slice(0, 7) + "-01";
-				const key = `${month}_${st.category_id}`;
-				calculatedActivity[key] = (calculatedActivity[key] || 0) + st.amount;
-				hasTxsKeys.add(`${st.category_id}_${month}`);
-			}
-			for (const b of allBudgets) {
-				const calcAct = calculatedActivity[`${b.month}_${b.category_id}`] || 0;
-				const diff = calcAct - b.activity;
-				if (Math.abs(diff) > .001) {
-					b.activity = calcAct;
-					b.balance = b.balance + diff;
+			let computedUncategorizedTransactions = [];
+			if (uncatCandidates.length > 0 || uncatSubtxs.length > 0) {
+				const parentIds = [...new Set(uncatSubtxs.map((st) => st.transaction_id))];
+				const matchedIds = uncatCandidates.map((t) => t.matched_transaction_id).filter((id) => Boolean(id));
+				const idsToFetch = [...new Set([...parentIds, ...matchedIds])];
+				const fetchedTxsRaw = idsToFetch.length > 0 ? await db.transactions.bulkGet(idsToFetch) : [];
+				const txsMap = new Map(fetchedTxsRaw.filter(Boolean).map((t) => [t.id, t]));
+				const splitParentIds = new Set(parentIds);
+				const validUncatTxs = uncatCandidates.filter((t) => {
+					if (splitParentIds.has(t.id) || t.id.includes("_") && splitParentIds.has(t.id.split("_")[0])) return false;
+					const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
+					if (meta && !meta.onBudget) return false;
+					if (t.matched_transaction_id) {
+						const matched = txsMap.get(t.matched_transaction_id);
+						if (matched && (matched.category_id || matched.transfer_account_id)) return false;
+					}
+					return true;
+				});
+				const validUncatSubtxs = uncatSubtxs.map((st) => {
+					const parent = txsMap.get(st.transaction_id);
+					return {
+						id: st.id,
+						date: parent ? parent.date : "",
+						amount: st.amount,
+						payee: parent ? parent.payee || "Split Transaction" : "Split Transaction",
+						memo: st.memo || (parent ? parent.memo : "") || "",
+						parentDeleted: parent ? parent.deleted : true,
+						parentPending: parent ? parent.is_pending : false,
+						accountId: parent ? parent.account_id : null
+					};
+				}).filter((st) => {
+					if (st.date === "" || st.parentDeleted || st.parentPending) return false;
+					const meta = st.accountId ? emberSync.accountMeta[st.accountId] : null;
+					if (meta && !meta.onBudget) return false;
+					return true;
+				});
+				computedUncategorizedTransactions = [...validUncatTxs.map((t) => ({
+					id: t.id,
+					date: t.date,
+					amount: t.amount,
+					payee: t.payee || "Transaction",
+					memo: t.memo || ""
+				})), ...validUncatSubtxs];
+				for (const u of computedUncategorizedTransactions) {
+					if (!u.date) continue;
+					const month = u.date.slice(0, 7) + "-01";
+					if (u.amount < 0) overspendingTotals[month] = (overspendingTotals[month] || 0) + Math.abs(u.amount);
 				}
 			}
 			const uniqueMonthSet = /* @__PURE__ */ new Set();
 			for (let i = 0; i < metadataList.length; i++) uniqueMonthSet.add(metadataList[i].month);
-			for (let i = 0; i < allTxsList.length; i++) if (allTxsList[i].date) uniqueMonthSet.add(allTxsList[i].date.slice(0, 7) + "-01");
 			for (let i = 0; i < allBudgets.length; i++) uniqueMonthSet.add(allBudgets[i].month);
 			const keys = Array.from(uniqueMonthSet).sort();
 			let computedAllMonths = [];
@@ -12071,31 +12042,6 @@ var BudgetRepository = class {
 				console.warn("[Advanced Plan] Failed to prune orphaned scheduled subtransactions:", err);
 			});
 			const computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
-			const mappedUncatSubTxsFull = uncatSubtxs.map((st) => {
-				const parent = allTxsById.get(st.transaction_id);
-				return {
-					id: st.id,
-					date: parent ? parent.date : "",
-					amount: st.amount,
-					payee: parent ? parent.payee || "Split Transaction" : "Split Transaction",
-					memo: st.memo || (parent ? parent.memo : "") || "",
-					parentDeleted: parent ? parent.deleted : true,
-					parentPending: parent ? parent.is_pending : false,
-					accountId: parent ? parent.account_id : null
-				};
-			}).filter((st) => {
-				if (st.date === "" || st.parentDeleted || st.parentPending) return false;
-				const meta = st.accountId ? emberSync.accountMeta[st.accountId] : null;
-				if (meta && !meta.onBudget) return false;
-				return true;
-			});
-			const computedUncategorizedTransactions = [...uncatTxs.map((t) => ({
-				id: t.id,
-				date: t.date,
-				amount: t.amount,
-				payee: t.payee || "Transaction",
-				memo: t.memo || ""
-			})), ...mappedUncatSubTxsFull];
 			this._categories = cats;
 			this._groups = groups;
 			this._monthlyBudgets = allBudgets;
@@ -12106,9 +12052,9 @@ var BudgetRepository = class {
 			this._syncQueue = queue;
 			this._scheduledTransactions = computedScheduledTransactions;
 			this._uncategorizedTransactions = computedUncategorizedTransactions;
-			this._activityHasTransactions = hasTxsKeys;
+			this._activityHasTransactions = /* @__PURE__ */ new Set();
 			this._loading = false;
-			this.hydrateHistoricalBudgetsInBackground(activeCutoff, calculatedActivity);
+			this.hydrateHistoricalBudgetsInBackground(activeCutoff);
 		} catch (err) {
 			console.error("[Advanced Plan] refreshAllFromDB error:", err);
 		}
@@ -12297,7 +12243,7 @@ var BudgetRepository = class {
 		return db.categories.count();
 	}
 	_isHydratingHistory = false;
-	async hydrateHistoricalBudgetsInBackground(cutoffMonth, calculatedActivity) {
+	async hydrateHistoricalBudgetsInBackground(cutoffMonth) {
 		if (this._isHydratingHistory) return;
 		this._isHydratingHistory = true;
 		try {
@@ -12305,14 +12251,6 @@ var BudgetRepository = class {
 			if (historicalBudgets.length === 0) {
 				this._isHydratingHistory = false;
 				return;
-			}
-			for (const b of historicalBudgets) {
-				const calcAct = calculatedActivity[`${b.month}_${b.category_id}`] || 0;
-				const diff = calcAct - b.activity;
-				if (Math.abs(diff) > .001) {
-					b.activity = calcAct;
-					b.balance = b.balance + diff;
-				}
 			}
 			const newBudgetedTotals = { ...this._monthlyBudgetedTotals };
 			const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
@@ -12880,9 +12818,9 @@ var SyncManager = class {
 				balance: 0
 			};
 			target.budgeted = parsedBudgeted;
+			target.balance = (target.balance ?? 0) + movementAmount;
 			if (target.goal_under_funded !== void 0 && target.goal_under_funded !== null) target.goal_under_funded = Math.max(0, parseFloat((target.goal_under_funded - movementAmount).toFixed(2)));
 			await db.monthly_budgets.put(target);
-			await this.propagateBalances(categoryId);
 			const existingItem = await db.sync_queue.where("[category_id+month]").equals([categoryId, month]).first();
 			if (existingItem) if (existingItem.status === "pending" || existingItem.status === "failed") {
 				const prevVal = existingItem.budgeted ?? 0;
@@ -12926,7 +12864,6 @@ var SyncManager = class {
 			budgetRepository.optimisticUpdate(u.categoryId, u.month, parsedBudgeted);
 		}
 		await db.transaction("rw", [db.monthly_budgets, db.sync_queue], async () => {
-			const categoriesToPropagate = /* @__PURE__ */ new Set();
 			for (const u of updates) {
 				const parsedBudgeted = isNaN(u.newBudgeted) ? 0 : u.newBudgeted;
 				const compositeKey = [u.categoryId, u.month];
@@ -12940,9 +12877,9 @@ var SyncManager = class {
 					balance: 0
 				};
 				target.budgeted = parsedBudgeted;
+				target.balance = (target.balance ?? 0) + movementAmount;
 				if (target.goal_under_funded !== void 0 && target.goal_under_funded !== null) target.goal_under_funded = Math.max(0, parseFloat((target.goal_under_funded - movementAmount).toFixed(2)));
 				await db.monthly_budgets.put(target);
-				categoriesToPropagate.add(u.categoryId);
 				const existingItem = await db.sync_queue.where("[category_id+month]").equals([u.categoryId, u.month]).first();
 				if (existingItem) if (existingItem.status === "pending" || existingItem.status === "failed") {
 					existingItem.movement_amount = (existingItem.movement_amount ?? 0) + movementAmount;
@@ -12967,7 +12904,6 @@ var SyncManager = class {
 					timestamp: Date.now()
 				});
 			}
-			for (const catId of categoriesToPropagate) await this.propagateBalances(catId);
 		});
 		await this.updateQueueLength();
 		if (this._isOnline) this.startSyncWorker();
@@ -13504,23 +13440,6 @@ var SyncManager = class {
 		if (this._isOnline) this.startSyncWorker();
 	}
 	/**
-	* Loops through all months for a specific category in chronological order,
-	* ensuring the equation: Balance_N = Balance_N-1 + Budgeted_N + Activity_N holds true.
-	*/
-	async propagateBalances(categoryId) {
-		const budgets = await db.monthly_budgets.where("category_id").equals(categoryId).toArray();
-		budgets.sort((a, b) => a.month.localeCompare(b.month));
-		let prevBalance = 0;
-		const updatedBudgets = [];
-		for (const b of budgets) {
-			b.balance = prevBalance + b.budgeted + b.activity;
-			prevBalance = b.balance;
-			updatedBudgets.push(b);
-		}
-		await db.monthly_budgets.bulkPut(updatedBudgets);
-		this.addLog(`Recalculated & propagated balances forward for category ID ${categoryId}.`, "info");
-	}
-	/**
 	* Resets any items marked as 'syncing' back to 'pending' on startup.
 	*/
 	async resetInterruptedSyncs() {
@@ -13871,9 +13790,10 @@ var SyncManager = class {
 							const newBudgeted = expectedAssignments[i];
 							const targetBudget = currentBudgets[i];
 							const oldBudgeted = targetBudget.budgeted;
+							const delta = newBudgeted - oldBudgeted;
 							targetBudget.budgeted = newBudgeted;
+							targetBudget.balance = (targetBudget.balance ?? 0) + delta;
 							await db.monthly_budgets.put(targetBudget);
-							await this.propagateBalances(cat.category_id);
 							if (Math.abs(newBudgeted - oldBudgeted) > .001) {
 								const existingItem = await db.sync_queue.where("[category_id+month]").equals([cat.category_id, month]).first();
 								if (existingItem) if (existingItem.status === "pending" || existingItem.status === "failed") {

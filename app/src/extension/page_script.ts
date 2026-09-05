@@ -859,68 +859,6 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 		}
 	}
 
-	if (source === 'xhr_intercept') {
-		if (syncType === 'delta') {
-			try {
-				const owner = getEmberOwner();
-				const em = owner?.lookup('service:budget')?.budgetViewModel?.getEntityManager();
-				if (em) {
-					const mcbColl = getCollectionByName(em, 'monthlySubCategoryBudgetsCollection');
-					const mcbcColl = getCollectionByName(
-						em,
-						'monthlySubCategoryBudgetCalculationsCollection'
-					);
-
-					const budgets = serializeEntities(getEntitiesFromCollection(mcbColl));
-					const calcs = serializeEntities(getEntitiesFromCollection(mcbcColl));
-
-					if (budgets.length > 0) {
-						const snakeBudgets = convertObjectKeysToSnakeCase(budgets);
-						const snakeCalcs = convertObjectKeysToSnakeCase(calcs);
-
-						const resData = data?.data || data;
-						if (resData && resData.changed_entities) {
-							const existingBudgets = resData.changed_entities.be_monthly_subcategory_budgets || [];
-							const mergedBudgetsMap = new Map<string, any>();
-							for (const b of existingBudgets) {
-								if (b && b.id) mergedBudgetsMap.set(b.id, b);
-							}
-							for (const b of snakeBudgets) {
-								if (b && b.id) mergedBudgetsMap.set(b.id, b);
-							}
-							resData.changed_entities.be_monthly_subcategory_budgets = Array.from(
-								mergedBudgetsMap.values()
-							);
-
-							const existingCalcs =
-								resData.changed_entities.be_monthly_subcategory_budget_calculations || [];
-							const mergedCalcsMap = new Map<string, any>();
-							for (const c of existingCalcs) {
-								if (c && c.id) mergedCalcsMap.set(c.id, c);
-							}
-							for (const c of snakeCalcs) {
-								if (c && c.id) mergedCalcsMap.set(c.id, c);
-							}
-							resData.changed_entities.be_monthly_subcategory_budget_calculations = Array.from(
-								mergedCalcsMap.values()
-							);
-						}
-						source = 'xhr_intercept_scraped';
-					}
-				}
-			} catch (e: any) {
-				console.warn(
-					'[Advanced Plan Bridge] Failed to scrape budget memory during network interception:',
-					e.message
-				);
-			}
-		} else {
-			console.log(
-				`[Advanced Plan Bridge] Skipping Ember memory scrape for syncType=${syncType}, keeping server payload.`
-			);
-		}
-	}
-
 	const responseData = data?.data || data; // Fallback in case there is no "data" wrapper
 	if (!responseData) {
 		console.warn('[Advanced Plan Bridge] No responseData found in payload!');

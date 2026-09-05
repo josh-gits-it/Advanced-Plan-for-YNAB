@@ -182,6 +182,7 @@ class SyncManager {
 			}
 
 			target.budgeted = parsedBudgeted;
+			target.balance = (target.balance ?? 0) + movementAmount;
 			if (target.goal_under_funded !== undefined && target.goal_under_funded !== null) {
 				target.goal_under_funded = Math.max(
 					0,
@@ -189,9 +190,6 @@ class SyncManager {
 				);
 			}
 			await db.monthly_budgets.put(target);
-
-			// 3. Propagate balance delta to future months for this category
-			await this.propagateBalances(categoryId);
 
 			// 4. Queue the patch mutation
 			// Look for existing pending sync item for this cell to overwrite/collapse
@@ -271,8 +269,6 @@ class SyncManager {
 
 		// 2. Perform all database writes inside a single transaction
 		await db.transaction('rw', [db.monthly_budgets, db.sync_queue], async () => {
-			const categoriesToPropagate = new Set<string>();
-
 			for (const u of updates) {
 				const parsedBudgeted = isNaN(u.newBudgeted) ? 0 : u.newBudgeted;
 				const compositeKey = [u.categoryId, u.month];
@@ -292,6 +288,7 @@ class SyncManager {
 				}
 
 				target.budgeted = parsedBudgeted;
+				target.balance = (target.balance ?? 0) + movementAmount;
 				if (target.goal_under_funded !== undefined && target.goal_under_funded !== null) {
 					target.goal_under_funded = Math.max(
 						0,
@@ -299,7 +296,6 @@ class SyncManager {
 					);
 				}
 				await db.monthly_budgets.put(target);
-				categoriesToPropagate.add(u.categoryId);
 
 				// Queue the sync queue item
 				const existingItem = await db.sync_queue
@@ -335,11 +331,6 @@ class SyncManager {
 						timestamp: Date.now()
 					});
 				}
-			}
-
-			// Propagate balances for each category once
-			for (const catId of categoriesToPropagate) {
-				await this.propagateBalances(catId);
 			}
 		});
 
@@ -1156,32 +1147,6 @@ class SyncManager {
 	}
 
 	/**
-	 * Loops through all months for a specific category in chronological order,
-	 * ensuring the equation: Balance_N = Balance_N-1 + Budgeted_N + Activity_N holds true.
-	 */
-	private async propagateBalances(categoryId: string): Promise<void> {
-		const budgets = await db.monthly_budgets.where('category_id').equals(categoryId).toArray();
-
-		// Sort chronologically
-		budgets.sort((a, b) => a.month.localeCompare(b.month));
-
-		let prevBalance = 0;
-		const updatedBudgets: MonthlyBudget[] = [];
-
-		for (const b of budgets) {
-			b.balance = prevBalance + b.budgeted + b.activity;
-			prevBalance = b.balance;
-			updatedBudgets.push(b);
-		}
-
-		await db.monthly_budgets.bulkPut(updatedBudgets);
-		this.addLog(
-			`Recalculated & propagated balances forward for category ID ${categoryId}.`,
-			'info'
-		);
-	}
-
-	/**
 	 * Resets any items marked as 'syncing' back to 'pending' on startup.
 	 */
 	private async resetInterruptedSyncs(): Promise<void> {
@@ -1669,10 +1634,10 @@ class SyncManager {
 							const targetBudget = currentBudgets[i];
 
 							const oldBudgeted = targetBudget.budgeted;
+							const delta = newBudgeted - oldBudgeted;
 							targetBudget.budgeted = newBudgeted;
+							targetBudget.balance = (targetBudget.balance ?? 0) + delta;
 							await db.monthly_budgets.put(targetBudget);
-
-							await this.propagateBalances(cat.category_id);
 
 							if (Math.abs(newBudgeted - oldBudgeted) > 0.001) {
 								const existingItem = await db.sync_queue
