@@ -3941,11 +3941,14 @@
 				const txsInMonth = curBudgetId
 					? await db.transactions
 							.where('[budget_id+date]')
-							.between([curBudgetId, `${yearMonth}-01`], [curBudgetId, `${yearMonth}-31\uffff`])
+							.between(
+								[curBudgetId, `${yearMonth}-01`],
+								[curBudgetId, `${yearMonth}-31T23:59:59.999Z`]
+							)
 							.toArray()
 					: await db.transactions
 							.where('date')
-							.between(`${yearMonth}-01`, `${yearMonth}-31\uffff`)
+							.between(`${yearMonth}-01`, `${yearMonth}-31T23:59:59.999Z`)
 							.toArray();
 
 				const matchedIdsToFetch = txsInMonth

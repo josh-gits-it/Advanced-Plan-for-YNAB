@@ -228,7 +228,7 @@ class BudgetRepository {
 				activeBudgetId
 					? db.monthly_budgets
 							.where('[budget_id+month]')
-							.between([activeBudgetId, activeCutoff], [activeBudgetId, '\uffff'])
+							.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
 							.toArray()
 					: db.monthly_budgets.where('month').aboveOrEqual(activeCutoff).toArray(),
 				activeBudgetId
@@ -248,7 +248,7 @@ class BudgetRepository {
 				activeBudgetId
 					? db.transactions
 							.where('[budget_id+date]')
-							.between([activeBudgetId, activeCutoff], [activeBudgetId, '\uffff'])
+							.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
 							.toArray()
 					: db.transactions.where('date').aboveOrEqual(activeCutoff).toArray(),
 				activeBudgetId

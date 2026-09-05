@@ -5249,7 +5249,7 @@ function clsx(value) {
 	if (typeof value === "object") return clsx$1(value);
 	else return value ?? "";
 }
-var whitespace = [..." 	\n\r\f\xA0\v"];
+var whitespace = [..." 	\n\r\f\xA0\v﻿"];
 /**
 * @param {any} value
 * @param {string | null} [hash]
@@ -11050,45 +11050,43 @@ var EmberSyncManager = class {
 			const existingMetadataMap = /* @__PURE__ */ new Map();
 			const existingTxsMap = /* @__PURE__ */ new Map();
 			const existingSubTxsMap = /* @__PURE__ */ new Map();
-			if (!shouldClear) {
-				const compositeKeysToFetch = [];
-				for (const mcb of mcbs) {
-					if (!mcb?.id || mcb.is_tombstone) continue;
-					const parts = mcb.id.split("/");
-					if (parts.length < 3) continue;
-					const month = parseMonthFromId(mcb.id);
-					const catId = parts[2];
-					compositeKeysToFetch.push([catId, month]);
-				}
-				for (const calc of mcbcs) {
-					if (!calc?.id || calc.is_tombstone) continue;
-					const parts = calc.id.split("/");
-					if (parts.length < 3) continue;
-					const month = parseMonthFromId(calc.id);
-					const catId = parts[2];
-					compositeKeysToFetch.push([catId, month]);
-				}
-				if (compositeKeysToFetch.length > 0) {
-					const uniqueKeysMap = /* @__PURE__ */ new Map();
-					for (const key of compositeKeysToFetch) uniqueKeysMap.set(`${key[0]}_${key[1]}`, key);
-					const uniqueKeys = Array.from(uniqueKeysMap.values());
-					const existingBudgets = (await db.monthly_budgets.bulkGet(uniqueKeys)).filter(Boolean);
-					for (const eb of existingBudgets) existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
-				}
-				const existingMetadata = await db.monthly_metadata.where("budget_id").equals(incomingId).toArray();
-				for (const em of existingMetadata) existingMetadataMap.set(em.month, em);
-				const incomingTxIds = transactions.map((t) => t.id).filter(Boolean);
-				if (incomingTxIds.length > 0 && syncType !== "backfill") for (let i = 0; i < incomingTxIds.length; i += 500) {
-					const chunk = incomingTxIds.slice(i, i + 500);
-					const existingTxs = await db.transactions.where("id").anyOf(chunk).toArray();
-					for (const et of existingTxs) existingTxsMap.set(et.id, et);
-				}
-				const incomingSubTxIds = subtransactions.map((st) => st.id).filter(Boolean);
-				if (incomingSubTxIds.length > 0 && syncType !== "backfill") for (let i = 0; i < incomingSubTxIds.length; i += 500) {
-					const chunk = incomingSubTxIds.slice(i, i + 500);
-					const existingSubTxs = await db.subtransactions.where("id").anyOf(chunk).toArray();
-					for (const est of existingSubTxs) existingSubTxsMap.set(est.id, est);
-				}
+			const compositeKeysToFetch = [];
+			for (const mcb of mcbs) {
+				if (!mcb?.id || mcb.is_tombstone) continue;
+				const parts = mcb.id.split("/");
+				if (parts.length < 3) continue;
+				const month = parseMonthFromId(mcb.id);
+				const catId = parts[2];
+				compositeKeysToFetch.push([catId, month]);
+			}
+			for (const calc of mcbcs) {
+				if (!calc?.id || calc.is_tombstone) continue;
+				const parts = calc.id.split("/");
+				if (parts.length < 3) continue;
+				const month = parseMonthFromId(calc.id);
+				const catId = parts[2];
+				compositeKeysToFetch.push([catId, month]);
+			}
+			if (compositeKeysToFetch.length > 0) {
+				const uniqueKeysMap = /* @__PURE__ */ new Map();
+				for (const key of compositeKeysToFetch) uniqueKeysMap.set(`${key[0]}_${key[1]}`, key);
+				const uniqueKeys = Array.from(uniqueKeysMap.values());
+				const existingBudgets = (await db.monthly_budgets.bulkGet(uniqueKeys)).filter(Boolean);
+				for (const eb of existingBudgets) existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
+			}
+			const existingMetadata = await db.monthly_metadata.where("budget_id").equals(incomingId).toArray();
+			for (const em of existingMetadata) existingMetadataMap.set(em.month, em);
+			const incomingTxIds = transactions.map((t) => t.id).filter(Boolean);
+			if (incomingTxIds.length > 0 && syncType !== "backfill") for (let i = 0; i < incomingTxIds.length; i += 500) {
+				const chunk = incomingTxIds.slice(i, i + 500);
+				const existingTxs = await db.transactions.where("id").anyOf(chunk).toArray();
+				for (const et of existingTxs) existingTxsMap.set(et.id, et);
+			}
+			const incomingSubTxIds = subtransactions.map((st) => st.id).filter(Boolean);
+			if (incomingSubTxIds.length > 0 && syncType !== "backfill") for (let i = 0; i < incomingSubTxIds.length; i += 500) {
+				const chunk = incomingSubTxIds.slice(i, i + 500);
+				const existingSubTxs = await db.subtransactions.where("id").anyOf(chunk).toArray();
+				for (const est of existingSubTxs) existingSubTxsMap.set(est.id, est);
 			}
 			const groupsToPut = [];
 			for (const group of masterCategories) {
@@ -11132,7 +11130,7 @@ var EmberSyncManager = class {
 				});
 			}
 			if (groupsToPut.length > 0) {
-				if (!shouldClear && isBudgetSwitch) {
+				if (isBudgetSwitch) {
 					const incomingGroupIds = new Set(groupsToPut.map((g) => g.group_id));
 					const orphanedGroupIds = (await db.category_groups.where("budget_id").equals(incomingId).toArray()).filter((g) => !incomingGroupIds.has(g.group_id)).map((g) => g.group_id);
 					if (orphanedGroupIds.length > 0) {
@@ -11144,7 +11142,7 @@ var EmberSyncManager = class {
 				hasDBChanges = true;
 			}
 			if (categoriesToPut.length > 0) {
-				if (!shouldClear && isBudgetSwitch) {
+				if (isBudgetSwitch) {
 					const incomingCatIds = new Set(categoriesToPut.map((c) => c.category_id));
 					const orphanedCatIds = (await db.categories.where("budget_id").equals(incomingId).toArray()).filter((c) => !incomingCatIds.has(c.category_id)).map((c) => c.category_id);
 					if (orphanedCatIds.length > 0) {
@@ -11934,12 +11932,12 @@ var BudgetRepository = class {
 			const [rawCats, rawGroups, rawBudgets, rawMetadata, rawQueue, schedTxs, schedSubtxs, activeWindowTxs, uncatSubtxs] = await Promise.all([
 				activeBudgetId ? db.categories.where("budget_id").equals(activeBudgetId).toArray() : db.categories.toArray(),
 				activeBudgetId ? db.category_groups.where("budget_id").equals(activeBudgetId).toArray() : db.category_groups.toArray(),
-				activeBudgetId ? db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, ""]).toArray() : db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).toArray(),
+				activeBudgetId ? db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).toArray(),
 				activeBudgetId ? db.monthly_metadata.where("budget_id").equals(activeBudgetId).toArray() : db.monthly_metadata.toArray(),
 				activeBudgetId ? db.sync_queue.filter((item) => !item.budget_id || item.budget_id === activeBudgetId).toArray() : db.sync_queue.toArray(),
 				activeBudgetId ? db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray() : db.scheduled_transactions.toArray(),
 				activeBudgetId ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : db.scheduled_subtransactions.toArray(),
-				activeBudgetId ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, ""]).toArray() : db.transactions.where("date").aboveOrEqual(activeCutoff).toArray(),
+				activeBudgetId ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : db.transactions.where("date").aboveOrEqual(activeCutoff).toArray(),
 				activeBudgetId ? db.subtransactions.where("budget_id").equals(activeBudgetId).filter((st) => !st.deleted && !st.category_id).toArray() : db.subtransactions.filter((st) => !st.deleted && !st.category_id).toArray()
 			]);
 			let cats = rawCats;
@@ -19002,7 +19000,7 @@ function _page($$anchor, $$props) {
 				const curBudgetId = emberSync.activeBudgetId;
 				const subtxs = curBudgetId ? await db.subtransactions.where("budget_id").equals(curBudgetId).toArray() : await db.subtransactions.toArray();
 				const splitParentIds = new Set(subtxs.map((st) => st.transaction_id));
-				const txsInMonth = curBudgetId ? await db.transactions.where("[budget_id+date]").between([curBudgetId, `${yearMonth}-01`], [curBudgetId, `${yearMonth}-31\uffff`]).toArray() : await db.transactions.where("date").between(`${yearMonth}-01`, `${yearMonth}-31\uffff`).toArray();
+				const txsInMonth = curBudgetId ? await db.transactions.where("[budget_id+date]").between([curBudgetId, `${yearMonth}-01`], [curBudgetId, `${yearMonth}-31T23:59:59.999Z`]).toArray() : await db.transactions.where("date").between(`${yearMonth}-01`, `${yearMonth}-31T23:59:59.999Z`).toArray();
 				const matchedIdsToFetch = txsInMonth.map((t) => t.matched_transaction_id).filter((id) => Boolean(id));
 				const fetchedMatched = matchedIdsToFetch.length > 0 ? await db.transactions.bulkGet(matchedIdsToFetch) : [];
 				const matchedTxsMap = new Map(fetchedMatched.filter(Boolean).map((t) => [t.id, t]));

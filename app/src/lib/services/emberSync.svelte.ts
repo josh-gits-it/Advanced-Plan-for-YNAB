@@ -612,71 +612,69 @@ export class EmberSyncManager {
 			const existingTxsMap = new Map<string, any>();
 			const existingSubTxsMap = new Map<string, any>();
 
-			if (!shouldClear) {
-				// Optimize: Load only the specific budgets referenced in the payload's update collections
-				// using Dexie's compound primary index to avoid scanning/loading the entire monthly_budgets table.
-				const compositeKeysToFetch: [string, string][] = [];
-				for (const mcb of mcbs) {
-					if (!mcb?.id || mcb.is_tombstone) continue;
-					const parts = mcb.id.split('/');
-					if (parts.length < 3) continue;
-					const month = parseMonthFromId(mcb.id);
-					const catId = parts[2];
-					compositeKeysToFetch.push([catId, month]);
-				}
-				for (const calc of mcbcs) {
-					if (!calc?.id || calc.is_tombstone) continue;
-					const parts = calc.id.split('/');
-					if (parts.length < 3) continue;
-					const month = parseMonthFromId(calc.id);
-					const catId = parts[2];
-					compositeKeysToFetch.push([catId, month]);
-				}
+			// Optimize: Load only the specific budgets referenced in the payload's update collections
+			// using Dexie's compound primary index to avoid scanning/loading the entire monthly_budgets table.
+			const compositeKeysToFetch: [string, string][] = [];
+			for (const mcb of mcbs) {
+				if (!mcb?.id || mcb.is_tombstone) continue;
+				const parts = mcb.id.split('/');
+				if (parts.length < 3) continue;
+				const month = parseMonthFromId(mcb.id);
+				const catId = parts[2];
+				compositeKeysToFetch.push([catId, month]);
+			}
+			for (const calc of mcbcs) {
+				if (!calc?.id || calc.is_tombstone) continue;
+				const parts = calc.id.split('/');
+				if (parts.length < 3) continue;
+				const month = parseMonthFromId(calc.id);
+				const catId = parts[2];
+				compositeKeysToFetch.push([catId, month]);
+			}
 
-				if (compositeKeysToFetch.length > 0) {
-					const uniqueKeysMap = new Map<string, [string, string]>();
-					for (const key of compositeKeysToFetch) {
-						uniqueKeysMap.set(`${key[0]}_${key[1]}`, key);
-					}
-					const uniqueKeys = Array.from(uniqueKeysMap.values());
-					const existingBudgets = (await db.monthly_budgets.bulkGet(uniqueKeys)).filter(
-						Boolean
-					) as MonthlyBudget[];
-					for (const eb of existingBudgets) {
-						existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
-					}
+			if (compositeKeysToFetch.length > 0) {
+				const uniqueKeysMap = new Map<string, [string, string]>();
+				for (const key of compositeKeysToFetch) {
+					uniqueKeysMap.set(`${key[0]}_${key[1]}`, key);
 				}
-
-				// Pre-load existing monthly metadata for performance, scoped to incomingId
-				const existingMetadata = await db.monthly_metadata
-					.where('budget_id')
-					.equals(incomingId)
-					.toArray();
-				for (const em of existingMetadata) {
-					existingMetadataMap.set(em.month, em);
+				const uniqueKeys = Array.from(uniqueKeysMap.values());
+				const existingBudgets = (await db.monthly_budgets.bulkGet(uniqueKeys)).filter(
+					Boolean
+				) as MonthlyBudget[];
+				for (const eb of existingBudgets) {
+					existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
 				}
+			}
 
-				// Pre-load existing transactions for delta merging (skip during full backfill for speed)
-				const incomingTxIds = transactions.map((t: any) => t.id).filter(Boolean);
-				if (incomingTxIds.length > 0 && syncType !== 'backfill') {
-					for (let i = 0; i < incomingTxIds.length; i += 500) {
-						const chunk = incomingTxIds.slice(i, i + 500);
-						const existingTxs = await db.transactions.where('id').anyOf(chunk).toArray();
-						for (const et of existingTxs) {
-							existingTxsMap.set(et.id, et);
-						}
+			// Pre-load existing monthly metadata for performance, scoped to incomingId
+			const existingMetadata = await db.monthly_metadata
+				.where('budget_id')
+				.equals(incomingId)
+				.toArray();
+			for (const em of existingMetadata) {
+				existingMetadataMap.set(em.month, em);
+			}
+
+			// Pre-load existing transactions for delta merging (skip during full backfill for speed)
+			const incomingTxIds = transactions.map((t: any) => t.id).filter(Boolean);
+			if (incomingTxIds.length > 0 && syncType !== 'backfill') {
+				for (let i = 0; i < incomingTxIds.length; i += 500) {
+					const chunk = incomingTxIds.slice(i, i + 500);
+					const existingTxs = await db.transactions.where('id').anyOf(chunk).toArray();
+					for (const et of existingTxs) {
+						existingTxsMap.set(et.id, et);
 					}
 				}
+			}
 
-				// Pre-load existing subtransactions for delta merging (skip during full backfill for speed)
-				const incomingSubTxIds = subtransactions.map((st: any) => st.id).filter(Boolean);
-				if (incomingSubTxIds.length > 0 && syncType !== 'backfill') {
-					for (let i = 0; i < incomingSubTxIds.length; i += 500) {
-						const chunk = incomingSubTxIds.slice(i, i + 500);
-						const existingSubTxs = await db.subtransactions.where('id').anyOf(chunk).toArray();
-						for (const est of existingSubTxs) {
-							existingSubTxsMap.set(est.id, est);
-						}
+			// Pre-load existing subtransactions for delta merging (skip during full backfill for speed)
+			const incomingSubTxIds = subtransactions.map((st: any) => st.id).filter(Boolean);
+			if (incomingSubTxIds.length > 0 && syncType !== 'backfill') {
+				for (let i = 0; i < incomingSubTxIds.length; i += 500) {
+					const chunk = incomingSubTxIds.slice(i, i + 500);
+					const existingSubTxs = await db.subtransactions.where('id').anyOf(chunk).toArray();
+					for (const est of existingSubTxs) {
+						existingSubTxsMap.set(est.id, est);
 					}
 				}
 			}
@@ -736,7 +734,7 @@ export class EmberSyncManager {
 			}
 
 			if (groupsToPut.length > 0) {
-				if (!shouldClear && isBudgetSwitch) {
+				if (isBudgetSwitch) {
 					// Remove any existing category groups not in the incoming active set (scoped to incoming active budget)
 					const incomingGroupIds = new Set(groupsToPut.map((g) => g.group_id));
 					const allExistingGroups = await db.category_groups
@@ -757,7 +755,7 @@ export class EmberSyncManager {
 				hasDBChanges = true;
 			}
 			if (categoriesToPut.length > 0) {
-				if (!shouldClear && isBudgetSwitch) {
+				if (isBudgetSwitch) {
 					// Remove any existing categories not in the incoming active set (scoped to incoming active budget)
 					const incomingCatIds = new Set(categoriesToPut.map((c) => c.category_id));
 					const allExistingCats = await db.categories
