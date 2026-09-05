@@ -2713,16 +2713,14 @@
 
 					// 2. Budget switch detection
 					const incomingBudgetId = budget_version.budget_id;
-					const oldBudgetId = localStorage.getItem('ynab_budget_id');
-					if (oldBudgetId && oldBudgetId !== incomingBudgetId) {
+					if (incomingBudgetId && emberSync.activeBudgetId !== incomingBudgetId) {
 						console.warn(
-							`[Advanced Plan] Budget switch detected in getInitialUserData: ${oldBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`
+							`[Advanced Plan] Budget switch detected in getInitialUserData: ${emberSync.activeBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`
 						);
-						localStorage.setItem('ynab_budget_id', incomingBudgetId);
 						emberSync.activeBudgetId = incomingBudgetId;
+						budgetRepository.clearInMemoryState();
 						await budgetRepository.refreshAllFromDB();
-					} else if (!oldBudgetId) {
-						localStorage.setItem('ynab_budget_id', incomingBudgetId);
+					} else if (!emberSync.activeBudgetId && incomingBudgetId) {
 						emberSync.activeBudgetId = incomingBudgetId;
 					}
 				}
@@ -2732,9 +2730,8 @@
 					console.warn(
 						`[Advanced Plan] BUDGET_SWITCH_STARTING in +page.svelte: switching to ${budgetId}`
 					);
-					localStorage.setItem('ynab_budget_id', budgetId);
-					localStorage.setItem('ynab_active_budget_id', budgetId);
 					emberSync.activeBudgetId = budgetId;
+					budgetRepository.clearInMemoryState();
 					await budgetRepository.refreshAllFromDB();
 				}
 			}

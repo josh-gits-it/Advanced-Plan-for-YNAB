@@ -1236,21 +1236,29 @@ function handleFetchBudget(requestedBudgetId?: string) {
 		if (owner) {
 			const budgetService = owner.lookup('service:budget');
 			if (budgetService && budgetService.budgetViewModel) {
-				const em = budgetService.budgetViewModel.getEntityManager();
-				if (em) {
-					const extracted = scrapeEmberMemory(em);
-					if (extracted) {
-						console.log(
-							'[Advanced Plan Bridge] Scraped Ember memory successfully for budget:',
-							activeBudget
-						);
-						forwardCatalogResponse(extracted, '', 'ember_memory_ingest');
-						emberScrapeSuccess = true;
-					} else {
-						console.warn('[Advanced Plan Bridge] scrapeEmberMemory returned null.');
-					}
+				const bvm = budgetService.budgetViewModel;
+				const bvmVersionId = bvm.budgetVersionId || bvm.get?.('budgetVersionId');
+				if (activeBudget && bvmVersionId && bvmVersionId !== activeBudget) {
+					console.warn(
+						`[Advanced Plan Bridge] Ember budgetViewModel (${bvmVersionId}) does not match requested budget (${activeBudget}). Skipping stale Ember memory scrape.`
+					);
 				} else {
-					console.warn('[Advanced Plan Bridge] getEntityManager returned null.');
+					const em = bvm.getEntityManager();
+					if (em) {
+						const extracted = scrapeEmberMemory(em);
+						if (extracted) {
+							console.log(
+								'[Advanced Plan Bridge] Scraped Ember memory successfully for budget:',
+								activeBudget
+							);
+							forwardCatalogResponse(extracted, '', 'ember_memory_ingest');
+							emberScrapeSuccess = true;
+						} else {
+							console.warn('[Advanced Plan Bridge] scrapeEmberMemory returned null.');
+						}
+					} else {
+						console.warn('[Advanced Plan Bridge] getEntityManager returned null.');
+					}
 				}
 			} else {
 				console.warn('[Advanced Plan Bridge] budgetViewModel not found on service:budget.');

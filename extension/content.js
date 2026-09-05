@@ -10705,8 +10705,19 @@ var EmberSyncManager = class {
 		}
 		return item.budgeted;
 	}
+	extractBudgetIdFromUrl() {
+		if (typeof window === "undefined") return "";
+		try {
+			const match = window.location.pathname.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i);
+			if (match && /^[0-9a-f-]{36}$/i.test(match[1])) return match[1].trim();
+		} catch {}
+		return "";
+	}
 	constructor() {
-		if (typeof window !== "undefined") this.loadSessionState();
+		if (typeof window !== "undefined") {
+			this.activeBudgetId = this.extractBudgetIdFromUrl();
+			this.loadSessionState(this.activeBudgetId);
+		}
 	}
 	setStatus(newStatus, errorMsg = "") {
 		this.status = newStatus;
@@ -10745,47 +10756,90 @@ var EmberSyncManager = class {
 	set isInitialBackfillComplete(value) {
 		set(this.#isInitialBackfillComplete, value, true);
 	}
-	loadSessionState() {
-		if (this.initPromise) return this.initPromise;
+	saveSessionState(budgetId) {
+		const bId = budgetId || this.activeBudgetId || this.extractBudgetIdFromUrl();
+		if (!bId) return;
+		const accountsKey = `ynab_accounts_${bId}`;
+		const accountMetaKey = `ynab_account_meta_${bId}`;
+		const payeesKey = `ynab_payees_${bId}`;
+		const backfillKey = `ynab_initial_backfill_complete_${bId}`;
+		const ingestedKey = `ynab_has_ingested_real_data_${bId}`;
+		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({
+			[accountsKey]: this.accounts,
+			[accountMetaKey]: this.accountMeta,
+			[payeesKey]: this.payees,
+			[backfillKey]: this.isInitialBackfillComplete,
+			[ingestedKey]: this.hasIngestedRealData,
+			ynab_last_visited_budget_id: bId
+		});
+		if (typeof localStorage !== "undefined") try {
+			localStorage.setItem(accountsKey, JSON.stringify(this.accounts));
+			localStorage.setItem(accountMetaKey, JSON.stringify(this.accountMeta));
+			localStorage.setItem(payeesKey, JSON.stringify(this.payees));
+			localStorage.setItem(backfillKey, String(this.isInitialBackfillComplete));
+			localStorage.setItem(ingestedKey, String(this.hasIngestedRealData));
+			localStorage.setItem("ynab_last_visited_budget_id", bId);
+		} catch (e) {
+			console.warn("[Advanced Plan] Failed to save session state to localStorage:", e);
+		}
+	}
+	loadSessionState(targetBudgetId) {
+		const urlBudgetId = this.extractBudgetIdFromUrl();
+		const bId = targetBudgetId || urlBudgetId || this.activeBudgetId;
+		if (bId && this.activeBudgetId !== bId) this.activeBudgetId = bId;
 		this.initPromise = (async () => {
+			const currentId = this.activeBudgetId || bId;
+			const accountsKey = currentId ? `ynab_accounts_${currentId}` : "ynab_accounts";
+			const accountMetaKey = currentId ? `ynab_account_meta_${currentId}` : "ynab_account_meta";
+			const payeesKey = currentId ? `ynab_payees_${currentId}` : "ynab_payees";
+			const backfillKey = currentId ? `ynab_initial_backfill_complete_${currentId}` : "ynab_initial_backfill_complete";
+			const ingestedKey = currentId ? `ynab_has_ingested_real_data_${currentId}` : "ynab_has_ingested_real_data";
 			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
 				const data = await new Promise((resolve) => {
 					chrome.storage.local.get([
-						"ynab_active_budget_id",
-						"ynab_has_ingested_real_data",
-						"ynab_initial_backfill_complete",
+						accountsKey,
+						accountMetaKey,
+						payeesKey,
+						backfillKey,
+						ingestedKey,
 						"ynab_accounts",
 						"ynab_account_meta",
-						"ynab_payees"
+						"ynab_payees",
+						"ynab_has_ingested_real_data",
+						"ynab_initial_backfill_complete",
+						"ynab_last_visited_budget_id"
 					], resolve);
 				});
-				this.activeBudgetId = data.ynab_active_budget_id || "";
-				this.hasIngestedRealData = !!data.ynab_has_ingested_real_data;
-				this.isInitialBackfillComplete = !!data.ynab_initial_backfill_complete;
-				this.accounts = data.ynab_accounts || {};
-				this.accountMeta = data.ynab_account_meta || {};
-				this.payees = data.ynab_payees || {};
-				console.log(`[Advanced Plan] Loaded session state from chrome.storage.local: activeBudgetId="${this.activeBudgetId}", hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`);
+				if (!this.activeBudgetId && data.ynab_last_visited_budget_id) this.activeBudgetId = data.ynab_last_visited_budget_id;
+				this.accounts = data[accountsKey] || data.ynab_accounts || {};
+				this.accountMeta = data[accountMetaKey] || data.ynab_account_meta || {};
+				this.payees = data[payeesKey] || data.ynab_payees || {};
+				this.hasIngestedRealData = !!(data[ingestedKey] ?? data.ynab_has_ingested_real_data);
+				this.isInitialBackfillComplete = !!(data[backfillKey] ?? data.ynab_initial_backfill_complete);
+				console.log(`[Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`);
 			} else if (typeof localStorage !== "undefined") {
-				this.activeBudgetId = localStorage.getItem("ynab_active_budget_id") || "";
-				this.hasIngestedRealData = localStorage.getItem("ynab_has_ingested_real_data") === "true";
-				this.isInitialBackfillComplete = localStorage.getItem("ynab_initial_backfill_complete") === "true";
+				if (!this.activeBudgetId) this.activeBudgetId = localStorage.getItem("ynab_last_visited_budget_id") || "";
+				this.hasIngestedRealData = (localStorage.getItem(ingestedKey) ?? localStorage.getItem("ynab_has_ingested_real_data")) === "true";
+				this.isInitialBackfillComplete = (localStorage.getItem(backfillKey) ?? localStorage.getItem("ynab_initial_backfill_complete")) === "true";
 				try {
-					this.accounts = JSON.parse(localStorage.getItem("ynab_accounts") || "{}");
+					const rawAccounts = localStorage.getItem(accountsKey) || localStorage.getItem("ynab_accounts");
+					this.accounts = rawAccounts ? JSON.parse(rawAccounts) : {};
 				} catch (e) {
 					this.accounts = {};
 				}
 				try {
-					this.accountMeta = JSON.parse(localStorage.getItem("ynab_account_meta") || "{}");
+					const rawMeta = localStorage.getItem(accountMetaKey) || localStorage.getItem("ynab_account_meta");
+					this.accountMeta = rawMeta ? JSON.parse(rawMeta) : {};
 				} catch (e) {
 					this.accountMeta = {};
 				}
 				try {
-					this.payees = JSON.parse(localStorage.getItem("ynab_payees") || "{}");
+					const rawPayees = localStorage.getItem(payeesKey) || localStorage.getItem("ynab_payees");
+					this.payees = rawPayees ? JSON.parse(rawPayees) : {};
 				} catch (e) {
 					this.payees = {};
 				}
-				console.log(`[Advanced Plan] Loaded session state from localStorage: activeBudgetId="${this.activeBudgetId}", hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`);
+				console.log(`[Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`);
 			}
 		})();
 		return this.initPromise;
@@ -10859,18 +10913,10 @@ var EmberSyncManager = class {
 				this.hasIngestedRealData = true;
 				this.isInitialBackfillComplete = false;
 				this.recentlyEditedBudgets.clear();
-				if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({
-					ynab_active_budget_id: budgetId,
-					ynab_has_ingested_real_data: true,
-					ynab_initial_backfill_complete: false
-				});
-				if (typeof localStorage !== "undefined") {
-					localStorage.setItem("ynab_active_budget_id", budgetId);
-					localStorage.setItem("ynab_budget_id", budgetId);
-					localStorage.setItem("ynab_has_ingested_real_data", "true");
-					localStorage.setItem("ynab_initial_backfill_complete", "false");
-				}
+				this.loadSessionState(budgetId);
+				this.saveSessionState(budgetId);
 				this.setStatus("loading");
+				budgetRepository.clearInMemoryState();
 				await budgetRepository.refreshAllFromDB();
 				this.requestBudget(budgetId);
 			}
@@ -10882,8 +10928,7 @@ var EmberSyncManager = class {
 				if (!this.hasIngestedRealData || categoriesCount === 0) {
 					this.setStatus("loading");
 					this.isInitialBackfillComplete = false;
-					if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ynab_initial_backfill_complete: false });
-					if (typeof localStorage !== "undefined") localStorage.setItem("ynab_initial_backfill_complete", "false");
+					this.saveSessionState();
 					if (this.backfillTimeout) clearTimeout(this.backfillTimeout);
 					this.backfillTimeout = setTimeout(() => {
 						if (this.status === "loading") this.setStatus("ready");
@@ -10964,28 +11009,16 @@ var EmberSyncManager = class {
 			this.hasIngestedRealData = true;
 			this.isInitialBackfillComplete = false;
 			this.recentlyEditedBudgets.clear();
-			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({
-				ynab_active_budget_id: incomingId,
-				ynab_has_ingested_real_data: true,
-				ynab_initial_backfill_complete: false
-			});
-			if (typeof localStorage !== "undefined") {
-				localStorage.setItem("ynab_active_budget_id", incomingId);
-				localStorage.setItem("ynab_budget_id", incomingId);
-				localStorage.setItem("ynab_has_ingested_real_data", "true");
-				localStorage.setItem("ynab_initial_backfill_complete", "false");
-			}
+			this.loadSessionState(incomingId);
+			this.saveSessionState(incomingId);
+			budgetRepository.clearInMemoryState();
 			await budgetRepository.refreshAllFromDB();
 			this.requestBudget(incomingId);
 		}
 		const idToStore = budgetVersionId || budgetId;
 		if (idToStore) {
 			this.activeBudgetId = idToStore;
-			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ynab_active_budget_id: idToStore });
-			if (typeof localStorage !== "undefined") {
-				localStorage.setItem("ynab_active_budget_id", idToStore);
-				localStorage.setItem("ynab_budget_id", idToStore);
-			}
+			this.saveSessionState(idToStore);
 		}
 		if (budgetVersionId) this.activeBudgetVersionId = budgetVersionId;
 		if (activeUserId) this.activeUserId = activeUserId;
@@ -10993,21 +11026,18 @@ var EmberSyncManager = class {
 		const hasRealCatalogData = mcbs.length > 0 || mcbcs.length > 0 || masterCategories.length > 0 || serverKnowledge > 0;
 		if (syncType === "backfill" && hasRealCatalogData) {
 			this.isInitialBackfillComplete = true;
-			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ynab_initial_backfill_complete: true });
-			if (typeof localStorage !== "undefined") localStorage.setItem("ynab_initial_backfill_complete", "true");
+			this.saveSessionState(idToStore || incomingId);
 		}
 		if (!(masterCategories.length > 0 || subcategories.length > 0 || mcbs.length > 0 || mcbcs.length > 0 || monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0 || transactions.length > 0 || subtransactions.length > 0 || payees.length > 0 || accounts.length > 0 || scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0)) {
 			console.warn("[Advanced Plan Ingest] Ingest catalog data called with no entities. Skipping DB transaction.");
 			this.hasIngestedRealData = true;
-			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ynab_has_ingested_real_data: true });
-			if (typeof localStorage !== "undefined") localStorage.setItem("ynab_has_ingested_real_data", "true");
+			this.saveSessionState(incomingId);
 			return;
 		}
 		const hasCategoryDefinitions = masterCategories.length > 0 || subcategories.length > 0;
 		if (!this.hasIngestedRealData && hasCategoryDefinitions) {
 			this.hasIngestedRealData = true;
-			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ynab_has_ingested_real_data: true });
-			if (typeof localStorage !== "undefined") localStorage.setItem("ynab_has_ingested_real_data", "true");
+			this.saveSessionState(incomingId);
 			this.clearPromise = (async () => {
 				try {
 					await db.transaction("rw", [
@@ -11105,8 +11135,13 @@ var EmberSyncManager = class {
 			const groupIdSet = new Set(groupsToPut.map((g) => g.group_id));
 			for (const cat of subcategories) {
 				if (!cat?.id || cat.is_tombstone) continue;
-				if (cat.internal_name === "Category/__ImmediateIncome__") localStorage.setItem("ynab_immediate_income_category_id", cat.id);
-				else if (cat.internal_name === "Category/__DeferredIncome__") localStorage.setItem("ynab_deferred_income_category_id", cat.id);
+				if (cat.internal_name === "Category/__ImmediateIncome__") {
+					localStorage.setItem(`ynab_immediate_income_category_id_${incomingId}`, cat.id);
+					localStorage.setItem("ynab_immediate_income_category_id", cat.id);
+				} else if (cat.internal_name === "Category/__DeferredIncome__") {
+					localStorage.setItem(`ynab_deferred_income_category_id_${incomingId}`, cat.id);
+					localStorage.setItem("ynab_deferred_income_category_id", cat.id);
+				}
 				if (!groupIdSet.has(cat.entities_master_category_id)) continue;
 				categoriesToPut.push({
 					category_id: cat.id,
@@ -11339,10 +11374,7 @@ var EmberSyncManager = class {
 					payeesChanged = true;
 				}
 			}
-			if (payeesChanged) {
-				if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ynab_payees: this.payees });
-				else if (typeof localStorage !== "undefined") localStorage.setItem("ynab_payees", JSON.stringify(this.payees));
-			}
+			if (payeesChanged) this.saveSessionState(incomingId);
 			const payeeMap = new Map(Object.entries(this.payees));
 			for (const p of payees) if (p && p.id && !p.is_tombstone) {
 				const pName = p.name || p.payee_name || p.payeeName || "";
@@ -11372,16 +11404,7 @@ var EmberSyncManager = class {
 					accountsChanged = true;
 				}
 			}
-			if (accountsChanged) {
-				if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({
-					ynab_accounts: this.accounts,
-					ynab_account_meta: this.accountMeta
-				});
-				else if (typeof localStorage !== "undefined") {
-					localStorage.setItem("ynab_accounts", JSON.stringify(this.accounts));
-					localStorage.setItem("ynab_account_meta", JSON.stringify(this.accountMeta));
-				}
-			}
+			if (accountsChanged) this.saveSessionState(incomingId);
 			const accountMap = new Map(Object.entries(this.accounts));
 			const txsToPut = [];
 			const txsToDelete = [];
@@ -11594,8 +11617,7 @@ var EmberSyncManager = class {
 			console.warn("[Advanced Plan] Failed to refresh queue length:", err);
 		});
 		this.hasIngestedRealData = true;
-		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ynab_has_ingested_real_data: true });
-		if (typeof localStorage !== "undefined") localStorage.setItem("ynab_has_ingested_real_data", "true");
+		this.saveSessionState(incomingId);
 		masterCategories.filter((g) => !g.is_tombstone && !g.internal_name).length;
 		subcategories.filter((c) => !c.is_tombstone).length;
 		mcbs.filter((m) => !m.is_tombstone).length;
@@ -11890,6 +11912,18 @@ var BudgetRepository = class {
 	set _activityHasTransactions(value) {
 		set(this.#_activityHasTransactions, value, true);
 	}
+	clearInMemoryState() {
+		this._categories = [];
+		this._groups = [];
+		this._monthlyBudgets = [];
+		this._monthlyBudgetedTotals = {};
+		this._monthlyOverspendingTotals = {};
+		this._monthlyMetadataList = [];
+		this._scheduledTransactions = [];
+		this._uncategorizedTransactions = [];
+		this._activityHasTransactions = /* @__PURE__ */ new Set();
+		this._loading = true;
+	}
 	_subs = [];
 	_refreshTimeout = null;
 	constructor() {
@@ -11928,32 +11962,27 @@ var BudgetRepository = class {
 			const today = /* @__PURE__ */ new Date();
 			const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-01`;
 			const activeCutoff = adjustMonthStr(currentMonthStr, -24);
-			const activeBudgetId = emberSync.activeBudgetId || (typeof localStorage !== "undefined" ? localStorage.getItem("ynab_active_budget_id") || localStorage.getItem("ynab_budget_id") : "") || "";
+			const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
+			if (!activeBudgetId) {
+				console.warn("[Advanced Plan DB Refresh] No activeBudgetId available; skipping query.");
+				return;
+			}
 			const [rawCats, rawGroups, rawBudgets, rawMetadata, rawQueue, schedTxs, schedSubtxs, activeWindowTxs, uncatSubtxs] = await Promise.all([
-				activeBudgetId ? db.categories.where("budget_id").equals(activeBudgetId).toArray() : db.categories.toArray(),
-				activeBudgetId ? db.category_groups.where("budget_id").equals(activeBudgetId).toArray() : db.category_groups.toArray(),
-				activeBudgetId ? db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).toArray(),
-				activeBudgetId ? db.monthly_metadata.where("budget_id").equals(activeBudgetId).toArray() : db.monthly_metadata.toArray(),
-				activeBudgetId ? db.sync_queue.filter((item) => !item.budget_id || item.budget_id === activeBudgetId).toArray() : db.sync_queue.toArray(),
-				activeBudgetId ? db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray() : db.scheduled_transactions.toArray(),
-				activeBudgetId ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : db.scheduled_subtransactions.toArray(),
-				activeBudgetId ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : db.transactions.where("date").aboveOrEqual(activeCutoff).toArray(),
-				activeBudgetId ? db.subtransactions.where("budget_id").equals(activeBudgetId).filter((st) => !st.deleted && !st.category_id).toArray() : db.subtransactions.filter((st) => !st.deleted && !st.category_id).toArray()
+				db.categories.where("budget_id").equals(activeBudgetId).toArray(),
+				db.category_groups.where("budget_id").equals(activeBudgetId).toArray(),
+				db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray(),
+				db.monthly_metadata.where("budget_id").equals(activeBudgetId).toArray(),
+				db.sync_queue.filter((item) => !item.budget_id || item.budget_id === activeBudgetId).toArray(),
+				db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray(),
+				db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray(),
+				db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray(),
+				db.subtransactions.where("budget_id").equals(activeBudgetId).filter((st) => !st.deleted && !st.category_id).toArray()
 			]);
 			let cats = rawCats;
 			let groups = rawGroups;
 			let allBudgets = rawBudgets;
 			let metadataList = rawMetadata;
 			let queue = rawQueue;
-			if (activeBudgetId && cats.length === 0) {
-				const unpartitionedCats = await db.categories.filter((c) => !c.budget_id).toArray();
-				if (unpartitionedCats.length > 0) {
-					cats = unpartitionedCats;
-					groups = await db.category_groups.filter((g) => !g.budget_id).toArray();
-					allBudgets = await db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).filter((b) => !b.budget_id).toArray();
-					metadataList = await db.monthly_metadata.filter((m) => !m.budget_id).toArray();
-				}
-			}
 			cats.sort((a, b) => {
 				const sa = a.sort_order ?? 0;
 				const sb = b.sort_order ?? 0;
@@ -12325,8 +12354,12 @@ var BudgetRepository = class {
 		if (this._isHydratingHistory) return;
 		this._isHydratingHistory = true;
 		try {
-			const activeBudgetId = emberSync.activeBudgetId || (typeof localStorage !== "undefined" ? localStorage.getItem("ynab_active_budget_id") || localStorage.getItem("ynab_budget_id") : "") || "";
-			const historicalBudgets = activeBudgetId ? await db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, ""], [activeBudgetId, cutoffMonth], true, false).toArray() : await db.monthly_budgets.where("month").below(cutoffMonth).toArray();
+			const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
+			if (!activeBudgetId) {
+				this._isHydratingHistory = false;
+				return;
+			}
+			const historicalBudgets = await db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, ""], [activeBudgetId, cutoffMonth], true, false).toArray();
 			if (historicalBudgets.length === 0) {
 				this._isHydratingHistory = false;
 				return;
@@ -12357,9 +12390,10 @@ var BudgetRepository = class {
 	*/
 	async ensureMonthLoaded(month) {
 		if (this._monthlyBudgets.some((b) => b.month === month)) return;
-		const activeBudgetId = emberSync.activeBudgetId || (typeof localStorage !== "undefined" ? localStorage.getItem("ynab_active_budget_id") || localStorage.getItem("ynab_budget_id") : "") || "";
+		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
+		if (!activeBudgetId) return;
 		try {
-			const monthBudgets = activeBudgetId ? await db.monthly_budgets.where("[budget_id+month]").equals([activeBudgetId, month]).toArray() : await db.monthly_budgets.where("month").equals(month).toArray();
+			const monthBudgets = await db.monthly_budgets.where("[budget_id+month]").equals([activeBudgetId, month]).toArray();
 			if (monthBudgets.length > 0) {
 				const existingKeySet = new Set(this._monthlyBudgets.map((b) => `${b.category_id}_${b.month}`));
 				const missing = monthBudgets.filter((b) => !existingKeySet.has(`${b.category_id}_${b.month}`));
@@ -18323,24 +18357,19 @@ function _page($$anchor, $$props) {
 					if (budget_version.currency_format) localStorage.setItem("ynab_currency_format", typeof budget_version.currency_format === "string" ? budget_version.currency_format : JSON.stringify(budget_version.currency_format));
 					if (budget_version.date_format) localStorage.setItem("ynab_date_format", typeof budget_version.date_format === "string" ? budget_version.date_format : JSON.stringify(budget_version.date_format));
 					const incomingBudgetId = budget_version.budget_id;
-					const oldBudgetId = localStorage.getItem("ynab_budget_id");
-					if (oldBudgetId && oldBudgetId !== incomingBudgetId) {
-						console.warn(`[Advanced Plan] Budget switch detected in getInitialUserData: ${oldBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`);
-						localStorage.setItem("ynab_budget_id", incomingBudgetId);
+					if (incomingBudgetId && emberSync.activeBudgetId !== incomingBudgetId) {
+						console.warn(`[Advanced Plan] Budget switch detected in getInitialUserData: ${emberSync.activeBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`);
 						emberSync.activeBudgetId = incomingBudgetId;
+						budgetRepository.clearInMemoryState();
 						await budgetRepository.refreshAllFromDB();
-					} else if (!oldBudgetId) {
-						localStorage.setItem("ynab_budget_id", incomingBudgetId);
-						emberSync.activeBudgetId = incomingBudgetId;
-					}
+					} else if (!emberSync.activeBudgetId && incomingBudgetId) emberSync.activeBudgetId = incomingBudgetId;
 				}
 			} else if (type === "BUDGET_SWITCH_STARTING") {
 				const { budgetId } = payload || {};
 				if (budgetId && emberSync.activeBudgetId !== budgetId) {
 					console.warn(`[Advanced Plan] BUDGET_SWITCH_STARTING in +page.svelte: switching to ${budgetId}`);
-					localStorage.setItem("ynab_budget_id", budgetId);
-					localStorage.setItem("ynab_active_budget_id", budgetId);
 					emberSync.activeBudgetId = budgetId;
+					budgetRepository.clearInMemoryState();
 					await budgetRepository.refreshAllFromDB();
 				}
 			}
