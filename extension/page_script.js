@@ -564,6 +564,11 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		}
 		if (beBudget.id) capturedBudgetVersionId = beBudget.id;
 	}
+	const currentActiveBudget = extractBudgetVersionFromPage();
+	if (currentActiveBudget) {
+		capturedBudgetId = currentActiveBudget;
+		if (!capturedBudgetVersionId) capturedBudgetVersionId = currentActiveBudget;
+	}
 	const masterCategories = entities.be_master_categories || [];
 	const subcategories = entities.be_subcategories || [];
 	const mcbs = entities.be_monthly_subcategory_budgets || [];
@@ -629,7 +634,7 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 			namespace: NAMESPACE,
 			type: "BUDGET_DATA_RESPONSE",
 			payload: {
-				budgetVersionId: capturedBudgetVersionId,
+				budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
 				budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
 				activeUserId: capturedActiveUserId,
 				serverKnowledge,
@@ -662,7 +667,7 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		subtransactions,
 		payees,
 		accounts,
-		budgetVersionId: capturedBudgetVersionId,
+		budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
 		budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
 		activeUserId: capturedActiveUserId,
 		serverKnowledge,
@@ -755,10 +760,13 @@ function scrapeEmberMemory(em, includeTransactions = true) {
 var pendingBackfill = false;
 var cachedPayloads = [];
 var notifyUndoRedoState = null;
-function handleFetchBudget() {
+function handleFetchBudget(requestedBudgetId) {
 	tryHookUndoRedo();
-	capturedBudgetId = extractBudgetVersionFromPage();
-	if (!capturedBudgetVersionId) capturedBudgetVersionId = capturedBudgetId;
+	const activeBudget = requestedBudgetId || extractBudgetVersionFromPage();
+	if (activeBudget) {
+		capturedBudgetId = activeBudget;
+		capturedBudgetVersionId = activeBudget;
+	}
 	const hasNativeBootstrap = cachedPayloads.some((p) => p.syncType === "bootstrap");
 	let emberScrapeSuccess = false;
 	try {
@@ -770,7 +778,7 @@ function handleFetchBudget() {
 				if (em) {
 					const extracted = scrapeEmberMemory(em);
 					if (extracted) {
-						console.log("[Advanced Plan Bridge] Scraped Ember memory successfully.");
+						console.log("[Advanced Plan Bridge] Scraped Ember memory successfully for budget:", activeBudget);
 						forwardCatalogResponse(extracted, "", "ember_memory_ingest");
 						emberScrapeSuccess = true;
 					} else console.warn("[Advanced Plan Bridge] scrapeEmberMemory returned null.");
@@ -807,39 +815,26 @@ function handleFetchBudget() {
 }
 function extractBudgetVersionFromPage() {
 	try {
-		const owner = getEmberOwner();
-		if (owner) {
-			try {
-				const budgetService = owner.lookup("service:budget");
-				const activeBudget = budgetService?.activeBudget || budgetService?.budget;
-				if (activeBudget) {
-					const budgetId = safeGet(activeBudget, "budgetId") || safeGet(activeBudget, "budget_id");
-					if (budgetId && /^[0-9a-f-]{36}$/i.test(budgetId.trim())) return budgetId.trim();
-				}
-			} catch {}
-			const store = owner.lookup("service:store");
-			if (store) for (const name of [
-				"budget",
-				"be_budget",
-				"be-budget",
-				"budget-version"
-			]) try {
-				const peeked = store.peekAll(name);
-				if (peeked && peeked.length > 0) {
-					const record = peeked.toArray()[0];
-					const budgetId = safeGet(record, "budgetId") || safeGet(record, "budget_id");
-					if (budgetId && /^[0-9a-f-]{36}$/i.test(budgetId.trim())) return budgetId.trim();
-				}
-			} catch {}
-		}
-	} catch {}
-	try {
 		const pathMatch = window.location.pathname.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i);
-		if (pathMatch) return pathMatch[1];
+		if (pathMatch && /^[0-9a-f-]{36}$/i.test(pathMatch[1])) return pathMatch[1].trim();
 	} catch {}
 	try {
 		const docBudget = document.documentElement.getAttribute("data-ynab-active-budget-id");
 		if (docBudget && /^[0-9a-f-]{36}$/i.test(docBudget.trim())) return docBudget.trim();
+	} catch {}
+	try {
+		const owner = getEmberOwner();
+		if (owner) {
+			const budgetService = owner.lookup("service:budget");
+			const bvm = budgetService?.budgetViewModel;
+			const bvmVersionId = bvm?.budgetVersionId || bvm?.get?.("budgetVersionId");
+			if (bvmVersionId && /^[0-9a-f-]{36}$/i.test(bvmVersionId.trim())) return bvmVersionId.trim();
+			const activeBudget = budgetService?.activeBudget || budgetService?.budget;
+			if (activeBudget) {
+				const budgetId = safeGet(activeBudget, "budgetId") || safeGet(activeBudget, "budget_id") || safeGet(activeBudget, "id");
+				if (budgetId && /^[0-9a-f-]{36}$/i.test(budgetId.trim())) return budgetId.trim();
+			}
+		}
 	} catch {}
 	return "";
 }
@@ -966,6 +961,21 @@ function hookRouterTransitions() {
 		const router = getEmberOwner()?.lookup("service:router");
 		if (router && typeof router.on === "function") {
 			router.on("routeDidChange", () => {
+				const currentBudget = extractBudgetVersionFromPage();
+				if (currentBudget && capturedBudgetId && currentBudget !== capturedBudgetId) {
+					console.log(`[Advanced Plan Bridge] routeDidChange detected budget change: ${capturedBudgetId} -> ${currentBudget}`);
+					capturedBudgetId = currentBudget;
+					capturedBudgetVersionId = currentBudget;
+					cachedPayloads = [];
+					window.postMessage({
+						namespace: NAMESPACE,
+						type: "BUDGET_SWITCH_STARTING",
+						payload: { budgetId: currentBudget }
+					}, "*");
+					setTimeout(() => {
+						handleFetchBudget(currentBudget);
+					}, 200);
+				}
 				const container = document.getElementById("ynab-advanced-plan-container");
 				if (container && container.style.visibility === "visible") {
 					if (!window.location.hash.includes("advanced") && window.location.pathname.includes("/budget")) {
@@ -2200,8 +2210,19 @@ window.addEventListener("message", (event) => {
 		namespace: NAMESPACE,
 		type: "PAGE_SCRIPT_READY"
 	}, "*");
-	else if (type === "FETCH_BUDGET") handleFetchBudget();
-	else if (type === "APPLY_NATIVE_WRITE") handleApplyNativeWrite(payload);
+	else if (type === "FETCH_BUDGET") handleFetchBudget(payload?.budgetId);
+	else if (type === "BUDGET_SWITCH_STARTING") {
+		const newBudgetId = payload?.budgetId || extractBudgetVersionFromPage();
+		if (newBudgetId) {
+			console.log(`[Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${newBudgetId}. Resetting state and triggering scrape...`);
+			capturedBudgetId = newBudgetId;
+			capturedBudgetVersionId = newBudgetId;
+			cachedPayloads = [];
+			setTimeout(() => {
+				handleFetchBudget(newBudgetId);
+			}, 150);
+		}
+	} else if (type === "APPLY_NATIVE_WRITE") handleApplyNativeWrite(payload);
 	else if (type === "APPLY_NATIVE_BATCH_WRITE") handleApplyNativeBatchWrite(payload);
 	else if (type === "GET_UNDO_REDO_STATE") {
 		tryHookUndoRedo();

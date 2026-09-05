@@ -10802,12 +10802,13 @@ var EmberSyncManager = class {
 		console.log("[Advanced Plan] emberSync initialized, sent PING to page_script.");
 	}
 	/** Called by budgetRepository after page_script signals it is ready */
-	requestBudget() {
+	requestBudget(budgetId) {
 		this.setStatus("loading");
 		this.errorMessage = "";
 		window.postMessage({
 			namespace: NAMESPACE$1,
-			type: "FETCH_BUDGET"
+			type: "FETCH_BUDGET",
+			payload: { budgetId }
 		}, "*");
 	}
 	async applyNativeWrite(payload) {
@@ -10852,9 +10853,26 @@ var EmberSyncManager = class {
 		} else if (type === "ACTIVATED") this.requestUndoRedoState();
 		else if (type === "BUDGET_SWITCH_STARTING") {
 			const { budgetId } = payload || {};
-			if (this.activeBudgetId && budgetId && this.activeBudgetId !== budgetId) {
-				console.log(`[Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Setting status to loading.`);
+			if (budgetId && this.activeBudgetId !== budgetId) {
+				console.warn(`[Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`);
+				this.activeBudgetId = budgetId;
+				this.hasIngestedRealData = false;
+				this.isInitialBackfillComplete = false;
+				this.recentlyEditedBudgets.clear();
+				if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({
+					ynab_active_budget_id: budgetId,
+					ynab_has_ingested_real_data: false,
+					ynab_initial_backfill_complete: false
+				});
+				if (typeof localStorage !== "undefined") {
+					localStorage.setItem("ynab_active_budget_id", budgetId);
+					localStorage.setItem("ynab_budget_id", budgetId);
+					localStorage.setItem("ynab_has_ingested_real_data", "false");
+					localStorage.setItem("ynab_initial_backfill_complete", "false");
+				}
 				this.setStatus("loading");
+				await budgetRepository.refreshAllFromDB();
+				this.requestBudget(budgetId);
 			}
 		} else if (type === "BUDGET_DATA_RESPONSE") {
 			const syncType = payload.syncType || "delta";
@@ -10909,8 +10927,10 @@ var EmberSyncManager = class {
 			console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring outgoing XHR request intercept payload to prevent transient display revert.`);
 			return;
 		}
-		if (payload?.source === "ember_memory_ingest" && this.hasIngestedRealData) {
-			console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest to protect calculation stability.`);
+		const incomingCheckId = payload?.budgetVersionId || payload?.budgetId;
+		const isSameBudget = !incomingCheckId || incomingCheckId === this.activeBudgetId;
+		if (payload?.source === "ember_memory_ingest" && this.hasIngestedRealData && isSameBudget) {
+			console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest for active budget to protect calculation stability.`);
 			return;
 		}
 		const { masterCategories = [], subcategories = [], mcbs = [], mcbcs = [], monthlyBudgets = [], monthlyBudgetCalculations = [], transactions = [], subtransactions = [], payees = [], accounts = [], budgetVersionId = "", budgetId = "", activeUserId = "", serverKnowledge = 0, deviceKnowledge = void 0, syncType = "delta", source = "", scheduledTransactions = [], scheduledSubtransactions = [] } = payload;
@@ -10951,17 +10971,21 @@ var EmberSyncManager = class {
 			});
 			if (typeof localStorage !== "undefined") {
 				localStorage.setItem("ynab_active_budget_id", incomingId);
+				localStorage.setItem("ynab_budget_id", incomingId);
 				localStorage.setItem("ynab_has_ingested_real_data", "true");
 				localStorage.setItem("ynab_initial_backfill_complete", "false");
 			}
-			budgetRepository.refreshAllFromDB();
-			this.requestBudget();
+			await budgetRepository.refreshAllFromDB();
+			this.requestBudget(incomingId);
 		}
 		const idToStore = budgetVersionId || budgetId;
 		if (idToStore) {
 			this.activeBudgetId = idToStore;
 			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({ ynab_active_budget_id: idToStore });
-			if (typeof localStorage !== "undefined") localStorage.setItem("ynab_active_budget_id", idToStore);
+			if (typeof localStorage !== "undefined") {
+				localStorage.setItem("ynab_active_budget_id", idToStore);
+				localStorage.setItem("ynab_budget_id", idToStore);
+			}
 		}
 		if (budgetVersionId) this.activeBudgetVersionId = budgetVersionId;
 		if (activeUserId) this.activeUserId = activeUserId;
@@ -11948,11 +11972,12 @@ var BudgetRepository = class {
 			let metadataList = rawMetadata;
 			let queue = rawQueue;
 			if (activeBudgetId && cats.length === 0) {
-				if (await db.categories.count() > 0) {
-					cats = await db.categories.toArray();
-					groups = await db.category_groups.toArray();
-					allBudgets = await db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).toArray();
-					metadataList = await db.monthly_metadata.toArray();
+				const unpartitionedCats = await db.categories.filter((c) => !c.budget_id).toArray();
+				if (unpartitionedCats.length > 0) {
+					cats = unpartitionedCats;
+					groups = await db.category_groups.filter((g) => !g.budget_id).toArray();
+					allBudgets = await db.monthly_budgets.where("month").aboveOrEqual(activeCutoff).filter((b) => !b.budget_id).toArray();
+					metadataList = await db.monthly_metadata.filter((m) => !m.budget_id).toArray();
 				}
 			}
 			cats.sort((a, b) => {
@@ -18325,6 +18350,15 @@ function _page($$anchor, $$props) {
 						emberSync.activeBudgetId = incomingBudgetId;
 					}
 				}
+			} else if (type === "BUDGET_SWITCH_STARTING") {
+				const { budgetId } = payload || {};
+				if (budgetId && emberSync.activeBudgetId !== budgetId) {
+					console.warn(`[Advanced Plan] BUDGET_SWITCH_STARTING in +page.svelte: switching to ${budgetId}`);
+					localStorage.setItem("ynab_budget_id", budgetId);
+					localStorage.setItem("ynab_active_budget_id", budgetId);
+					emberSync.activeBudgetId = budgetId;
+					await budgetRepository.refreshAllFromDB();
+				}
 			}
 		};
 		if (typeof window !== "undefined") window.addEventListener("YNAB_EXT_MESSAGE", handleExtMessage);
@@ -24468,6 +24502,20 @@ function initExtension() {
 		injectExtensionCSS();
 		invoke();
 		setInterval(invoke, 500);
+		try {
+			const origPushState = history.pushState;
+			history.pushState = function(...args) {
+				const ret = origPushState.apply(this, args);
+				invoke();
+				return ret;
+			};
+			const origReplaceState = history.replaceState;
+			history.replaceState = function(...args) {
+				const ret = origReplaceState.apply(this, args);
+				invoke();
+				return ret;
+			};
+		} catch {}
 		window.addEventListener("popstate", invoke);
 		window.addEventListener("hashchange", invoke);
 		return true;

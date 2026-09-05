@@ -198,10 +198,10 @@ export class EmberSyncManager {
 	}
 
 	/** Called by budgetRepository after page_script signals it is ready */
-	requestBudget() {
+	requestBudget(budgetId?: string) {
 		this.setStatus('loading');
 		this.errorMessage = '';
-		window.postMessage({ namespace: NAMESPACE, type: 'FETCH_BUDGET' }, '*');
+		window.postMessage({ namespace: NAMESPACE, type: 'FETCH_BUDGET', payload: { budgetId } }, '*');
 	}
 
 	// ─── Outbound writes ──────────────────────────────────────────────────────
@@ -251,11 +251,34 @@ export class EmberSyncManager {
 			this.requestUndoRedoState();
 		} else if (type === 'BUDGET_SWITCH_STARTING') {
 			const { budgetId } = payload || {};
-			if (this.activeBudgetId && budgetId && this.activeBudgetId !== budgetId) {
-				console.log(
-					`[Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Setting status to loading.`
+			if (budgetId && this.activeBudgetId !== budgetId) {
+				console.warn(
+					`[Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`
 				);
+				this.activeBudgetId = budgetId;
+				this.hasIngestedRealData = false;
+				this.isInitialBackfillComplete = false;
+				this.recentlyEditedBudgets.clear();
+				if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+					chrome.storage.local.set({
+						ynab_active_budget_id: budgetId,
+						ynab_has_ingested_real_data: false,
+						ynab_initial_backfill_complete: false
+					});
+				}
+				if (typeof localStorage !== 'undefined') {
+					localStorage.setItem('ynab_active_budget_id', budgetId);
+					localStorage.setItem('ynab_budget_id', budgetId);
+					localStorage.setItem('ynab_has_ingested_real_data', 'false');
+					localStorage.setItem('ynab_initial_backfill_complete', 'false');
+				}
 				this.setStatus('loading');
+
+				// 1. Immediately refresh UI from Dexie for the target budget (0ms if already cached)
+				await budgetRepository.refreshAllFromDB();
+
+				// 2. Request fresh data from page_script for this new budget
+				this.requestBudget(budgetId);
 			}
 		} else if (type === 'BUDGET_DATA_RESPONSE') {
 			const syncType = payload.syncType || 'delta';
@@ -346,9 +369,11 @@ export class EmberSyncManager {
 			return;
 		}
 
-		if (payload?.source === 'ember_memory_ingest' && this.hasIngestedRealData) {
+		const incomingCheckId = payload?.budgetVersionId || payload?.budgetId;
+		const isSameBudget = !incomingCheckId || incomingCheckId === this.activeBudgetId;
+		if (payload?.source === 'ember_memory_ingest' && this.hasIngestedRealData && isSameBudget) {
 			console.warn(
-				`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest to protect calculation stability.`
+				`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest for active budget to protect calculation stability.`
 			);
 			return;
 		}
@@ -434,15 +459,16 @@ export class EmberSyncManager {
 			}
 			if (typeof localStorage !== 'undefined') {
 				localStorage.setItem('ynab_active_budget_id', incomingId);
+				localStorage.setItem('ynab_budget_id', incomingId);
 				localStorage.setItem('ynab_has_ingested_real_data', 'true');
 				localStorage.setItem('ynab_initial_backfill_complete', 'false');
 			}
 
 			// Render immediately from Dexie cache if this budget was previously loaded
-			budgetRepository.refreshAllFromDB();
+			await budgetRepository.refreshAllFromDB();
 
 			// Force a fetch budget call to populate/update the database with the active budget's data
-			this.requestBudget();
+			this.requestBudget(incomingId);
 		}
 
 		// Update session state — prefer budgetVersionId as the canonical stored ID so it always
@@ -455,6 +481,7 @@ export class EmberSyncManager {
 			}
 			if (typeof localStorage !== 'undefined') {
 				localStorage.setItem('ynab_active_budget_id', idToStore);
+				localStorage.setItem('ynab_budget_id', idToStore);
 			}
 		}
 		if (budgetVersionId) this.activeBudgetVersionId = budgetVersionId;

@@ -881,6 +881,13 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 			capturedBudgetVersionId = beBudget.id;
 		}
 	}
+	const currentActiveBudget = extractBudgetVersionFromPage();
+	if (currentActiveBudget) {
+		capturedBudgetId = currentActiveBudget;
+		if (!capturedBudgetVersionId) {
+			capturedBudgetVersionId = currentActiveBudget;
+		}
+	}
 	// console.log('[Advanced Plan Bridge] Intercepted changed_entities keys:', Object.keys(entities));
 
 	const masterCategories = entities.be_master_categories || [];
@@ -1010,7 +1017,7 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 					namespace: NAMESPACE,
 					type: 'BUDGET_DATA_RESPONSE',
 					payload: {
-						budgetVersionId: capturedBudgetVersionId,
+						budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
 						budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
 						activeUserId: capturedActiveUserId,
 						serverKnowledge,
@@ -1053,7 +1060,7 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 		subtransactions,
 		payees,
 		accounts,
-		budgetVersionId: capturedBudgetVersionId,
+		budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
 		budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
 		activeUserId: capturedActiveUserId,
 		serverKnowledge,
@@ -1208,14 +1215,15 @@ let pendingBackfill = false;
 let cachedPayloads: any[] = [];
 let notifyUndoRedoState: ((source: string) => void) | null = null;
 
-function handleFetchBudget() {
+function handleFetchBudget(requestedBudgetId?: string) {
 	// Restore YNAB's native device knowledge from LocalStorage on page load/action
 	restoreYnabDeviceKnowledge();
 	tryHookUndoRedo();
 
-	capturedBudgetId = extractBudgetVersionFromPage();
-	if (!capturedBudgetVersionId) {
-		capturedBudgetVersionId = capturedBudgetId;
+	const activeBudget = requestedBudgetId || extractBudgetVersionFromPage();
+	if (activeBudget) {
+		capturedBudgetId = activeBudget;
+		capturedBudgetVersionId = activeBudget;
 	}
 
 	const hasNativeBootstrap = cachedPayloads.some((p) => p.syncType === 'bootstrap');
@@ -1232,7 +1240,10 @@ function handleFetchBudget() {
 				if (em) {
 					const extracted = scrapeEmberMemory(em);
 					if (extracted) {
-						console.log('[Advanced Plan Bridge] Scraped Ember memory successfully.');
+						console.log(
+							'[Advanced Plan Bridge] Scraped Ember memory successfully for budget:',
+							activeBudget
+						);
 						forwardCatalogResponse(extracted, '', 'ember_memory_ingest');
 						emberScrapeSuccess = true;
 					} else {
@@ -1306,54 +1317,46 @@ function handleFetchBudget() {
 }
 
 function extractBudgetVersionFromPage(): string {
-	// 1. Try Ember store / budget service lookup (most accurate and consistent with active Ember state)
-	try {
-		const owner = getEmberOwner();
-		if (owner) {
-			// A. Try service:budget
-			try {
-				const budgetService = owner.lookup('service:budget');
-				const activeBudget = budgetService?.activeBudget || budgetService?.budget;
-				if (activeBudget) {
-					const budgetId = safeGet(activeBudget, 'budgetId') || safeGet(activeBudget, 'budget_id');
-					if (budgetId && /^[0-9a-f-]{36}$/i.test(budgetId.trim())) {
-						return budgetId.trim();
-					}
-				}
-			} catch {}
-
-			// B. Try service:store peek
-			const store = owner.lookup('service:store');
-			if (store) {
-				const modelNames = ['budget', 'be_budget', 'be-budget', 'budget-version'];
-				for (const name of modelNames) {
-					try {
-						const peeked = store.peekAll(name);
-						if (peeked && peeked.length > 0) {
-							const record = peeked.toArray()[0];
-							const budgetId = safeGet(record, 'budgetId') || safeGet(record, 'budget_id');
-							if (budgetId && /^[0-9a-f-]{36}$/i.test(budgetId.trim())) {
-								return budgetId.trim();
-							}
-						}
-					} catch {}
-				}
-			}
-		}
-	} catch {}
-
-	// 2. Try URL pathname matching first (most up-to-date representation from location bar before Ember is ready)
+	// 1. Try URL pathname matching first (most up-to-date representation of active route)
 	try {
 		const pathMatch = window.location.pathname.match(
 			/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i
 		);
-		if (pathMatch) return pathMatch[1];
+		if (pathMatch && /^[0-9a-f-]{36}$/i.test(pathMatch[1])) {
+			return pathMatch[1].trim();
+		}
 	} catch {}
 
-	// 3. Try data attribute set by content script as a fallback
+	// 2. Try data attribute set on documentElement by content script
 	try {
 		const docBudget = document.documentElement.getAttribute('data-ynab-active-budget-id');
-		if (docBudget && /^[0-9a-f-]{36}$/i.test(docBudget.trim())) return docBudget.trim();
+		if (docBudget && /^[0-9a-f-]{36}$/i.test(docBudget.trim())) {
+			return docBudget.trim();
+		}
+	} catch {}
+
+	// 3. Try Ember service:budget / budgetViewModel
+	try {
+		const owner = getEmberOwner();
+		if (owner) {
+			const budgetService = owner.lookup('service:budget');
+			const bvm = budgetService?.budgetViewModel;
+			const bvmVersionId = bvm?.budgetVersionId || bvm?.get?.('budgetVersionId');
+			if (bvmVersionId && /^[0-9a-f-]{36}$/i.test(bvmVersionId.trim())) {
+				return bvmVersionId.trim();
+			}
+
+			const activeBudget = budgetService?.activeBudget || budgetService?.budget;
+			if (activeBudget) {
+				const budgetId =
+					safeGet(activeBudget, 'budgetId') ||
+					safeGet(activeBudget, 'budget_id') ||
+					safeGet(activeBudget, 'id');
+				if (budgetId && /^[0-9a-f-]{36}$/i.test(budgetId.trim())) {
+					return budgetId.trim();
+				}
+			}
+		}
 	} catch {}
 
 	return '';
@@ -1537,6 +1540,27 @@ function hookRouterTransitions() {
 		const router = owner?.lookup('service:router');
 		if (router && typeof router.on === 'function') {
 			router.on('routeDidChange', () => {
+				const currentBudget = extractBudgetVersionFromPage();
+				if (currentBudget && capturedBudgetId && currentBudget !== capturedBudgetId) {
+					console.log(
+						`[Advanced Plan Bridge] routeDidChange detected budget change: ${capturedBudgetId} -> ${currentBudget}`
+					);
+					capturedBudgetId = currentBudget;
+					capturedBudgetVersionId = currentBudget;
+					cachedPayloads = [];
+					window.postMessage(
+						{
+							namespace: NAMESPACE,
+							type: 'BUDGET_SWITCH_STARTING',
+							payload: { budgetId: currentBudget }
+						},
+						'*'
+					);
+					setTimeout(() => {
+						handleFetchBudget(currentBudget);
+					}, 200);
+				}
+
 				const container = document.getElementById('ynab-advanced-plan-container');
 				const isAPActive = container && container.style.visibility === 'visible';
 				if (isAPActive) {
@@ -3482,7 +3506,20 @@ window.addEventListener('message', (event) => {
 	if (type === 'PING') {
 		window.postMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' }, '*');
 	} else if (type === 'FETCH_BUDGET') {
-		handleFetchBudget();
+		handleFetchBudget(payload?.budgetId);
+	} else if (type === 'BUDGET_SWITCH_STARTING') {
+		const newBudgetId = payload?.budgetId || extractBudgetVersionFromPage();
+		if (newBudgetId) {
+			console.log(
+				`[Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${newBudgetId}. Resetting state and triggering scrape...`
+			);
+			capturedBudgetId = newBudgetId;
+			capturedBudgetVersionId = newBudgetId;
+			cachedPayloads = [];
+			setTimeout(() => {
+				handleFetchBudget(newBudgetId);
+			}, 150);
+		}
 	} else if (type === 'APPLY_NATIVE_WRITE') {
 		handleApplyNativeWrite(payload);
 	} else if (type === 'APPLY_NATIVE_BATCH_WRITE') {

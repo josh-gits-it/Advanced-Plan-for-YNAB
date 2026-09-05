@@ -277,12 +277,16 @@ class BudgetRepository {
 			let queue = rawQueue;
 
 			if (activeBudgetId && cats.length === 0) {
-				const totalCats = await db.categories.count();
-				if (totalCats > 0) {
-					cats = await db.categories.toArray();
-					groups = await db.category_groups.toArray();
-					allBudgets = await db.monthly_budgets.where('month').aboveOrEqual(activeCutoff).toArray();
-					metadataList = await db.monthly_metadata.toArray();
+				const unpartitionedCats = await db.categories.filter((c) => !c.budget_id).toArray();
+				if (unpartitionedCats.length > 0) {
+					cats = unpartitionedCats;
+					groups = await db.category_groups.filter((g) => !g.budget_id).toArray();
+					allBudgets = await db.monthly_budgets
+						.where('month')
+						.aboveOrEqual(activeCutoff)
+						.filter((b) => !b.budget_id)
+						.toArray();
+					metadataList = await db.monthly_metadata.filter((m) => !m.budget_id).toArray();
 				}
 			}
 

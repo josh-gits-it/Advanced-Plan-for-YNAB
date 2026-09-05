@@ -2726,6 +2726,17 @@
 						emberSync.activeBudgetId = incomingBudgetId;
 					}
 				}
+			} else if (type === 'BUDGET_SWITCH_STARTING') {
+				const { budgetId } = payload || {};
+				if (budgetId && emberSync.activeBudgetId !== budgetId) {
+					console.warn(
+						`[Advanced Plan] BUDGET_SWITCH_STARTING in +page.svelte: switching to ${budgetId}`
+					);
+					localStorage.setItem('ynab_budget_id', budgetId);
+					localStorage.setItem('ynab_active_budget_id', budgetId);
+					emberSync.activeBudgetId = budgetId;
+					await budgetRepository.refreshAllFromDB();
+				}
 			}
 		};
 		if (typeof window !== 'undefined') {

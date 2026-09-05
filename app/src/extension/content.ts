@@ -428,6 +428,21 @@ function initExtension(): boolean {
 		// Keep polling every 500ms to handle SPA route changes that re-render the nav
 		setInterval(invoke, 500);
 
+		try {
+			const origPushState = history.pushState;
+			history.pushState = function (...args) {
+				const ret = origPushState.apply(this, args);
+				invoke();
+				return ret;
+			};
+			const origReplaceState = history.replaceState;
+			history.replaceState = function (...args) {
+				const ret = origReplaceState.apply(this, args);
+				invoke();
+				return ret;
+			};
+		} catch {}
+
 		window.addEventListener('popstate', invoke);
 		window.addEventListener('hashchange', invoke);
 		return true;
