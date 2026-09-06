@@ -48,6 +48,11 @@ export function parseMonthFromId(id: string): string {
 	return rawMonth;
 }
 
+function getTimestamp(): string {
+	const d = new Date();
+	return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
+}
+
 export class EmberSyncManager {
 	private isInitialized = false;
 	private hasIngestedRealData = false;
@@ -167,7 +172,10 @@ export class EmberSyncManager {
 				localStorage.setItem(ingestedKey, String(this.hasIngestedRealData));
 				localStorage.setItem('ynab_last_visited_budget_id', bId);
 			} catch (e) {
-				console.warn('[Advanced Plan] Failed to save session state to localStorage:', e);
+				console.warn(
+					`[${getTimestamp()}] [Advanced Plan] Failed to save session state to localStorage:`,
+					e
+				);
 			}
 		}
 	}
@@ -224,7 +232,7 @@ export class EmberSyncManager {
 				);
 
 				console.log(
-					`[Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
+					`[${getTimestamp()}] [Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
 				);
 			} else if (typeof localStorage !== 'undefined') {
 				if (!this.activeBudgetId) {
@@ -258,7 +266,7 @@ export class EmberSyncManager {
 					this.payees = {};
 				}
 				console.log(
-					`[Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
+					`[${getTimestamp()}] [Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
 				);
 			}
 		})();
@@ -281,7 +289,9 @@ export class EmberSyncManager {
 		// - If page_script.js loaded BEFORE us: we send PING → it responds PAGE_SCRIPT_READY → we send FETCH_BUDGET
 		// Either way, FETCH_BUDGET is only sent after the XHR interceptor is confirmed installed.
 		window.postMessage({ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'PING' }, '*');
-		console.log('[Advanced Plan] emberSync initialized, sent PING to page_script.');
+		console.log(
+			`[${getTimestamp()}] [Advanced Plan] emberSync initialized, sent PING to page_script.`
+		);
 	}
 
 	/** Called by budgetRepository after page_script signals it is ready */
@@ -322,7 +332,7 @@ export class EmberSyncManager {
 		}
 		const { type, payload, error } = e.detail;
 		console.log(
-			'[Advanced Plan] Received extension message:',
+			`[${getTimestamp()}] [Advanced Plan] Received extension message:`,
 			type,
 			'payload keys:',
 			payload ? Object.keys(payload) : null
@@ -340,7 +350,7 @@ export class EmberSyncManager {
 			const { budgetId } = payload || {};
 			if (budgetId && this.activeBudgetId !== budgetId) {
 				console.warn(
-					`[Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`
+					`[${getTimestamp()}] [Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`
 				);
 				this.activeBudgetId = budgetId;
 				this.hasIngestedRealData = true;
@@ -392,7 +402,7 @@ export class EmberSyncManager {
 			}
 		} else if (type === 'BUDGET_DATA_ERROR') {
 			this.setStatus('error', this.friendlyError(error));
-			console.error('[Advanced Plan] Budget data error:', error);
+			console.error(`[${getTimestamp()}] [Advanced Plan] Budget data error:`, error);
 		} else if (type === 'GET_RECENT_MOVES_RESPONSE') {
 			if (this.recentMovesResolver) {
 				this.recentMovesResolver(payload);
@@ -504,7 +514,7 @@ export class EmberSyncManager {
 		);
 
 		console.warn(
-			'[Advanced Plan Ingest] Switch Check: ' +
+			`[${getTimestamp()}] [Advanced Plan Ingest] Switch Check: ` +
 				JSON.stringify({
 					activeBudgetId: this.activeBudgetId,
 					incomingBudgetId: budgetId,
@@ -515,7 +525,7 @@ export class EmberSyncManager {
 
 		if (isBudgetSwitch) {
 			console.warn(
-				`[Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Partitioned switch.`
+				`[${getTimestamp()}] [Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Partitioned switch.`
 			);
 
 			this.activeBudgetId = incomingId;
@@ -565,7 +575,7 @@ export class EmberSyncManager {
 
 		if (!hasEntities) {
 			console.warn(
-				'[Advanced Plan Ingest] Ingest catalog data called with no entities. Skipping DB transaction.'
+				`[${getTimestamp()}] [Advanced Plan Ingest] Ingest catalog data called with no entities. Skipping DB transaction.`
 			);
 			this.hasIngestedRealData = true;
 			this.saveSessionState(incomingId);
@@ -1573,7 +1583,10 @@ export class EmberSyncManager {
 					syncManager.updateQueueLength();
 				})
 				.catch((err) => {
-					console.warn('[Advanced Plan] Failed to refresh queue length:', err);
+					console.warn(
+						`[${getTimestamp()}] [Advanced Plan] Failed to refresh queue length:`,
+						err
+					);
 				});
 		}
 

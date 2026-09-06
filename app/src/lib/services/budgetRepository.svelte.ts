@@ -22,6 +22,11 @@ export function setEmberSyncMode(enabled: boolean) {
 	}
 }
 
+function getTimestamp(): string {
+	const d = new Date();
+	return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
+}
+
 // Helper to adjust month strings without relying on UI modules
 function adjustMonthStr(monthStr: string, delta: number): string {
 	if (!monthStr) return '';
@@ -180,7 +185,7 @@ class BudgetRepository {
 	private _pendingRefreshAgain = false;
 
 	constructor() {
-		console.warn('[Advanced Plan] BudgetRepository constructor entered!');
+		console.warn(`[${getTimestamp()}] [Advanced Plan] BudgetRepository constructor entered!`);
 		if (browser) {
 			(window as any).db = db;
 			this.initialize();
@@ -240,7 +245,9 @@ class BudgetRepository {
 			const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
 
 			if (!activeBudgetId) {
-				console.warn('[Advanced Plan DB Refresh] No activeBudgetId available; skipping query.');
+				console.warn(
+					`[${getTimestamp()}] [Advanced Plan DB Refresh] No activeBudgetId available; skipping query.`
+				);
 				return;
 			}
 
@@ -530,7 +537,10 @@ class BudgetRepository {
 
 			if (orphanedSchedSubtxIds.length > 0) {
 				db.scheduled_subtransactions.bulkDelete(orphanedSchedSubtxIds).catch((err) => {
-					console.warn('[Advanced Plan] Failed to prune orphaned scheduled subtransactions:', err);
+					console.warn(
+						`[${getTimestamp()}] [Advanced Plan] Failed to prune orphaned scheduled subtransactions:`,
+						err
+					);
 				});
 			}
 
@@ -557,7 +567,7 @@ class BudgetRepository {
 				this.hydrateHistoricalBudgetsInBackground(activeCutoff);
 			}, 2000);
 		} catch (err) {
-			console.error('[Advanced Plan] refreshAllFromDB error:', err);
+			console.error(`[${getTimestamp()}] [Advanced Plan] refreshAllFromDB error:`, err);
 		} finally {
 			this._isRefreshing = false;
 			if (this._pendingRefreshAgain) {
@@ -862,7 +872,10 @@ class BudgetRepository {
 				`[${time}] [Advanced Plan DB Refresh] Background hydration complete: +${missingHistorical.length} historical budgets merged.`
 			);
 		} catch (err) {
-			console.error('[Advanced Plan] hydrateHistoricalBudgetsInBackground error:', err);
+			console.error(
+				`[${getTimestamp()}] [Advanced Plan] hydrateHistoricalBudgetsInBackground error:`,
+				err
+			);
 		} finally {
 			this._isHydratingHistory = false;
 		}
@@ -897,7 +910,10 @@ class BudgetRepository {
 				}
 			}
 		} catch (err) {
-			console.error(`[Advanced Plan] ensureMonthLoaded(${month}) error:`, err);
+			console.error(
+				`[${getTimestamp()}] [Advanced Plan] ensureMonthLoaded(${month}) error:`,
+				err
+			);
 		}
 	}
 

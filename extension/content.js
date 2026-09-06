@@ -10669,6 +10669,10 @@ function parseMonthFromId(id) {
 	if (dateParts.length >= 2) return `${dateParts[0]}-${dateParts[1].padStart(2, "0")}-01`;
 	return rawMonth;
 }
+function getTimestamp$2() {
+	const d = /* @__PURE__ */ new Date();
+	return d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
+}
 var EmberSyncManager = class {
 	isInitialized = false;
 	hasIngestedRealData = false;
@@ -10780,7 +10784,7 @@ var EmberSyncManager = class {
 			localStorage.setItem(ingestedKey, String(this.hasIngestedRealData));
 			localStorage.setItem("ynab_last_visited_budget_id", bId);
 		} catch (e) {
-			console.warn("[Advanced Plan] Failed to save session state to localStorage:", e);
+			console.warn(`[${getTimestamp$2()}] [Advanced Plan] Failed to save session state to localStorage:`, e);
 		}
 	}
 	loadSessionState(targetBudgetId) {
@@ -10816,7 +10820,7 @@ var EmberSyncManager = class {
 				this.payees = data[payeesKey] || data.ynab_payees || {};
 				this.hasIngestedRealData = !!(data[ingestedKey] ?? data.ynab_has_ingested_real_data);
 				this.isInitialBackfillComplete = !!(data[backfillKey] ?? data.ynab_initial_backfill_complete);
-				console.log(`[Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`);
+				console.log(`[${getTimestamp$2()}] [Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`);
 			} else if (typeof localStorage !== "undefined") {
 				if (!this.activeBudgetId) this.activeBudgetId = localStorage.getItem("ynab_last_visited_budget_id") || "";
 				this.hasIngestedRealData = (localStorage.getItem(ingestedKey) ?? localStorage.getItem("ynab_has_ingested_real_data")) === "true";
@@ -10839,7 +10843,7 @@ var EmberSyncManager = class {
 				} catch (e) {
 					this.payees = {};
 				}
-				console.log(`[Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`);
+				console.log(`[${getTimestamp$2()}] [Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`);
 			}
 		})();
 		return this.initPromise;
@@ -10853,7 +10857,7 @@ var EmberSyncManager = class {
 			namespace: "YNAB_EXT_DELTA_SYNC",
 			type: "PING"
 		}, "*");
-		console.log("[Advanced Plan] emberSync initialized, sent PING to page_script.");
+		console.log(`[${getTimestamp$2()}] [Advanced Plan] emberSync initialized, sent PING to page_script.`);
 	}
 	/** Called by budgetRepository after page_script signals it is ready */
 	requestBudget(budgetId) {
@@ -10898,7 +10902,7 @@ var EmberSyncManager = class {
 	async handleExtensionMessage(e) {
 		if (this.initPromise) await this.initPromise;
 		const { type, payload, error } = e.detail;
-		console.log("[Advanced Plan] Received extension message:", type, "payload keys:", payload ? Object.keys(payload) : null);
+		console.log(`[${getTimestamp$2()}] [Advanced Plan] Received extension message:`, type, "payload keys:", payload ? Object.keys(payload) : null);
 		if (type === "PAGE_SCRIPT_READY") {
 			if (!this.hasSentFetchBudget) {
 				this.hasSentFetchBudget = true;
@@ -10908,7 +10912,7 @@ var EmberSyncManager = class {
 		else if (type === "BUDGET_SWITCH_STARTING") {
 			const { budgetId } = payload || {};
 			if (budgetId && this.activeBudgetId !== budgetId) {
-				console.warn(`[Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`);
+				console.warn(`[${getTimestamp$2()}] [Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`);
 				this.activeBudgetId = budgetId;
 				this.hasIngestedRealData = true;
 				this.isInitialBackfillComplete = false;
@@ -10942,7 +10946,7 @@ var EmberSyncManager = class {
 			} else this.setStatus("ready");
 		} else if (type === "BUDGET_DATA_ERROR") {
 			this.setStatus("error", this.friendlyError(error));
-			console.error("[Advanced Plan] Budget data error:", error);
+			console.error(`[${getTimestamp$2()}] [Advanced Plan] Budget data error:`, error);
 		} else if (type === "GET_RECENT_MOVES_RESPONSE") {
 			if (this.recentMovesResolver) {
 				this.recentMovesResolver(payload);
@@ -10997,14 +11001,14 @@ var EmberSyncManager = class {
 		}));
 		const incomingId = budgetVersionId || budgetId;
 		const isBudgetSwitch = !!(this.activeBudgetId && incomingId && this.activeBudgetId !== incomingId);
-		console.warn("[Advanced Plan Ingest] Switch Check: " + JSON.stringify({
+		console.warn(`[${getTimestamp$2()}] [Advanced Plan Ingest] Switch Check: ` + JSON.stringify({
 			activeBudgetId: this.activeBudgetId,
 			incomingBudgetId: budgetId,
 			isBudgetSwitch,
 			hasIngestedRealData: this.hasIngestedRealData
 		}));
 		if (isBudgetSwitch) {
-			console.warn(`[Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Partitioned switch.`);
+			console.warn(`[${getTimestamp$2()}] [Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Partitioned switch.`);
 			this.activeBudgetId = incomingId;
 			this.hasIngestedRealData = true;
 			this.isInitialBackfillComplete = false;
@@ -11028,7 +11032,7 @@ var EmberSyncManager = class {
 			this.saveSessionState(idToStore || incomingId);
 		}
 		if (!(masterCategories.length > 0 || subcategories.length > 0 || mcbs.length > 0 || mcbcs.length > 0 || monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0 || transactions.length > 0 || subtransactions.length > 0 || payees.length > 0 || accounts.length > 0 || scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0)) {
-			console.warn("[Advanced Plan Ingest] Ingest catalog data called with no entities. Skipping DB transaction.");
+			console.warn(`[${getTimestamp$2()}] [Advanced Plan Ingest] Ingest catalog data called with no entities. Skipping DB transaction.`);
 			this.hasIngestedRealData = true;
 			this.saveSessionState(incomingId);
 			return;
@@ -11613,7 +11617,7 @@ var EmberSyncManager = class {
 		}, void 0).then(({ syncManager }) => {
 			syncManager.updateQueueLength();
 		}).catch((err) => {
-			console.warn("[Advanced Plan] Failed to refresh queue length:", err);
+			console.warn(`[${getTimestamp$2()}] [Advanced Plan] Failed to refresh queue length:`, err);
 		});
 		this.hasIngestedRealData = true;
 		this.saveSessionState(incomingId);
@@ -11721,6 +11725,10 @@ function setEmberSyncMode(enabled) {
 		window.isEmberSyncMode = true;
 		emberSync.initialize();
 	}
+}
+function getTimestamp$1() {
+	const d = /* @__PURE__ */ new Date();
+	return d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
 }
 function adjustMonthStr(monthStr, delta) {
 	if (!monthStr) return "";
@@ -11939,7 +11947,7 @@ var BudgetRepository = class {
 	_isRefreshing = false;
 	_pendingRefreshAgain = false;
 	constructor() {
-		console.warn("[Advanced Plan] BudgetRepository constructor entered!");
+		console.warn(`[${getTimestamp$1()}] [Advanced Plan] BudgetRepository constructor entered!`);
 		if (browser) {
 			window.db = db;
 			this.initialize();
@@ -11984,7 +11992,7 @@ var BudgetRepository = class {
 			const activeCutoff = adjustMonthStr(currentMonthStr, -24);
 			const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 			if (!activeBudgetId) {
-				console.warn("[Advanced Plan DB Refresh] No activeBudgetId available; skipping query.");
+				console.warn(`[${getTimestamp$1()}] [Advanced Plan DB Refresh] No activeBudgetId available; skipping query.`);
 				return;
 			}
 			const [rawCats, rawGroups, rawBudgets, rawMetadata, rawQueue, schedTxs, schedSubtxs, activeWindowTxs, uncatSubtxs] = await Promise.all([
@@ -12166,7 +12174,7 @@ var BudgetRepository = class {
 				}
 			}
 			if (orphanedSchedSubtxIds.length > 0) db.scheduled_subtransactions.bulkDelete(orphanedSchedSubtxIds).catch((err) => {
-				console.warn("[Advanced Plan] Failed to prune orphaned scheduled subtransactions:", err);
+				console.warn(`[${getTimestamp$1()}] [Advanced Plan] Failed to prune orphaned scheduled subtransactions:`, err);
 			});
 			const computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
 			this._categories = cats;
@@ -12186,7 +12194,7 @@ var BudgetRepository = class {
 				this.hydrateHistoricalBudgetsInBackground(activeCutoff);
 			}, 2e3);
 		} catch (err) {
-			console.error("[Advanced Plan] refreshAllFromDB error:", err);
+			console.error(`[${getTimestamp$1()}] [Advanced Plan] refreshAllFromDB error:`, err);
 		} finally {
 			this._isRefreshing = false;
 			if (this._pendingRefreshAgain) {
@@ -12408,7 +12416,7 @@ var BudgetRepository = class {
 			const time = d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
 			console.warn(`[${time}] [Advanced Plan DB Refresh] Background hydration complete: +${missingHistorical.length} historical budgets merged.`);
 		} catch (err) {
-			console.error("[Advanced Plan] hydrateHistoricalBudgetsInBackground error:", err);
+			console.error(`[${getTimestamp$1()}] [Advanced Plan] hydrateHistoricalBudgetsInBackground error:`, err);
 		} finally {
 			this._isHydratingHistory = false;
 		}
@@ -12429,7 +12437,7 @@ var BudgetRepository = class {
 				if (missing.length > 0) this._monthlyBudgets = [...this._monthlyBudgets, ...missing];
 			}
 		} catch (err) {
-			console.error(`[Advanced Plan] ensureMonthLoaded(${month}) error:`, err);
+			console.error(`[${getTimestamp$1()}] [Advanced Plan] ensureMonthLoaded(${month}) error:`, err);
 		}
 	}
 	destroy() {
@@ -24364,7 +24372,7 @@ function injectNavLink() {
 	li.addEventListener("click", activateMultiMonth);
 	if (budgetLink.nextSibling) budgetLink.parentNode?.insertBefore(li, budgetLink.nextSibling);
 	else budgetLink.parentNode?.appendChild(li);
-	console.log("[Advanced Plan] Nav link injected.");
+	console.log(`[${getTimestamp()}] [Advanced Plan] Nav link injected.`);
 }
 function injectContentContainer() {
 	if (document.getElementById(CONTAINER_ID)) return;
@@ -24376,7 +24384,7 @@ function injectContentContainer() {
 	div.style.cssText = "visibility:hidden;position:absolute;top:0;left:0;right:0;bottom:0;overflow:hidden;pointer-events:none;z-index:-1000;";
 	contentArea.appendChild(div);
 	mount(ExtensionApp, { target: div });
-	console.log("[Advanced Plan] Content container injected and Svelte app mounted.");
+	console.log(`[${getTimestamp()}] [Advanced Plan] Content container injected and Svelte app mounted.`);
 }
 function handleNativeNavClick(e) {
 	NATIVE_NAVLINK_CLASSES.forEach((cls) => {
@@ -24507,7 +24515,7 @@ function invoke() {
 			const currentAttr = document.documentElement.getAttribute("data-ynab-active-budget-id");
 			if (currentAttr !== pathMatch[1]) {
 				document.documentElement.setAttribute("data-ynab-active-budget-id", pathMatch[1]);
-				console.log("[Advanced Plan] Dynamically updated data-ynab-active-budget-id attribute:", pathMatch[1]);
+				console.log(`[${getTimestamp()}] [Advanced Plan] Dynamically updated data-ynab-active-budget-id attribute:`, pathMatch[1]);
 				if (currentAttr) window.postMessage({
 					namespace: NAMESPACE,
 					type: "BUDGET_SWITCH_STARTING",
@@ -24516,7 +24524,7 @@ function invoke() {
 			}
 		}
 	} catch (e) {
-		console.warn("[Advanced Plan] Failed to parse budget ID from URL in invoke:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to parse budget ID from URL in invoke:`, e);
 	}
 	const hasHash = window.location.hash.includes("advanced") || initialUrlHadHash;
 	const navLink = document.getElementById(NAV_ID);

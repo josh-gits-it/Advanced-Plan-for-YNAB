@@ -39,7 +39,7 @@ function extractActiveUserIdFromDOM() {
 			if (data && data.USER && data.USER.id) return data.USER.id;
 		}
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Failed to parse ynab_client_constants:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse ynab_client_constants:`, e);
 	}
 	return "";
 }
@@ -80,7 +80,7 @@ window.XMLHttpRequest = function() {
 			const bodyStr = body && typeof body === "string" ? body : "";
 			if (requestUrl.includes("syncCatalogData") || bodyStr.includes("syncCatalogData")) isCatalogRequest = false;
 		}
-		if (isCatalogRequest) console.log("[Advanced Plan Bridge] XHR Send intercepted. URL:", requestUrl, "Body type:", typeof body, "Body length:", body ? typeof body === "string" ? body.length : "unknown" : 0);
+		if (isCatalogRequest) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] XHR Send intercepted. URL:`, requestUrl, "Body type:", typeof body, "Body length:", body ? typeof body === "string" ? body.length : "unknown" : 0);
 		if (body && typeof body === "string" && isCatalogRequest) {
 			requestBody = body;
 			try {
@@ -88,12 +88,12 @@ window.XMLHttpRequest = function() {
 				const trimmed = body.trim();
 				if (trimmed.startsWith("{")) {
 					reqData = JSON.parse(trimmed);
-					console.log("[Advanced Plan Bridge] Parsed request body as JSON. Keys:", Object.keys(reqData));
+					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Parsed request body as JSON. Keys:`, Object.keys(reqData));
 				} else {
 					const reqDataStr = new URLSearchParams(body).get("request_data");
 					if (reqDataStr) {
 						reqData = JSON.parse(reqDataStr);
-						console.log("[Advanced Plan Bridge] Parsed request body from form parameter. Keys:", Object.keys(reqData));
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Parsed request body from form parameter. Keys:`, Object.keys(reqData));
 					}
 				}
 				if (reqData) {
@@ -116,19 +116,19 @@ window.XMLHttpRequest = function() {
 							}, "*");
 						}
 					} else if (reqData.sync_type === "backfill") {} else if (reqData.changed_entities && Object.keys(reqData.changed_entities).length > 0) {
-						console.log("[Advanced Plan Bridge] Outgoing request sync metadata:", JSON.stringify({
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing request sync metadata:`, JSON.stringify({
 							starting_device_knowledge: reqData.starting_device_knowledge,
 							ending_device_knowledge: reqData.ending_device_knowledge,
 							device_knowledge_of_server: reqData.device_knowledge_of_server,
 							sync_type: reqData.sync_type
 						}));
-						console.log("[Advanced Plan Bridge] Outgoing changed_entities:", JSON.stringify(reqData.changed_entities));
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing changed_entities:`, JSON.stringify(reqData.changed_entities));
 					}
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
 					capturedBudgetId = extractBudgetVersionFromPage();
 				}
 			} catch (e) {
-				console.warn("[Advanced Plan Bridge] Failed to parse request body in send:", e);
+				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse request body in send:`, e);
 			}
 		}
 		xhr.addEventListener("load", function() {
@@ -155,14 +155,14 @@ window.XMLHttpRequest = function() {
 					const store = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager()?._sharedLibInstance?.store;
 					if (store && store._budgetKnowledge) {
 						const bk = store._budgetKnowledge;
-						console.log("[Advanced Plan Bridge] XHR Load - _budgetKnowledge keys:", Object.keys(bk), "JSON:", JSON.stringify(bk));
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] XHR Load - _budgetKnowledge keys:`, Object.keys(bk), "JSON:", JSON.stringify(bk));
 					}
 				} catch (bkErr) {
-					console.warn("[Advanced Plan Bridge] Failed to log _budgetKnowledge on XHR load:", bkErr.message);
+					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to log _budgetKnowledge on XHR load:`, bkErr.message);
 				}
 				const data = JSON.parse(xhr.responseText);
 				if (data && data.changed_entities) cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
-				console.log("[Advanced Plan Bridge] Intercepted XHR response responseText:", xhr.responseText);
+				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response responseText:`, xhr.responseText);
 				if (requestUrl.includes("operation_name=getInitialUserData") || requestBody && requestBody.includes("getInitialUserData")) window.postMessage({
 					namespace: NAMESPACE,
 					type: "INITIAL_USER_DATA",
@@ -274,12 +274,12 @@ window.fetch = async function(input, init) {
 							type: "PAGE_SCRIPT_READY"
 						}, "*");
 					}
-				} else if (reqData.changed_entities) console.log("[Advanced Plan Bridge] Outgoing changed_entities detected in fetch. Keys:", Object.keys(reqData.changed_entities));
+				} else if (reqData.changed_entities) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing changed_entities detected in fetch. Keys:`, Object.keys(reqData.changed_entities));
 				if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
 				capturedBudgetId = extractBudgetVersionFromPage();
 			}
 		} catch (e) {
-			console.warn("[Advanced Plan Bridge] Failed to parse fetch request body:", e);
+			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse fetch request body:`, e);
 		}
 	}
 	const response = await OriginalFetch(input, init);
@@ -338,7 +338,7 @@ function openNativeRecentMoves() {
 			}
 		}
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Error clicking Recent Moves button:", e.message);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error clicking Recent Moves button:`, e.message);
 	}
 	return false;
 }
@@ -463,10 +463,10 @@ function getRecentMovesData() {
 			};
 		} catch (e) {}
 		if (movementsList.length > 0) {
-			console.log("[Advanced Plan Debug] Sample movement raw:", movementsList[0]);
-			console.log("[Advanced Plan Debug] Sample movement serialized:", serializedMovements[0]);
+			console.log(`[${getTimestamp()}] [Advanced Plan Debug] Sample movement raw:`, movementsList[0]);
+			console.log(`[${getTimestamp()}] [Advanced Plan Debug] Sample movement serialized:`, serializedMovements[0]);
 		}
-		console.log("[Advanced Plan Debug] Member Map compiled:", memberMap);
+		console.log(`[${getTimestamp()}] [Advanced Plan Debug] Member Map compiled:`, memberMap);
 		return {
 			movements: serializedMovements,
 			groups: serializedGroups,
@@ -474,7 +474,7 @@ function getRecentMovesData() {
 			activeUserId
 		};
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Error in getRecentMovesData:", e.message);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in getRecentMovesData:`, e.message);
 		return { error: e.message };
 	}
 }
@@ -523,7 +523,7 @@ function getMonthlyBudgetsFromEmber() {
 			};
 		});
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Failed to fetch monthly budgets from Ember store:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to fetch monthly budgets from Ember store:`, e);
 	}
 	return [];
 }
@@ -546,11 +546,11 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 			else if (typeof reqData.starting_device_knowledge === "number") bodyDeviceKnowledge = reqData.starting_device_knowledge;
 		}
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Failed to parse request body for sync type:", e.message);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse request body for sync type:`, e.message);
 	}
 	const responseData = data?.data || data;
 	if (!responseData) {
-		console.warn("[Advanced Plan Bridge] No responseData found in payload!");
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] No responseData found in payload!`);
 		return;
 	}
 	const entities = responseData.changed_entities || {};
@@ -733,7 +733,7 @@ function scrapeEmberMemory(em, includeTransactions = true) {
 		const subcategories = serializeEntities(em.getAllSubCategories?.() || []);
 		const budgets = serializeEntities(getEntitiesFromCollection(mcbColl));
 		if (masterCategories.length === 0 || subcategories.length === 0 || budgets.length === 0) {
-			console.warn("[Advanced Plan Bridge] Ember memory scrape returned incomplete data (masterCategories:", masterCategories.length, "subcategories:", subcategories.length, "budgets:", budgets.length, "). Rejecting as partial hydration.");
+			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Ember memory scrape returned incomplete data (masterCategories:`, masterCategories.length, "subcategories:", subcategories.length, "budgets:", budgets.length, "). Rejecting as partial hydration.");
 			return null;
 		}
 		return {
@@ -754,7 +754,7 @@ function scrapeEmberMemory(em, includeTransactions = true) {
 			server_knowledge: -1
 		};
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Ember memory scrape failed:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Ember memory scrape failed:`, e);
 		return null;
 	}
 }
@@ -777,28 +777,28 @@ function handleFetchBudget(requestedBudgetId) {
 			if (budgetService && budgetService.budgetViewModel) {
 				const bvm = budgetService.budgetViewModel;
 				const bvmVersionId = bvm.budgetVersionId || bvm.get?.("budgetVersionId");
-				if (activeBudget && bvmVersionId && bvmVersionId !== activeBudget) console.warn(`[Advanced Plan Bridge] Ember budgetViewModel (${bvmVersionId}) does not match requested budget (${activeBudget}). Skipping stale Ember memory scrape.`);
+				if (activeBudget && bvmVersionId && bvmVersionId !== activeBudget) console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Ember budgetViewModel (${bvmVersionId}) does not match requested budget (${activeBudget}). Skipping stale Ember memory scrape.`);
 				else {
 					const em = bvm.getEntityManager();
 					if (em) {
 						const extracted = scrapeEmberMemory(em);
 						if (extracted) {
-							console.log("[Advanced Plan Bridge] Scraped Ember memory successfully for budget:", activeBudget);
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Scraped Ember memory successfully for budget:`, activeBudget);
 							forwardCatalogResponse(extracted, "", "ember_memory_ingest");
 							emberScrapeSuccess = true;
-						} else console.warn("[Advanced Plan Bridge] scrapeEmberMemory returned null.");
-					} else console.warn("[Advanced Plan Bridge] getEntityManager returned null.");
+						} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] scrapeEmberMemory returned null.`);
+					} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] getEntityManager returned null.`);
 				}
-			} else console.warn("[Advanced Plan Bridge] budgetViewModel not found on service:budget.");
-		} else console.warn("[Advanced Plan Bridge] getEmberOwner returned null.");
+			} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetViewModel not found on service:budget.`);
+		} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] getEmberOwner returned null.`);
 	} catch (e) {
-		console.error("[Advanced Plan Bridge] Error while trying to scrape Ember memory:", e);
+		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error while trying to scrape Ember memory:`, e);
 	}
 	if (cachedPayloads.length > 0) {
-		console.log(`[Advanced Plan Bridge] Delivering ${cachedPayloads.length} cached network payloads to Svelte.`);
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Delivering ${cachedPayloads.length} cached network payloads to Svelte.`);
 		for (const payload of cachedPayloads) {
 			if (emberScrapeSuccess && payload.syncType === "delta") {
-				console.log(`[Advanced Plan Bridge] Discarding cached delta payload in favor of Ember memory.`);
+				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Discarding cached delta payload in favor of Ember memory.`);
 				continue;
 			}
 			window.postMessage({
@@ -810,13 +810,13 @@ function handleFetchBudget(requestedBudgetId) {
 		cachedPayloads = [];
 	}
 	if (!hasNativeBootstrap) {
-		console.log("[Advanced Plan Bridge] No native bootstrap intercepted. Triggering manual backfill.");
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] No native bootstrap intercepted. Triggering manual backfill.`);
 		pendingBackfill = true;
 		if (hasCapturedAuthHeaders) {
 			pendingBackfill = false;
 			triggerBackfill();
 		}
-	} else console.log("[Advanced Plan Bridge] Native bootstrap intercepted. Awaiting native backfill; skipping manual trigger.");
+	} else console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Native bootstrap intercepted. Awaiting native backfill; skipping manual trigger.`);
 	if (!emberScrapeSuccess && !hasNativeBootstrap) pendingFetchBudget = true;
 }
 function extractBudgetVersionFromPage() {
@@ -848,7 +848,7 @@ var activeBackfillBudgetId = "";
 async function triggerBackfill() {
 	if (!capturedBudgetVersionId) return;
 	if (activeBackfillBudgetId === capturedBudgetVersionId) {
-		console.log(`[Advanced Plan Bridge] Backfill already in-flight for ${capturedBudgetVersionId}, skipping duplicate trigger.`);
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill already in-flight for ${capturedBudgetVersionId}, skipping duplicate trigger.`);
 		return;
 	}
 	activeBackfillBudgetId = capturedBudgetVersionId;
@@ -885,14 +885,14 @@ async function triggerBackfill() {
 		if (response.ok) try {
 			forwardCatalogResponse(await response.json(), backfillBody, "extension_fetch");
 		} catch (e) {
-			console.error("[Advanced Plan Bridge] Failed to parse backfill response:", e);
+			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse backfill response:`, e);
 		}
 		else {
 			const text = await response.text();
-			console.warn("[Advanced Plan Bridge] Backfill failed:", response.status, text.slice(0, 200));
+			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill failed:`, response.status, text.slice(0, 200));
 		}
 	}).catch((err) => {
-		console.error("[Advanced Plan Bridge] Backfill network error:", err);
+		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill network error:`, err);
 	}).finally(() => {
 		if (activeBackfillBudgetId === capturedBudgetVersionId) activeBackfillBudgetId = "";
 	});
@@ -902,7 +902,7 @@ function hookUndoRedoManager(urm) {
 	const proto = Object.getPrototypeOf(urm) || urm;
 	if (proto.__ap_hooked) return;
 	proto.__ap_hooked = true;
-	console.log("[Advanced Plan Bridge] Hooking native UndoRedoManager prototype...");
+	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hooking native UndoRedoManager prototype...`);
 	let lastCanUndo = false;
 	let lastCanRedo = false;
 	const notify = (source, instance) => {
@@ -939,7 +939,7 @@ function hookUndoRedoManager(urm) {
 						}
 					}
 				} catch (e) {
-					console.warn("[Advanced Plan Bridge] notify async handler failed:", e.message);
+					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] notify async handler failed:`, e.message);
 				}
 			}, delay);
 		});
@@ -948,13 +948,13 @@ function hookUndoRedoManager(urm) {
 	const wrap = (methodName) => {
 		const orig = proto[methodName];
 		if (typeof orig === "function") proto[methodName] = function() {
-			console.log(`[Advanced Plan Bridge] urm.${methodName} called`);
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} called`);
 			const res = orig.apply(this, arguments);
 			if (res && typeof res.then === "function") res.then(() => {
-				console.log(`[Advanced Plan Bridge] urm.${methodName} resolved successfully`);
+				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} resolved successfully`);
 				notify(methodName, this);
 			}, (err) => {
-				console.error(`[Advanced Plan Bridge] urm.${methodName} rejected:`, err.message, err.stack);
+				console.error(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} rejected:`, err.message, err.stack);
 				notify(methodName, this);
 			});
 			else notify(methodName, this);
@@ -977,7 +977,7 @@ function hookRouterTransitions() {
 			router.on("routeDidChange", () => {
 				const currentBudget = extractBudgetVersionFromPage();
 				if (currentBudget && capturedBudgetId && currentBudget !== capturedBudgetId) {
-					console.log(`[Advanced Plan Bridge] routeDidChange detected budget change: ${capturedBudgetId} -> ${currentBudget}`);
+					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] routeDidChange detected budget change: ${capturedBudgetId} -> ${currentBudget}`);
 					capturedBudgetId = currentBudget;
 					capturedBudgetVersionId = currentBudget;
 					cachedPayloads = [];
@@ -1016,10 +1016,10 @@ function hookRouterTransitions() {
 				}
 			});
 			routerHooked = true;
-			console.log("[Advanced Plan Bridge] Hooked router routeDidChange event");
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hooked router routeDidChange event`);
 		}
 	} catch (e) {
-		console.error("[Advanced Plan Bridge] hookRouterTransitions error:", e.message);
+		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] hookRouterTransitions error:`, e.message);
 	}
 }
 function tryHookUndoRedo() {
@@ -1029,17 +1029,17 @@ function tryHookUndoRedo() {
 		hookRouterTransitions();
 		const em = (owner.lookup("service:budget")?.budgetViewModel)?.getEntityManager();
 		if (!em) {
-			console.log("[Advanced Plan Bridge] tryHookUndoRedo: em is not available yet");
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo: em is not available yet`);
 			return;
 		}
 		const urm = em._sharedLibInstance?.getUndoRedoManager ? em._sharedLibInstance.getUndoRedoManager() : em._sharedLibInstance?.undoRedoManager;
 		if (!urm) {
-			console.log("[Advanced Plan Bridge] tryHookUndoRedo: urm is not available yet");
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo: urm is not available yet`);
 			return;
 		}
 		hookUndoRedoManager(urm);
 	} catch (e) {
-		console.error("[Advanced Plan Bridge] tryHookUndoRedo error:", e.message, e.stack);
+		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo error:`, e.message, e.stack);
 	}
 }
 function handleApplyNativeBatchWrite(payload) {
@@ -1055,7 +1055,7 @@ function handleApplyNativeBatchWrite(payload) {
 	try {
 		const owner = getEmberOwner();
 		if (!owner) {
-			console.error("[Advanced Plan Bridge] Ember owner not found for native batch write");
+			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Ember owner not found for native batch write`);
 			if (batchId) window.postMessage({
 				namespace: NAMESPACE,
 				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
@@ -1068,7 +1068,7 @@ function handleApplyNativeBatchWrite(payload) {
 		}
 		const budgetSvc = owner.lookup("service:budget");
 		if (!budgetSvc) {
-			console.error("[Advanced Plan Bridge] Budget service not found for native batch write");
+			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Budget service not found for native batch write`);
 			if (batchId) window.postMessage({
 				namespace: NAMESPACE,
 				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
@@ -1082,7 +1082,7 @@ function handleApplyNativeBatchWrite(payload) {
 		const bvm = budgetSvc.budgetViewModel;
 		const em = bvm?.getEntityManager();
 		if (!em) {
-			console.error("[Advanced Plan Bridge] EntityManager not found for native batch write");
+			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] EntityManager not found for native batch write`);
 			if (batchId) window.postMessage({
 				namespace: NAMESPACE,
 				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
@@ -1107,7 +1107,7 @@ function handleApplyNativeBatchWrite(payload) {
 					if (!target && typeof em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth === "function") target = em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth(categoryId, `${monthPrefix}-01`);
 					if (!target) target = mcbs.find((m) => (m.entityId || m.__entityId || m.id) === mcbId || (m.subCategoryId || m.sub_category_id) === categoryId && (m.month === monthPrefix || m.month === `${monthPrefix}-01` || m.month?.slice?.(0, 7) === monthPrefix));
 					if (!target) {
-						console.error("[Advanced Plan Bridge] Target MCB not found for native write:", mcbId);
+						console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Target MCB not found for native write:`, mcbId);
 						throw new Error(`Target MCB not found: ${mcbId}`);
 					}
 					const currentBudgetedMilliunits = target.budgeted || 0;
@@ -1118,7 +1118,7 @@ function handleApplyNativeBatchWrite(payload) {
 						if (deltaMilliunits > 0) bvm.moveMoneyBetweenMonthlySubCategoryBudgets(null, target, deltaMilliunits);
 						else bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
 					} catch (e) {
-						console.warn("[Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:", e.message);
+						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`, e.message);
 					}
 					if (typeof target.set === "function") target.set("budgeted", targetBudgetedMilliunits);
 					else target.budgeted = targetBudgetedMilliunits;
@@ -1170,7 +1170,7 @@ function handleApplyNativeBatchWrite(payload) {
 								if (typeof editor.saveChanges === "function") editor.saveChanges();
 							}
 						} catch (editorErr) {
-							console.warn("[Advanced Plan] Category editor failed, falling back to direct setters:", editorErr);
+							console.warn(`[${getTimestamp()}] [Advanced Plan] Category editor failed, falling back to direct setters:`, editorErr);
 						}
 						if (typeof cat.setGoalType === "function") {
 							cat.setGoalType(gType);
@@ -1228,7 +1228,7 @@ function handleApplyNativeBatchWrite(payload) {
 									mcb.goalSnoozedAt = isoString;
 								}
 							}
-							console.log(`[Advanced Plan Bridge] Executed goal snooze toggle for ${mcbId} (targetSnoozed: ${targetSnoozed})`);
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Executed goal snooze toggle for ${mcbId} (targetSnoozed: ${targetSnoozed})`);
 						}
 					}
 				} else if (type === "create_category") {
@@ -1243,25 +1243,25 @@ function handleApplyNativeBatchWrite(payload) {
 								if (CreateSubCategoryUseCase) {
 									const uc = new CreateSubCategoryUseCase(em);
 									Promise.resolve(uc.perform(groupId, name)).then((res) => {
-										if (res && res.ok) console.log(`[Advanced Plan Bridge] Created category "${name}" in group ${groupId} with ID ${res.value}`);
+										if (res && res.ok) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} with ID ${res.value}`);
 									}).catch((err) => {
-										console.warn("[Advanced Plan Bridge] uc.perform error:", err);
+										console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] uc.perform error:`, err);
 									});
 									created = true;
 								}
 							}
 						} catch (e) {
-							console.warn("[Advanced Plan Bridge] CreateSubCategory usecase failed, trying budgetService fallback:", e);
+							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] CreateSubCategory usecase failed, trying budgetService fallback:`, e);
 						}
 						if (!created && budgetSvc && typeof budgetSvc.createCategory === "function") try {
 							const group = em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
 							if (group) {
 								budgetSvc.createCategory(group, name);
 								created = true;
-								console.log(`[Advanced Plan Bridge] Created category via budgetService "${name}" in group ${groupId}`);
+								console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category via budgetService "${name}" in group ${groupId}`);
 							}
 						} catch (e) {
-							console.warn("[Advanced Plan Bridge] budgetService.createCategory failed:", e);
+							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory failed:`, e);
 						}
 					}
 				} else if (type === "rename_category") {
@@ -1272,7 +1272,7 @@ function handleApplyNativeBatchWrite(payload) {
 							if (typeof cat.setName === "function") cat.setName(targetName);
 							else if (typeof cat.set === "function") cat.set("name", targetName);
 							else cat.name = targetName;
-							console.log(`[Advanced Plan Bridge] Renamed category ${categoryId} to "${targetName}"`);
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Renamed category ${categoryId} to "${targetName}"`);
 						}
 					}
 				} else if (type === "hide_category") {
@@ -1287,7 +1287,7 @@ function handleApplyNativeBatchWrite(payload) {
 							cat.hidden = true;
 							cat.is_hidden = true;
 						}
-						console.log(`[Advanced Plan Bridge] Hid category ${categoryId}`);
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid category ${categoryId}`);
 					}
 				} else if (type === "unhide_category") {
 					const cat = em.getSubCategoryById?.(categoryId);
@@ -1301,7 +1301,7 @@ function handleApplyNativeBatchWrite(payload) {
 							cat.hidden = false;
 							cat.is_hidden = false;
 						}
-						console.log(`[Advanced Plan Bridge] Unhid category ${categoryId}`);
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Unhid category ${categoryId}`);
 					}
 				} else if (type === "delete_category") {
 					const cat = em.getSubCategoryById?.(categoryId);
@@ -1309,7 +1309,7 @@ function handleApplyNativeBatchWrite(payload) {
 						if (budgetSvc && typeof budgetSvc.deleteCategory === "function") try {
 							budgetSvc.deleteCategory(cat);
 						} catch (e) {
-							console.warn("[Advanced Plan Bridge] budgetService.deleteCategory failed, marking tombstone:", e);
+							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed, marking tombstone:`, e);
 							cat.is_tombstone = true;
 							cat.isTombstone = true;
 						}
@@ -1318,7 +1318,7 @@ function handleApplyNativeBatchWrite(payload) {
 							cat.is_tombstone = true;
 							cat.isTombstone = true;
 						}
-						console.log(`[Advanced Plan Bridge] Deleted category ${categoryId}`);
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Deleted category ${categoryId}`);
 					}
 				} else if (type === "rename_master_category") {
 					const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
@@ -1328,7 +1328,7 @@ function handleApplyNativeBatchWrite(payload) {
 							if (typeof group.setName === "function") group.setName(targetName);
 							else if (typeof group.set === "function") group.set("name", targetName);
 							else group.name = targetName;
-							console.log(`[Advanced Plan Bridge] Renamed master category group ${categoryId} to "${targetName}"`);
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Renamed master category group ${categoryId} to "${targetName}"`);
 						}
 					}
 				} else if (type === "hide_master_category") {
@@ -1343,7 +1343,7 @@ function handleApplyNativeBatchWrite(payload) {
 							group.hidden = true;
 							group.is_hidden = true;
 						}
-						console.log(`[Advanced Plan Bridge] Hid master category group ${categoryId}`);
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid master category group ${categoryId}`);
 					}
 				} else if (type === "unhide_master_category") {
 					const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
@@ -1357,7 +1357,7 @@ function handleApplyNativeBatchWrite(payload) {
 							group.hidden = false;
 							group.is_hidden = false;
 						}
-						console.log(`[Advanced Plan Bridge] Unhid master category group ${categoryId}`);
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Unhid master category group ${categoryId}`);
 					}
 				} else if (type === "delete_master_category") {
 					const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
@@ -1365,7 +1365,7 @@ function handleApplyNativeBatchWrite(payload) {
 						if (budgetSvc && typeof budgetSvc.deleteCategory === "function") try {
 							budgetSvc.deleteCategory(group);
 						} catch (e) {
-							console.warn("[Advanced Plan Bridge] budgetService.deleteCategory failed for group, marking tombstone:", e);
+							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed for group, marking tombstone:`, e);
 							group.is_tombstone = true;
 							group.isTombstone = true;
 						}
@@ -1374,12 +1374,12 @@ function handleApplyNativeBatchWrite(payload) {
 							group.is_tombstone = true;
 							group.isTombstone = true;
 						}
-						console.log(`[Advanced Plan Bridge] Deleted master category group ${categoryId}`);
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Deleted master category group ${categoryId}`);
 					}
 				}
 			}
 		});
-		console.log(`[Advanced Plan Bridge] Applied batch write for ${items.length} operations in single changeset.`);
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Applied batch write for ${items.length} operations in single changeset.`);
 		if (batchId) window.postMessage({
 			namespace: NAMESPACE,
 			type: "APPLY_NATIVE_BATCH_WRITE_SUCCESS",
@@ -1389,7 +1389,7 @@ function handleApplyNativeBatchWrite(payload) {
 			}
 		}, "*");
 	} catch (e) {
-		console.error("[Advanced Plan Bridge] Error in handleApplyNativeBatchWrite:", e.message, e.stack);
+		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error in handleApplyNativeBatchWrite:`, e.message, e.stack);
 		if (batchId) window.postMessage({
 			namespace: NAMESPACE,
 			type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
@@ -1415,7 +1415,7 @@ function getWebpackRequire() {
 			}
 		]);
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Could not capture webpack require:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Could not capture webpack require:`, e);
 	}
 	return cachedWebpackRequire;
 }
@@ -1568,10 +1568,10 @@ function runUndoRedoDiagnostic() {
 	try {
 		const owner = getEmberOwner();
 		if (!owner) {
-			console.log("[Advanced Plan Diagnostic] Ember owner not found.");
+			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Ember owner not found.`);
 			return;
 		}
-		console.log("[Advanced Plan Diagnostic] --- Running Undo/Redo Diagnostic ---");
+		console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] --- Running Undo/Redo Diagnostic ---`);
 		try {
 			const keys = [];
 			const registry = owner.__registry__ || owner.registry || owner.base?.registry || owner.application?.registry;
@@ -1581,12 +1581,12 @@ function runUndoRedoDiagnostic() {
 			const container = owner.__container__ || owner.container;
 			if (container && container.factoryCache) keys.push(...Object.keys(container.factoryCache));
 			const matchingKeys = Array.from(new Set(keys)).filter((k) => k.toLowerCase().includes("undo") || k.toLowerCase().includes("redo") || k.toLowerCase().includes("history") || k.toLowerCase().includes("stack"));
-			console.log("[Advanced Plan Diagnostic] Matching Ember registry keys:", matchingKeys);
+			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Matching Ember registry keys:`, matchingKeys);
 			matchingKeys.forEach((srvName) => {
 				try {
 					const service = owner.lookup(srvName);
 					if (service) {
-						console.log(`[Advanced Plan Diagnostic] Found service "${srvName}":`, service);
+						console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Found service "${srvName}":`, service);
 						const props = [
 							"canUndo",
 							"canRedo",
@@ -1605,12 +1605,12 @@ function runUndoRedoDiagnostic() {
 								if (val !== void 0) info[p] = val;
 							} catch {}
 						});
-						console.log(`[Advanced Plan Diagnostic] Service "${srvName}" states:`, info);
+						console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Service "${srvName}" states:`, info);
 					}
 				} catch {}
 			});
 		} catch (registryErr) {
-			console.log("[Advanced Plan Diagnostic] Registry scan failed:", registryErr.message);
+			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Registry scan failed:`, registryErr.message);
 		}
 		try {
 			const undoRelated = Array.from(document.querySelectorAll("button, a, div[role=\"button\"]")).filter((btn) => {
@@ -1620,7 +1620,7 @@ function runUndoRedoDiagnostic() {
 				const cls = btn.className.toLowerCase();
 				return text.includes("undo") || aria.includes("undo") || title.includes("undo") || cls.includes("undo") || text.includes("redo") || aria.includes("redo") || title.includes("redo") || cls.includes("redo");
 			});
-			console.log("[Advanced Plan Diagnostic] Undo/Redo related DOM elements:", undoRelated.map((btn) => ({
+			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Undo/Redo related DOM elements:`, undoRelated.map((btn) => ({
 				tagName: btn.tagName,
 				className: btn.className,
 				text: (btn.textContent || "").trim().slice(0, 30),
@@ -1630,52 +1630,52 @@ function runUndoRedoDiagnostic() {
 				disabledProperty: btn.disabled
 			})));
 		} catch (domErr) {
-			console.log("[Advanced Plan Diagnostic] DOM button scan failed:", domErr.message);
+			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] DOM button scan failed:`, domErr.message);
 		}
 	} catch (err) {
-		console.error("[Advanced Plan Diagnostic] Diagnostic error:", err.message);
+		console.error(`[${getTimestamp()}] [Advanced Plan Diagnostic] Diagnostic error:`, err.message);
 	}
 }
 if (typeof window !== "undefined") window.runUndoRedoDiagnostic = runUndoRedoDiagnostic;
 function autoTombstoneMoneyMovements(reqData) {
-	console.log("[Advanced Plan Bridge] autoTombstoneMoneyMovements entered.");
+	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements entered.`);
 	if (!reqData || !reqData.changed_entities) {
-		console.log("[Advanced Plan Bridge] autoTombstoneMoneyMovements: no reqData or changed_entities.");
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: no reqData or changed_entities.`);
 		return;
 	}
 	const mcbs = reqData.changed_entities.be_monthly_subcategory_budgets;
 	if (!Array.isArray(mcbs) || mcbs.length === 0) {
-		console.log("[Advanced Plan Bridge] autoTombstoneMoneyMovements: no be_monthly_subcategory_budgets.");
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: no be_monthly_subcategory_budgets.`);
 		return;
 	}
 	try {
 		const em = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
 		if (!em) {
-			console.log("[Advanced Plan Bridge] autoTombstoneMoneyMovements: EntityManager is null/undefined!");
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: EntityManager is null/undefined!`);
 			return;
 		}
 		const movementsColl = em.budgetSourceCollections?.map?.moneyMovementsCollection;
 		const movementsList = extractListFromCollection(movementsColl);
-		console.log(`[Advanced Plan Bridge] autoTombstoneMoneyMovements: movementsList size = ${movementsList.length}`);
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: movementsList size = ${movementsList.length}`);
 		const activeMovements = movementsList.filter((m) => {
 			return !(getPropertyValue(m, "isTombstone") === true || getPropertyValue(m, "is_tombstone") === true || m.isTombstone === true || m.isDeleted === true);
 		});
-		console.log(`[Advanced Plan Bridge] autoTombstoneMoneyMovements: activeMovements size = ${activeMovements.length}`);
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: activeMovements size = ${activeMovements.length}`);
 		const movementsToTombstone = [];
 		for (const mcb of mcbs) {
 			const mcbId = mcb.id;
 			const budgetedNew = mcb.budgeted;
-			console.log(`[Advanced Plan Bridge] Processing MCB edit. ID: ${mcbId}, budgetedNew: ${budgetedNew}`);
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Processing MCB edit. ID: ${mcbId}, budgetedNew: ${budgetedNew}`);
 			if (typeof budgetedNew !== "number") continue;
 			const currentMcb = getRecordFromEm(em, "monthlySubCategoryBudget", mcbId);
 			if (!currentMcb) {
-				console.log(`[Advanced Plan Bridge] Could not find current MCB in Ember store for ID: ${mcbId}`);
+				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Could not find current MCB in Ember store for ID: ${mcbId}`);
 				continue;
 			}
 			const budgetedCurrent = getPropertyValue(currentMcb, "budgeted") || 0;
 			const budgetedOld = previousBudgetedValues.has(mcbId) ? previousBudgetedValues.get(mcbId) : budgetedCurrent;
 			const delta = budgetedNew - budgetedOld;
-			console.log(`[Advanced Plan Bridge] MCB: ${mcbId}, budgetedNew: ${budgetedNew}, budgetedOld: ${budgetedOld}, budgetedCurrent: ${budgetedCurrent}, delta: ${delta}`);
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] MCB: ${mcbId}, budgetedNew: ${budgetedNew}, budgetedOld: ${budgetedOld}, budgetedCurrent: ${budgetedCurrent}, delta: ${delta}`);
 			previousBudgetedValues.set(mcbId, budgetedNew);
 			if (delta === 0) continue;
 			const targetAmount = Math.abs(delta);
@@ -1688,7 +1688,7 @@ function autoTombstoneMoneyMovements(reqData) {
 				return new Date(getPropertyValue(b, "moveStartedAt") || 0).getTime() - timeA;
 			})[0];
 			if (matchingMovement) {
-				console.log("[Advanced Plan Debug] matchingMovement info:", {
+				console.log(`[${getTimestamp()}] [Advanced Plan Debug] matchingMovement info:`, {
 					id: matchingMovement.id,
 					entityId: matchingMovement.entityId,
 					_id: matchingMovement._id,
@@ -1724,7 +1724,7 @@ function autoTombstoneMoneyMovements(reqData) {
 				};
 				if (!(reqData.changed_entities.be_money_movements || []).some((m) => m.id === snakeObj.id)) {
 					movementsToTombstone.push(snakeObj);
-					console.log("[Advanced Plan Bridge] Auto-tombstoning matching money movement for Undo/Redo:", snakeObj);
+					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Auto-tombstoning matching money movement for Undo/Redo:`, snakeObj);
 				}
 			}
 		}
@@ -1733,7 +1733,7 @@ function autoTombstoneMoneyMovements(reqData) {
 			reqData.changed_entities.be_money_movements.push(...movementsToTombstone);
 		}
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Error in autoTombstoneMoneyMovements:", e.message);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in autoTombstoneMoneyMovements:`, e.message);
 	}
 }
 function triggerNativeSync() {
@@ -1742,7 +1742,7 @@ function triggerNativeSync() {
 		document.dispatchEvent(new Event("visibilitychange"));
 		document.body.dispatchEvent(new Event("focus"));
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Failed to dispatch events:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to dispatch events:`, e);
 	}
 	try {
 		const owner = getEmberOwner();
@@ -1763,7 +1763,7 @@ function triggerNativeSync() {
 			}
 		}
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Failed to trigger native sync:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to trigger native sync:`, e);
 	}
 	return false;
 }
@@ -1778,11 +1778,11 @@ function transitionToNativeMonth(monthParam) {
 				const targetUrl = budgetVersionId ? `/${budgetVersionId}/budget/${monthParam}` : `/budget/${monthParam}`;
 				if (typeof router.transitionTo === "function") {
 					try {
-						console.log(`[Advanced Plan Bridge] Attempting router.transitionTo(${targetUrl})...`);
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${targetUrl})...`);
 						router.transitionTo(targetUrl);
 						return true;
 					} catch (e1) {
-						console.warn("[Advanced Plan Bridge] URL transition failed:", e1);
+						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] URL transition failed:`, e1);
 					}
 					const budgetVersion = budgetVersionId || extractBudgetVersionFromPage();
 					const prefix = (router.currentRouteName || "").split(".")[0] || "collab";
@@ -1794,22 +1794,22 @@ function transitionToNativeMonth(monthParam) {
 					];
 					for (const routeName of routesToTry) try {
 						if (budgetVersion && routeName.startsWith(prefix)) {
-							console.log(`[Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${budgetVersion}, ${monthParam})...`);
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${budgetVersion}, ${monthParam})...`);
 							router.transitionTo(routeName, budgetVersion, monthParam);
 							return true;
 						} else {
-							console.log(`[Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${monthParam})...`);
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${monthParam})...`);
 							router.transitionTo(routeName, monthParam);
 							return true;
 						}
 					} catch (err) {
-						console.warn(`[Advanced Plan Bridge] Route transition for ${routeName} failed:`, err);
+						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Route transition for ${routeName} failed:`, err);
 					}
-				} else console.error("[Advanced Plan Bridge] router.transitionTo is not a function:", typeof router.transitionTo);
-			} else console.error("[Advanced Plan Bridge] Could not locate router service.");
-		} else console.error("[Advanced Plan Bridge] Could not locate Ember owner.");
+				} else console.error(`[${getTimestamp()}] [Advanced Plan Bridge] router.transitionTo is not a function:`, typeof router.transitionTo);
+			} else console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Could not locate router service.`);
+		} else console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Could not locate Ember owner.`);
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Failed to transition native month:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to transition native month:`, e);
 	}
 	return false;
 }
@@ -1829,7 +1829,7 @@ function refreshNativeRoute() {
 			}
 		}
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Failed to refresh native route:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to refresh native route:`, e);
 	}
 	return false;
 }
@@ -2087,7 +2087,7 @@ function applySelectionAndScroll(owner, transactionId) {
 		}
 		const el = findElementForTransaction(transactionId, owner);
 		if (el) {
-			console.log("[Advanced Plan Bridge] Found transaction DOM element, scrolling into view:", el);
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction DOM element, scrolling into view:`, el);
 			el.scrollIntoView({
 				behavior: "smooth",
 				block: "center"
@@ -2100,7 +2100,7 @@ function applySelectionAndScroll(owner, transactionId) {
 			}, 1500);
 		}
 	} catch (err) {
-		console.warn("[Advanced Plan Bridge] Error in applySelectionAndScroll:", err);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in applySelectionAndScroll:`, err);
 	}
 }
 function findTransactionRecord(transactionId, owner) {
@@ -2110,18 +2110,18 @@ function findTransactionRecord(transactionId, owner) {
 		if (em) {
 			const record = em.getTransactionById?.(transactionId) || em.getSubTransactionById?.(transactionId) || em.getScheduledTransactionById?.(transactionId) || em.getScheduledSubTransactionById?.(transactionId);
 			if (record) {
-				console.log("[Advanced Plan Bridge] Found transaction record in EntityManager:", record);
+				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record in EntityManager:`, record);
 				return record;
 			}
 		}
 	} catch (e) {
-		console.warn("[Advanced Plan Bridge] Failed to peek in EntityManager:", e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to peek in EntityManager:`, e);
 	}
 	const store = getStoreService(owner);
 	if (store) try {
 		const record = store.peekRecord("be_transaction", transactionId) || store.peekRecord("transaction", transactionId) || store.peekRecord("be_subtransaction", transactionId) || store.peekRecord("subtransaction", transactionId);
 		if (record) {
-			console.log("[Advanced Plan Bridge] Found transaction record in Store:", record);
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record in Store:`, record);
 			return record;
 		}
 	} catch (e) {}
@@ -2131,7 +2131,7 @@ function wrapTransactionForNativeJump(txRecord) {
 	return txRecord;
 }
 function navigateToTransaction(accountId, transactionId) {
-	console.log(`[Advanced Plan Bridge] navigateToTransaction called with accountId: "${accountId}", transactionId: "${transactionId}"`);
+	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] navigateToTransaction called with accountId: "${accountId}", transactionId: "${transactionId}"`);
 	const owner = getEmberOwner();
 	if (!owner) return;
 	const accountsService = owner.lookup("service:accounts");
@@ -2139,7 +2139,7 @@ function navigateToTransaction(accountId, transactionId) {
 		if (accountsService && typeof accountsService.jumpToTransaction === "function") {
 			const txRecord = findTransactionRecord(transactionId, owner);
 			if (txRecord) {
-				console.log("[Advanced Plan Bridge] Found transaction record, calling native accountsService.jumpToTransaction:", txRecord);
+				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record, calling native accountsService.jumpToTransaction:`, txRecord);
 				accountsService.jumpToTransaction(txRecord);
 				[
 					100,
@@ -2169,25 +2169,25 @@ function navigateToTransaction(accountId, transactionId) {
 		return false;
 	};
 	if (tryNativeJump()) return;
-	console.log("[Advanced Plan Bridge] Transaction not in store cache. Transitioning to account register first...");
+	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Transaction not in store cache. Transitioning to account register first...`);
 	const router = owner.lookup("service:router") || owner.lookup("service:ynab-router") || owner.lookup("router:main");
 	if (!router) return;
 	const selectParam = accountId;
 	try {
-		console.log(`[Advanced Plan Bridge] Attempting transition to accounts.select for account: ${selectParam}`);
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Attempting transition to accounts.select for account: ${selectParam}`);
 		router.transitionTo("accounts.select", selectParam);
 	} catch (err) {
 		const prefixedSelectRoute = `${(router.currentRouteName || "").split(".")[0] || "collab"}.accounts.select`;
-		console.warn("[Advanced Plan Bridge] Relative transition failed, trying prefixed fallback:", prefixedSelectRoute, err);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Relative transition failed, trying prefixed fallback:`, prefixedSelectRoute, err);
 		try {
 			router.transitionTo(prefixedSelectRoute, selectParam);
 		} catch (err2) {
-			console.error("[Advanced Plan Bridge] Select transition failed, trying direct URL navigation as final fallback", err2);
+			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Select transition failed, trying direct URL navigation as final fallback`, err2);
 			const budgetId = extractBudgetVersionFromPage();
 			if (budgetId && accountId) try {
 				router.transitionTo(`/${budgetId}/accounts/${accountId}`);
 			} catch (err3) {
-				console.error("[Advanced Plan Bridge] Direct URL transition failed", err3);
+				console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Direct URL transition failed`, err3);
 			}
 		}
 	}
@@ -2206,12 +2206,12 @@ function navigateToTransaction(accountId, transactionId) {
 	].forEach((delay) => {
 		setTimeout(() => {
 			if (jumpSuccessful) return;
-			console.log(`[Advanced Plan Bridge] Staggered check (${delay}ms)...`);
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Staggered check (${delay}ms)...`);
 			if (tryNativeJump()) {
-				console.log(`[Advanced Plan Bridge] Native jump succeeded at ${delay}ms!`);
+				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Native jump succeeded at ${delay}ms!`);
 				jumpSuccessful = true;
 			} else if (delay === 3e3) {
-				console.warn("[Advanced Plan Bridge] Native jump failed after 3000ms. Applying manual custom selection/scroll.");
+				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Native jump failed after 3000ms. Applying manual custom selection/scroll.`);
 				applySelectionAndScroll(owner, transactionId);
 			}
 		}, delay);
@@ -2228,7 +2228,7 @@ window.addEventListener("message", (event) => {
 	else if (type === "BUDGET_SWITCH_STARTING") {
 		const newBudgetId = payload?.budgetId || extractBudgetVersionFromPage();
 		if (newBudgetId) if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
-			console.log(`[Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${capturedBudgetId} -> ${newBudgetId}. Resetting state and triggering scrape...`);
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${capturedBudgetId} -> ${newBudgetId}. Resetting state and triggering scrape...`);
 			capturedBudgetId = newBudgetId;
 			capturedBudgetVersionId = newBudgetId;
 			activeBackfillBudgetId = "";
@@ -2255,7 +2255,7 @@ window.addEventListener("message", (event) => {
 				while (urm._undoStack && urm._undoStack.length > 0) {
 					const latest = urm._undoStack[urm._undoStack.length - 1];
 					if (!latest.changes || latest.changes.length === 0) {
-						console.log("[Advanced Plan Bridge] Popping empty changeset from undo stack:", latest);
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Popping empty changeset from undo stack:`, latest);
 						urm._undoStack.pop();
 					} else break;
 				}
@@ -2274,12 +2274,12 @@ window.addEventListener("message", (event) => {
 							if (extracted) forwardCatalogResponse(extracted, "", "undo");
 						}
 					} catch (err) {
-						console.warn("[Advanced Plan Bridge] Post-undo scrape failed:", err.message);
+						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Post-undo scrape failed:`, err.message);
 					}
 				}, delay);
 			});
 		} catch (e) {
-			console.error("[Advanced Plan Bridge] Error triggering native undo:", e.message);
+			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native undo:`, e.message);
 		}
 	} else if (type === "TRIGGER_NATIVE_REDO") {
 		tryHookUndoRedo();
@@ -2291,7 +2291,7 @@ window.addEventListener("message", (event) => {
 				while (urm._redoStack && urm._redoStack.length > 0) {
 					const latest = urm._redoStack[urm._redoStack.length - 1];
 					if (!latest.changes || latest.changes.length === 0) {
-						console.log("[Advanced Plan Bridge] Popping empty changeset from redo stack:", latest);
+						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Popping empty changeset from redo stack:`, latest);
 						urm._redoStack.pop();
 					} else break;
 				}
@@ -2310,12 +2310,12 @@ window.addEventListener("message", (event) => {
 							if (extracted) forwardCatalogResponse(extracted, "", "redo");
 						}
 					} catch (err) {
-						console.warn("[Advanced Plan Bridge] Post-redo scrape failed:", err.message);
+						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Post-redo scrape failed:`, err.message);
 					}
 				}, delay);
 			});
 		} catch (e) {
-			console.error("[Advanced Plan Bridge] Error triggering native redo:", e.message);
+			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native redo:`, e.message);
 		}
 	} else if (type === "TRIGGER_RECENT_MOVES") openNativeRecentMoves();
 	else if (type === "GET_RECENT_MOVES") {
@@ -2349,7 +2349,7 @@ window.addEventListener("message", (event) => {
 			if (router && typeof router.transitionTo === "function") try {
 				router.transitionTo(url);
 			} catch (e) {
-				console.warn("[Advanced Plan Bridge] NAVIGATE_TO_URL transitionTo failed, falling back to replaceState:", e);
+				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] NAVIGATE_TO_URL transitionTo failed, falling back to replaceState:`, e);
 				window.history.replaceState(null, "", url);
 				window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
 			}

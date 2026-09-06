@@ -110,7 +110,7 @@ function injectNavLink() {
 		budgetLink.parentNode?.appendChild(li);
 	}
 
-	console.log('[Advanced Plan] Nav link injected.');
+	console.log(`[${getTimestamp()}] [Advanced Plan] Nav link injected.`);
 }
 
 // ─── 3. Inject our app container inside .ynab-u.content ─────────────────────
@@ -136,7 +136,9 @@ function injectContentContainer() {
 	// Mount Svelte app directly — no Shadow DOM (same approach as Toolkit's React root)
 	mount(ExtensionApp, { target: div });
 
-	console.log('[Advanced Plan] Content container injected and Svelte app mounted.');
+	console.log(
+		`[${getTimestamp()}] [Advanced Plan] Content container injected and Svelte app mounted.`
+	);
 }
 
 function handleNativeNavClick(e: Event) {
@@ -353,7 +355,7 @@ function invoke() {
 			if (currentAttr !== pathMatch[1]) {
 				document.documentElement.setAttribute('data-ynab-active-budget-id', pathMatch[1]);
 				console.log(
-					'[Advanced Plan] Dynamically updated data-ynab-active-budget-id attribute:',
+					`[${getTimestamp()}] [Advanced Plan] Dynamically updated data-ynab-active-budget-id attribute:`,
 					pathMatch[1]
 				);
 
@@ -372,7 +374,10 @@ function invoke() {
 			}
 		}
 	} catch (e) {
-		console.warn('[Advanced Plan] Failed to parse budget ID from URL in invoke:', e);
+		console.warn(
+			`[${getTimestamp()}] [Advanced Plan] Failed to parse budget ID from URL in invoke:`,
+			e
+		);
 	}
 
 	const hasHash = window.location.hash.includes('advanced') || initialUrlHadHash;
