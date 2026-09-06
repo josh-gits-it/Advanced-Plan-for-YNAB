@@ -685,7 +685,15 @@ export class EmberSyncManager {
 				compositeKeysToFetch.push([catId, month]);
 			}
 
-			if (compositeKeysToFetch.length > 0) {
+			if (syncType === 'backfill') {
+				const existingBudgets = await db.monthly_budgets
+					.where('budget_id')
+					.equals(incomingId)
+					.toArray();
+				for (const eb of existingBudgets) {
+					existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
+				}
+			} else if (compositeKeysToFetch.length > 0) {
 				const uniqueKeysMap = new Map<string, [string, string]>();
 				for (const key of compositeKeysToFetch) {
 					uniqueKeysMap.set(`${key[0]}_${key[1]}`, key);
@@ -1360,7 +1368,15 @@ export class EmberSyncManager {
 				await Promise.all(txsToDelete.map((id) => db.transactions.delete(id)));
 				hasDBChanges = true;
 			}
-			if (txsToPut.length > 0) {
+			let skipTxWrites = false;
+			if (syncType === 'backfill' && transactions.length > 0) {
+				const existingTxCount = await db.transactions.where('budget_id').equals(incomingId).count();
+				if (existingTxCount === transactions.length) {
+					skipTxWrites = true;
+				}
+			}
+
+			if (txsToPut.length > 0 && !skipTxWrites) {
 				for (let i = 0; i < txsToPut.length; i += 1000) {
 					await db.transactions.bulkPut(txsToPut.slice(i, i + 1000));
 				}
@@ -1410,7 +1426,19 @@ export class EmberSyncManager {
 				await Promise.all(subTxsToDelete.map((id) => db.subtransactions.delete(id)));
 				hasDBChanges = true;
 			}
-			if (subTxsToPut.length > 0) {
+
+			let skipSubTxWrites = false;
+			if (syncType === 'backfill' && subtransactions.length > 0) {
+				const existingSubCount = await db.subtransactions
+					.where('budget_id')
+					.equals(incomingId)
+					.count();
+				if (existingSubCount === subtransactions.length) {
+					skipSubTxWrites = true;
+				}
+			}
+
+			if (subTxsToPut.length > 0 && !skipSubTxWrites) {
 				await db.subtransactions.bulkPut(subTxsToPut);
 				hasDBChanges = true;
 			}

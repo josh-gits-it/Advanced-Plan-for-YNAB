@@ -62,6 +62,7 @@ window.XMLHttpRequest = function() {
 	const pendingHeaders = {};
 	let isCatalogRequest = false;
 	let requestBody = "";
+	let isBackfillRequest = false;
 	const originalOpen = xhr.open.bind(xhr);
 	xhr.open = function(method, url, ...rest) {
 		requestUrl = url;
@@ -115,7 +116,8 @@ window.XMLHttpRequest = function() {
 								type: "PAGE_SCRIPT_READY"
 							}, "*");
 						}
-					} else if (reqData.sync_type === "backfill") {} else if (reqData.changed_entities && Object.keys(reqData.changed_entities).length > 0) {
+					} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
+					else if (reqData.changed_entities && Object.keys(reqData.changed_entities).length > 0) {
 						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing request sync metadata:`, JSON.stringify({
 							starting_device_knowledge: reqData.starting_device_knowledge,
 							ending_device_knowledge: reqData.ending_device_knowledge,
@@ -160,9 +162,15 @@ window.XMLHttpRequest = function() {
 				} catch (bkErr) {
 					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to log _budgetKnowledge on XHR load:`, bkErr.message);
 				}
+				if (isBackfillRequest || requestBody && requestBody.includes("backfill")) {
+					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill XHR completed (payload size: ${xhr.responseText ? xhr.responseText.length : 0} bytes). Scheduling direct Ember SOC reconciliation.`);
+					scheduleSocReconciliation(100, "backfill_xhr_completion");
+					return;
+				}
 				const data = JSON.parse(xhr.responseText);
 				if (data && data.changed_entities) cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
-				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response responseText:`, xhr.responseText);
+				if (xhr.responseText.length > 5e3) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response (length: ${xhr.responseText.length} bytes)`);
+				else console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response responseText:`, xhr.responseText);
 				if (requestUrl.includes("operation_name=getInitialUserData") || requestBody && requestBody.includes("getInitialUserData")) window.postMessage({
 					namespace: NAMESPACE,
 					type: "INITIAL_USER_DATA",
@@ -241,6 +249,7 @@ window.fetch = async function(input, init) {
 		}
 	}
 	let requestBody = "";
+	let isBackfillRequest = false;
 	if (isBudgetData && !isExtensionRequest) {
 		if (init && init.body && typeof init.body === "string") requestBody = init.body;
 		else if (input instanceof Request) try {
@@ -274,7 +283,8 @@ window.fetch = async function(input, init) {
 							type: "PAGE_SCRIPT_READY"
 						}, "*");
 					}
-				} else if (reqData.changed_entities) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing changed_entities detected in fetch. Keys:`, Object.keys(reqData.changed_entities));
+				} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
+				else if (reqData.changed_entities) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing changed_entities detected in fetch. Keys:`, Object.keys(reqData.changed_entities));
 				if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
 				capturedBudgetId = extractBudgetVersionFromPage();
 			}
@@ -284,6 +294,11 @@ window.fetch = async function(input, init) {
 	}
 	const response = await OriginalFetch(input, init);
 	if (isBudgetData && !isExtensionRequest && response.ok) try {
+		if (isBackfillRequest || requestBody && requestBody.includes("backfill")) {
+			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill fetch completed. Scheduling direct Ember SOC reconciliation.`);
+			scheduleSocReconciliation(100, "backfill_fetch_completion");
+			return response;
+		}
 		response.clone().json().then((data) => {
 			if (data && data.changed_entities) cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
 			if (url.includes("operation_name=getInitialUserData") || requestBody && requestBody.includes("getInitialUserData")) window.postMessage({
@@ -763,6 +778,118 @@ function scrapeEmberMemory(em, includeTransactions = true) {
 		return null;
 	}
 }
+var socReconcileTimer = null;
+var socRetryCount = 0;
+var lastSocReconciledBudget = "";
+var lastSocReconciledCount = 0;
+var lastSocReconciledTimestamp = 0;
+function scheduleSocReconciliation(delay = 100, reason = "backfill_xhr_completion") {
+	if (socReconcileTimer) clearTimeout(socReconcileTimer);
+	socReconcileTimer = setTimeout(() => {
+		triggerSocReconciliation(reason);
+	}, delay);
+}
+function scrapeServerObjectCollections(em) {
+	try {
+		const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
+		const mcbcColl = em.budgetCalcCollections?.map?.["monthlySubCategoryBudgetCalculationsCollection"];
+		const mbColl = em.budgetSourceCollections?.map?.["monthlyBudgetsCollection"];
+		const mbcColl = em.budgetCalcCollections?.map?.["monthlyBudgetCalculationsCollection"];
+		const catColl = em.budgetSourceCollections?.map?.["subCategoriesCollection"];
+		const groupColl = em.budgetSourceCollections?.map?.["masterCategoriesCollection"];
+		const txColl = em.budgetSourceCollections?.map?.["transactionsCollection"];
+		const subTxColl = em.budgetSourceCollections?.map?.["subTransactionsCollection"];
+		const payeeColl = em.budgetSourceCollections?.map?.["payeesCollection"];
+		const accColl = em.budgetSourceCollections?.map?.["accountsCollection"];
+		const schedTxColl = em.budgetSourceCollections?.map?.["scheduledTransactionsCollection"];
+		const schedSubTxColl = em.budgetSourceCollections?.map?.["scheduledSubTransactionsCollection"];
+		const mcbDict = mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+		const mcbcDict = mcbcColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+		const mcbs = Object.values(mcbDict);
+		const mcbcs = Object.values(mcbcDict);
+		cacheBudgetedValues(mcbs);
+		const monthlyBudgets = Object.values(mbColl?.collectionByEntityId?.dictionaryObj || {}).map((m) => m.toServerObject ? m.toServerObject() : m);
+		const monthlyBudgetCalculations = Object.values(mbcColl?.collectionByEntityId?.dictionaryObj || {}).map((m) => m.toServerObject ? m.toServerObject() : m);
+		const masterCategories = Object.values(groupColl?.collectionByEntityId?.dictionaryObj || {}).map((g) => g.toServerObject ? g.toServerObject() : g);
+		const subcategories = Object.values(catColl?.collectionByEntityId?.dictionaryObj || {}).map((c) => c.toServerObject ? c.toServerObject() : c);
+		const transactions = Object.values(txColl?.collectionByEntityId?.dictionaryObj || {}).map((t) => t.toServerObject ? t.toServerObject() : t);
+		const subtransactions = Object.values(subTxColl?.collectionByEntityId?.dictionaryObj || {}).map((st) => st.toServerObject ? st.toServerObject() : st);
+		const payees = Object.values(payeeColl?.collectionByEntityId?.dictionaryObj || {}).map((p) => p.toServerObject ? p.toServerObject() : p);
+		const accounts = Object.values(accColl?.collectionByEntityId?.dictionaryObj || {}).map((a) => a.toServerObject ? a.toServerObject() : a);
+		const scheduledTransactions = Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {}).map((st) => st.toServerObject ? st.toServerObject() : st);
+		const scheduledSubtransactions = Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {}).map((sst) => sst.toServerObject ? sst.toServerObject() : sst);
+		const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
+		const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
+		return {
+			masterCategories,
+			subcategories,
+			mcbs,
+			mcbcs,
+			monthlyBudgets,
+			monthlyBudgetCalculations,
+			transactions,
+			subtransactions,
+			payees,
+			accounts,
+			scheduledTransactions,
+			scheduledSubtransactions,
+			budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
+			budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
+			activeUserId: capturedActiveUserId || extractActiveUserIdFromDOM(),
+			serverKnowledge,
+			deviceKnowledge,
+			syncType: "backfill",
+			source: "ember_soc_reconcile"
+		};
+	} catch (e) {
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] scrapeServerObjectCollections failed:`, e);
+		return null;
+	}
+}
+function triggerSocReconciliation(reason = "backfill_complete") {
+	try {
+		const owner = getEmberOwner();
+		if (!owner) {
+			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] triggerSocReconciliation: owner not found.`);
+			return;
+		}
+		const budgetService = owner.lookup?.("service:budget");
+		const bvm = budgetService?.budgetViewModel;
+		const em = bvm?.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager || budgetService?.entityManager;
+		if (!em) {
+			if (socRetryCount < 25) {
+				socRetryCount++;
+				scheduleSocReconciliation(200, reason);
+			}
+			return;
+		}
+		const socDict = (em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"])?.serverObjectCollection?.collectionById?.dictionaryObj;
+		const socCount = socDict ? Object.keys(socDict).length : 0;
+		if (socCount < 1e3) {
+			if (socRetryCount < 25) {
+				socRetryCount++;
+				scheduleSocReconciliation(250, reason);
+				return;
+			}
+		}
+		socRetryCount = 0;
+		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
+		if (lastSocReconciledBudget === currentBudget && lastSocReconciledCount === socCount && Date.now() - lastSocReconciledTimestamp < 5e3) return;
+		const payload = scrapeServerObjectCollections(em);
+		if (!payload) return;
+		lastSocReconciledBudget = currentBudget;
+		lastSocReconciledCount = socCount;
+		lastSocReconciledTimestamp = Date.now();
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Dispatched SOC reconciliation (${payload.mcbs.length} mcbs, ${payload.mcbcs.length} mcbcs, ${payload.monthlyBudgets.length} monthlyBudgets, ${payload.transactions.length} txs). Reason: ${reason}`);
+		window.postMessage({
+			namespace: NAMESPACE,
+			type: "BUDGET_DATA_RESPONSE",
+			payload
+		}, "*");
+	} catch (e) {
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] triggerSocReconciliation error:`, e.message);
+	}
+}
 var pendingBackfill = false;
 var cachedPayloads = [];
 var notifyUndoRedoState = null;
@@ -784,14 +911,22 @@ function handleFetchBudget(requestedBudgetId) {
 				const bvmVersionId = bvm.budgetVersionId || bvm.get?.("budgetVersionId");
 				if (activeBudget && bvmVersionId && bvmVersionId !== activeBudget) console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Ember budgetViewModel (${bvmVersionId}) does not match requested budget (${activeBudget}). Skipping stale Ember memory scrape.`);
 				else {
-					const em = bvm.getEntityManager();
+					const em = bvm.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager || budgetService?.entityManager;
 					if (em) {
-						const extracted = scrapeEmberMemory(em);
-						if (extracted) {
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Scraped Ember memory successfully for budget:`, activeBudget);
-							forwardCatalogResponse(extracted, "", "ember_memory_ingest");
+						const socDict = (em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"])?.serverObjectCollection?.collectionById?.dictionaryObj;
+						const socCount = socDict ? Object.keys(socDict).length : 0;
+						if (socCount > 1e3) {
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] SOC already populated (${socCount} records). Triggering instant SOC reconciliation.`);
+							triggerSocReconciliation("fetch_budget_soc_ready");
 							emberScrapeSuccess = true;
-						} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] scrapeEmberMemory returned null.`);
+						} else {
+							const extracted = scrapeEmberMemory(em);
+							if (extracted) {
+								console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Scraped Ember memory successfully for active months:`, activeBudget);
+								forwardCatalogResponse(extracted, "", "ember_memory_ingest");
+								emberScrapeSuccess = true;
+							} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] scrapeEmberMemory returned null.`);
+						}
 					} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] getEntityManager returned null.`);
 				}
 			} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetViewModel not found on service:budget.`);
@@ -2763,4 +2898,13 @@ window.__YNAB_INSPECT_ACCOUNTS = function() {
 		else console.log(`  - ${key} (${typeof val}):`, val);
 	} catch (e) {}
 };
+[
+	3e3,
+	6e3,
+	1e4
+].forEach((delay) => {
+	setTimeout(() => {
+		triggerSocReconciliation("periodic_watchdog");
+	}, delay);
+});
 //#endregion
