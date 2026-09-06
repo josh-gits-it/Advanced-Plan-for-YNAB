@@ -10978,7 +10978,7 @@ var EmberSyncManager = class {
 		}
 		const incomingCheckId = payload?.budgetVersionId || payload?.budgetId;
 		const isSameBudget = !incomingCheckId || incomingCheckId === this.activeBudgetId;
-		if (payload?.source === "ember_memory_ingest" && this.hasIngestedRealData && isSameBudget) {
+		if (payload?.source === "ember_memory_ingest" && this.hasIngestedRealData && this.isInitialBackfillComplete && isSameBudget) {
 			console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest for active budget to protect calculation stability.`);
 			return;
 		}

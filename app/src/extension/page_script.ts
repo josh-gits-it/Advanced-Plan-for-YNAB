@@ -1296,23 +1296,16 @@ function handleFetchBudget(requestedBudgetId?: string) {
 		cachedPayloads = [];
 	}
 
-	// 3. Trigger manual backfill ONLY if YNAB didn't trigger one natively.
-	// YNAB triggers a native backfill whenever it triggers a native bootstrap.
-	// So if we saw a native bootstrap, we know a native backfill is coming.
-	// If we didn't see a native bootstrap, it's a warm cache, and we MUST manually backfill.
-	if (!hasNativeBootstrap) {
-		console.log(
-			`[${getTimestamp()}] [Advanced Plan Bridge] No native bootstrap intercepted. Triggering manual backfill.`
-		);
-		pendingBackfill = true;
-		if (hasCapturedAuthHeaders) {
-			pendingBackfill = false;
-			triggerBackfill();
-		}
+	// 3. Trigger catalog backfill to ensure full multi-month history is available in Dexie.
+	// YNAB only natively fetches bootstrap months on initial load. We trigger our own
+	// backfill request so all past and future months are hydrated.
+	console.log(
+		`[${getTimestamp()}] [Advanced Plan Bridge] Triggering catalog backfill for multi-month plan.`
+	);
+	if (hasCapturedAuthHeaders) {
+		triggerBackfill();
 	} else {
-		console.log(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Native bootstrap intercepted. Awaiting native backfill; skipping manual trigger.`
-		);
+		pendingBackfill = true;
 	}
 
 	// 4. If nothing was ready at all (very slow boot), fall back to waiting for XHR interception
@@ -1372,6 +1365,9 @@ function extractBudgetVersionFromPage(): string {
 let activeBackfillBudgetId = '';
 
 async function triggerBackfill() {
+	if (!capturedBudgetVersionId) {
+		capturedBudgetVersionId = extractBudgetVersionFromPage();
+	}
 	if (!capturedBudgetVersionId) return;
 	if (activeBackfillBudgetId === capturedBudgetVersionId) {
 		console.log(

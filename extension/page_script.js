@@ -809,14 +809,9 @@ function handleFetchBudget(requestedBudgetId) {
 		}
 		cachedPayloads = [];
 	}
-	if (!hasNativeBootstrap) {
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] No native bootstrap intercepted. Triggering manual backfill.`);
-		pendingBackfill = true;
-		if (hasCapturedAuthHeaders) {
-			pendingBackfill = false;
-			triggerBackfill();
-		}
-	} else console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Native bootstrap intercepted. Awaiting native backfill; skipping manual trigger.`);
+	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Triggering catalog backfill for multi-month plan.`);
+	if (hasCapturedAuthHeaders) triggerBackfill();
+	else pendingBackfill = true;
 	if (!emberScrapeSuccess && !hasNativeBootstrap) pendingFetchBudget = true;
 }
 function extractBudgetVersionFromPage() {
@@ -846,6 +841,7 @@ function extractBudgetVersionFromPage() {
 }
 var activeBackfillBudgetId = "";
 async function triggerBackfill() {
+	if (!capturedBudgetVersionId) capturedBudgetVersionId = extractBudgetVersionFromPage();
 	if (!capturedBudgetVersionId) return;
 	if (activeBackfillBudgetId === capturedBudgetVersionId) {
 		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill already in-flight for ${capturedBudgetVersionId}, skipping duplicate trigger.`);
