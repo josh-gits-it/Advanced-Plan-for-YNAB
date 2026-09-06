@@ -688,9 +688,14 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 function serializeEntities(entities) {
 	if (!entities || !Array.isArray(entities)) return [];
 	return entities.map((e) => {
-		if (e && typeof e.toServerObject === "function") return e.toServerObject();
-		if (e && typeof e.toDatabaseObject === "function") return e.toDatabaseObject();
-		return e;
+		let obj = e;
+		if (e && typeof e.toServerObject === "function") obj = e.toServerObject();
+		else if (e && typeof e.toDatabaseObject === "function") obj = e.toDatabaseObject();
+		if (obj && typeof obj === "object" && !obj.id) {
+			if (obj.entityId) obj.id = obj.entityId;
+			else if (obj.entity_id) obj.id = obj.entity_id;
+		}
+		return obj;
 	});
 }
 function getCollectionByName(em, colName) {
@@ -809,9 +814,14 @@ function handleFetchBudget(requestedBudgetId) {
 		}
 		cachedPayloads = [];
 	}
-	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Triggering catalog backfill for multi-month plan.`);
-	if (hasCapturedAuthHeaders) triggerBackfill();
-	else pendingBackfill = true;
+	if (!hasNativeBootstrap) {
+		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] No native bootstrap intercepted. Triggering manual backfill.`);
+		pendingBackfill = true;
+		if (hasCapturedAuthHeaders) {
+			pendingBackfill = false;
+			triggerBackfill();
+		}
+	} else console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Native bootstrap intercepted. Awaiting native backfill; skipping manual trigger.`);
 	if (!emberScrapeSuccess && !hasNativeBootstrap) pendingFetchBudget = true;
 }
 function extractBudgetVersionFromPage() {

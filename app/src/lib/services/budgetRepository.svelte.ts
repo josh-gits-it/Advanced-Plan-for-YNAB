@@ -910,10 +910,7 @@ class BudgetRepository {
 				}
 			}
 		} catch (err) {
-			console.error(
-				`[${getTimestamp()}] [Advanced Plan] ensureMonthLoaded(${month}) error:`,
-				err
-			);
+			console.error(`[${getTimestamp()}] [Advanced Plan] ensureMonthLoaded(${month}) error:`, err);
 		}
 	}
 

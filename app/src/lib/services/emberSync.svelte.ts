@@ -667,18 +667,20 @@ export class EmberSyncManager {
 			// using Dexie's compound primary index to avoid scanning/loading the entire monthly_budgets table.
 			const compositeKeysToFetch: [string, string][] = [];
 			for (const mcb of mcbs) {
-				if (!mcb?.id || mcb.is_tombstone) continue;
-				const parts = mcb.id.split('/');
+				const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
+				if (!id || mcb.is_tombstone) continue;
+				const parts = id.split('/');
 				if (parts.length < 3) continue;
-				const month = parseMonthFromId(mcb.id);
+				const month = parseMonthFromId(id);
 				const catId = parts[2];
 				compositeKeysToFetch.push([catId, month]);
 			}
 			for (const calc of mcbcs) {
-				if (!calc?.id || calc.is_tombstone) continue;
-				const parts = calc.id.split('/');
+				const id = calc?.id || calc?.entity_id || calc?.entityId;
+				if (!id || calc.is_tombstone) continue;
+				const parts = id.split('/');
 				if (parts.length < 3) continue;
-				const month = parseMonthFromId(calc.id);
+				const month = parseMonthFromId(id);
 				const catId = parts[2];
 				compositeKeysToFetch.push([catId, month]);
 			}
@@ -846,10 +848,11 @@ export class EmberSyncManager {
 
 			// Process budgets
 			for (const mcb of mcbs) {
-				if (!mcb?.id || mcb.is_tombstone) continue;
-				const parts = mcb.id.split('/');
+				const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
+				if (!id || mcb.is_tombstone) continue;
+				const parts = id.split('/');
 				if (parts.length < 3) continue;
-				const month = parseMonthFromId(mcb.id);
+				const month = parseMonthFromId(id);
 				const catId = parts[2];
 				const key = `${catId}_${month}`;
 
@@ -863,10 +866,11 @@ export class EmberSyncManager {
 
 			// Process calculations
 			for (const calc of mcbcs) {
-				if (!calc?.id || calc.is_tombstone) continue;
-				const parts = calc.id.split('/');
+				const id = calc?.id || calc?.entity_id || calc?.entityId;
+				if (!id || calc.is_tombstone) continue;
+				const parts = id.split('/');
 				if (parts.length < 3) continue;
-				const month = parseMonthFromId(calc.id);
+				const month = parseMonthFromId(id);
 				const catId = parts[2];
 				const key = `${catId}_${month}`;
 
@@ -1064,8 +1068,9 @@ export class EmberSyncManager {
 			// Map monthly budget calculations by month string
 			const mbcalMap = new Map<string, any>();
 			for (const cal of monthlyBudgetCalculations) {
-				if (!cal?.id || cal.is_tombstone) continue;
-				const month = parseMonthFromId(cal.id);
+				const id = cal?.id || cal?.entity_id || cal?.entityId;
+				if (!id || cal.is_tombstone) continue;
+				const month = parseMonthFromId(id);
 				if (month) mbcalMap.set(month, cal);
 			}
 
@@ -1073,8 +1078,9 @@ export class EmberSyncManager {
 			for (const mb of monthlyBudgets) {
 				if (!mb || mb.is_tombstone) continue;
 				let month = '';
-				if (mb.id) {
-					month = parseMonthFromId(mb.id);
+				const mbId = mb.id || mb.entity_id || mb.entityId;
+				if (mbId) {
+					month = parseMonthFromId(mbId);
 				}
 				if (!month && mb.month) {
 					month = mb.month.slice(0, 7) + '-01';
@@ -1588,10 +1594,7 @@ export class EmberSyncManager {
 					syncManager.updateQueueLength();
 				})
 				.catch((err) => {
-					console.warn(
-						`[${getTimestamp()}] [Advanced Plan] Failed to refresh queue length:`,
-						err
-					);
+					console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to refresh queue length:`, err);
 				});
 		}
 
