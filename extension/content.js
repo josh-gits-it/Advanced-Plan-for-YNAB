@@ -11013,7 +11013,6 @@ var EmberSyncManager = class {
 			this.saveSessionState(incomingId);
 			budgetRepository.clearInMemoryState();
 			await budgetRepository.refreshAllFromDB();
-			this.requestBudget(incomingId);
 		}
 		const idToStore = budgetVersionId || budgetId;
 		if (idToStore) {
@@ -11605,8 +11604,8 @@ var EmberSyncManager = class {
 		if (hasDBChanges) {
 			console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. Dispatching ynab-db-mutated to Svelte.`);
 			if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("ynab-db-mutated"));
-			console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] Directly invoking budgetRepository.refreshAllFromDB().`);
-			budgetRepository.refreshAllFromDB();
+			console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] Scheduling debounced budgetRepository.scheduleRefresh(60).`);
+			budgetRepository.scheduleRefresh(60);
 		} else console.warn(`[${this.getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. No changes detected. Skipping event dispatch.`);
 		if (isBudgetSwitch) __vitePreload(async () => {
 			const { syncManager } = await Promise.resolve().then(() => syncQueue_svelte_exports);
@@ -11913,6 +11912,11 @@ var BudgetRepository = class {
 		set(this.#_activityHasTransactions, value, true);
 	}
 	clearInMemoryState() {
+		if (this._refreshTimeout) {
+			clearTimeout(this._refreshTimeout);
+			this._refreshTimeout = null;
+		}
+		this._pendingRefreshAgain = false;
 		this._categories = [];
 		this._groups = [];
 		this._monthlyBudgets = [];
@@ -11926,6 +11930,8 @@ var BudgetRepository = class {
 	}
 	_subs = [];
 	_refreshTimeout = null;
+	_isRefreshing = false;
+	_pendingRefreshAgain = false;
 	constructor() {
 		console.warn("[Advanced Plan] BudgetRepository constructor entered!");
 		if (browser) {
@@ -11936,13 +11942,16 @@ var BudgetRepository = class {
 				const time = d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
 				console.warn(`[${time}] [Advanced Plan] ynab-db-mutated event received in Svelte budgetRepository!`);
 				this._dbVersion++;
-				if (this._refreshTimeout) clearTimeout(this._refreshTimeout);
-				this._refreshTimeout = setTimeout(() => {
-					this._refreshTimeout = null;
-					this.refreshAllFromDB();
-				}, 50);
+				this.scheduleRefresh(60);
 			});
 		}
+	}
+	scheduleRefresh(delayMs = 60) {
+		if (this._refreshTimeout) clearTimeout(this._refreshTimeout);
+		this._refreshTimeout = setTimeout(() => {
+			this._refreshTimeout = null;
+			this.refreshAllFromDB();
+		}, delayMs);
 	}
 	async initialize() {
 		if (emberSync.initPromise) await emberSync.initPromise;
@@ -11958,6 +11967,11 @@ var BudgetRepository = class {
 			clearTimeout(this._refreshTimeout);
 			this._refreshTimeout = null;
 		}
+		if (this._isRefreshing) {
+			this._pendingRefreshAgain = true;
+			return;
+		}
+		this._isRefreshing = true;
 		try {
 			const today = /* @__PURE__ */ new Date();
 			const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-01`;
@@ -12164,6 +12178,12 @@ var BudgetRepository = class {
 			this.hydrateHistoricalBudgetsInBackground(activeCutoff);
 		} catch (err) {
 			console.error("[Advanced Plan] refreshAllFromDB error:", err);
+		} finally {
+			this._isRefreshing = false;
+			if (this._pendingRefreshAgain) {
+				this._pendingRefreshAgain = false;
+				this.scheduleRefresh(30);
+			}
 		}
 	}
 	get categories() {
@@ -18356,7 +18376,7 @@ function _page($$anchor, $$props) {
 				if (budget_version && user_budget) {
 					if (budget_version.currency_format) localStorage.setItem("ynab_currency_format", typeof budget_version.currency_format === "string" ? budget_version.currency_format : JSON.stringify(budget_version.currency_format));
 					if (budget_version.date_format) localStorage.setItem("ynab_date_format", typeof budget_version.date_format === "string" ? budget_version.date_format : JSON.stringify(budget_version.date_format));
-					const incomingBudgetId = budget_version.budget_id;
+					const incomingBudgetId = budget_version.id || budget_version.budget_id;
 					if (incomingBudgetId && emberSync.activeBudgetId !== incomingBudgetId) {
 						console.warn(`[Advanced Plan] Budget switch detected in getInitialUserData: ${emberSync.activeBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`);
 						emberSync.activeBudgetId = incomingBudgetId;
@@ -24475,10 +24495,11 @@ function invoke() {
 	try {
 		const pathMatch = window.location.pathname.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i);
 		if (pathMatch) {
-			if (document.documentElement.getAttribute("data-ynab-active-budget-id") !== pathMatch[1]) {
+			const currentAttr = document.documentElement.getAttribute("data-ynab-active-budget-id");
+			if (currentAttr !== pathMatch[1]) {
 				document.documentElement.setAttribute("data-ynab-active-budget-id", pathMatch[1]);
 				console.log("[Advanced Plan] Dynamically updated data-ynab-active-budget-id attribute:", pathMatch[1]);
-				window.postMessage({
+				if (currentAttr) window.postMessage({
 					namespace: NAMESPACE,
 					type: "BUDGET_SWITCH_STARTING",
 					payload: { budgetId: pathMatch[1] }

@@ -796,8 +796,8 @@ function handleFetchBudget(requestedBudgetId) {
 	if (cachedPayloads.length > 0) {
 		console.log(`[Advanced Plan Bridge] Delivering ${cachedPayloads.length} cached network payloads to Svelte.`);
 		for (const payload of cachedPayloads) {
-			if (emberScrapeSuccess && (payload.syncType === "bootstrap" || payload.syncType === "delta")) {
-				console.log(`[Advanced Plan Bridge] Discarding cached ${payload.syncType} payload in favor of Ember memory.`);
+			if (emberScrapeSuccess && payload.syncType === "delta") {
+				console.log(`[Advanced Plan Bridge] Discarding cached delta payload in favor of Ember memory.`);
 				continue;
 			}
 			window.postMessage({
@@ -843,8 +843,14 @@ function extractBudgetVersionFromPage() {
 	} catch {}
 	return "";
 }
+var activeBackfillBudgetId = "";
 async function triggerBackfill() {
 	if (!capturedBudgetVersionId) return;
+	if (activeBackfillBudgetId === capturedBudgetVersionId) {
+		console.log(`[Advanced Plan Bridge] Backfill already in-flight for ${capturedBudgetVersionId}, skipping duplicate trigger.`);
+		return;
+	}
+	activeBackfillBudgetId = capturedBudgetVersionId;
 	const requestData = JSON.stringify({
 		budget_version_id: capturedBudgetVersionId,
 		sync_type: "backfill",
@@ -886,6 +892,8 @@ async function triggerBackfill() {
 		}
 	}).catch((err) => {
 		console.error("[Advanced Plan Bridge] Backfill network error:", err);
+	}).finally(() => {
+		if (activeBackfillBudgetId === capturedBudgetVersionId) activeBackfillBudgetId = "";
 	});
 }
 function hookUndoRedoManager(urm) {
@@ -2218,14 +2226,18 @@ window.addEventListener("message", (event) => {
 	else if (type === "FETCH_BUDGET") handleFetchBudget(payload?.budgetId);
 	else if (type === "BUDGET_SWITCH_STARTING") {
 		const newBudgetId = payload?.budgetId || extractBudgetVersionFromPage();
-		if (newBudgetId) {
-			console.log(`[Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${newBudgetId}. Resetting state and triggering scrape...`);
+		if (newBudgetId) if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
+			console.log(`[Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${capturedBudgetId} -> ${newBudgetId}. Resetting state and triggering scrape...`);
 			capturedBudgetId = newBudgetId;
 			capturedBudgetVersionId = newBudgetId;
+			activeBackfillBudgetId = "";
 			cachedPayloads = [];
 			setTimeout(() => {
 				handleFetchBudget(newBudgetId);
 			}, 150);
+		} else {
+			capturedBudgetId = newBudgetId;
+			capturedBudgetVersionId = newBudgetId;
 		}
 	} else if (type === "APPLY_NATIVE_WRITE") handleApplyNativeWrite(payload);
 	else if (type === "APPLY_NATIVE_BATCH_WRITE") handleApplyNativeBatchWrite(payload);

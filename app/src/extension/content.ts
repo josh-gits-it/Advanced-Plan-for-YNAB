@@ -357,15 +357,18 @@ function invoke() {
 					pathMatch[1]
 				);
 
-				// Post a message to Svelte to signal a budget switch is starting!
-				window.postMessage(
-					{
-						namespace: NAMESPACE,
-						type: 'BUDGET_SWITCH_STARTING',
-						payload: { budgetId: pathMatch[1] }
-					},
-					'*'
-				);
+				// Only post BUDGET_SWITCH_STARTING if switching FROM an existing budget!
+				// On initial boot, currentAttr is null, so posting switch wipes the bootstrap cache!
+				if (currentAttr) {
+					window.postMessage(
+						{
+							namespace: NAMESPACE,
+							type: 'BUDGET_SWITCH_STARTING',
+							payload: { budgetId: pathMatch[1] }
+						},
+						'*'
+					);
+				}
 			}
 		}
 	} catch (e) {

@@ -150,6 +150,11 @@ class BudgetRepository {
 	_activityHasTransactions = $state(new Set<string>());
 
 	public clearInMemoryState() {
+		if (this._refreshTimeout) {
+			clearTimeout(this._refreshTimeout);
+			this._refreshTimeout = null;
+		}
+		this._pendingRefreshAgain = false;
 		this._categories = [];
 		this._groups = [];
 		this._monthlyBudgets = [];
@@ -165,6 +170,8 @@ class BudgetRepository {
 	// Array to track subscription hooks for clean disposal
 	_subs: Array<{ unsubscribe: () => void }> = [];
 	private _refreshTimeout: any = null;
+	private _isRefreshing = false;
+	private _pendingRefreshAgain = false;
 
 	constructor() {
 		console.warn('[Advanced Plan] BudgetRepository constructor entered!');
@@ -173,7 +180,7 @@ class BudgetRepository {
 			this.initialize();
 
 			// Listen for explicit DB mutation events from emberSync.
-			// Debounced by 50ms to aggregate multiple rapid writes into a single refresh
+			// Debounced by 60ms to aggregate multiple rapid writes into a single refresh
 			window.addEventListener('ynab-db-mutated', () => {
 				const d = new Date();
 				const time =
@@ -182,13 +189,19 @@ class BudgetRepository {
 					`[${time}] [Advanced Plan] ynab-db-mutated event received in Svelte budgetRepository!`
 				);
 				this._dbVersion++;
-				if (this._refreshTimeout) clearTimeout(this._refreshTimeout);
-				this._refreshTimeout = setTimeout(() => {
-					this._refreshTimeout = null;
-					this.refreshAllFromDB();
-				}, 50);
+				this.scheduleRefresh(60);
 			});
 		}
+	}
+
+	public scheduleRefresh(delayMs = 60) {
+		if (this._refreshTimeout) {
+			clearTimeout(this._refreshTimeout);
+		}
+		this._refreshTimeout = setTimeout(() => {
+			this._refreshTimeout = null;
+			this.refreshAllFromDB();
+		}, delayMs);
 	}
 
 	private async initialize() {
@@ -208,6 +221,11 @@ class BudgetRepository {
 			clearTimeout(this._refreshTimeout);
 			this._refreshTimeout = null;
 		}
+		if (this._isRefreshing) {
+			this._pendingRefreshAgain = true;
+			return;
+		}
+		this._isRefreshing = true;
 		try {
 			const today = new Date();
 			const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
@@ -530,6 +548,12 @@ class BudgetRepository {
 			this.hydrateHistoricalBudgetsInBackground(activeCutoff);
 		} catch (err) {
 			console.error('[Advanced Plan] refreshAllFromDB error:', err);
+		} finally {
+			this._isRefreshing = false;
+			if (this._pendingRefreshAgain) {
+				this._pendingRefreshAgain = false;
+				this.scheduleRefresh(30);
+			}
 		}
 	}
 

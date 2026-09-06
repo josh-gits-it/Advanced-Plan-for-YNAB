@@ -1276,14 +1276,12 @@ function handleFetchBudget(requestedBudgetId?: string) {
 			`[Advanced Plan Bridge] Delivering ${cachedPayloads.length} cached network payloads to Svelte.`
 		);
 		for (const payload of cachedPayloads) {
-			// If Ember memory successfully ingested the 3-month window, we can discard native bootstraps/deltas
-			// because Ember memory is just as good, if not better. BUT we MUST KEEP native backfills!
-			if (
-				emberScrapeSuccess &&
-				(payload.syncType === 'bootstrap' || payload.syncType === 'delta')
-			) {
+			// If Ember memory successfully ingested the 3-month window, we can discard native deltas
+			// because Ember memory is just as good, if not better. BUT we MUST KEEP native bootstraps and backfills
+			// because early Ember memory often lacks the bootstrap month range (e.g. Aug/Sep/Oct 2026)!
+			if (emberScrapeSuccess && payload.syncType === 'delta') {
 				console.log(
-					`[Advanced Plan Bridge] Discarding cached ${payload.syncType} payload in favor of Ember memory.`
+					`[Advanced Plan Bridge] Discarding cached delta payload in favor of Ember memory.`
 				);
 				continue;
 			}
@@ -1372,8 +1370,17 @@ function extractBudgetVersionFromPage(): string {
 
 // triggerBootstrap has been removed as it was redundant and slow.
 
+let activeBackfillBudgetId = '';
+
 async function triggerBackfill() {
 	if (!capturedBudgetVersionId) return;
+	if (activeBackfillBudgetId === capturedBudgetVersionId) {
+		console.log(
+			`[Advanced Plan Bridge] Backfill already in-flight for ${capturedBudgetVersionId}, skipping duplicate trigger.`
+		);
+		return;
+	}
+	activeBackfillBudgetId = capturedBudgetVersionId;
 
 	// console.log(`[Advanced Plan Bridge] Triggering backfill. budget_version_id=${capturedBudgetVersionId}`);
 
@@ -1430,6 +1437,11 @@ async function triggerBackfill() {
 		})
 		.catch((err) => {
 			console.error('[Advanced Plan Bridge] Backfill network error:', err);
+		})
+		.finally(() => {
+			if (activeBackfillBudgetId === capturedBudgetVersionId) {
+				activeBackfillBudgetId = '';
+			}
 		});
 }
 
@@ -3518,15 +3530,21 @@ window.addEventListener('message', (event) => {
 	} else if (type === 'BUDGET_SWITCH_STARTING') {
 		const newBudgetId = payload?.budgetId || extractBudgetVersionFromPage();
 		if (newBudgetId) {
-			console.log(
-				`[Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${newBudgetId}. Resetting state and triggering scrape...`
-			);
-			capturedBudgetId = newBudgetId;
-			capturedBudgetVersionId = newBudgetId;
-			cachedPayloads = [];
-			setTimeout(() => {
-				handleFetchBudget(newBudgetId);
-			}, 150);
+			if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
+				console.log(
+					`[Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${capturedBudgetId} -> ${newBudgetId}. Resetting state and triggering scrape...`
+				);
+				capturedBudgetId = newBudgetId;
+				capturedBudgetVersionId = newBudgetId;
+				activeBackfillBudgetId = '';
+				cachedPayloads = [];
+				setTimeout(() => {
+					handleFetchBudget(newBudgetId);
+				}, 150);
+			} else {
+				capturedBudgetId = newBudgetId;
+				capturedBudgetVersionId = newBudgetId;
+			}
 		}
 	} else if (type === 'APPLY_NATIVE_WRITE') {
 		handleApplyNativeWrite(payload);

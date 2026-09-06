@@ -2711,8 +2711,8 @@
 						);
 					}
 
-					// 2. Budget switch detection
-					const incomingBudgetId = budget_version.budget_id;
+					// 2. Budget switch detection - prefer budget_version.id (version UUID) to match URL and IndexedDB
+					const incomingBudgetId = budget_version.id || budget_version.budget_id;
 					if (incomingBudgetId && emberSync.activeBudgetId !== incomingBudgetId) {
 						console.warn(
 							`[Advanced Plan] Budget switch detected in getInitialUserData: ${emberSync.activeBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`

@@ -528,9 +528,6 @@ export class EmberSyncManager {
 			// Render immediately from Dexie cache if this budget was previously loaded
 			budgetRepository.clearInMemoryState();
 			await budgetRepository.refreshAllFromDB();
-
-			// Force a fetch budget call to populate/update the database with the active budget's data
-			this.requestBudget(incomingId);
 		}
 
 		// Update session state — prefer budgetVersionId as the canonical stored ID so it always
@@ -1558,11 +1555,11 @@ export class EmberSyncManager {
 				window.dispatchEvent(new CustomEvent('ynab-db-mutated'));
 			}
 
-			// Directly invoke budgetRepository to refresh to ensure Svelte UI sync works reliably
+			// Directly invoke budgetRepository scheduleRefresh to ensure Svelte UI sync is debounced and coalesced
 			console.warn(
-				`[${this.getTimestamp()}] [Advanced Plan Ingest] Directly invoking budgetRepository.refreshAllFromDB().`
+				`[${this.getTimestamp()}] [Advanced Plan Ingest] Scheduling debounced budgetRepository.scheduleRefresh(60).`
 			);
-			budgetRepository.refreshAllFromDB();
+			budgetRepository.scheduleRefresh(60);
 		} else {
 			console.warn(
 				`[${this.getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. No changes detected. Skipping event dispatch.`
