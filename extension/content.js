@@ -11916,6 +11916,11 @@ var BudgetRepository = class {
 			clearTimeout(this._refreshTimeout);
 			this._refreshTimeout = null;
 		}
+		if (this._hydrationTimer) {
+			clearTimeout(this._hydrationTimer);
+			this._hydrationTimer = null;
+		}
+		this._isHydratingHistory = false;
 		this._pendingRefreshAgain = false;
 		this._categories = [];
 		this._groups = [];
@@ -11930,6 +11935,7 @@ var BudgetRepository = class {
 	}
 	_subs = [];
 	_refreshTimeout = null;
+	_hydrationTimer = null;
 	_isRefreshing = false;
 	_pendingRefreshAgain = false;
 	constructor() {
@@ -12175,7 +12181,10 @@ var BudgetRepository = class {
 			this._uncategorizedTransactions = computedUncategorizedTransactions;
 			this._activityHasTransactions = hasTxsKeys;
 			this._loading = false;
-			this.hydrateHistoricalBudgetsInBackground(activeCutoff);
+			if (this._hydrationTimer) clearTimeout(this._hydrationTimer);
+			this._hydrationTimer = setTimeout(() => {
+				this.hydrateHistoricalBudgetsInBackground(activeCutoff);
+			}, 2e3);
 		} catch (err) {
 			console.error("[Advanced Plan] refreshAllFromDB error:", err);
 		} finally {

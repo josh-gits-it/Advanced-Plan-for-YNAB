@@ -154,6 +154,11 @@ class BudgetRepository {
 			clearTimeout(this._refreshTimeout);
 			this._refreshTimeout = null;
 		}
+		if (this._hydrationTimer) {
+			clearTimeout(this._hydrationTimer);
+			this._hydrationTimer = null;
+		}
+		this._isHydratingHistory = false;
 		this._pendingRefreshAgain = false;
 		this._categories = [];
 		this._groups = [];
@@ -170,6 +175,7 @@ class BudgetRepository {
 	// Array to track subscription hooks for clean disposal
 	_subs: Array<{ unsubscribe: () => void }> = [];
 	private _refreshTimeout: any = null;
+	private _hydrationTimer: any = null;
 	private _isRefreshing = false;
 	private _pendingRefreshAgain = false;
 
@@ -545,7 +551,11 @@ class BudgetRepository {
 			this._loading = false;
 
 			// Phase 2: Asynchronously hydrate remaining historical monthly budgets in background
-			this.hydrateHistoricalBudgetsInBackground(activeCutoff);
+			// Defer to allow the active 24-month window to render immediately and settle
+			if (this._hydrationTimer) clearTimeout(this._hydrationTimer);
+			this._hydrationTimer = setTimeout(() => {
+				this.hydrateHistoricalBudgetsInBackground(activeCutoff);
+			}, 2000);
 		} catch (err) {
 			console.error('[Advanced Plan] refreshAllFromDB error:', err);
 		} finally {

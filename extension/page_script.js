@@ -556,13 +556,14 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 	const entities = responseData.changed_entities || {};
 	const beBudget = entities.be_budget || (Array.isArray(entities.be_budgets) ? entities.be_budgets[0] : null);
 	if (beBudget) {
-		if (beBudget.budget_id) {
-			capturedBudgetId = beBudget.budget_id;
+		const versionId = beBudget.id || beBudget.budget_id;
+		if (versionId) {
+			capturedBudgetId = versionId;
+			capturedBudgetVersionId = versionId;
 			try {
-				document.documentElement.setAttribute("data-ynab-active-budget-id", beBudget.budget_id);
+				document.documentElement.setAttribute("data-ynab-active-budget-id", versionId);
 			} catch {}
 		}
-		if (beBudget.id) capturedBudgetVersionId = beBudget.id;
 	}
 	const currentActiveBudget = extractBudgetVersionFromPage();
 	if (currentActiveBudget) {
