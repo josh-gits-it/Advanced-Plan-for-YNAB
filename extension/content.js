@@ -24467,13 +24467,7 @@ function ExtensionApp($$anchor, $$props) {
 				.navlink-advanced-plan a {
 					cursor: pointer;
 				}
-				.navlink-advanced-plan.active a,
-				.navlink-advanced-plan.is-active a {
-					color: var(--ynab-color-primary, #00a2db);
-				}
-				.navlink-advanced-plan a svg {
-					transition: color 0.15s ease-in-out;
-				}
+
 				/* Ensure our container fills the content area properly */
 				#ynab-advanced-plan-container {
 					background-color: var(--backgroundPrimary, #fff);
