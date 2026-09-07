@@ -89,15 +89,13 @@ function injectNavLink() {
 	const a = document.createElement('a');
 	// Use the Advanced Plan logo SVG icon matching the sidebar reference
 	a.innerHTML = `
-		<svg class="ynab-new-icon" width="24" height="20" viewBox="0 0 170 114" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-			<rect x="41" y="12" width="73" height="22" rx="11" stroke="currentColor" stroke-width="8.5" stroke-linejoin="round" />
-			<path d="M 13 50 H 106 C 108 50 108 52 107 54 L 98 68 C 97 70 95 72 92 72 H 13 C 7 72 2 67 2 61 C 2 55 7 50 13 50 Z" stroke="currentColor" stroke-width="8.5" stroke-linejoin="round" />
-			<line x1="73.5" y1="50" x2="73.5" y2="72" stroke="currentColor" stroke-width="8.5" />
-			<path d="M 32 88 H 82" stroke="currentColor" stroke-width="8.5" stroke-linecap="round" />
-			<path d="M 116 88 H 135" stroke="currentColor" stroke-width="8.5" stroke-linecap="round" />
-			<path d="M 21 99 C 21 92.9 25.9 88 32 88" stroke="currentColor" stroke-width="8.5" />
-			<path d="M 21 99 C 21 105.1 25.9 110 32 110 H 135 C 141.1 110 146 105.1 146 99 C 146 92.9 141.1 88 135 88" stroke="currentColor" stroke-width="8.5" />
-			<path d="M 82 110 C 94 110 108 68 122 27 L 110 28 L 167 3 L 162 61 L 150 42 C 136 66 124 96 115 110" stroke="currentColor" stroke-width="8.5" stroke-linejoin="round" stroke-linecap="round" />
+		<svg class="ynab-new-icon" width="24" height="20" viewBox="0 0 174 116" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+			<rect x="38" y="12" width="78" height="16" rx="8" stroke="currentColor" stroke-width="5" stroke-linejoin="round" />
+			<path d="M 16 52 H 98 C 101 52 102 54 101 56 L 93 64 C 92 66 90 68 87 68 H 16 C 11 68 8 64 8 60 C 8 56 11 52 16 52 Z" stroke="currentColor" stroke-width="5" stroke-linejoin="round" />
+			<line x1="56" y1="52" x2="56" y2="68" stroke="currentColor" stroke-width="5" />
+			<path d="M 36 92 H 72 C 75 92 77 94 78 97 L 79 103 C 79 106 76 108 72 108 H 36 C 31 108 28 104 28 100 C 28 96 31 92 36 92 Z" stroke="currentColor" stroke-width="5" stroke-linejoin="round" />
+			<rect x="130" y="92" width="32" height="16" rx="8" stroke="currentColor" stroke-width="5" stroke-linejoin="round" />
+			<path d="M 92 108 C 102 108 114 68 126 26 L 115 28 L 168 6 L 160 58 L 148 42 C 136 64 125 96 118 108 Z" stroke="currentColor" stroke-width="5" stroke-linejoin="round" stroke-linecap="round" />
 		</svg>
 		<div class="navlink-label">Advanced Plan</div>
 	`;
