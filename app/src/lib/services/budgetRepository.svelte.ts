@@ -153,6 +153,7 @@ class BudgetRepository {
 	_loading = $state(true);
 	_dbVersion = $state(0);
 	_activityHasTransactions = $state(new Set<string>());
+	private _hasHydratedHistoryForBudget: string | null = null;
 
 	public clearInMemoryState() {
 		if (this._refreshTimeout) {
@@ -164,6 +165,7 @@ class BudgetRepository {
 			this._hydrationTimer = null;
 		}
 		this._isHydratingHistory = false;
+		this._hasHydratedHistoryForBudget = null;
 		this._pendingRefreshAgain = false;
 		this._categories = [];
 		this._groups = [];
@@ -546,10 +548,15 @@ class BudgetRepository {
 
 			const computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
 
+			// Retain existing historical budgets older than activeCutoff so we don't discard and re-fetch them every cycle
+			const existingHistorical = this._monthlyBudgets.filter((b) => b.month < activeCutoff);
+			const combinedBudgets =
+				existingHistorical.length > 0 ? [...existingHistorical, ...allBudgets] : allBudgets;
+
 			// Synchronously assign all reactive properties at once to prevent Svelte UI tearing
 			this._categories = cats;
 			this._groups = groups;
-			this._monthlyBudgets = allBudgets;
+			this._monthlyBudgets = combinedBudgets;
 			this._monthlyBudgetedTotals = budgetedTotals;
 			this._monthlyOverspendingTotals = overspendingTotals;
 			this._allMonths = computedAllMonths;
@@ -561,11 +568,14 @@ class BudgetRepository {
 			this._loading = false;
 
 			// Phase 2: Asynchronously hydrate remaining historical monthly budgets in background
-			// Defer to allow the active 24-month window to render immediately and settle
-			if (this._hydrationTimer) clearTimeout(this._hydrationTimer);
-			this._hydrationTimer = setTimeout(() => {
-				this.hydrateHistoricalBudgetsInBackground(activeCutoff);
-			}, 2000);
+			// Defer to allow the active 24-month window to render immediately and settle.
+			// Only run if not already hydrated for this budget session.
+			if (this._hasHydratedHistoryForBudget !== activeBudgetId) {
+				if (this._hydrationTimer) clearTimeout(this._hydrationTimer);
+				this._hydrationTimer = setTimeout(() => {
+					this.hydrateHistoricalBudgetsInBackground(activeCutoff);
+				}, 2000);
+			}
 		} catch (err) {
 			console.error(`[${getTimestamp()}] [Advanced Plan] refreshAllFromDB error:`, err);
 		} finally {
@@ -631,10 +641,21 @@ class BudgetRepository {
 			const target = this._monthlyBudgets[targetBudgetIdx];
 			target.budgeted = newBudgeted;
 			if (target.goal_under_funded !== undefined && target.goal_under_funded !== null) {
-				target.goal_under_funded = Math.max(
-					0,
-					parseFloat((target.goal_under_funded - diff).toFixed(2))
-				);
+				const monthlyRequirement =
+					target.goal_target !== undefined && target.goal_target !== null && target.goal_target > 0
+						? target.goal_target
+						: null;
+				if (monthlyRequirement !== null) {
+					target.goal_under_funded = Math.max(
+						0,
+						parseFloat((monthlyRequirement - newBudgeted).toFixed(2))
+					);
+				} else if (diff > 0) {
+					target.goal_under_funded = Math.max(
+						0,
+						parseFloat((target.goal_under_funded - diff).toFixed(2))
+					);
+				}
 			}
 		} else {
 			this._monthlyBudgets.push({
@@ -834,21 +855,11 @@ class BudgetRepository {
 				.between([activeBudgetId, ''], [activeBudgetId, cutoffMonth], true, false)
 				.toArray();
 
+			this._hasHydratedHistoryForBudget = activeBudgetId;
+
 			if (historicalBudgets.length === 0) {
 				this._isHydratingHistory = false;
 				return;
-			}
-
-			// Update budgeted and overspending totals for historical months
-			const newBudgetedTotals = { ...this._monthlyBudgetedTotals };
-			const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
-
-			for (const b of historicalBudgets) {
-				newBudgetedTotals[b.month] = (newBudgetedTotals[b.month] || 0) + b.budgeted;
-				if (b.balance < 0) {
-					newOverspendingTotals[b.month] =
-						(newOverspendingTotals[b.month] || 0) + Math.abs(b.balance);
-				}
 			}
 
 			// Merge historical budgets with current in-memory budgets (avoiding duplicates)
@@ -860,17 +871,28 @@ class BudgetRepository {
 			);
 
 			if (missingHistorical.length > 0) {
-				this._monthlyBudgets = [...this._monthlyBudgets, ...missingHistorical];
-			}
-			this._monthlyBudgetedTotals = newBudgetedTotals;
-			this._monthlyOverspendingTotals = newOverspendingTotals;
+				const newBudgetedTotals = { ...this._monthlyBudgetedTotals };
+				const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
 
-			const d = new Date();
-			const time =
-				d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
-			console.warn(
-				`[${time}] [Advanced Plan DB Refresh] Background hydration complete: +${missingHistorical.length} historical budgets merged.`
-			);
+				for (const b of missingHistorical) {
+					newBudgetedTotals[b.month] = (newBudgetedTotals[b.month] || 0) + b.budgeted;
+					if (b.balance < 0) {
+						newOverspendingTotals[b.month] =
+							(newOverspendingTotals[b.month] || 0) + Math.abs(b.balance);
+					}
+				}
+
+				this._monthlyBudgets = [...this._monthlyBudgets, ...missingHistorical];
+				this._monthlyBudgetedTotals = newBudgetedTotals;
+				this._monthlyOverspendingTotals = newOverspendingTotals;
+
+				const d = new Date();
+				const time =
+					d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
+				console.warn(
+					`[${time}] [Advanced Plan DB Refresh] Background hydration complete: +${missingHistorical.length} historical budgets merged.`
+				);
+			}
 		} catch (err) {
 			console.error(
 				`[${getTimestamp()}] [Advanced Plan] hydrateHistoricalBudgetsInBackground error:`,

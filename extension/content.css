@@ -484,10 +484,6 @@
     top: calc(var(--spacing) * 2.5);
   }
 
-  #ynab-advanced-plan-container .top-\[106px\] {
-    top: 106px;
-  }
-
   #ynab-advanced-plan-container .top-full {
     top: 100%;
   }
@@ -614,6 +610,10 @@
     margin-top: calc(var(--spacing) * 2);
   }
 
+  #ynab-advanced-plan-container .mt-2\.5 {
+    margin-top: calc(var(--spacing) * 2.5);
+  }
+
   #ynab-advanced-plan-container .mt-3 {
     margin-top: calc(var(--spacing) * 3);
   }
@@ -660,6 +660,10 @@
 
   #ynab-advanced-plan-container .mb-4 {
     margin-bottom: calc(var(--spacing) * 4);
+  }
+
+  #ynab-advanced-plan-container .mb-\[1px\] {
+    margin-bottom: 1px;
   }
 
   #ynab-advanced-plan-container .ml-1 {
@@ -1476,6 +1480,26 @@
 
   #ynab-advanced-plan-container .border-r-slate-800 {
     border-right-color: var(--color-slate-800);
+  }
+
+  #ynab-advanced-plan-container .border-b-slate-800\/80 {
+    border-bottom-color: var(--color-slate-800);
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    #ynab-advanced-plan-container .border-b-slate-800\/80 {
+      border-bottom-color: color-mix(in oklab, var(--color-slate-800) 80%, transparent);
+    }
+  }
+
+  #ynab-advanced-plan-container .border-b-ynab-bg-popover\/95 {
+    border-bottom-color: var(--color-ynab-bg-popover);
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    #ynab-advanced-plan-container .border-b-ynab-bg-popover\/95 {
+      border-bottom-color: color-mix(in oklab, var(--color-ynab-bg-popover) 95%, transparent);
+    }
   }
 
   #ynab-advanced-plan-container .bg-\[\#0c0d14\] {
@@ -2573,6 +2597,10 @@
   }
 
   @media (hover: hover) {
+    #ynab-advanced-plan-container .hover\:z-50:hover {
+      z-index: 50;
+    }
+
     #ynab-advanced-plan-container .hover\:h-\[5\.5px\]:hover {
       height: 5.5px;
     }
@@ -2991,6 +3019,10 @@
 
   #ynab-advanced-plan-container .disabled\:opacity-60:disabled {
     opacity: .6;
+  }
+
+  #ynab-advanced-plan-container .has-\[\.group\\\/tbar\:hover\]\:z-50:has(.group\/tbar:hover) {
+    z-index: 50;
   }
 
   @media (min-width: 40rem) {

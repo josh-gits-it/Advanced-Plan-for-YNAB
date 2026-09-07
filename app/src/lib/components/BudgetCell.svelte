@@ -92,7 +92,7 @@
 <td
 	class="group/cell relative px-1.5 py-1.5 align-middle {isSelected
 		? 'bg-indigo-550/[0.04]'
-		: bgClass} {hoverClass} border-standard-b cursor-pointer transition-colors duration-200 ease-out"
+		: bgClass} {hoverClass} border-standard-b cursor-pointer transition-colors duration-200 ease-out has-[.group\/tbar:hover]:z-50"
 	onclick={onSelectCellRowClick}
 >
 	<div class="flex w-full min-w-[110px] items-center">

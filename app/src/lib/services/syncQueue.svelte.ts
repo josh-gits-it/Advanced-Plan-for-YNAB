@@ -196,10 +196,21 @@ class SyncManager {
 			target.budgeted = parsedBudgeted;
 			target.balance = (target.balance ?? 0) + movementAmount;
 			if (target.goal_under_funded !== undefined && target.goal_under_funded !== null) {
-				target.goal_under_funded = Math.max(
-					0,
-					parseFloat((target.goal_under_funded - movementAmount).toFixed(2))
-				);
+				const monthlyRequirement =
+					target.goal_target !== undefined && target.goal_target !== null && target.goal_target > 0
+						? target.goal_target
+						: null;
+				if (monthlyRequirement !== null) {
+					target.goal_under_funded = Math.max(
+						0,
+						parseFloat((monthlyRequirement - parsedBudgeted).toFixed(2))
+					);
+				} else if (movementAmount > 0) {
+					target.goal_under_funded = Math.max(
+						0,
+						parseFloat((target.goal_under_funded - movementAmount).toFixed(2))
+					);
+				}
 			}
 			await db.monthly_budgets.put(target);
 

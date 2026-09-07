@@ -11936,6 +11936,7 @@ var BudgetRepository = class {
 	set _activityHasTransactions(value) {
 		set(this.#_activityHasTransactions, value, true);
 	}
+	_hasHydratedHistoryForBudget = null;
 	clearInMemoryState() {
 		if (this._refreshTimeout) {
 			clearTimeout(this._refreshTimeout);
@@ -11946,6 +11947,7 @@ var BudgetRepository = class {
 			this._hydrationTimer = null;
 		}
 		this._isHydratingHistory = false;
+		this._hasHydratedHistoryForBudget = null;
 		this._pendingRefreshAgain = false;
 		this._categories = [];
 		this._groups = [];
@@ -12194,9 +12196,11 @@ var BudgetRepository = class {
 				console.warn(`[${getTimestamp$1()}] [Advanced Plan] Failed to prune orphaned scheduled subtransactions:`, err);
 			});
 			const computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
+			const existingHistorical = this._monthlyBudgets.filter((b) => b.month < activeCutoff);
+			const combinedBudgets = existingHistorical.length > 0 ? [...existingHistorical, ...allBudgets] : allBudgets;
 			this._categories = cats;
 			this._groups = groups;
-			this._monthlyBudgets = allBudgets;
+			this._monthlyBudgets = combinedBudgets;
 			this._monthlyBudgetedTotals = budgetedTotals;
 			this._monthlyOverspendingTotals = overspendingTotals;
 			this._allMonths = computedAllMonths;
@@ -12206,10 +12210,12 @@ var BudgetRepository = class {
 			this._uncategorizedTransactions = computedUncategorizedTransactions;
 			this._activityHasTransactions = hasTxsKeys;
 			this._loading = false;
-			if (this._hydrationTimer) clearTimeout(this._hydrationTimer);
-			this._hydrationTimer = setTimeout(() => {
-				this.hydrateHistoricalBudgetsInBackground(activeCutoff);
-			}, 2e3);
+			if (this._hasHydratedHistoryForBudget !== activeBudgetId) {
+				if (this._hydrationTimer) clearTimeout(this._hydrationTimer);
+				this._hydrationTimer = setTimeout(() => {
+					this.hydrateHistoricalBudgetsInBackground(activeCutoff);
+				}, 2e3);
+			}
 		} catch (err) {
 			console.error(`[${getTimestamp$1()}] [Advanced Plan] refreshAllFromDB error:`, err);
 		} finally {
@@ -12266,7 +12272,11 @@ var BudgetRepository = class {
 		if (targetBudgetIdx !== -1) {
 			const target = this._monthlyBudgets[targetBudgetIdx];
 			target.budgeted = newBudgeted;
-			if (target.goal_under_funded !== void 0 && target.goal_under_funded !== null) target.goal_under_funded = Math.max(0, parseFloat((target.goal_under_funded - diff).toFixed(2)));
+			if (target.goal_under_funded !== void 0 && target.goal_under_funded !== null) {
+				const monthlyRequirement = target.goal_target !== void 0 && target.goal_target !== null && target.goal_target > 0 ? target.goal_target : null;
+				if (monthlyRequirement !== null) target.goal_under_funded = Math.max(0, parseFloat((monthlyRequirement - newBudgeted).toFixed(2)));
+				else if (diff > 0) target.goal_under_funded = Math.max(0, parseFloat((target.goal_under_funded - diff).toFixed(2)));
+			}
 		} else this._monthlyBudgets.push({
 			category_id: categoryId,
 			month,
@@ -12414,24 +12424,27 @@ var BudgetRepository = class {
 				return;
 			}
 			const historicalBudgets = await db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, ""], [activeBudgetId, cutoffMonth], true, false).toArray();
+			this._hasHydratedHistoryForBudget = activeBudgetId;
 			if (historicalBudgets.length === 0) {
 				this._isHydratingHistory = false;
 				return;
 			}
-			const newBudgetedTotals = { ...this._monthlyBudgetedTotals };
-			const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
-			for (const b of historicalBudgets) {
-				newBudgetedTotals[b.month] = (newBudgetedTotals[b.month] || 0) + b.budgeted;
-				if (b.balance < 0) newOverspendingTotals[b.month] = (newOverspendingTotals[b.month] || 0) + Math.abs(b.balance);
-			}
 			const existingKeySet = new Set(this._monthlyBudgets.map((b) => `${b.category_id}_${b.month}`));
 			const missingHistorical = historicalBudgets.filter((b) => !existingKeySet.has(`${b.category_id}_${b.month}`));
-			if (missingHistorical.length > 0) this._monthlyBudgets = [...this._monthlyBudgets, ...missingHistorical];
-			this._monthlyBudgetedTotals = newBudgetedTotals;
-			this._monthlyOverspendingTotals = newOverspendingTotals;
-			const d = /* @__PURE__ */ new Date();
-			const time = d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
-			console.warn(`[${time}] [Advanced Plan DB Refresh] Background hydration complete: +${missingHistorical.length} historical budgets merged.`);
+			if (missingHistorical.length > 0) {
+				const newBudgetedTotals = { ...this._monthlyBudgetedTotals };
+				const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
+				for (const b of missingHistorical) {
+					newBudgetedTotals[b.month] = (newBudgetedTotals[b.month] || 0) + b.budgeted;
+					if (b.balance < 0) newOverspendingTotals[b.month] = (newOverspendingTotals[b.month] || 0) + Math.abs(b.balance);
+				}
+				this._monthlyBudgets = [...this._monthlyBudgets, ...missingHistorical];
+				this._monthlyBudgetedTotals = newBudgetedTotals;
+				this._monthlyOverspendingTotals = newOverspendingTotals;
+				const d = /* @__PURE__ */ new Date();
+				const time = d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
+				console.warn(`[${time}] [Advanced Plan DB Refresh] Background hydration complete: +${missingHistorical.length} historical budgets merged.`);
+			}
 		} catch (err) {
 			console.error(`[${getTimestamp$1()}] [Advanced Plan] hydrateHistoricalBudgetsInBackground error:`, err);
 		} finally {
@@ -12994,7 +13007,11 @@ var SyncManager = class {
 			else if (!target.budget_id && currentBudgetId) target.budget_id = currentBudgetId;
 			target.budgeted = parsedBudgeted;
 			target.balance = (target.balance ?? 0) + movementAmount;
-			if (target.goal_under_funded !== void 0 && target.goal_under_funded !== null) target.goal_under_funded = Math.max(0, parseFloat((target.goal_under_funded - movementAmount).toFixed(2)));
+			if (target.goal_under_funded !== void 0 && target.goal_under_funded !== null) {
+				const monthlyRequirement = target.goal_target !== void 0 && target.goal_target !== null && target.goal_target > 0 ? target.goal_target : null;
+				if (monthlyRequirement !== null) target.goal_under_funded = Math.max(0, parseFloat((monthlyRequirement - parsedBudgeted).toFixed(2)));
+				else if (movementAmount > 0) target.goal_under_funded = Math.max(0, parseFloat((target.goal_under_funded - movementAmount).toFixed(2)));
+			}
 			await db.monthly_budgets.put(target);
 			const existingItem = await db.sync_queue.where("[category_id+month]").equals([categoryId, month]).first();
 			if (existingItem) if (existingItem.status === "pending" || existingItem.status === "failed") {
@@ -14620,7 +14637,7 @@ function Zap($$anchor, $$props) {
 //#region src/lib/components/InspectorCard.svelte
 var root_1$7 = /* @__PURE__ */ from_html(`<button type="button" class="flex w-full cursor-pointer items-center justify-between px-0.5 text-left transition duration-150 outline-none focus:outline-none"><div class="flex items-center space-x-1.5 text-xs font-bold text-[var(--labelHeading,#0f172a)]"><!> <span> </span></div> <div class="flex items-center space-x-2"><!> <!></div></button>`);
 var root_6$4 = /* @__PURE__ */ from_html(`<div class="flex items-center justify-between px-0.5"><div class="flex items-center space-x-1.5 text-xs font-bold text-[var(--labelHeading,#0f172a)]"><!> <span> </span></div> <!></div>`);
-var root_9$3 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-3"><!></div>`);
+var root_9$4 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-3"><!></div>`);
 var root$7 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-separator-standard,#e2e8f0)] bg-[var(--backgroundPrimary,#ffffff)] p-3.5 font-sans text-[var(--labelPrimary,#1e293b)] shadow-sm"><!> <!></div>`);
 function InspectorCard($$anchor, $$props) {
 	let collapsible = prop($$props, "collapsible", 3, false), collapsed = prop($$props, "collapsed", 3, false);
@@ -14706,7 +14723,7 @@ function InspectorCard($$anchor, $$props) {
 	});
 	var node_10 = sibling(node, 2);
 	var consequent_6 = ($$anchor) => {
-		var div_5 = root_9$3();
+		var div_5 = root_9$4();
 		snippet(child(div_5), () => $$props.children ?? noop);
 		reset(div_5);
 		append($$anchor, div_5);
@@ -14726,8 +14743,10 @@ var root_4$4 = /* @__PURE__ */ from_html(`<span> </span>`);
 var root_5$2 = /* @__PURE__ */ from_html(`<div class="mt-1 text-[11px] text-slate-400"></div>`);
 var root_7$3 = /* @__PURE__ */ from_html(`<div class="mt-0.5 text-[9px] text-slate-500"> </div>`);
 var root_6$3 = /* @__PURE__ */ from_html(`<div class="mt-1.5 border-t border-slate-800/80 pt-1.5 text-[10px] leading-normal font-semibold text-slate-400"><div></div> <!></div>`);
-var root_3$5 = /* @__PURE__ */ from_html(`<div class="pointer-events-none absolute bottom-full left-1/2 z-[500] mb-2.5 w-60 -translate-x-1/2 scale-95 rounded-2xl border border-slate-800/80 bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-0 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none group-hover/tbar:scale-100 group-hover/tbar:opacity-100"><div class="flex items-center justify-between text-[9px] font-extrabold tracking-widest text-slate-400 uppercase"><span>Category Status</span> <!></div> <div class="mt-1.5 text-[12px] text-slate-200"></div> <!> <!> <div class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-ynab-bg-popover/95"></div> <div class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent border-t-slate-800/80"></div></div>`);
-var root$6 = /* @__PURE__ */ from_html(`<div class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:h-[5.5px]"><figure class="ynab-new-budget-bar-v2 is-visuals-refresh h-full" role="group"></figure> <!></div>`);
+var root_8$3 = /* @__PURE__ */ from_html(`<div class="absolute bottom-full left-1/2 -translate-x-1/2 border-4 border-transparent border-b-ynab-bg-popover/95"></div> <div class="absolute bottom-full left-1/2 -z-10 mb-[1px] -translate-x-1/2 border-4 border-transparent border-b-slate-800/80"></div>`, 1);
+var root_9$3 = /* @__PURE__ */ from_html(`<div class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-ynab-bg-popover/95"></div> <div class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent border-t-slate-800/80"></div>`, 1);
+var root_3$5 = /* @__PURE__ */ from_html(`<div><div class="flex items-center justify-between text-[9px] font-extrabold tracking-widest text-slate-400 uppercase"><span>Category Status</span> <!></div> <div class="mt-1.5 text-[12px] text-slate-200"></div> <!> <!> <!></div>`);
+var root$6 = /* @__PURE__ */ from_html(`<div class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px]"><figure class="ynab-new-budget-bar-v2 is-visuals-refresh h-full" role="group"></figure> <!></div>`);
 function GoalProgressBar($$anchor, $$props) {
 	push($$props, true);
 	const effectiveGoalType = /* @__PURE__ */ user_derived(() => $$props.isSnoozed ? "NONE" : $$props.tStatus.goal_type);
@@ -15073,11 +15092,22 @@ function GoalProgressBar($$anchor, $$props) {
 		}
 	}
 	let sections = /* @__PURE__ */ user_derived(computeSections);
+	let opensDown = /* @__PURE__ */ state(false);
+	let barElement = /* @__PURE__ */ state(null);
+	function handleMouseEnter() {
+		if (!get(barElement)) return;
+		const rect = get(barElement).getBoundingClientRect();
+		const thead = get(barElement).closest("table")?.querySelector("thead");
+		const topBoundary = thead ? thead.getBoundingClientRect().bottom : 0;
+		const spaceAbove = rect.top - topBoundary;
+		const spaceBelow = window.innerHeight - rect.bottom;
+		set(opensDown, spaceAbove < 160 && spaceBelow > spaceAbove, true);
+	}
 	var div = root$6();
 	var figure = child(div);
 	each(figure, 21, () => get(sections), index, ($$anchor, section) => {
 		var div_1 = root_1$6();
-		each(div_1, 21, () => get(section).segments, index, ($$anchor, seg) => {
+		each(div_1, 23, () => get(section).segments, (seg, segIdx) => seg.cls + "_" + segIdx, ($$anchor, seg) => {
 			var div_2 = root_2$5();
 			template_effect(() => {
 				set_class(div_2, 1, `ynab-new-budget-bar-v2-segment ${get(seg).cls ?? ""}`);
@@ -15091,7 +15121,7 @@ function GoalProgressBar($$anchor, $$props) {
 	});
 	reset(figure);
 	var node = sibling(figure, 2);
-	var consequent_4 = ($$anchor) => {
+	var consequent_5 = ($$anchor) => {
 		var div_3 = root_3$5();
 		var div_4 = child(div_3);
 		var node_1 = sibling(child(div_4), 2);
@@ -15147,15 +15177,32 @@ function GoalProgressBar($$anchor, $$props) {
 		if_block(node_3, ($$render) => {
 			if (get(effectiveGoalType) !== "NONE") $$render(consequent_3);
 		});
-		next(4);
+		var node_5 = sibling(node_3, 2);
+		var consequent_4 = ($$anchor) => {
+			var fragment = root_8$3();
+			next(2);
+			append($$anchor, fragment);
+		};
+		var alternate = ($$anchor) => {
+			var fragment_1 = root_9$3();
+			next(2);
+			append($$anchor, fragment_1);
+		};
+		if_block(node_5, ($$render) => {
+			if (get(opensDown)) $$render(consequent_4);
+			else $$render(alternate, -1);
+		});
 		reset(div_3);
+		template_effect(() => set_class(div_3, 1, `pointer-events-none absolute left-1/2 z-[500] w-60 -translate-x-1/2 scale-95 rounded-2xl border border-slate-800/80 bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-0 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none group-hover/tbar:scale-100 group-hover/tbar:opacity-100 ${get(opensDown) ? "top-full mt-2.5" : "bottom-full mb-2.5"}`));
 		append($$anchor, div_3);
 	};
 	if_block(node, ($$render) => {
-		if (get(shouldShowTooltip)) $$render(consequent_4);
+		if (get(shouldShowTooltip)) $$render(consequent_5);
 	});
 	reset(div);
+	bind_this(div, ($$value) => set(barElement, $$value), () => get(barElement));
 	template_effect(() => set_style(div, `width: ${$$props.width ?? ""}px;`));
+	event("mouseenter", div, handleMouseEnter);
 	append($$anchor, div);
 	pop();
 }
@@ -15272,7 +15319,7 @@ function BudgetCell($$anchor, $$props) {
 	reset(div);
 	reset(td);
 	template_effect(($0, $1, $2) => {
-		set_class(td, 1, `group/cell relative px-1.5 py-1.5 align-middle ${(get(isSelected) ? "bg-indigo-550/[0.04]" : $$props.bgClass) ?? ""} ${$$props.hoverClass ?? ""} border-standard-b cursor-pointer transition-colors duration-200 ease-out`);
+		set_class(td, 1, `group/cell relative px-1.5 py-1.5 align-middle ${(get(isSelected) ? "bg-indigo-550/[0.04]" : $$props.bgClass) ?? ""} ${$$props.hoverClass ?? ""} border-standard-b cursor-pointer transition-colors duration-200 ease-out has-[.group\\/tbar:hover]:z-50`);
 		set_class(div_4, 1, `ynab-new-currency-input w-full ${disabled() ? "is-disabled" : ""}`);
 		set_value(input, $0);
 		set_attribute(input, "data-category-id", $$props.categoryId);
@@ -16768,7 +16815,7 @@ var root_28 = /* @__PURE__ */ from_html(`<div class="modal ynab-assign-modal cen
 var root_29 = /* @__PURE__ */ from_html(`<span class="note-indicator-dot"></span>`);
 var root_30 = /* @__PURE__ */ from_html(`<div class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-slate-800 bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none" role="dialog" aria-modal="true" style="display: block !important; position: absolute !important;"><div class="modal-content"><textarea class="ember-text-area ember-view user-data border-slate-750 h-24 w-full resize-none rounded-lg border bg-slate-900 p-2.5 text-xs text-slate-100 transition-colors outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500" placeholder="Enter a note..."></textarea></div> <div class="modal-actions flex justify-end"><button class="ynab-button primary rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-500" type="button">OK</button></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
 var root_11 = /* @__PURE__ */ from_html(`<div class="relative flex w-full flex-col items-center px-2" data-rta-container=""><div class="budget-header-item budget-header-totals relative w-full"><div class="flex w-full items-stretch gap-1.5"><!> <!></div> <!></div></div> <div class="month-header-icon-row"><div class="header-icon-wrapper"><button title="Auto-Assign" type="button"><!></button> <!></div> <div class="header-icon-wrapper"><button type="button"><!></button> <!> <!></div></div>`, 1);
-var root_9 = /* @__PURE__ */ from_html(`<th style="height: 106px; min-height: 106px; max-height: 106px;"><div class="flex flex-col items-center space-y-2 py-0.5"><div class="flex items-center justify-center space-x-1.5"><span> </span> <!></div> <!></div></th>`);
+var root_9 = /* @__PURE__ */ from_html(`<th><div class="flex flex-col items-center space-y-2 py-0.5"><div class="flex items-center justify-center space-x-1.5"><span> </span> <!></div> <!></div></th>`);
 var root_32 = /* @__PURE__ */ from_html(`<div class="mt-1.5 w-full pr-2 text-right"><span class="currency text-sm font-bold text-[color:var(--labelHeading)] tabular-nums select-all"> <bdi>$</bdi> </span></div>`);
 var root_33 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
 var root_34 = /* @__PURE__ */ from_html(`<div class="mt-1.5 flex w-full items-center justify-end pr-[2px] text-right"><span><bdi> </bdi> </span></div>`);
@@ -17182,6 +17229,7 @@ function _page($$anchor, $$props) {
 	let tableWrapperWidth = /* @__PURE__ */ state(0);
 	let tableScrollContainer = /* @__PURE__ */ state(null);
 	let tableHeaderHeight = /* @__PURE__ */ state(150);
+	let monthHeaderRowHeight = /* @__PURE__ */ state(146);
 	let immediateIncomeId = /* @__PURE__ */ state("");
 	let deferredIncomeId = /* @__PURE__ */ state("");
 	let incomeCategoryIds = /* @__PURE__ */ user_derived(() => [get(immediateIncomeId), get(deferredIncomeId)].filter(Boolean));
@@ -19398,7 +19446,26 @@ function _page($$anchor, $$props) {
 		}
 		return txList;
 	}
+	const targetStatusCache = /* @__PURE__ */ new Map();
 	function getCellTargetStatus(category, monthStr) {
+		const catId = category.category_id;
+		const cacheKey = `${emberSync.activeBudgetId || ""}_${catId}_${monthStr}`;
+		const b = get(budgetLookupMap).get(`${catId}_${monthStr}`);
+		const prevMonth = getPreviousMonthStr(monthStr);
+		const prevB = get(budgetLookupMap).get(`${catId}_${prevMonth}`);
+		const creationB = category.goal_creation_month ? get(budgetLookupMap).get(`${catId}_${category.goal_creation_month}`) : null;
+		const sig = `${category.goal_type}|${category.goal_target}|${category.goal_target_month}|${category.goal_creation_month}|${category.goal_cadence}|${category.goal_cadence_frequency}|${category.goal_day}|${category.goal_needs_whole_amount}|${category.group_id}|${b?.budgeted ?? 0}|${b?.activity ?? 0}|${b?.balance ?? 0}|${b?.goal_target ?? ""}|${b?.goal_under_funded ?? ""}|${b?.goal_percentage_complete ?? ""}|${b?.goal_snoozed_at ?? ""}|${prevB?.balance ?? 0}|${creationB?.balance ?? 0}`;
+		const cached = targetStatusCache.get(cacheKey);
+		if (cached && cached.sig === sig) return cached.value;
+		if (targetStatusCache.size > 2e3) targetStatusCache.clear();
+		const result = computeCellTargetStatus(category, monthStr);
+		targetStatusCache.set(cacheKey, {
+			sig,
+			value: result
+		});
+		return result;
+	}
+	function computeCellTargetStatus(category, monthStr) {
 		if (getGroupCompanionSettings(get(categories).filter((c) => c.group_id === category.group_id && !c.hidden && !c.deleted)).groupTargetType) return null;
 		const { goal_type, goal_target, goal_creation_month, goal_target_month, goal_needs_whole_amount, goal_cadence, goal_cadence_frequency, goal_day, category_id } = category;
 		if (!goal_type || goal_target === null || goal_target === void 0) {
@@ -19658,8 +19725,7 @@ function _page($$anchor, $$props) {
 		if (balance < -.005) return "negative";
 		const hasTarget = tStatus?.hasTarget ?? !!(tStatus?.goal_type && (tStatus?.goal_target ?? 0) > 0);
 		if (hasTarget && !isSnoozed) {
-			const needsMore = tStatus.needsMore ?? 0;
-			if (!(tStatus.isMet ?? needsMore <= .005) && needsMore > .005) return "cautious goal";
+			if (!(tStatus.isOnTrack ?? tStatus.isMet ?? (tStatus.needsMore ?? 0) <= .005)) return "cautious goal";
 		}
 		if (hasTarget) return "positive goal";
 		if (balance > .005) return "positive";
@@ -22003,7 +22069,7 @@ function _page($$anchor, $$props) {
 				var node_63 = child(span_49);
 				var consequent_47 = ($$anchor) => {
 					var svg_5 = root_66();
-					template_effect(() => set_class(svg_5, 0, `icon-circle-progress complete mr-1.5 inline-block fill-current align-middle ${get(status).isMet ? "positive" : "warning"}`));
+					template_effect(() => set_class(svg_5, 0, `icon-circle-progress complete mr-1.5 inline-block fill-current align-middle ${get(status).isMet || get(status).isOnTrack ? "positive" : "warning"}`));
 					append($$anchor, svg_5);
 				};
 				var alternate_6 = ($$anchor) => {
@@ -22604,7 +22670,7 @@ function _page($$anchor, $$props) {
 								set_text(text_91, $0);
 								set_text(text_92, get(status).isBalanceGoal ? "Current Balance" : "Assigned So Far");
 								set_text(text_93, $1);
-								set_class(span_59, 1, `user-data currency tabular-nums ${get(status).isMet ? "zero" : "warning"}`);
+								set_class(span_59, 1, `user-data currency tabular-nums ${get(status).isMet ? "zero" : get(status).isOnTrack ? "" : "warning"}`);
 								set_text(text_94, $2);
 							}, [
 								() => formatCurrency(get(status).isBalanceGoal ? get(status).goal_target ?? 0 : get(status).required),
@@ -23042,15 +23108,18 @@ function _page($$anchor, $$props) {
 		reset(aside);
 		reset(th_5);
 		template_effect(($0, $1, $2) => {
-			set_class(th_2, 1, `sticky-border-b sticky top-[106px] z-20 w-[135px] px-1.5 py-2 text-right ${get(solidBg) ?? ""}`);
+			set_style(th_2, `top: ${get(monthHeaderRowHeight) ?? ""}px;`);
+			set_class(th_2, 1, `sticky-border-b sticky z-20 w-[135px] px-1.5 py-2 text-right ${get(solidBg) ?? ""}`);
 			set_attribute(button_27, "aria-checked", $0);
 			set_class(svg, 0, `ynab-new-icon ynab-checkbox-button-square ${$1 ?? ""}`);
-			set_class(th_3, 1, `sticky-border-b sticky top-[106px] z-20 w-[105px] px-1.5 py-2 text-right ${get(solidBg) ?? ""} relative`);
+			set_style(th_3, `top: ${get(monthHeaderRowHeight) ?? ""}px;`);
+			set_class(th_3, 1, `sticky-border-b sticky z-20 w-[105px] px-1.5 py-2 text-right ${get(solidBg) ?? ""} relative`);
 			set_attribute(th_3, "title", get(monthStats)[mDate]?.hasScheduledActivity ? "Includes scheduled transactions (planning)" : "");
-			set_class(th_4, 1, `sticky-border-r-b sticky top-[106px] z-20 w-[115px] px-1.5 py-2 text-right ${get(solidBg) ?? ""} relative`);
+			set_style(th_4, `top: ${get(monthHeaderRowHeight) ?? ""}px;`);
+			set_class(th_4, 1, `sticky-border-r-b sticky z-20 w-[115px] px-1.5 py-2 text-right ${get(solidBg) ?? ""} relative`);
 			set_attribute(th_4, "title", get(monthStats)[mDate]?.hasScheduledAvailable ? "Includes scheduled transactions (planning)" : "");
-			set_class(th_5, 1, `ynab-inspector-cell sticky top-[106px] border-slate-800 text-left ${get(solidBg) ?? ""} relative align-middle select-text ${get(isInspectorVisible) ? "z-20 overflow-visible border-r-4 border-r-slate-800" : "z-20 overflow-hidden"}`);
-			set_style(th_5, `transition: ${get(isMobileMode) ? "none" : "opacity 0.3s cubic-bezier(0.4, 0, 0.2, 1)"}; opacity: ${get(isInspectorVisible) ? 1 : 0}; pointer-events: ${get(isInspectorVisible) ? "auto" : "none"}; width: ${(get(inspectorMonth) === mDate ? get(activeInspectorWidth) : 0) ?? ""}px; min-width: ${(get(inspectorMonth) === mDate ? get(activeInspectorWidth) : 0) ?? ""}px; max-width: ${(get(inspectorMonth) === mDate ? get(activeInspectorWidth) : 0) ?? ""}px; padding: 0;`);
+			set_class(th_5, 1, `ynab-inspector-cell sticky border-slate-800 text-left ${get(solidBg) ?? ""} relative align-middle select-text ${get(isInspectorVisible) ? "z-20 overflow-visible border-r-4 border-r-slate-800" : "z-20 overflow-hidden"}`);
+			set_style(th_5, `top: ${get(monthHeaderRowHeight) ?? ""}px; transition: ${get(isMobileMode) ? "none" : "opacity 0.3s cubic-bezier(0.4, 0, 0.2, 1)"}; opacity: ${get(isInspectorVisible) ? 1 : 0}; pointer-events: ${get(isInspectorVisible) ? "auto" : "none"}; width: ${(get(inspectorMonth) === mDate ? get(activeInspectorWidth) : 0) ?? ""}px; min-width: ${(get(inspectorMonth) === mDate ? get(activeInspectorWidth) : 0) ?? ""}px; max-width: ${(get(inspectorMonth) === mDate ? get(activeInspectorWidth) : 0) ?? ""}px; padding: 0;`);
 			set_style(aside, `width: ${get(maxInspectorWidth) ?? ""}px; max-width: ${get(maxInspectorWidth) ?? ""}px; height: ${get(tableWrapperHeight) - get(tableHeaderHeight)}px; max-height: ${get(tableWrapperHeight) - get(tableHeaderHeight)}px; opacity: ${get(activeInspectorWidth) / get(maxInspectorWidth)}; pointer-events: ${get(selectedCategoryIds).size > 0 || get(selectedGroupId) ? "auto" : "none"}; clip-path: inset(0px ${$2 ?? ""}px 0px 0px); will-change: opacity, clip-path; background-color: var(--backgroundGroupedPrimary, var(--bg-inspector, #f6f7f8));`);
 		}, [
 			() => isMonthChecked(mDate),
@@ -24250,6 +24319,7 @@ function _page($$anchor, $$props) {
 	delegated("touchstart", div_21, handleManualScrollStart, void 0, true);
 	event("wheel", div_21, handleManualScrollStart);
 	bind_value(input_2, () => get(searchQuery), ($$value) => set(searchQuery, $$value));
+	bind_element_size(tr, "clientHeight", ($$value) => set(monthHeaderRowHeight, $$value));
 	bind_element_size(thead, "clientHeight", ($$value) => set(tableHeaderHeight, $$value));
 	bind_element_size(div_21, "clientHeight", ($$value) => set(tableWrapperHeight, $$value));
 	bind_element_size(div_21, "clientWidth", ($$value) => set(tableWrapperWidth, $$value));

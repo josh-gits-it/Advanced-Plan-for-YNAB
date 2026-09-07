@@ -445,20 +445,39 @@
 	}
 
 	let sections = $derived(computeSections());
+
+	let opensDown = $state(false);
+	let barElement: HTMLDivElement | null = $state(null);
+
+	function handleMouseEnter() {
+		if (!barElement) return;
+		const rect = barElement.getBoundingClientRect();
+		const table = barElement.closest('table');
+		const thead = table?.querySelector('thead');
+		const topBoundary = thead ? thead.getBoundingClientRect().bottom : 0;
+
+		const spaceAbove = rect.top - topBoundary;
+		const spaceBelow = window.innerHeight - rect.bottom;
+
+		opensDown = spaceAbove < 160 && spaceBelow > spaceAbove;
+	}
 </script>
 
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
+	bind:this={barElement}
+	onmouseenter={handleMouseEnter}
 	style="width: {width}px;"
-	class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:h-[5.5px]"
+	class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px]"
 >
 	<!-- Multi-section YNAB-native progress bar -->
 	<figure class="ynab-new-budget-bar-v2 is-visuals-refresh h-full" role="group">
-		{#each sections as section}
+		{#each sections as section, sIdx (sIdx)}
 			<div
 				class="ynab-new-budget-bar-v2-section ynab-new-budget-bar-v2-section-funded h-full"
 				style="flex-basis: {section.flex}%;"
 			>
-				{#each section.segments as seg}
+				{#each section.segments as seg, segIdx (seg.cls + '_' + segIdx)}
 					<div class="ynab-new-budget-bar-v2-segment {seg.cls}" style="width: {seg.width}%;"></div>
 				{/each}
 			</div>
@@ -468,7 +487,9 @@
 	<!-- Tooltip popup expanding on hover -->
 	{#if shouldShowTooltip}
 		<div
-			class="pointer-events-none absolute bottom-full left-1/2 z-[500] mb-2.5 w-60 -translate-x-1/2 scale-95 rounded-2xl border border-slate-800/80 bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-0 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none group-hover/tbar:scale-100 group-hover/tbar:opacity-100"
+			class="pointer-events-none absolute left-1/2 z-[500] w-60 -translate-x-1/2 scale-95 rounded-2xl border border-slate-800/80 bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-0 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none group-hover/tbar:scale-100 group-hover/tbar:opacity-100 {opensDown
+				? 'top-full mt-2.5'
+				: 'bottom-full mb-2.5'}"
 		>
 			<div
 				class="flex items-center justify-between text-[9px] font-extrabold tracking-widest text-slate-400 uppercase"
@@ -502,13 +523,24 @@
 					{/if}
 				</div>
 			{/if}
-			<!-- Centered Caret pointing down -->
-			<div
-				class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-ynab-bg-popover/95"
-			></div>
-			<div
-				class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent border-t-slate-800/80"
-			></div>
+
+			{#if opensDown}
+				<!-- Centered Caret pointing up towards progress bar -->
+				<div
+					class="absolute bottom-full left-1/2 -translate-x-1/2 border-4 border-transparent border-b-ynab-bg-popover/95"
+				></div>
+				<div
+					class="absolute bottom-full left-1/2 -z-10 mb-[1px] -translate-x-1/2 border-4 border-transparent border-b-slate-800/80"
+				></div>
+			{:else}
+				<!-- Centered Caret pointing down towards progress bar -->
+				<div
+					class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-ynab-bg-popover/95"
+				></div>
+				<div
+					class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent border-t-slate-800/80"
+				></div>
+			{/if}
 		</div>
 	{/if}
 </div>

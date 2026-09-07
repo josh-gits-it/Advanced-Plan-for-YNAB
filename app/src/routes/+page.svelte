@@ -640,6 +640,7 @@
 	let tableWrapperWidth = $state(0);
 	let tableScrollContainer = $state<HTMLDivElement | null>(null);
 	let tableHeaderHeight = $state(150);
+	let monthHeaderRowHeight = $state(146);
 
 	let immediateIncomeId = $state('');
 	let deferredIncomeId = $state('');
@@ -4430,8 +4431,42 @@
 		return txList;
 	}
 
-	// 1.7.5 Row-level cell target status helper
+	// 1.7.5 Row-level cell target status helper & memoization cache
+	interface CachedTargetStatus {
+		sig: string;
+		value: any;
+	}
+	const targetStatusCache = new Map<string, CachedTargetStatus>();
+
 	function getCellTargetStatus(category: Category, monthStr: string) {
+		const catId = category.category_id;
+		const activeBudgetId = emberSync.activeBudgetId || '';
+		const cacheKey = `${activeBudgetId}_${catId}_${monthStr}`;
+
+		const b = budgetLookupMap.get(`${catId}_${monthStr}`);
+		const prevMonth = getPreviousMonthStr(monthStr);
+		const prevB = budgetLookupMap.get(`${catId}_${prevMonth}`);
+		const creationB = category.goal_creation_month
+			? budgetLookupMap.get(`${catId}_${category.goal_creation_month}`)
+			: null;
+
+		const sig = `${category.goal_type}|${category.goal_target}|${category.goal_target_month}|${category.goal_creation_month}|${category.goal_cadence}|${category.goal_cadence_frequency}|${category.goal_day}|${category.goal_needs_whole_amount}|${category.group_id}|${b?.budgeted ?? 0}|${b?.activity ?? 0}|${b?.balance ?? 0}|${b?.goal_target ?? ''}|${b?.goal_under_funded ?? ''}|${b?.goal_percentage_complete ?? ''}|${b?.goal_snoozed_at ?? ''}|${prevB?.balance ?? 0}|${creationB?.balance ?? 0}`;
+
+		const cached = targetStatusCache.get(cacheKey);
+		if (cached && cached.sig === sig) {
+			return cached.value;
+		}
+
+		if (targetStatusCache.size > 2000) {
+			targetStatusCache.clear();
+		}
+
+		const result = computeCellTargetStatus(category, monthStr);
+		targetStatusCache.set(cacheKey, { sig, value: result });
+		return result;
+	}
+
+	function computeCellTargetStatus(category: Category, monthStr: string) {
 		const groupCats = categories.filter(
 			(c) => c.group_id === category.group_id && !c.hidden && !c.deleted
 		);
@@ -4817,9 +4852,8 @@
 			tStatus?.hasTarget ?? !!(tStatus?.goal_type && (tStatus?.goal_target ?? 0) > 0);
 
 		if (hasTarget && !isSnoozed) {
-			const needsMore = tStatus.needsMore ?? 0;
-			const isMet = tStatus.isMet ?? needsMore <= 0.005;
-			if (!isMet && needsMore > 0.005) {
+			const isOnTrack = tStatus.isOnTrack ?? tStatus.isMet ?? (tStatus.needsMore ?? 0) <= 0.005;
+			if (!isOnTrack) {
 				return 'cautious goal';
 			}
 		}
@@ -6578,7 +6612,7 @@
 						bind:clientHeight={tableHeaderHeight}
 					>
 						<!-- Row 1: Month Names -->
-						<tr class="bg-ynab-sticky-cat select-none">
+						<tr class="bg-ynab-sticky-cat select-none" bind:clientHeight={monthHeaderRowHeight}>
 							<!-- Sticky Category Title Header (spans both header rows now) -->
 							<th
 								rowspan="2"
@@ -6624,7 +6658,6 @@
 								<th
 									id="month-header-{mDate}"
 									colspan={4}
-									style="height: 106px; min-height: 106px; max-height: 106px;"
 									class="sticky top-0 {activeRtaPopupMonth === mDate ||
 									activeAssignModalMonth === mDate ||
 									activeNoteModalMonth === mDate
@@ -7439,7 +7472,8 @@
 
 								<!-- Assigned Header with inline Select All Checkbox -->
 								<th
-									class="sticky-border-b sticky top-[106px] z-20 w-[135px] px-1.5 py-2 text-right {solidBg}"
+									style="top: {monthHeaderRowHeight}px;"
+									class="sticky-border-b sticky z-20 w-[135px] px-1.5 py-2 text-right {solidBg}"
 								>
 									<div class="mb-1.5 flex w-full items-center justify-between">
 										<div class="budget-table-cell-checkbox">
@@ -7485,7 +7519,8 @@
 
 								<!-- Activity Header -->
 								<th
-									class="sticky-border-b sticky top-[106px] z-20 w-[105px] px-1.5 py-2 text-right {solidBg} relative"
+									style="top: {monthHeaderRowHeight}px;"
+									class="sticky-border-b sticky z-20 w-[105px] px-1.5 py-2 text-right {solidBg} relative"
 									title={monthStats[mDate]?.hasScheduledActivity
 										? 'Includes scheduled transactions (planning)'
 										: ''}
@@ -7514,7 +7549,8 @@
 
 								<!-- Available Header -->
 								<th
-									class="sticky-border-r-b sticky top-[106px] z-20 w-[115px] px-1.5 py-2 text-right {solidBg} relative"
+									style="top: {monthHeaderRowHeight}px;"
+									class="sticky-border-r-b sticky z-20 w-[115px] px-1.5 py-2 text-right {solidBg} relative"
 									title={monthStats[mDate]?.hasScheduledAvailable
 										? 'Includes scheduled transactions (planning)'
 										: ''}
@@ -7545,10 +7581,10 @@
 
 								{@const isInspectorVisible = inspectorMonth === mDate}
 								<th
-									class="ynab-inspector-cell sticky top-[106px] border-slate-800 text-left {solidBg} relative align-middle select-text {isInspectorVisible
+									class="ynab-inspector-cell sticky border-slate-800 text-left {solidBg} relative align-middle select-text {isInspectorVisible
 										? 'z-20 overflow-visible border-r-4 border-r-slate-800'
 										: 'z-20 overflow-hidden'}"
-									style="transition: {isMobileMode
+									style="top: {monthHeaderRowHeight}px; transition: {isMobileMode
 										? 'none'
 										: 'opacity 0.3s cubic-bezier(0.4, 0, 0.2, 1)'}; opacity: {isInspectorVisible
 										? 1
@@ -8352,7 +8388,8 @@
 																				width="16"
 																				height="16"
 																				viewBox="-1 -1 2 2"
-																				class="icon-circle-progress complete mr-1.5 inline-block fill-current align-middle {status.isMet
+																				class="icon-circle-progress complete mr-1.5 inline-block fill-current align-middle {status.isMet ||
+																				status.isOnTrack
 																					? 'positive'
 																					: 'warning'}"
 																				xmlns="http://www.w3.org/2000/svg"
@@ -9131,7 +9168,9 @@
 																							<span
 																								class="user-data currency tabular-nums {status.isMet
 																									? 'zero'
-																									: 'warning'}"
+																									: status.isOnTrack
+																										? ''
+																										: 'warning'}"
 																								><bdi>$</bdi>{formatCurrency(
 																									status.needsMore
 																								)}</span
