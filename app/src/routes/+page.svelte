@@ -30,6 +30,7 @@
 	import MoveMoneyModal from '$lib/components/MoveMoneyModal.svelte';
 	import EditCategoryModal from '$lib/components/EditCategoryModal.svelte';
 	import AddCategoryModal from '$lib/components/AddCategoryModal.svelte';
+	import AdvancedPlanMark from '$lib/components/branding/AdvancedPlanMark.svelte';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { fade, slide } from 'svelte/transition';
@@ -10614,103 +10615,53 @@
 				</button>
 			</div>
 		{:else}
-			<!-- Minimalist loading splash (light/dark themed) -->
-			<div class="flex flex-col items-center space-y-6 text-center">
-				<div class="relative flex h-32 w-32 items-center justify-center">
-					<!-- Outer Dotted Circle (static/slow rotation) -->
-					<svg
-						class="absolute h-full w-full animate-[spin_30s_linear_infinite]"
-						viewBox="0 0 100 100"
-					>
+			<!-- Mockup-accurate circular loading overlay (light/dark themed) -->
+			<div
+				class="relative flex h-80 w-80 flex-col items-center justify-center rounded-full p-6 text-center transition-all duration-300
+				{targetThemeColor === 'light'
+					? 'bg-white shadow-[0_20px_50px_-15px_rgba(49,89,123,0.16),0_0_1px_rgba(49,89,123,0.2)]'
+					: 'bg-[#1e293b] shadow-[0_20px_50px_-15px_rgba(0,0,0,0.6),0_0_2px_rgba(64,181,196,0.3)]'}"
+			>
+				<!-- Spinner ring container -->
+				<div class="relative mb-3 flex h-36 w-36 items-center justify-center">
+					<!-- Outer Segmented / Dashed Track -->
+					<svg class="absolute inset-0 h-full w-full" viewBox="0 0 100 100">
 						<circle
 							cx="50"
 							cy="50"
-							r="42"
-							stroke={targetThemeColor === 'light' ? '#1e293b' : '#ffffff'}
-							stroke-width="1.5"
-							stroke-dasharray="4 4"
+							r="44"
+							stroke={targetThemeColor === 'light' ? '#9ee4ea' : '#2dd4bf'}
+							stroke-width="2.2"
+							stroke-dasharray="6 6"
 							fill="none"
 							class="transition-all duration-300"
-							opacity={targetThemeColor === 'light' ? '0.12' : '0.18'}
+							opacity={targetThemeColor === 'light' ? '0.85' : '0.4'}
 						/>
 					</svg>
 
-					<!-- Spinning Accent Arc (faster rotation) -->
+					<!-- Spinning Accent Arc -->
 					<svg
-						class="absolute h-[90%] w-[90%] animate-[spin_1.2s_cubic-bezier(0.4,0,0.2,1)_infinite]"
+						class="absolute inset-0 h-full w-full animate-[spin_1.3s_cubic-bezier(0.4,0,0.2,1)_infinite]"
 						viewBox="0 0 100 100"
 					>
 						<path
-							d="M 50 8 A 42 42 0 0 1 92 50"
-							stroke="#00a2db"
-							stroke-width="2.5"
+							d="M 50 6 A 44 44 0 0 1 94 50"
+							stroke={targetThemeColor === 'light' ? '#36a3b2' : '#40b5c4'}
+							stroke-width="3.2"
 							stroke-linecap="round"
 							fill="none"
 						/>
 					</svg>
 
-					<!-- Central Advanced Plan Logo Icon -->
-					<svg class="h-14 w-14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-						<rect
-							x="7"
-							y="5"
-							width="8"
-							height="2"
-							rx="1"
-							fill={targetThemeColor === 'light' ? '#1e293b' : '#ffffff'}
-							class="transition-colors duration-300"
-							opacity="0.3"
-						/>
-						<rect
-							x="3"
-							y="10"
-							width="5"
-							height="2"
-							rx="1"
-							fill={targetThemeColor === 'light' ? '#1e293b' : '#ffffff'}
-							class="transition-colors duration-300"
-							opacity="0.3"
-						/>
-						<rect
-							x="10"
-							y="10"
-							width="3"
-							height="2"
-							rx="1"
-							fill={targetThemeColor === 'light' ? '#1e293b' : '#ffffff'}
-							class="transition-colors duration-300"
-							opacity="0.3"
-						/>
-						<rect
-							x="5"
-							y="15"
-							width="8"
-							height="2"
-							rx="1"
-							fill={targetThemeColor === 'light' ? '#1e293b' : '#ffffff'}
-							class="transition-colors duration-300"
-							opacity="0.3"
-						/>
-						<path
-							d="M 5,17 C 8,17 11,15 13,11 L 18,4"
-							stroke="#00a2db"
-							stroke-width="2"
-							stroke-linecap="round"
-							stroke-linejoin="round"
-						/>
-						<path
-							d="M 14,4 H 18 V 8"
-							stroke="#00a2db"
-							stroke-width="2"
-							stroke-linecap="round"
-							stroke-linejoin="round"
-						/>
-					</svg>
+					<!-- Central Full-Color Advanced Plan Logo Mark -->
+					<div class="relative z-10 transition-transform duration-300 hover:scale-105">
+						<AdvancedPlanMark height={44} variant="full-color" />
+					</div>
 				</div>
 
-				<div class="space-y-1.5">
+				<div class="space-y-1 px-4 text-center">
 					<h1
-						class="animate-pulse font-sans text-base font-semibold tracking-wide transition-colors duration-300
+						class="font-sans text-base font-bold tracking-tight transition-colors duration-300
 						{targetThemeColor === 'light' ? 'text-slate-800' : 'text-slate-100'}"
 					>
 						Initializing Advanced Plan...

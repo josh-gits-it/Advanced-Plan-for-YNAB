@@ -14223,7 +14223,7 @@ var LucideContext = Symbol("lucide-context");
 var getLucideContext = () => getContext(LucideContext);
 //#endregion
 //#region node_modules/@lucide/svelte/dist/Icon.svelte
-var root$8 = /* @__PURE__ */ from_svg(`<svg><!><!></svg>`);
+var root$9 = /* @__PURE__ */ from_svg(`<svg><!><!></svg>`);
 function Icon($$anchor, $$props) {
 	push($$props, true);
 	const globalProps = getLucideContext() ?? {};
@@ -14240,7 +14240,7 @@ function Icon($$anchor, $$props) {
 		"children"
 	]);
 	const calculatedStrokeWidth = /* @__PURE__ */ user_derived(() => absoluteStrokeWidth() ? Number(strokeWidth()) * 24 / Number(size()) : strokeWidth());
-	var svg = root$8();
+	var svg = root$9();
 	attribute_effect(svg, ($0) => ({
 		...defaultAttributes,
 		...$0,
@@ -14638,10 +14638,10 @@ function Zap($$anchor, $$props) {
 var root_1$7 = /* @__PURE__ */ from_html(`<button type="button" class="flex w-full cursor-pointer items-center justify-between px-0.5 text-left transition duration-150 outline-none focus:outline-none"><div class="flex items-center space-x-1.5 text-xs font-bold text-[var(--labelHeading,#0f172a)]"><!> <span> </span></div> <div class="flex items-center space-x-2"><!> <!></div></button>`);
 var root_6$4 = /* @__PURE__ */ from_html(`<div class="flex items-center justify-between px-0.5"><div class="flex items-center space-x-1.5 text-xs font-bold text-[var(--labelHeading,#0f172a)]"><!> <span> </span></div> <!></div>`);
 var root_9$4 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-3"><!></div>`);
-var root$7 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-separator-standard,#e2e8f0)] bg-[var(--backgroundPrimary,#ffffff)] p-3.5 font-sans text-[var(--labelPrimary,#1e293b)] shadow-sm"><!> <!></div>`);
+var root$8 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-separator-standard,#e2e8f0)] bg-[var(--backgroundPrimary,#ffffff)] p-3.5 font-sans text-[var(--labelPrimary,#1e293b)] shadow-sm"><!> <!></div>`);
 function InspectorCard($$anchor, $$props) {
 	let collapsible = prop($$props, "collapsible", 3, false), collapsed = prop($$props, "collapsed", 3, false);
-	var div = root$7();
+	var div = root$8();
 	var node = child(div);
 	var consequent_3 = ($$anchor) => {
 		var button = root_1$7();
@@ -14746,7 +14746,7 @@ var root_6$3 = /* @__PURE__ */ from_html(`<div class="mt-1.5 border-t border-sla
 var root_8$3 = /* @__PURE__ */ from_html(`<div class="absolute bottom-full left-1/2 -translate-x-1/2 border-4 border-transparent border-b-ynab-bg-popover/95"></div> <div class="absolute bottom-full left-1/2 -z-10 mb-[1px] -translate-x-1/2 border-4 border-transparent border-b-slate-800/80"></div>`, 1);
 var root_9$3 = /* @__PURE__ */ from_html(`<div class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-ynab-bg-popover/95"></div> <div class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent border-t-slate-800/80"></div>`, 1);
 var root_3$5 = /* @__PURE__ */ from_html(`<div><div class="flex items-center justify-between text-[9px] font-extrabold tracking-widest text-slate-400 uppercase"><span>Category Status</span> <!></div> <div class="mt-1.5 text-[12px] text-slate-200"></div> <!> <!> <!></div>`);
-var root$6 = /* @__PURE__ */ from_html(`<div class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px]"><figure class="ynab-new-budget-bar-v2 is-visuals-refresh h-full" role="group"></figure> <!></div>`);
+var root$7 = /* @__PURE__ */ from_html(`<div class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px]"><figure class="ynab-new-budget-bar-v2 is-visuals-refresh h-full" role="group"></figure> <!></div>`);
 function GoalProgressBar($$anchor, $$props) {
 	push($$props, true);
 	const effectiveGoalType = /* @__PURE__ */ user_derived(() => $$props.isSnoozed ? "NONE" : $$props.tStatus.goal_type);
@@ -15103,7 +15103,7 @@ function GoalProgressBar($$anchor, $$props) {
 		const spaceBelow = window.innerHeight - rect.bottom;
 		set(opensDown, spaceAbove < 160 && spaceBelow > spaceAbove, true);
 	}
-	var div = root$6();
+	var div = root$7();
 	var figure = child(div);
 	each(figure, 21, () => get(sections), index, ($$anchor, section) => {
 		var div_1 = root_1$6();
@@ -15211,7 +15211,7 @@ function GoalProgressBar($$anchor, $$props) {
 var root_1$5 = /* @__PURE__ */ from_html(`<div class="flex h-[13px] w-[13px] items-center justify-center"><!></div>`);
 var root_2$4 = /* @__PURE__ */ from_html(`<button class="ynab-checkbox ynab-checkbox-button" role="checkbox" type="button" title="Select category"><svg width="13" height="13"><use href="#icon_sprite_check"></use></svg></button>`);
 var root_3$4 = /* @__PURE__ */ from_html(`<div class="animate-in fade-in slide-in-from-bottom-2 pointer-events-auto absolute bottom-full left-1/2 z-30 mb-3.5 flex w-64 -translate-x-1/2 flex-col space-y-2 rounded-xl p-4 font-sans shadow-[0_10px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)] transition-all duration-150 select-none" style="background-color: var(--backgroundPrimary, #ffffff); border: 1px solid var(--ynab-separator-standard, #e2e8f0); color: var(--labelPrimary, #0f172a);"><div class="flex items-center justify-between"><span class="text-[9px] font-extrabold tracking-wider uppercase" style="color: var(--labelTertiary, #94a3b8);">Calculator</span></div> <div class="max-w-full truncate py-0.5 text-left font-mono text-xs" style="color: var(--labelSecondary, #475569);"> </div> <div class="flex items-center justify-between pt-2" style="border-top: 1px solid var(--ynab-separator-standard, #e2e8f0);"><span class="text-xs font-semibold" style="color: var(--labelTertiary, #94a3b8);">=</span> <span class="font-mono text-sm font-bold" style="color: var(--labelPrimary, #0f172a);"> </span></div> <div class="flex justify-end gap-2 pt-2" style="border-top: 1px solid var(--ynab-separator-standard, #e2e8f0); pointer-events: auto;"><button type="button" class="ynab-button secondary cursor-pointer">Cancel</button> <button type="button" class="ynab-button primary cursor-pointer">Save</button></div> <div class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent" style="border-top-color: var(--backgroundPrimary, #ffffff);"></div> <div class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent" style="border-top-color: var(--ynab-separator-standard, #e2e8f0);"></div></div>`);
-var root$5 = /* @__PURE__ */ from_html(`<td><div class="flex w-full min-w-[110px] items-center"><div class="budget-table-cell-checkbox mr-1.5 flex-shrink-0"><!></div> <div class="budget-table-cell-budgeted flex-1"><div><div class="input-wrapper relative w-full rounded border border-transparent hover:border-[color:var(--inputBorderActive)]"><input type="text" placeholder="0.00"/> <button type="button" tabindex="-1"> <bdi>$</bdi> </button></div> <!></div></div> <!></div></td>`);
+var root$6 = /* @__PURE__ */ from_html(`<td><div class="flex w-full min-w-[110px] items-center"><div class="budget-table-cell-checkbox mr-1.5 flex-shrink-0"><!></div> <div class="budget-table-cell-budgeted flex-1"><div><div class="input-wrapper relative w-full rounded border border-transparent hover:border-[color:var(--inputBorderActive)]"><input type="text" placeholder="0.00"/> <button type="button" tabindex="-1"> <bdi>$</bdi> </button></div> <!></div></div> <!></div></td>`);
 function BudgetCell($$anchor, $$props) {
 	push($$props, true);
 	let disabled = prop($$props, "disabled", 3, false), activeEditingCell = prop($$props, "activeEditingCell", 15);
@@ -15229,7 +15229,7 @@ function BudgetCell($$anchor, $$props) {
 			set(lastBudgeted, $$props.budgeted, true);
 		}
 	});
-	var td = root$5();
+	var td = root$6();
 	var div = child(td);
 	var div_1 = child(div);
 	var node = child(div_1);
@@ -15388,7 +15388,7 @@ var root_10$1 = /* @__PURE__ */ from_html(` <strong> </strong> <br/> <span class
 var root_11$1 = /* @__PURE__ */ from_html(`<button class="recent-moves-revert-button ghost-button primary cursor-pointer" type="button" style="font-size: 10px; font-weight: 500; padding: 2px 6px; margin-right: 4px; border: 1px solid var(--separatorStrong, #cbd5e1); border-radius: 4px; line-height: 1.2;">Revert</button>`);
 var root_8$2 = /* @__PURE__ */ from_html(`<div class="refreshed-recent-moves-row-wrapper"><div class="recent-moves-row-icon"><svg class="ynab-new-icon" width="16" height="16"><use href="#icon_sprite_plus_circle_fill"></use></svg></div> <div class="recent-moves-row-content"><!></div> <div class="recent-moves-row-avatar flex items-center gap-2"><!> <span class="family-member-avatar avatar-one family-member-avatar-small" role="presentation"><span class="family-member-avatar-initial avatar-text-manager"> </span></span></div></div>`);
 var root_6$2 = /* @__PURE__ */ from_html(`<div class="recent-moves-day-section-refreshed"><div class="recent-moves-date-wrapper"><div class="recent-moves-date"> </div> <!></div> <div class="flex flex-col"></div></div>`);
-var root$4 = /* @__PURE__ */ from_html(`<div class="custom-modal-overlay svelte-1o7kzb4" role="presentation"><div class="custom-modal svelte-1o7kzb4" role="dialog" aria-modal="true" tabindex="-1"><div class="modal-content"><div class="recent-moves-refreshed"><div class="recent-moves-header"><div><h2>Recent Moves</h2> <div class="recent-moves-member-filter-wrapper"><select name="recent-moves-member-filter" class="recent-moves-member-filter ghost-button primary"><option>Everyone</option><!></select> <svg class="ynab-new-icon recent-moves-member-filter-icon" width="8" height="8"><use href="#icon_sprite_caret_down"></use></svg></div></div> <div class="segmented-control textOnlyOption refreshed-recent-moves-filter-options" role="tablist" tabindex="0"><button role="tab" tabindex="-1" type="button">All</button> <button role="tab" tabindex="-1" type="button">Moved</button> <button role="tab" tabindex="-1" type="button">Assigned</button></div></div> <div id="js-recent-moves-day-sections"><!></div></div></div></div></div>`);
+var root$5 = /* @__PURE__ */ from_html(`<div class="custom-modal-overlay svelte-1o7kzb4" role="presentation"><div class="custom-modal svelte-1o7kzb4" role="dialog" aria-modal="true" tabindex="-1"><div class="modal-content"><div class="recent-moves-refreshed"><div class="recent-moves-header"><div><h2>Recent Moves</h2> <div class="recent-moves-member-filter-wrapper"><select name="recent-moves-member-filter" class="recent-moves-member-filter ghost-button primary"><option>Everyone</option><!></select> <svg class="ynab-new-icon recent-moves-member-filter-icon" width="8" height="8"><use href="#icon_sprite_caret_down"></use></svg></div></div> <div class="segmented-control textOnlyOption refreshed-recent-moves-filter-options" role="tablist" tabindex="0"><button role="tab" tabindex="-1" type="button">All</button> <button role="tab" tabindex="-1" type="button">Moved</button> <button role="tab" tabindex="-1" type="button">Assigned</button></div></div> <div id="js-recent-moves-day-sections"><!></div></div></div></div></div>`);
 function RecentMovesModal($$anchor, $$props) {
 	push($$props, true);
 	let loading = /* @__PURE__ */ state(true);
@@ -15596,7 +15596,7 @@ function RecentMovesModal($$anchor, $$props) {
 			console.error("[RecentMovesModal] Error reverting money movement:", e);
 		}
 	}
-	var div = root$4();
+	var div = root$5();
 	var div_1 = child(div);
 	var div_2 = child(div_1);
 	var div_3 = child(div_2);
@@ -15806,7 +15806,7 @@ var root_7$1 = /* @__PURE__ */ from_html(`<li class="dropdown-empty-message">No 
 var root_1$3 = /* @__PURE__ */ from_html(`<div id="move-money-categories-menu" class="dropdown-modal" role="listbox"><div class="dropdown-modal-header">Plan Categories</div> <div class="dropdown-modal-body"><ul class="dropdown-list"><!> <!> <!></ul></div></div>`);
 var root_8$1 = /* @__PURE__ */ from_svg(`<svg class="modal-arrow arrow-top" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z" fill="currentColor"></path></svg>`);
 var root_9$1 = /* @__PURE__ */ from_svg(`<svg class="modal-arrow arrow-bottom" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z" fill="currentColor"></path></svg>`);
-var root$3 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u modal-popup modal-budget modal-budget-move-money" role="presentation" style="pointer-events: auto;"><div class="modal" role="dialog" aria-modal="true" tabindex="-1"><form class="modal-content"><div class="move-header-row"><label for="move-money-amount-input" title="Move money between categories">Move</label> <div class="move-direction-toggle" role="group" aria-label="Transfer Direction"><button type="button">To...</button> <button type="button">From...</button></div></div> <div class="ynab-new-currency-input is-editing move-money-amount legacy-currency-input"><div class="input-wrapper"><input id="move-money-amount-input" class="ember-text-field ember-view" placeholder="enter an amount" type="text" autocomplete="off"/></div></div> <label for="move-money-category-input"> </label> <div class="dropdown-container categories-dropdown-container"><div class="dropdown-textbox-container"><input id="move-money-category-input" class="ember-text-field ember-view query user-data" autocomplete="off" role="combobox" aria-controls="move-money-categories-menu" type="text" placeholder=""/> <button type="button" class="dropdown-textbox-button" aria-label="Toggle category list" title="Toggle category list" tabindex="-1"><svg class="ynab-new-icon dropdown-textbox-icon" width="10" height="10" viewBox="0 0 10 10"><path d="M 1 3.5 L 5 7.5 L 9 3.5 Z" fill="currentColor"></path></svg></button></div> <!></div> <div class="modal-actions"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button primary" type="submit">OK</button></div></form> <!></div></div>`);
+var root$4 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u modal-popup modal-budget modal-budget-move-money" role="presentation" style="pointer-events: auto;"><div class="modal" role="dialog" aria-modal="true" tabindex="-1"><form class="modal-content"><div class="move-header-row"><label for="move-money-amount-input" title="Move money between categories">Move</label> <div class="move-direction-toggle" role="group" aria-label="Transfer Direction"><button type="button">To...</button> <button type="button">From...</button></div></div> <div class="ynab-new-currency-input is-editing move-money-amount legacy-currency-input"><div class="input-wrapper"><input id="move-money-amount-input" class="ember-text-field ember-view" placeholder="enter an amount" type="text" autocomplete="off"/></div></div> <label for="move-money-category-input"> </label> <div class="dropdown-container categories-dropdown-container"><div class="dropdown-textbox-container"><input id="move-money-category-input" class="ember-text-field ember-view query user-data" autocomplete="off" role="combobox" aria-controls="move-money-categories-menu" type="text" placeholder=""/> <button type="button" class="dropdown-textbox-button" aria-label="Toggle category list" title="Toggle category list" tabindex="-1"><svg class="ynab-new-icon dropdown-textbox-icon" width="10" height="10" viewBox="0 0 10 10"><path d="M 1 3.5 L 5 7.5 L 9 3.5 Z" fill="currentColor"></path></svg></button></div> <!></div> <div class="modal-actions"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button primary" type="submit">OK</button></div></form> <!></div></div>`);
 function MoveMoneyModal($$anchor, $$props) {
 	push($$props, true);
 	let direction = /* @__PURE__ */ state("to");
@@ -16037,7 +16037,7 @@ function MoveMoneyModal($$anchor, $$props) {
 			window.removeEventListener("click", handleDocumentClick);
 		};
 	});
-	var div = root$3();
+	var div = root$4();
 	var div_1 = child(div);
 	var form = child(div_1);
 	var div_2 = child(form);
@@ -16239,7 +16239,7 @@ var root_1$2 = /* @__PURE__ */ from_html(`<button class="ynab-button secondary b
 var root_2$1 = /* @__PURE__ */ from_html(`<button class="ynab-button secondary button-hide" type="button">Hide</button>`);
 var root_3$1 = /* @__PURE__ */ from_svg(`<path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path>`);
 var root_4$1 = /* @__PURE__ */ from_svg(`<path d="M 0 0 L 50 100 L 100 0 L 0 0 Z"></path>`);
-var root$2 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u modal-popup modal-budget-edit-category svelte-1ipreyx" role="presentation" style="pointer-events: auto;"><div class="modal" role="dialog" aria-modal="true" tabindex="-1"><form class="modal-content"><div class="fieldset"><div class="field-with-error"><div><input class="modal-budget-edit-category-name user-data js-focus-on-start svelte-1ipreyx" autocomplete="off"/></div></div></div></form> <div class="modal-actions svelte-1ipreyx"><div class="modal-actions-left svelte-1ipreyx"><!> <button class="ynab-button destructive button-delete" type="button">Delete</button></div> <div class="modal-actions-right svelte-1ipreyx"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button primary" type="button">OK</button></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><!></svg></div></div>`);
+var root$3 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u modal-popup modal-budget-edit-category svelte-1ipreyx" role="presentation" style="pointer-events: auto;"><div class="modal" role="dialog" aria-modal="true" tabindex="-1"><form class="modal-content"><div class="fieldset"><div class="field-with-error"><div><input class="modal-budget-edit-category-name user-data js-focus-on-start svelte-1ipreyx" autocomplete="off"/></div></div></div></form> <div class="modal-actions svelte-1ipreyx"><div class="modal-actions-left svelte-1ipreyx"><!> <button class="ynab-button destructive button-delete" type="button">Delete</button></div> <div class="modal-actions-right svelte-1ipreyx"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button primary" type="button">OK</button></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><!></svg></div></div>`);
 function EditCategoryModal($$anchor, $$props) {
 	push($$props, true);
 	let isGroup = prop($$props, "isGroup", 3, false), isHidden = prop($$props, "isHidden", 3, false);
@@ -16344,7 +16344,7 @@ function EditCategoryModal($$anchor, $$props) {
 			}
 		});
 	});
-	var div = root$2();
+	var div = root$3();
 	var div_1 = child(div);
 	var form = child(div_1);
 	var div_2 = child(form);
@@ -16431,7 +16431,7 @@ delegate(["click", "keydown"]);
 //#region src/lib/components/AddCategoryModal.svelte
 var root_1$1 = /* @__PURE__ */ from_svg(`<path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path>`);
 var root_2 = /* @__PURE__ */ from_svg(`<path d="M 0 0 L 50 100 L 100 0 L 0 0 Z"></path>`);
-var root$1 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u modal-popup modal-add-sub-category svelte-vkcid0" role="presentation" style="pointer-events: auto;"><div class="modal svelte-vkcid0" role="dialog" aria-modal="true" tabindex="-1"><form class="modal-content"><div class="fieldset"><div class="field-with-error"><div><input placeholder="New Category" class="modal-budget-edit-category-name user-data js-focus-on-start svelte-vkcid0" autocomplete="off"/></div></div></div></form> <div class="modal-actions svelte-vkcid0"><div class="modal-actions-right svelte-vkcid0"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button primary" type="button">OK</button></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><!></svg></div></div>`);
+var root$2 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u modal-popup modal-add-sub-category svelte-vkcid0" role="presentation" style="pointer-events: auto;"><div class="modal svelte-vkcid0" role="dialog" aria-modal="true" tabindex="-1"><form class="modal-content"><div class="fieldset"><div class="field-with-error"><div><input placeholder="New Category" class="modal-budget-edit-category-name user-data js-focus-on-start svelte-vkcid0" autocomplete="off"/></div></div></div></form> <div class="modal-actions svelte-vkcid0"><div class="modal-actions-right svelte-vkcid0"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button primary" type="button">OK</button></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><!></svg></div></div>`);
 function AddCategoryModal($$anchor, $$props) {
 	push($$props, true);
 	let nameInput = /* @__PURE__ */ state("New Category");
@@ -16519,7 +16519,7 @@ function AddCategoryModal($$anchor, $$props) {
 			}
 		});
 	});
-	var div = root$1();
+	var div = root$2();
 	var div_1 = child(div);
 	var form = child(div_1);
 	var div_2 = child(form);
@@ -16579,6 +16579,58 @@ function AddCategoryModal($$anchor, $$props) {
 	pop();
 }
 delegate(["click", "keydown"]);
+//#endregion
+//#region src/lib/components/branding/AdvancedPlanMark.svelte
+var root$1 = /* @__PURE__ */ from_svg(`<svg viewBox="0 0 165 100" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect x="49" y="16" width="56" height="16" rx="8" stroke-linejoin="round"></rect><path d="M 18 44 H 74 V 60 H 18 C 13.6 60 10 56.4 10 52 C 10 47.6 13.6 44 18 44 Z" stroke-linejoin="round"></path><path d="M 74 44 H 96 C 100.4 44 104 47.6 104 52 C 104 56.4 100.4 60 96 60 H 74 V 44 Z" stroke-linejoin="round"></path><path d="M 34 72 H 72 C 70 77 66 83 58 88 H 34 C 29.6 88 26 84.4 26 80 C 26 75.6 29.6 72 34 72 Z" stroke-linejoin="round"></path><rect x="114" y="72" width="28" height="16" rx="8" stroke-linejoin="round"></rect><path d="M 58 88
+		   C 78 88 98 68 111 43
+		   L 101 48
+		   L 146 16
+		   L 138 62
+		   L 126 53
+		   C 116 71 99 88 81 88
+		   Z" stroke-linejoin="round" stroke-linecap="round"></path></svg>`);
+function AdvancedPlanMark($$anchor, $$props) {
+	let variant = prop($$props, "variant", 3, "full-color"), height = prop($$props, "height", 3, 32), className = prop($$props, "class", 3, "");
+	const calculatedWidth = /* @__PURE__ */ user_derived(() => $$props.width ?? (typeof height() === "number" ? Math.round(height() * 1.65) : void 0));
+	const stroke = /* @__PURE__ */ user_derived(() => $$props.strokeColor ?? (variant() === "full-color" ? "#31597b" : "currentColor"));
+	const sw = /* @__PURE__ */ user_derived(() => variant() === "full-color" ? 4.2 : 3.8);
+	const topFill = /* @__PURE__ */ user_derived(() => variant() === "full-color" ? "#9cd1b3" : "none");
+	const midFill = /* @__PURE__ */ user_derived(() => variant() === "full-color" ? "#84c6d3" : "none");
+	const botFill = /* @__PURE__ */ user_derived(() => variant() === "full-color" ? "#4890bd" : "none");
+	const arrowFill = /* @__PURE__ */ user_derived(() => variant() === "full-color" ? "#40b5c4" : "none");
+	var svg = root$1();
+	var rect = child(svg);
+	var path = sibling(rect);
+	var path_1 = sibling(path);
+	var path_2 = sibling(path_1);
+	var rect_1 = sibling(path_2);
+	var path_3 = sibling(rect_1);
+	reset(svg);
+	template_effect(() => {
+		set_attribute(svg, "width", get(calculatedWidth));
+		set_attribute(svg, "height", height());
+		set_class(svg, 0, clsx(className()));
+		set_attribute(rect, "fill", get(topFill));
+		set_attribute(rect, "stroke", get(stroke));
+		set_attribute(rect, "stroke-width", get(sw));
+		set_attribute(path, "fill", get(midFill));
+		set_attribute(path, "stroke", get(stroke));
+		set_attribute(path, "stroke-width", get(sw));
+		set_attribute(path_1, "fill", get(midFill));
+		set_attribute(path_1, "stroke", get(stroke));
+		set_attribute(path_1, "stroke-width", get(sw));
+		set_attribute(path_2, "fill", get(botFill));
+		set_attribute(path_2, "stroke", get(stroke));
+		set_attribute(path_2, "stroke-width", get(sw));
+		set_attribute(rect_1, "fill", get(botFill));
+		set_attribute(rect_1, "stroke", get(stroke));
+		set_attribute(rect_1, "stroke-width", get(sw));
+		set_attribute(path_3, "fill", get(arrowFill));
+		set_attribute(path_3, "stroke", get(stroke));
+		set_attribute(path_3, "stroke-width", get(sw));
+	});
+	append($$anchor, svg);
+}
 //#endregion
 //#region node_modules/svelte/src/transition/index.js
 /** @import { BlurParams, CrossfadeParams, DrawParams, FadeParams, FlyParams, ScaleParams, SlideParams, TransitionConfig } from './public' */
@@ -16902,7 +16954,7 @@ var root_126 = /* @__PURE__ */ from_html(`<!>  <td><!> <!></td>   <td><!> <div c
 var root_125 = /* @__PURE__ */ from_html(`<tr class="group is-sub-category transition-colors duration-150"><td><div class="flex w-full min-w-0 items-center overflow-hidden"><div class="budget-table-cell-name w-full min-w-0"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><button type="button" class="cursor-pointer truncate text-left hover:underline"> </button></div></div></div></div></td><!></tr>`);
 var root_109 = /* @__PURE__ */ from_html(`<tr><td class="sticky-border-r-b sticky left-0 z-[30] cursor-pointer bg-ynab-sticky-group-cat px-4 py-1.5 align-middle text-sm font-bold text-[color:var(--labelHeading)] transition-colors duration-150 select-none group-hover:bg-ynab-sticky-group-cat-hover"><div class="flex w-full min-w-0 items-center space-x-2 overflow-hidden"><!> <div class="budget-table-cell-name flex w-full min-w-0 items-center justify-between"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><button type="button" class="cursor-pointer truncate text-left hover:underline"> </button></div></div> <!></div></div></td><!></tr> <!>`, 1);
 var root_138 = /* @__PURE__ */ from_html(`<div><div class="flex h-16 w-16 items-center justify-center rounded-2xl border border-rose-500/20 bg-rose-500/10"><!></div> <div class="space-y-2"><h1>Budget Data Unavailable</h1> <p> </p></div> <button class="cursor-pointer rounded-xl bg-cyan-600 px-5 py-2.5 text-sm font-bold text-white transition hover:bg-cyan-500">Try Again</button></div>`);
-var root_139 = /* @__PURE__ */ from_html(`<div class="flex flex-col items-center space-y-6 text-center"><div class="relative flex h-32 w-32 items-center justify-center"><svg class="absolute h-full w-full animate-[spin_30s_linear_infinite]" viewBox="0 0 100 100"><circle cx="50" cy="50" r="42" stroke-width="1.5" stroke-dasharray="4 4" fill="none" class="transition-all duration-300"></circle></svg> <svg class="absolute h-[90%] w-[90%] animate-[spin_1.2s_cubic-bezier(0.4,0,0.2,1)_infinite]" viewBox="0 0 100 100"><path d="M 50 8 A 42 42 0 0 1 92 50" stroke="#00a2db" stroke-width="2.5" stroke-linecap="round" fill="none"></path></svg> <svg class="h-14 w-14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="7" y="5" width="8" height="2" rx="1" class="transition-colors duration-300" opacity="0.3"></rect><rect x="3" y="10" width="5" height="2" rx="1" class="transition-colors duration-300" opacity="0.3"></rect><rect x="10" y="10" width="3" height="2" rx="1" class="transition-colors duration-300" opacity="0.3"></rect><rect x="5" y="15" width="8" height="2" rx="1" class="transition-colors duration-300" opacity="0.3"></rect><path d="M 5,17 C 8,17 11,15 13,11 L 18,4" stroke="#00a2db" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path><path d="M 14,4 H 18 V 8" stroke="#00a2db" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path></svg></div> <div class="space-y-1.5"><h1>Initializing Advanced Plan...</h1> <p><!></p></div></div>`);
+var root_139 = /* @__PURE__ */ from_html(`<div><div class="relative mb-3 flex h-36 w-36 items-center justify-center"><svg class="absolute inset-0 h-full w-full" viewBox="0 0 100 100"><circle cx="50" cy="50" r="44" stroke-width="2.2" stroke-dasharray="6 6" fill="none" class="transition-all duration-300"></circle></svg> <svg class="absolute inset-0 h-full w-full animate-[spin_1.3s_cubic-bezier(0.4,0,0.2,1)_infinite]" viewBox="0 0 100 100"><path d="M 50 6 A 44 44 0 0 1 94 50" stroke-width="3.2" stroke-linecap="round" fill="none"></path></svg> <div class="relative z-10 transition-transform duration-300 hover:scale-105"><!></div></div> <div class="space-y-1 px-4 text-center"><h1>Initializing Advanced Plan...</h1> <p><!></p></div></div>`);
 var root_137 = /* @__PURE__ */ from_html(`<div><!></div>`);
 var root_145 = /* @__PURE__ */ from_html(`<div class="flex animate-pulse flex-col items-center justify-center py-12 text-center select-none"><!> <p class="text-xs font-semibold text-[color:var(--labelSecondary)]">Loading transactions...</p></div>`);
 var root_146 = /* @__PURE__ */ from_html(`<div class="flex flex-col items-center justify-center py-8 text-center select-none"><!> <p class="text-sm font-semibold text-[color:var(--labelSecondary)]">No Activity This Month</p></div>`);
@@ -23847,28 +23899,30 @@ function _page($$anchor, $$props) {
 			var svg_12 = child(div_243);
 			var circle_4 = child(svg_12);
 			reset(svg_12);
-			var svg_13 = sibling(svg_12, 4);
-			var rect_1 = child(svg_13);
-			var rect_2 = sibling(rect_1);
-			var rect_3 = sibling(rect_2);
-			var rect_4 = sibling(rect_3);
-			next(2);
+			var svg_13 = sibling(svg_12, 2);
+			var path_2 = child(svg_13);
 			reset(svg_13);
+			var div_244 = sibling(svg_13, 2);
+			AdvancedPlanMark(child(div_244), {
+				height: 44,
+				variant: "full-color"
+			});
+			reset(div_244);
 			reset(div_243);
-			var div_244 = sibling(div_243, 2);
-			var h1_4 = child(div_244);
+			var div_245 = sibling(div_243, 2);
+			var h1_4 = child(div_245);
 			var p_5 = sibling(h1_4, 2);
-			var node_118 = child(p_5);
+			var node_119 = child(p_5);
 			var consequent_96 = ($$anchor) => {
 				var fragment_46 = comment();
-				var node_119 = first_child(fragment_46);
+				var node_120 = first_child(fragment_46);
 				var consequent_95 = ($$anchor) => {
 					append($$anchor, text("Connecting to YNAB and preparing active budget..."));
 				};
 				var alternate_23 = ($$anchor) => {
 					append($$anchor, text("Synchronizing budget history and transaction calculations..."));
 				};
-				if_block(node_119, ($$render) => {
+				if_block(node_120, ($$render) => {
 					if (get(emberSyncStatus) === "loading") $$render(consequent_95);
 					else $$render(alternate_23, -1);
 				});
@@ -23877,21 +23931,20 @@ function _page($$anchor, $$props) {
 			var alternate_24 = ($$anchor) => {
 				append($$anchor, text("Reading local Dexie IndexedDB cache..."));
 			};
-			if_block(node_118, ($$render) => {
+			if_block(node_119, ($$render) => {
 				if (budgetRepository.isEmberSyncMode) $$render(consequent_96);
 				else $$render(alternate_24, -1);
 			});
 			reset(p_5);
-			reset(div_244);
+			reset(div_245);
 			reset(div_242);
 			template_effect(() => {
-				set_attribute(circle_4, "stroke", get(targetThemeColor) === "light" ? "#1e293b" : "#ffffff");
-				set_attribute(circle_4, "opacity", get(targetThemeColor) === "light" ? "0.12" : "0.18");
-				set_attribute(rect_1, "fill", get(targetThemeColor) === "light" ? "#1e293b" : "#ffffff");
-				set_attribute(rect_2, "fill", get(targetThemeColor) === "light" ? "#1e293b" : "#ffffff");
-				set_attribute(rect_3, "fill", get(targetThemeColor) === "light" ? "#1e293b" : "#ffffff");
-				set_attribute(rect_4, "fill", get(targetThemeColor) === "light" ? "#1e293b" : "#ffffff");
-				set_class(h1_4, 1, `animate-pulse font-sans text-base font-semibold tracking-wide transition-colors duration-300
+				set_class(div_242, 1, `relative flex h-80 w-80 flex-col items-center justify-center rounded-full p-6 text-center transition-all duration-300
+				${get(targetThemeColor) === "light" ? "bg-white shadow-[0_20px_50px_-15px_rgba(49,89,123,0.16),0_0_1px_rgba(49,89,123,0.2)]" : "bg-[#1e293b] shadow-[0_20px_50px_-15px_rgba(0,0,0,0.6),0_0_2px_rgba(64,181,196,0.3)]"}`);
+				set_attribute(circle_4, "stroke", get(targetThemeColor) === "light" ? "#9ee4ea" : "#2dd4bf");
+				set_attribute(circle_4, "opacity", get(targetThemeColor) === "light" ? "0.85" : "0.4");
+				set_attribute(path_2, "stroke", get(targetThemeColor) === "light" ? "#36a3b2" : "#40b5c4");
+				set_class(h1_4, 1, `font-sans text-base font-bold tracking-tight transition-colors duration-300
 						${get(targetThemeColor) === "light" ? "text-slate-800" : "text-slate-100"}`);
 				set_class(p_5, 1, `font-sans text-xs font-medium transition-colors duration-300
 						${get(targetThemeColor) === "light" ? "text-slate-500" : "text-slate-400"}`);
@@ -23911,32 +23964,32 @@ function _page($$anchor, $$props) {
 	if_block(node_115, ($$render) => {
 		if (get(isInitialLoading)) $$render(consequent_97);
 	});
-	var node_120 = sibling(node_115, 2);
+	var node_121 = sibling(node_115, 2);
 	var consequent_101 = ($$anchor) => {
-		var div_245 = root_144();
-		var div_246 = child(div_245);
+		var div_246 = root_144();
 		var div_247 = child(div_246);
-		var div_248 = sibling(child(div_247), 2);
-		var text_126 = child(div_248);
-		reset(div_248);
-		var node_121 = sibling(div_248, 2);
+		var div_248 = child(div_247);
+		var div_249 = sibling(child(div_248), 2);
+		var text_126 = child(div_249);
+		reset(div_249);
+		var node_122 = sibling(div_249, 2);
 		var consequent_98 = ($$anchor) => {
-			var div_249 = root_145();
-			Refresh_cw(child(div_249), { class: "mb-3 h-8 w-8 animate-spin text-[color:var(--labelSecondary)]" });
-			next(2);
-			reset(div_249);
-			append($$anchor, div_249);
-		};
-		var consequent_99 = ($$anchor) => {
-			var div_250 = root_146();
-			Circle_check_big(child(div_250), { class: "mb-2 h-10 w-10 opacity-30" });
+			var div_250 = root_145();
+			Refresh_cw(child(div_250), { class: "mb-3 h-8 w-8 animate-spin text-[color:var(--labelSecondary)]" });
 			next(2);
 			reset(div_250);
 			append($$anchor, div_250);
 		};
+		var consequent_99 = ($$anchor) => {
+			var div_251 = root_146();
+			Circle_check_big(child(div_251), { class: "mb-2 h-10 w-10 opacity-30" });
+			next(2);
+			reset(div_251);
+			append($$anchor, div_251);
+		};
 		var alternate_26 = ($$anchor) => {
-			var div_251 = root_147();
-			var table_2 = child(div_251);
+			var div_252 = root_147();
+			var table_2 = child(div_252);
 			var tbody_2 = sibling(child(table_2), 2);
 			each(tbody_2, 21, () => get(modalTransactions), index, ($$anchor, tx) => {
 				var tr_7 = root_148();
@@ -23983,19 +24036,19 @@ function _page($$anchor, $$props) {
 			});
 			reset(tbody_2);
 			reset(table_2);
-			reset(div_251);
-			append($$anchor, div_251);
+			reset(div_252);
+			append($$anchor, div_252);
 		};
-		if_block(node_121, ($$render) => {
+		if_block(node_122, ($$render) => {
 			if (get(isLoadingTransactions)) $$render(consequent_98);
 			else if (get(modalTransactions).length === 0) $$render(consequent_99, 1);
 			else $$render(alternate_26, -1);
 		});
-		var div_252 = sibling(node_121, 2);
-		var button_89 = child(div_252);
-		reset(div_252);
-		reset(div_247);
-		var node_124 = sibling(div_247, 2);
+		var div_253 = sibling(node_122, 2);
+		var button_89 = child(div_253);
+		reset(div_253);
+		reset(div_248);
+		var node_125 = sibling(div_248, 2);
 		var consequent_100 = ($$anchor) => {
 			var svg_14 = root_149();
 			template_effect(() => set_style(svg_14, `left: ${get(position).arrowLeft ?? ""}px; height: 0.9375rem; width: 1.875rem; bottom: calc(100% - 1px); top: auto;`));
@@ -24006,63 +24059,63 @@ function _page($$anchor, $$props) {
 			template_effect(() => set_style(svg_15, `left: ${get(position).arrowLeft ?? ""}px; height: 0.9375rem; width: 1.875rem; top: calc(100% - 1px); bottom: auto;`));
 			append($$anchor, svg_15);
 		};
-		if_block(node_124, ($$render) => {
+		if_block(node_125, ($$render) => {
 			if (get(position).arrowPosition === "top") $$render(consequent_100);
 			else $$render(alternate_27, -1);
 		});
+		reset(div_247);
 		reset(div_246);
-		reset(div_245);
 		template_effect(($0) => {
-			set_style(div_246, `top: ${get(position).top ?? ""}px; left: ${get(position).left ?? ""}px; width: 520px;`);
+			set_style(div_247, `top: ${get(position).top ?? ""}px; left: ${get(position).left ?? ""}px; width: 520px;`);
 			set_text(text_126, `${get(selectedCategoryName) ?? ""} • ${$0 ?? ""}`);
 		}, [() => formatMonthHeader(get(selectedTxMonth))]);
-		delegated("click", div_245, () => set(showTxModal, false));
-		delegated("click", div_246, (e) => e.stopPropagation());
-		delegated("keydown", div_246, (e) => e.stopPropagation());
-		event("wheel", div_246, handleModalTableWheel);
+		delegated("click", div_246, () => set(showTxModal, false));
+		delegated("click", div_247, (e) => e.stopPropagation());
+		delegated("keydown", div_247, (e) => e.stopPropagation());
+		event("wheel", div_247, handleModalTableWheel);
 		delegated("click", button_89, () => set(showTxModal, false));
-		bind_element_size(div_246, "clientHeight", ($$value) => set(modalHeight, $$value));
-		append($$anchor, div_245);
+		bind_element_size(div_247, "clientHeight", ($$value) => set(modalHeight, $$value));
+		append($$anchor, div_246);
 	};
-	if_block(node_120, ($$render) => {
+	if_block(node_121, ($$render) => {
 		if (get(showTxModal)) $$render(consequent_101);
 	});
-	var node_125 = sibling(node_120, 2);
+	var node_126 = sibling(node_121, 2);
 	var consequent_102 = ($$anchor) => {
-		var div_253 = root_151();
-		var div_254 = child(div_253);
+		var div_254 = root_151();
 		var div_255 = child(div_254);
+		var div_256 = child(div_255);
 		next(2);
+		reset(div_255);
+		var div_257 = sibling(div_255, 2);
 		reset(div_254);
-		var div_256 = sibling(div_254, 2);
-		reset(div_253);
 		template_effect(() => {
-			set_style(div_253, `background-color: ${get(targetThemeColor) === "dark" ? "#080b12" : "#ffffff"};`);
-			set_style(div_255, `border-color: ${get(targetThemeColor) === "dark" ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.08)"};`);
-			set_style(div_256, `color: ${get(targetThemeColor) === "dark" ? "#e2e8f0" : "#1e293b"};`);
+			set_style(div_254, `background-color: ${get(targetThemeColor) === "dark" ? "#080b12" : "#ffffff"};`);
+			set_style(div_256, `border-color: ${get(targetThemeColor) === "dark" ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.08)"};`);
+			set_style(div_257, `color: ${get(targetThemeColor) === "dark" ? "#e2e8f0" : "#1e293b"};`);
 		});
-		transition(3, div_253, () => fade, () => ({ duration: 150 }));
-		append($$anchor, div_253);
+		transition(3, div_254, () => fade, () => ({ duration: 150 }));
+		append($$anchor, div_254);
 	};
-	if_block(node_125, ($$render) => {
+	if_block(node_126, ($$render) => {
 		if (get(isChangingTheme)) $$render(consequent_102);
 	});
-	var node_126 = sibling(node_125, 2);
+	var node_127 = sibling(node_126, 2);
 	var consequent_103 = ($$anchor) => {
-		var div_257 = root_152();
-		var div_258 = child(div_257);
+		var div_258 = root_152();
 		var div_259 = child(div_258);
-		var span_83 = child(div_259);
+		var div_260 = child(div_259);
+		var span_83 = child(div_260);
 		Settings(child(span_83), { class: "h-5 w-5" });
 		next(2);
 		reset(span_83);
 		var button_90 = sibling(span_83, 2);
 		X(child(button_90), { class: "h-4 w-4" });
 		reset(button_90);
-		reset(div_259);
-		var div_260 = sibling(div_259, 2);
-		var div_261 = sibling(child(div_260), 2);
-		var label = child(div_261);
+		reset(div_260);
+		var div_261 = sibling(div_260, 2);
+		var div_262 = sibling(child(div_261), 2);
+		var label = child(div_262);
 		var input_8 = child(label);
 		remove_input_defaults(input_8);
 		next(2);
@@ -24077,18 +24130,18 @@ function _page($$anchor, $$props) {
 		remove_input_defaults(input_10);
 		next(2);
 		reset(label_2);
+		reset(div_262);
 		reset(div_261);
-		reset(div_260);
-		var div_262 = sibling(div_260, 2);
-		var div_263 = sibling(child(div_262), 2);
-		var label_3 = sibling(child(div_263), 2);
+		var div_263 = sibling(div_261, 2);
+		var div_264 = sibling(child(div_263), 2);
+		var label_3 = sibling(child(div_264), 2);
 		var input_11 = child(label_3);
 		remove_input_defaults(input_11);
 		next(2);
 		reset(label_3);
-		reset(div_263);
-		var div_264 = sibling(div_263, 2);
-		var select_10 = sibling(child(div_264), 2);
+		reset(div_264);
+		var div_265 = sibling(div_264, 2);
+		var select_10 = sibling(child(div_265), 2);
 		var option_29 = child(select_10);
 		option_29.value = option_29.__value = 1;
 		var option_30 = sibling(option_29);
@@ -24104,17 +24157,17 @@ function _page($$anchor, $$props) {
 		reset(select_10);
 		var select_10_value;
 		init_select(select_10);
-		reset(div_264);
-		reset(div_262);
-		var div_265 = sibling(div_262, 2);
-		var a_3 = child(div_265);
+		reset(div_265);
+		reset(div_263);
+		var div_266 = sibling(div_263, 2);
+		var a_3 = child(div_266);
 		Circle_question_mark(child(a_3), { class: "h-3.5 w-3.5" });
 		next(2);
 		reset(a_3);
-		reset(div_265);
+		reset(div_266);
 		next(2);
+		reset(div_259);
 		reset(div_258);
-		reset(div_257);
 		template_effect(() => {
 			set_checked(input_8, settingsService.rtaDisplay === "both");
 			set_checked(input_9, settingsService.rtaDisplay === "rta-only");
@@ -24122,8 +24175,8 @@ function _page($$anchor, $$props) {
 			set_checked(input_11, settingsService.enableScheduledInActivity);
 			if (select_10_value !== (select_10_value = settingsService.scheduledProjectionMonths)) select_10.value = (select_10.__value = settingsService.scheduledProjectionMonths) ?? "", select_option(select_10, settingsService.scheduledProjectionMonths);
 		});
-		delegated("click", div_257, () => set(showSettingsModal, false));
-		delegated("click", div_258, (e) => e.stopPropagation());
+		delegated("click", div_258, () => set(showSettingsModal, false));
+		delegated("click", div_259, (e) => e.stopPropagation());
 		delegated("click", button_90, () => set(showSettingsModal, false));
 		delegated("change", input_8, () => settingsService.saveSetting("rtaDisplay", "both"));
 		delegated("change", input_9, () => settingsService.saveSetting("rtaDisplay", "rta-only"));
@@ -24133,12 +24186,12 @@ function _page($$anchor, $$props) {
 			await settingsService.saveSetting("scheduledProjectionMonths", Number(e.currentTarget.value));
 			budgetRepository.refreshAllFromDB();
 		});
-		append($$anchor, div_257);
+		append($$anchor, div_258);
 	};
-	if_block(node_126, ($$render) => {
+	if_block(node_127, ($$render) => {
 		if (get(showSettingsModal)) $$render(consequent_103);
 	});
-	var node_130 = sibling(node_126, 2);
+	var node_131 = sibling(node_127, 2);
 	var consequent_104 = ($$anchor) => {
 		RecentMovesModal($$anchor, {
 			get sessionStartTime() {
@@ -24176,10 +24229,10 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_130, ($$render) => {
+	if_block(node_131, ($$render) => {
 		if (get(showRecentMovesModal)) $$render(consequent_104);
 	});
-	var node_131 = sibling(node_130, 2);
+	var node_132 = sibling(node_131, 2);
 	var consequent_105 = ($$anchor) => {
 		{
 			let $0 = /* @__PURE__ */ user_derived(() => get(rtaBreakdowns)[get(moveMoneyMonth)]?.total ?? 0);
@@ -24215,10 +24268,10 @@ function _page($$anchor, $$props) {
 			});
 		}
 	};
-	if_block(node_131, ($$render) => {
+	if_block(node_132, ($$render) => {
 		if (get(showMoveMoneyModal)) $$render(consequent_105);
 	});
-	var node_132 = sibling(node_131, 2);
+	var node_133 = sibling(node_132, 2);
 	var consequent_106 = ($$anchor) => {
 		EditCategoryModal($$anchor, {
 			get categoryId() {
@@ -24249,10 +24302,10 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_132, ($$render) => {
+	if_block(node_133, ($$render) => {
 		if (get(showEditCategoryModal)) $$render(consequent_106);
 	});
-	var node_133 = sibling(node_132, 2);
+	var node_134 = sibling(node_133, 2);
 	var consequent_107 = ($$anchor) => {
 		AddCategoryModal($$anchor, {
 			get groupId() {
@@ -24270,7 +24323,7 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_133, ($$render) => {
+	if_block(node_134, ($$render) => {
 		if (get(showAddCategoryModal)) $$render(consequent_107);
 	});
 	template_effect(($0) => {
@@ -24369,6 +24422,13 @@ function ExtensionApp($$anchor, $$props) {
 				.navlink-advanced-plan a {
 					cursor: pointer;
 				}
+				.navlink-advanced-plan.active a,
+				.navlink-advanced-plan.is-active a {
+					color: var(--ynab-color-primary, #00a2db);
+				}
+				.navlink-advanced-plan a svg {
+					transition: color 0.15s ease-in-out;
+				}
 				/* Ensure our container fills the content area properly */
 				#ynab-advanced-plan-container {
 					background-color: var(--backgroundPrimary, #fff);
@@ -24445,13 +24505,13 @@ function injectNavLink() {
 	li.className = `navlink ${NAVLINK_CLASS}`;
 	const a = document.createElement("a");
 	a.innerHTML = `
-		<svg class="ynab-new-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-			<rect x="7" y="5" width="8" height="2" rx="1" fill="currentColor" opacity="0.4" />
-			<rect x="3" y="10" width="5" height="2" rx="1" fill="currentColor" opacity="0.4" />
-			<rect x="10" y="10" width="3" height="2" rx="1" fill="currentColor" opacity="0.4" />
-			<rect x="5" y="15" width="8" height="2" rx="1" fill="currentColor" opacity="0.4" />
-			<path d="M 5,17 C 8,17 11,15 13,11 L 18,4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-			<path d="M 14,4 H 18 V 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+		<svg class="ynab-new-icon" width="20" height="20" viewBox="-6 -16 177 132" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+			<rect x="49" y="16" width="56" height="16" rx="8" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<path d="M 18 44 H 74 V 60 H 18 C 13.6 60 10 56.4 10 52 C 10 47.6 13.6 44 18 44 Z" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<path d="M 74 44 H 96 C 100.4 44 104 47.6 104 52 C 104 56.4 100.4 60 96 60 H 74 V 44 Z" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<path d="M 34 72 H 72 C 70 77 66 83 58 88 H 34 C 29.6 88 26 84.4 26 80 C 26 75.6 29.6 72 34 72 Z" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<rect x="114" y="72" width="28" height="16" rx="8" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<path d="M 58 88 C 78 88 98 68 111 43 L 101 48 L 146 16 L 138 62 L 126 53 C 116 71 99 88 81 88 Z" stroke="currentColor" stroke-width="8" stroke-linejoin="round" stroke-linecap="round" />
 		</svg>
 		<div class="navlink-label">Advanced Plan</div>
 	`;

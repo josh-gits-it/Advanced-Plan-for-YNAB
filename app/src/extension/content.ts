@@ -89,13 +89,13 @@ function injectNavLink() {
 	const a = document.createElement('a');
 	// Use the Advanced Plan logo SVG icon matching the sidebar reference
 	a.innerHTML = `
-		<svg class="ynab-new-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-			<rect x="7" y="5" width="8" height="2" rx="1" fill="currentColor" opacity="0.4" />
-			<rect x="3" y="10" width="5" height="2" rx="1" fill="currentColor" opacity="0.4" />
-			<rect x="10" y="10" width="3" height="2" rx="1" fill="currentColor" opacity="0.4" />
-			<rect x="5" y="15" width="8" height="2" rx="1" fill="currentColor" opacity="0.4" />
-			<path d="M 5,17 C 8,17 11,15 13,11 L 18,4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-			<path d="M 14,4 H 18 V 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+		<svg class="ynab-new-icon" width="20" height="20" viewBox="-6 -16 177 132" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+			<rect x="49" y="16" width="56" height="16" rx="8" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<path d="M 18 44 H 74 V 60 H 18 C 13.6 60 10 56.4 10 52 C 10 47.6 13.6 44 18 44 Z" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<path d="M 74 44 H 96 C 100.4 44 104 47.6 104 52 C 104 56.4 100.4 60 96 60 H 74 V 44 Z" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<path d="M 34 72 H 72 C 70 77 66 83 58 88 H 34 C 29.6 88 26 84.4 26 80 C 26 75.6 29.6 72 34 72 Z" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<rect x="114" y="72" width="28" height="16" rx="8" stroke="currentColor" stroke-width="8" stroke-linejoin="round" />
+			<path d="M 58 88 C 78 88 98 68 111 43 L 101 48 L 146 16 L 138 62 L 126 53 C 116 71 99 88 81 88 Z" stroke="currentColor" stroke-width="8" stroke-linejoin="round" stroke-linecap="round" />
 		</svg>
 		<div class="navlink-label">Advanced Plan</div>
 	`;
