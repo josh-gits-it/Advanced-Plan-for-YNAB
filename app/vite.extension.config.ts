@@ -3,8 +3,17 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
 
 import { resolve } from 'path';
+import { readFileSync } from 'fs';
+
+const manifest = JSON.parse(
+	readFileSync(resolve(__dirname, '../extension/manifest.json'), 'utf-8')
+);
+const appVersion = manifest.version || '1.0.0';
 
 export default defineConfig({
+	define: {
+		__APP_VERSION__: JSON.stringify(appVersion)
+	},
 	esbuild: {
 		charset: 'ascii'
 	},

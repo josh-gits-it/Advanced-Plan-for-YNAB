@@ -1,6 +1,14 @@
 const toggle = document.getElementById('enableToggle');
 const badge = document.getElementById('statusBadge');
 const msg = document.getElementById('refreshMsg');
+const versionBadge = document.getElementById('versionBadge');
+
+if (versionBadge && chrome.runtime?.getManifest) {
+  const manifest = chrome.runtime.getManifest();
+  if (manifest?.version) {
+    versionBadge.textContent = `v${manifest.version}`;
+  }
+}
 
 // Load initial state
 chrome.storage.local.get({ enabled: true }, (result) => {

@@ -11047,6 +11047,9 @@
 					<HelpCircle class="h-3.5 w-3.5" />
 					<span>Help & Documentation</span>
 				</a>
+				<span class="text-[11px] font-medium text-slate-500">
+					v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0'}
+				</span>
 			</div>
 		</div>
 	</div>

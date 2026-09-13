@@ -1,5 +1,6 @@
 {
   "name": "advanced-plan-for-ynab-root",
+  "version": "1.0.1",
   "private": true,
   "scripts": {
     "dev": "npm run dev --prefix app",
@@ -9,6 +10,11 @@
     "preview": "npm run preview --prefix app",
     "lint": "npm run lint --prefix app",
     "format": "npm run format --prefix app",
-    "profile": "node .agents/skills/performance-profiler/scripts/measure-timings.mjs"
+    "profile": "node .agents/skills/performance-profiler/scripts/measure-timings.mjs",
+    "version:status": "node scripts/bump-version.mjs",
+    "bump:patch": "node scripts/bump-version.mjs patch",
+    "bump:minor": "node scripts/bump-version.mjs minor",
+    "bump:major": "node scripts/bump-version.mjs major",
+    "bump": "node scripts/bump-version.mjs"
   }
 }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Advanced Plan for YNAB",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Injects the Advanced Plan budgeting companion dashboard directly into YNAB.",
   "background": {
     "service_worker": "background.js"
@@ -26,8 +26,12 @@
   ],
   "content_scripts": [
     {
-      "matches": ["https://app.ynab.com/*"],
-      "js": ["content.js"],
+      "matches": [
+        "https://app.ynab.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_start"
     }
   ],
@@ -37,8 +41,13 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["page_script.js", "*.css"],
-      "matches": ["https://app.ynab.com/*"]
+      "resources": [
+        "page_script.js",
+        "*.css"
+      ],
+      "matches": [
+        "https://app.ynab.com/*"
+      ]
     }
   ]
 }

@@ -59,12 +59,32 @@ All build and validation commands are managed via root and `app/` workspace scri
 * `npm run lint` — Validate code with ESLint and Prettier
 * `npm run format` — Auto-format code with Prettier
 * `npm run profile` — Execute automated Chrome performance timing benchmark (.agents/skills/performance-profiler/)
+* `npm run version:status` — Check version synchronization across manifests
+* `npm run bump:patch` — Bump PATCH version (e.g. bug fixes) across all manifests
+* `npm run bump:minor` — Bump MINOR version (e.g. new features) across all manifests
+* `npm run bump:major` — Bump MAJOR version (e.g. breaking changes) across all manifests
 
 ---
 
-## 5. Mandatory Self-Correction & Pre-Conclusion Checklist
+## 5. Version Management & Release Protocol
+
+* **Format:** Strict 3-segment Semantic Versioning (`MAJOR.MINOR.PATCH`, e.g. `1.0.1`). Compatible with both npm and Chrome Web Store constraints.
+* **Synchronization Invariant:** The version number MUST remain strictly synchronized across all three configuration files:
+  1. Root [`package.json`](file:///d:/Projects/Advanced%20Plan%20for%20YNAB/package.json)
+  2. [`app/package.json`](file:///d:/Projects/Advanced%20Plan%20for%20YNAB/app/package.json)
+  3. [`extension/manifest.json`](file:///d:/Projects/Advanced%20Plan%20for%20YNAB/extension/manifest.json)
+* **Increment Criteria:**
+  * **PATCH (`x.y.Z+1`)**: Bug fixes, synchronization reconciliations, styling adjustments, or non-breaking refactors.
+  * **MINOR (`x.Y+1.0`)**: New features, new user preferences, UI additions, or enhanced forecast horizons.
+  * **MAJOR (`X+1.0.0`)**: Incompatible Dexie schema overhauls requiring reset, structural Manifest permission alterations, or major architectural shifts.
+* **Automation:** Always use `npm run bump:patch`, `npm run bump:minor`, `npm run bump:major`, or `node scripts/bump-version.mjs` to ensure zero drift.
+
+---
+
+## 6. Mandatory Self-Correction & Pre-Conclusion Checklist
 
 Before concluding any code modification:
 1. **Svelte 5 Runes:** Verify all component state uses runes (`$state`, `$derived`) rather than legacy Svelte 3/4 reactive declarations (`let`, `$: `).
 2. **Formatting & Linting Simulation:** Internally simulate running `npm run format` and `npm run lint`. Ensure single quotes, no trailing commas, and zero syntax errors.
 3. **DOM & Security Integrity:** Confirm that message handlers validate `event.source === window` and that DOM injection hooks target `.ynab-u.content`.
+4. **Version Alignment:** If delivering a release or milestone, verify that all three manifest files report the identical version via `npm run version:status`.
