@@ -638,16 +638,26 @@ export class EmberSyncManager {
 			transactionTables.push(db.categories);
 		}
 		if (transactions.length > 0) {
-			transactionTables.push(db.transactions);
+			if (!transactionTables.includes(db.transactions)) transactionTables.push(db.transactions);
+			if (!transactionTables.includes(db.subtransactions))
+				transactionTables.push(db.subtransactions);
 		}
 		if (subtransactions.length > 0) {
-			transactionTables.push(db.subtransactions);
+			if (!transactionTables.includes(db.subtransactions))
+				transactionTables.push(db.subtransactions);
 		}
 		if (scheduledTransactions.length > 0) {
-			transactionTables.push(db.scheduled_transactions);
+			if (!transactionTables.includes(db.scheduled_transactions))
+				transactionTables.push(db.scheduled_transactions);
+			if (!transactionTables.includes(db.scheduled_subtransactions))
+				transactionTables.push(db.scheduled_subtransactions);
+			if (!transactionTables.includes(db.transactions)) transactionTables.push(db.transactions);
+			if (!transactionTables.includes(db.subtransactions))
+				transactionTables.push(db.subtransactions);
 		}
 		if (scheduledSubtransactions.length > 0) {
-			transactionTables.push(db.scheduled_subtransactions);
+			if (!transactionTables.includes(db.scheduled_subtransactions))
+				transactionTables.push(db.scheduled_subtransactions);
 		}
 
 		// If no tables need to be updated, we can skip opening the transaction entirely.
@@ -1364,8 +1374,26 @@ export class EmberSyncManager {
 				});
 			}
 
+			if (!isDelta && transactions.length > 0) {
+				const incomingTxIdSet = new Set(
+					transactions.filter((t: any) => t?.id && !t.is_tombstone).map((t: any) => t.id)
+				);
+				const dbTxKeys = (await db.transactions
+					.where('budget_id')
+					.equals(incomingId)
+					.primaryKeys()) as string[];
+				for (const id of dbTxKeys) {
+					if (!incomingTxIdSet.has(id) && !txsToDelete.includes(id)) {
+						txsToDelete.push(id);
+					}
+				}
+			}
+
 			if (txsToDelete.length > 0) {
-				await Promise.all(txsToDelete.map((id) => db.transactions.delete(id)));
+				await Promise.all([
+					...txsToDelete.map((id) => db.transactions.delete(id)),
+					db.subtransactions.where('transaction_id').anyOf(txsToDelete).delete()
+				]);
 				hasDBChanges = true;
 			}
 			let skipTxWrites = false;
@@ -1388,7 +1416,7 @@ export class EmberSyncManager {
 			const subTxsToDelete = [];
 			for (const st of subtransactions) {
 				if (!st?.id) continue;
-				if (st.is_tombstone || st.deleted || st.is_deleted) {
+				if (st.is_tombstone) {
 					subTxsToDelete.push(st.id);
 					continue;
 				}
@@ -1422,6 +1450,21 @@ export class EmberSyncManager {
 				});
 			}
 
+			if (!isDelta && subtransactions.length > 0) {
+				const incomingSubTxIdSet = new Set(
+					subtransactions.filter((st: any) => st?.id && !st.is_tombstone).map((st: any) => st.id)
+				);
+				const dbSubTxKeys = (await db.subtransactions
+					.where('budget_id')
+					.equals(incomingId)
+					.primaryKeys()) as string[];
+				for (const id of dbSubTxKeys) {
+					if (!incomingSubTxIdSet.has(id) && !subTxsToDelete.includes(id)) {
+						subTxsToDelete.push(id);
+					}
+				}
+			}
+
 			if (subTxsToDelete.length > 0) {
 				await Promise.all(subTxsToDelete.map((id) => db.subtransactions.delete(id)));
 				hasDBChanges = true;
@@ -1447,7 +1490,7 @@ export class EmberSyncManager {
 			const mappedSchedTxs = [];
 			const schedTxMap = new Map<string, any>();
 			for (const t of scheduledTransactions) {
-				if (!t || t.is_tombstone || t.deleted || t.is_deleted) continue;
+				if (!t || t.is_tombstone) continue;
 				const categoryId = t.entities_subcategory_id;
 				let parsedUpcoming: string[] = [];
 				if (Array.isArray(t.upcoming_instances)) {
@@ -1496,7 +1539,7 @@ export class EmberSyncManager {
 
 			for (const t of scheduledTransactions) {
 				if (!t?.id) continue;
-				if (t.is_tombstone || t.deleted || t.is_deleted) {
+				if (t.is_tombstone) {
 					schedTxsToDelete.push(t.id);
 					continue;
 				}
@@ -1520,7 +1563,10 @@ export class EmberSyncManager {
 			}
 
 			if (schedTxsToDelete.length > 0) {
-				await Promise.all(schedTxsToDelete.map((id) => db.scheduled_transactions.delete(id)));
+				await Promise.all([
+					...schedTxsToDelete.map((id) => db.scheduled_transactions.delete(id)),
+					db.scheduled_subtransactions.where('transaction_id').anyOf(schedTxsToDelete).delete()
+				]);
 				hasDBChanges = true;
 			}
 			if (schedTxsToPut.length > 0) {
@@ -1528,10 +1574,20 @@ export class EmberSyncManager {
 				hasDBChanges = true;
 			}
 
+			// Clean up any stale records from db.transactions and db.subtransactions if converted to scheduled
+			if (incomingSchedTxIds.size > 0) {
+				const schedIdsArray = Array.from(incomingSchedTxIds);
+				await Promise.all([
+					...schedIdsArray.map((id) => db.transactions.delete(id)),
+					db.subtransactions.where('transaction_id').anyOf(schedIdsArray).delete()
+				]);
+				hasDBChanges = true;
+			}
+
 			// ── 8. Scheduled Subtransactions (be_scheduled_subtransactions) ──────
 			const mappedSchedSubTxs = [];
 			for (const st of scheduledSubtransactions) {
-				if (!st || st.is_tombstone || st.deleted || st.is_deleted) continue;
+				if (!st || st.is_tombstone) continue;
 				const categoryId = st.entities_subcategory_id;
 				const parentId =
 					st.entities_scheduled_transaction_id ||
@@ -1559,7 +1615,7 @@ export class EmberSyncManager {
 
 			for (const st of scheduledSubtransactions) {
 				if (!st?.id) continue;
-				if (st.is_tombstone || st.deleted || st.is_deleted) {
+				if (st.is_tombstone) {
 					schedSubTxsToDelete.push(st.id);
 					continue;
 				}

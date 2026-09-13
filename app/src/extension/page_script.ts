@@ -880,6 +880,7 @@ function getMonthlyBudgetsFromEmber(): any[] {
 function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr_intercept') {
 	let syncType = 'delta';
 	let bodyDeviceKnowledge: number | undefined = undefined;
+	let reqChangedEntities: any = null;
 
 	if (requestBodyStr) {
 		try {
@@ -896,6 +897,7 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 			}
 			if (reqData) {
 				if (reqData.sync_type) syncType = reqData.sync_type;
+				if (reqData.changed_entities) reqChangedEntities = reqData.changed_entities;
 				if (!capturedBudgetVersionId && reqData.budget_version_id) {
 					capturedBudgetVersionId = reqData.budget_version_id;
 				}
@@ -950,38 +952,87 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 	cacheBudgetedValues(mcbs);
 	const mcbcs = entities.be_monthly_subcategory_budget_calculations || [];
 	const mbcals = entities.be_monthly_budget_calculations || [];
+
+	function mergeEntityArrays(primary: any[], secondary: any[]): any[] {
+		if (!secondary || secondary.length === 0) return primary || [];
+		if (!primary || primary.length === 0) return secondary || [];
+		const map = new Map<string, any>();
+		for (const item of secondary) {
+			const id = item?.id || item?.entity_id || item?.entityId;
+			if (id) map.set(id, item);
+		}
+		for (const item of primary) {
+			const id = item?.id || item?.entity_id || item?.entityId;
+			if (id) map.set(id, item);
+		}
+		return Array.from(map.values());
+	}
+
+	function unpackTransactionGroups(groups: any[]): { txs: any[]; subtxs: any[] } {
+		const txs: any[] = [];
+		const subtxs: any[] = [];
+		for (const group of groups) {
+			if (!group) continue;
+			const isTombstone = Boolean(group.is_tombstone);
+			if (group.be_transaction) {
+				const tx = { ...group.be_transaction };
+				if (isTombstone) tx.is_tombstone = true;
+				txs.push(tx);
+			} else if (isTombstone && group.id) {
+				txs.push({ id: group.id, is_tombstone: true });
+			}
+			if (group.be_subtransactions && Array.isArray(group.be_subtransactions)) {
+				for (const st of group.be_subtransactions) {
+					const sub = { ...st };
+					if (isTombstone) sub.is_tombstone = true;
+					subtxs.push(sub);
+				}
+			}
+		}
+		return { txs, subtxs };
+	}
+
 	let transactions = entities.be_transactions || [];
 	let subtransactions = entities.be_subtransactions || [];
 
-	if (entities.be_transaction_groups) {
-		entities.be_transaction_groups.forEach((tg: any) => {
-			if (tg.be_transaction) transactions.push(tg.be_transaction);
-			if (tg.be_subtransactions) subtransactions.push(...tg.be_subtransactions);
-		});
+	if (entities.be_transaction_groups && Array.isArray(entities.be_transaction_groups)) {
+		const unpacked = unpackTransactionGroups(entities.be_transaction_groups);
+		transactions = [...transactions, ...unpacked.txs];
+		subtransactions = [...subtransactions, ...unpacked.subtxs];
 	}
+
+	if (reqChangedEntities) {
+		let reqTxs = reqChangedEntities.be_transactions || [];
+		let reqSubtxs = reqChangedEntities.be_subtransactions || [];
+		if (
+			reqChangedEntities.be_transaction_groups &&
+			Array.isArray(reqChangedEntities.be_transaction_groups)
+		) {
+			const unpackedReq = unpackTransactionGroups(reqChangedEntities.be_transaction_groups);
+			reqTxs = [...reqTxs, ...unpackedReq.txs];
+			reqSubtxs = [...reqSubtxs, ...unpackedReq.subtxs];
+		}
+		transactions = mergeEntityArrays(transactions, reqTxs);
+		subtransactions = mergeEntityArrays(subtransactions, reqSubtxs);
+	}
+
 	const payees = entities.be_payees || [];
 	const accounts = entities.be_accounts || [];
-	const scheduledTransactions = entities.be_scheduled_transactions || [];
-	const scheduledSubtransactions = entities.be_scheduled_subtransactions || [];
 
-	// Unpack transactions and subtransactions from be_transaction_groups if present (common in delta syncs)
-	const transactionGroups = entities.be_transaction_groups || [];
-	if (transactionGroups.length > 0) {
-		const extractedTxs = [];
-		const extractedSubtxs = [];
-		for (const group of transactionGroups) {
-			if (group.be_transaction) {
-				extractedTxs.push(group.be_transaction);
-			}
-			if (group.be_subtransactions && Array.isArray(group.be_subtransactions)) {
-				extractedSubtxs.push(...group.be_subtransactions);
-			}
+	let scheduledTransactions = entities.be_scheduled_transactions || [];
+	let scheduledSubtransactions = entities.be_scheduled_subtransactions || [];
+	if (reqChangedEntities) {
+		if (reqChangedEntities.be_scheduled_transactions) {
+			scheduledTransactions = mergeEntityArrays(
+				scheduledTransactions,
+				reqChangedEntities.be_scheduled_transactions
+			);
 		}
-		if (extractedTxs.length > 0) {
-			transactions = [...transactions, ...extractedTxs];
-		}
-		if (extractedSubtxs.length > 0) {
-			subtransactions = [...subtransactions, ...extractedSubtxs];
+		if (reqChangedEntities.be_scheduled_subtransactions) {
+			scheduledSubtransactions = mergeEntityArrays(
+				scheduledSubtransactions,
+				reqChangedEntities.be_scheduled_subtransactions
+			);
 		}
 	}
 

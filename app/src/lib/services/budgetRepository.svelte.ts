@@ -465,7 +465,7 @@ class BudgetRepository {
 
 			const mappedSchedTxs = [];
 			for (const t of schedTxs) {
-				if (t.deleted || (t as any).is_deleted || (t as any).is_tombstone) continue;
+				if (t.deleted) continue;
 				let curDate = t.date;
 				if (!curDate) continue;
 
@@ -492,17 +492,12 @@ class BudgetRepository {
 			const mappedSchedSubTxs = [];
 			const orphanedSchedSubtxIds: string[] = [];
 			for (const st of schedSubtxs) {
-				if (st.deleted || (st as any).is_deleted || (st as any).is_tombstone) {
+				if (st.deleted) {
 					orphanedSchedSubtxIds.push(st.id);
 					continue;
 				}
 				const parent = schedParentMap.get(st.transaction_id);
-				if (
-					!parent ||
-					parent.deleted ||
-					(parent as any).is_deleted ||
-					(parent as any).is_tombstone
-				) {
+				if (!parent || parent.deleted) {
 					orphanedSchedSubtxIds.push(st.id);
 					continue;
 				}
@@ -544,6 +539,30 @@ class BudgetRepository {
 						err
 					);
 				});
+			}
+
+			// Prune any transactions in db.transactions that have been converted to scheduled transactions
+			const schedTxIdSet = new Set(schedTxs.filter((p) => !p.deleted).map((p) => p.id));
+			const staleConvertedTxIds = activeWindowTxs
+				.filter((t) => schedTxIdSet.has(t.id))
+				.map((t) => t.id);
+			if (staleConvertedTxIds.length > 0) {
+				db.transactions.bulkDelete(staleConvertedTxIds).catch((err) => {
+					console.warn(
+						`[${getTimestamp()}] [Advanced Plan] Failed to prune converted transactions:`,
+						err
+					);
+				});
+				db.subtransactions
+					.where('transaction_id')
+					.anyOf(staleConvertedTxIds)
+					.delete()
+					.catch((err) => {
+						console.warn(
+							`[${getTimestamp()}] [Advanced Plan] Failed to prune converted transaction subtransactions:`,
+							err
+						);
+					});
 			}
 
 			const computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];

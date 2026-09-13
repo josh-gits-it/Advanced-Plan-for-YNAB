@@ -11070,10 +11070,22 @@ var EmberSyncManager = class {
 		if (monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0) transactionTables.push(db.monthly_metadata);
 		if (masterCategories.length > 0) transactionTables.push(db.category_groups);
 		if (subcategories.length > 0) transactionTables.push(db.categories);
-		if (transactions.length > 0) transactionTables.push(db.transactions);
-		if (subtransactions.length > 0) transactionTables.push(db.subtransactions);
-		if (scheduledTransactions.length > 0) transactionTables.push(db.scheduled_transactions);
-		if (scheduledSubtransactions.length > 0) transactionTables.push(db.scheduled_subtransactions);
+		if (transactions.length > 0) {
+			if (!transactionTables.includes(db.transactions)) transactionTables.push(db.transactions);
+			if (!transactionTables.includes(db.subtransactions)) transactionTables.push(db.subtransactions);
+		}
+		if (subtransactions.length > 0) {
+			if (!transactionTables.includes(db.subtransactions)) transactionTables.push(db.subtransactions);
+		}
+		if (scheduledTransactions.length > 0) {
+			if (!transactionTables.includes(db.scheduled_transactions)) transactionTables.push(db.scheduled_transactions);
+			if (!transactionTables.includes(db.scheduled_subtransactions)) transactionTables.push(db.scheduled_subtransactions);
+			if (!transactionTables.includes(db.transactions)) transactionTables.push(db.transactions);
+			if (!transactionTables.includes(db.subtransactions)) transactionTables.push(db.subtransactions);
+		}
+		if (scheduledSubtransactions.length > 0) {
+			if (!transactionTables.includes(db.scheduled_subtransactions)) transactionTables.push(db.scheduled_subtransactions);
+		}
 		if (transactionTables.length === 0) {
 			this.hasIngestedRealData = true;
 			return;
@@ -11468,8 +11480,13 @@ var EmberSyncManager = class {
 					ynab_id
 				});
 			}
+			if (!isDelta && transactions.length > 0) {
+				const incomingTxIdSet = new Set(transactions.filter((t) => t?.id && !t.is_tombstone).map((t) => t.id));
+				const dbTxKeys = await db.transactions.where("budget_id").equals(incomingId).primaryKeys();
+				for (const id of dbTxKeys) if (!incomingTxIdSet.has(id) && !txsToDelete.includes(id)) txsToDelete.push(id);
+			}
 			if (txsToDelete.length > 0) {
-				await Promise.all(txsToDelete.map((id) => db.transactions.delete(id)));
+				await Promise.all([...txsToDelete.map((id) => db.transactions.delete(id)), db.subtransactions.where("transaction_id").anyOf(txsToDelete).delete()]);
 				hasDBChanges = true;
 			}
 			let skipTxWrites = false;
@@ -11484,7 +11501,7 @@ var EmberSyncManager = class {
 			const subTxsToDelete = [];
 			for (const st of subtransactions) {
 				if (!st?.id) continue;
-				if (st.is_tombstone || st.deleted || st.is_deleted) {
+				if (st.is_tombstone) {
 					subTxsToDelete.push(st.id);
 					continue;
 				}
@@ -11501,6 +11518,11 @@ var EmberSyncManager = class {
 					deleted: false
 				});
 			}
+			if (!isDelta && subtransactions.length > 0) {
+				const incomingSubTxIdSet = new Set(subtransactions.filter((st) => st?.id && !st.is_tombstone).map((st) => st.id));
+				const dbSubTxKeys = await db.subtransactions.where("budget_id").equals(incomingId).primaryKeys();
+				for (const id of dbSubTxKeys) if (!incomingSubTxIdSet.has(id) && !subTxsToDelete.includes(id)) subTxsToDelete.push(id);
+			}
 			if (subTxsToDelete.length > 0) {
 				await Promise.all(subTxsToDelete.map((id) => db.subtransactions.delete(id)));
 				hasDBChanges = true;
@@ -11516,7 +11538,7 @@ var EmberSyncManager = class {
 			const mappedSchedTxs = [];
 			const schedTxMap = /* @__PURE__ */ new Map();
 			for (const t of scheduledTransactions) {
-				if (!t || t.is_tombstone || t.deleted || t.is_deleted) continue;
+				if (!t || t.is_tombstone) continue;
 				const categoryId = t.entities_subcategory_id;
 				let parsedUpcoming = [];
 				if (Array.isArray(t.upcoming_instances)) parsedUpcoming = t.upcoming_instances;
@@ -11554,7 +11576,7 @@ var EmberSyncManager = class {
 			const incomingSchedTxIds = /* @__PURE__ */ new Set();
 			for (const t of scheduledTransactions) {
 				if (!t?.id) continue;
-				if (t.is_tombstone || t.deleted || t.is_deleted) {
+				if (t.is_tombstone) {
 					schedTxsToDelete.push(t.id);
 					continue;
 				}
@@ -11569,16 +11591,21 @@ var EmberSyncManager = class {
 				for (const id of dbKeys) if (!incomingSchedTxIds.has(id) && !schedTxsToDelete.includes(id)) schedTxsToDelete.push(id);
 			}
 			if (schedTxsToDelete.length > 0) {
-				await Promise.all(schedTxsToDelete.map((id) => db.scheduled_transactions.delete(id)));
+				await Promise.all([...schedTxsToDelete.map((id) => db.scheduled_transactions.delete(id)), db.scheduled_subtransactions.where("transaction_id").anyOf(schedTxsToDelete).delete()]);
 				hasDBChanges = true;
 			}
 			if (schedTxsToPut.length > 0) {
 				await db.scheduled_transactions.bulkPut(schedTxsToPut);
 				hasDBChanges = true;
 			}
+			if (incomingSchedTxIds.size > 0) {
+				const schedIdsArray = Array.from(incomingSchedTxIds);
+				await Promise.all([...schedIdsArray.map((id) => db.transactions.delete(id)), db.subtransactions.where("transaction_id").anyOf(schedIdsArray).delete()]);
+				hasDBChanges = true;
+			}
 			const mappedSchedSubTxs = [];
 			for (const st of scheduledSubtransactions) {
-				if (!st || st.is_tombstone || st.deleted || st.is_deleted) continue;
+				if (!st || st.is_tombstone) continue;
 				const categoryId = st.entities_subcategory_id;
 				const parentId = st.entities_scheduled_transaction_id || st.entities_transaction_id || st.scheduled_transaction_id;
 				const parent = schedTxMap.get(parentId);
@@ -11599,7 +11626,7 @@ var EmberSyncManager = class {
 			const incomingSchedSubTxIds = /* @__PURE__ */ new Set();
 			for (const st of scheduledSubtransactions) {
 				if (!st?.id) continue;
-				if (st.is_tombstone || st.deleted || st.is_deleted) {
+				if (st.is_tombstone) {
 					schedSubTxsToDelete.push(st.id);
 					continue;
 				}
@@ -12142,7 +12169,7 @@ var BudgetRepository = class {
 			}
 			const mappedSchedTxs = [];
 			for (const t of schedTxs) {
-				if (t.deleted || t.is_deleted || t.is_tombstone) continue;
+				if (t.deleted) continue;
 				let curDate = t.date;
 				if (!curDate) continue;
 				let safetyCounter = 0;
@@ -12161,12 +12188,12 @@ var BudgetRepository = class {
 			const mappedSchedSubTxs = [];
 			const orphanedSchedSubtxIds = [];
 			for (const st of schedSubtxs) {
-				if (st.deleted || st.is_deleted || st.is_tombstone) {
+				if (st.deleted) {
 					orphanedSchedSubtxIds.push(st.id);
 					continue;
 				}
 				const parent = schedParentMap.get(st.transaction_id);
-				if (!parent || parent.deleted || parent.is_deleted || parent.is_tombstone) {
+				if (!parent || parent.deleted) {
 					orphanedSchedSubtxIds.push(st.id);
 					continue;
 				}
@@ -12195,6 +12222,16 @@ var BudgetRepository = class {
 			if (orphanedSchedSubtxIds.length > 0) db.scheduled_subtransactions.bulkDelete(orphanedSchedSubtxIds).catch((err) => {
 				console.warn(`[${getTimestamp$1()}] [Advanced Plan] Failed to prune orphaned scheduled subtransactions:`, err);
 			});
+			const schedTxIdSet = new Set(schedTxs.filter((p) => !p.deleted).map((p) => p.id));
+			const staleConvertedTxIds = activeWindowTxs.filter((t) => schedTxIdSet.has(t.id)).map((t) => t.id);
+			if (staleConvertedTxIds.length > 0) {
+				db.transactions.bulkDelete(staleConvertedTxIds).catch((err) => {
+					console.warn(`[${getTimestamp$1()}] [Advanced Plan] Failed to prune converted transactions:`, err);
+				});
+				db.subtransactions.where("transaction_id").anyOf(staleConvertedTxIds).delete().catch((err) => {
+					console.warn(`[${getTimestamp$1()}] [Advanced Plan] Failed to prune converted transaction subtransactions:`, err);
+				});
+			}
 			const computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
 			const existingHistorical = this._monthlyBudgets.filter((b) => b.month < activeCutoff);
 			const combinedBudgets = existingHistorical.length > 0 ? [...existingHistorical, ...allBudgets] : allBudgets;
@@ -18615,10 +18652,12 @@ function _page($$anchor, $$props) {
 			return;
 		}
 		try {
-			const regularTxs = await db.transactions.where("category_id").anyOf(get(incomeCategoryIds)).filter((t) => !t.deleted && !t.is_pending && t.source !== "matched_pending" && t.source !== "matched_import" && t.date.startsWith(yearMonth)).toArray();
+			const scheduledTxIds = new Set(budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean));
+			const scheduledParentTxIds = new Set(budgetRepository.scheduledTransactions.map((tx) => tx.transaction_id || tx.parentTransactionId).filter(Boolean));
+			const regularTxs = await db.transactions.where("category_id").anyOf(get(incomeCategoryIds)).filter((t) => !t.deleted && !t.is_pending && t.source !== "matched_pending" && t.source !== "matched_import" && !scheduledTxIds.has(t.id) && !scheduledParentTxIds.has(t.id) && t.date.startsWith(yearMonth)).toArray();
 			const matchedImportIds = new Set(regularTxs.filter((t) => t.matched_transaction_id).map((t) => t.matched_transaction_id));
 			const dedupedRegularTxs = regularTxs.filter((t) => !matchedImportIds.has(t.id));
-			const subTxs = await db.subtransactions.where("category_id").anyOf(get(incomeCategoryIds)).filter((st) => !st.deleted).toArray();
+			const subTxs = await db.subtransactions.where("category_id").anyOf(get(incomeCategoryIds)).filter((st) => !st.deleted && !scheduledTxIds.has(st.id) && !scheduledTxIds.has(st.transaction_id)).toArray();
 			let matchedSubTxs = [];
 			if (subTxs.length > 0) {
 				const parentIds = [...new Set(subTxs.map((st) => st.transaction_id))];
@@ -18626,7 +18665,7 @@ function _page($$anchor, $$props) {
 				const parentMap = new Map(parents.filter((p) => p !== void 0).map((p) => [p.id, p]));
 				matchedSubTxs = subTxs.map((st) => {
 					const parent = parentMap.get(st.transaction_id);
-					if (!parent || !parent.date.startsWith(yearMonth) || parent.is_pending || parent.source === "matched_pending" || parent.deleted) return null;
+					if (!parent || !parent.date.startsWith(yearMonth) || parent.is_pending || parent.source === "matched_pending" || parent.deleted || scheduledTxIds.has(parent.id) || scheduledParentTxIds.has(parent.id)) return null;
 					const accountName = parent.accountName || parent.account_name || (parent.account_id ? emberSync.accounts[parent.account_id] || "Unknown Account" : "Unknown Account");
 					return {
 						id: parent.id,
@@ -18654,7 +18693,7 @@ function _page($$anchor, $$props) {
 				};
 			});
 			let mappedSchedTxs = [];
-			if (settingsService.enableScheduledInActivity) mappedSchedTxs = budgetRepository.scheduledTransactions.filter((tx) => !tx.deleted && !tx.is_deleted && get(incomeCategoryIds).includes(tx.category_id) && tx.date.startsWith(yearMonth)).map((t) => {
+			if (settingsService.enableScheduledInActivity) mappedSchedTxs = budgetRepository.scheduledTransactions.filter((tx) => !tx.deleted && get(incomeCategoryIds).includes(tx.category_id) && tx.date.startsWith(yearMonth)).map((t) => {
 				const accountName = t.account_id ? emberSync.accounts[t.account_id] || "Unknown Account" : "Unknown Account";
 				return {
 					id: t.id,
@@ -18667,11 +18706,21 @@ function _page($$anchor, $$props) {
 					isScheduled: true
 				};
 			});
-			set(rtaPopupTransactions, [
+			const seenRtaIds = /* @__PURE__ */ new Set();
+			const combinedRta = [];
+			for (const tx of [
+				...mappedSchedTxs,
 				...mappedRegularTxs,
-				...matchedSubTxs,
-				...mappedSchedTxs
-			].sort((a, b) => b.date.localeCompare(a.date)), true);
+				...matchedSubTxs
+			]) {
+				if (tx.id) {
+					if (seenRtaIds.has(tx.id)) continue;
+					seenRtaIds.add(tx.id);
+				}
+				combinedRta.push(tx);
+			}
+			combinedRta.sort((a, b) => b.date.localeCompare(a.date));
+			set(rtaPopupTransactions, combinedRta, true);
 		} catch (err) {
 			console.warn("[Advanced Plan] Failed to load RTA inflow transactions:", err);
 		} finally {
@@ -19288,8 +19337,12 @@ function _page($$anchor, $$props) {
 		else targetCategories = get(categories).filter((c) => c.category_id === id);
 		const categoryIds = targetCategories.map((c) => c.category_id);
 		try {
-			const regularTxs = await db.transactions.where("category_id").anyOf(categoryIds).filter((t) => !t.deleted && !t.is_pending && !t.isPending && t.source !== "matched_pending" && t.source !== "matched_import" && t.date.startsWith(yearMonth)).toArray();
-			const subTxs = await db.subtransactions.where("category_id").anyOf(categoryIds).filter((st) => !st.deleted).toArray();
+			const scheduledTxIds = new Set(budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean));
+			const scheduledParentTxIds = new Set(budgetRepository.scheduledTransactions.map((tx) => tx.transaction_id || tx.parentTransactionId).filter(Boolean));
+			const regularTxs = await db.transactions.where("category_id").anyOf(categoryIds).filter((t) => !t.deleted && !t.is_pending && t.source !== "matched_pending" && t.source !== "matched_import" && !scheduledTxIds.has(t.id) && !scheduledParentTxIds.has(t.id) && t.date.startsWith(yearMonth)).toArray();
+			const matchedImportIds = new Set(regularTxs.filter((t) => t.matched_transaction_id).map((t) => t.matched_transaction_id));
+			const dedupedRegularTxs = regularTxs.filter((t) => !matchedImportIds.has(t.id));
+			const subTxs = await db.subtransactions.where("category_id").anyOf(categoryIds).filter((st) => !st.deleted && !scheduledTxIds.has(st.id) && !scheduledTxIds.has(st.transaction_id)).toArray();
 			let matchedSubTxs = [];
 			if (subTxs.length > 0) {
 				const parentIds = [...new Set(subTxs.map((st) => st.transaction_id))];
@@ -19297,7 +19350,7 @@ function _page($$anchor, $$props) {
 				const parentMap = new Map(parents.map((p) => [p.id, p]));
 				matchedSubTxs = subTxs.map((st) => {
 					const parent = parentMap.get(st.transaction_id);
-					if (!parent || !parent.date.startsWith(yearMonth) || parent.source === "matched_pending") return null;
+					if (!parent || parent.deleted || parent.is_pending || !parent.date.startsWith(yearMonth) || parent.source === "matched_pending" || parent.source === "matched_import" || scheduledTxIds.has(parent.id) || scheduledParentTxIds.has(parent.id)) return null;
 					let payeeName = parent.payee || "Split Transaction";
 					if (isGroup) {
 						const cat = get(categories).find((c) => c.category_id === st.category_id);
@@ -19316,7 +19369,7 @@ function _page($$anchor, $$props) {
 					};
 				}).filter((item) => item !== null);
 			}
-			const mappedRegularTxs = regularTxs.map((t) => {
+			const mappedRegularTxs = dedupedRegularTxs.map((t) => {
 				let payeeName = t.payee || "Transaction";
 				if (isGroup) {
 					const cat = get(categories).find((c) => c.category_id === t.category_id);
@@ -19336,7 +19389,7 @@ function _page($$anchor, $$props) {
 			});
 			let mappedSchedTxs = [];
 			let matchedSchedSubTxs = [];
-			if (settingsService.enableScheduledInActivity || includeScheduled) mappedSchedTxs = budgetRepository.scheduledTransactions.filter((tx) => !tx.deleted && !tx.is_deleted && categoryIds.includes(tx.category_id) && tx.date.startsWith(yearMonth)).map((t) => {
+			if (settingsService.enableScheduledInActivity || includeScheduled) mappedSchedTxs = budgetRepository.scheduledTransactions.filter((tx) => !tx.deleted && categoryIds.includes(tx.category_id) && tx.date.startsWith(yearMonth)).map((t) => {
 				let payeeName = t.payee || (t.isSubtransaction ? "Scheduled Split Transaction" : "Scheduled Transaction");
 				if (isGroup) {
 					const cat = get(categories).find((c) => c.category_id === t.category_id);
@@ -19355,12 +19408,22 @@ function _page($$anchor, $$props) {
 					parentTransactionId: t.transaction_id || null
 				};
 			});
-			set(modalTransactions, [
+			const seenTxIds = /* @__PURE__ */ new Set();
+			const results = [];
+			for (const tx of [
+				...mappedSchedTxs,
 				...mappedRegularTxs,
 				...matchedSubTxs,
-				...mappedSchedTxs,
 				...matchedSchedSubTxs
-			].sort((a, b) => b.date.localeCompare(a.date)), true);
+			]) {
+				if (tx.id) {
+					if (seenTxIds.has(tx.id)) continue;
+					seenTxIds.add(tx.id);
+				}
+				results.push(tx);
+			}
+			results.sort((a, b) => b.date.localeCompare(a.date));
+			set(modalTransactions, results, true);
 		} catch (err) {
 			console.warn("[Advanced Plan] IndexedDB transaction query failed:", err);
 		}

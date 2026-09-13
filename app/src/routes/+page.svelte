@@ -2803,6 +2803,15 @@
 		}
 
 		try {
+			const scheduledTxIds = new Set(
+				budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean)
+			);
+			const scheduledParentTxIds = new Set(
+				budgetRepository.scheduledTransactions
+					.map((tx) => tx.transaction_id || (tx as any).parentTransactionId)
+					.filter(Boolean)
+			);
+
 			// Query regular transactions
 			const regularTxs = await db.transactions
 				.where('category_id')
@@ -2813,6 +2822,8 @@
 						!t.is_pending &&
 						t.source !== 'matched_pending' &&
 						t.source !== 'matched_import' && // Skip shadow half of matched pairs
+						!scheduledTxIds.has(t.id) &&
+						!scheduledParentTxIds.has(t.id) &&
 						t.date.startsWith(yearMonth)
 				)
 				.toArray();
@@ -2834,7 +2845,10 @@
 			const subTxs = await db.subtransactions
 				.where('category_id')
 				.anyOf(incomeCategoryIds)
-				.filter((st) => !st.deleted)
+				.filter(
+					(st) =>
+						!st.deleted && !scheduledTxIds.has(st.id) && !scheduledTxIds.has(st.transaction_id)
+				)
 				.toArray();
 
 			let matchedSubTxs: Array<{
@@ -2862,7 +2876,9 @@
 							!parent.date.startsWith(yearMonth) ||
 							parent.is_pending ||
 							parent.source === 'matched_pending' ||
-							parent.deleted
+							parent.deleted ||
+							scheduledTxIds.has(parent.id) ||
+							scheduledParentTxIds.has(parent.id)
 						)
 							return null;
 						const accountName =
@@ -2919,7 +2935,6 @@
 				const matches = budgetRepository.scheduledTransactions.filter(
 					(tx) =>
 						!tx.deleted &&
-						!(tx as any).is_deleted &&
 						incomeCategoryIds.includes(tx.category_id) &&
 						tx.date.startsWith(yearMonth)
 				);
@@ -2943,9 +2958,17 @@
 				});
 			}
 
-			rtaPopupTransactions = [...mappedRegularTxs, ...matchedSubTxs, ...mappedSchedTxs].sort(
-				(a, b) => b.date.localeCompare(a.date)
-			);
+			const seenRtaIds = new Set<string>();
+			const combinedRta: typeof mappedSchedTxs = [];
+			for (const tx of [...mappedSchedTxs, ...mappedRegularTxs, ...matchedSubTxs]) {
+				if (tx.id) {
+					if (seenRtaIds.has(tx.id)) continue;
+					seenRtaIds.add(tx.id);
+				}
+				combinedRta.push(tx);
+			}
+			combinedRta.sort((a, b) => b.date.localeCompare(a.date));
+			rtaPopupTransactions = combinedRta;
 		} catch (err) {
 			console.warn('[Advanced Plan] Failed to load RTA inflow transactions:', err);
 		} finally {
@@ -3857,6 +3880,7 @@
 			payee: string;
 			memo: string;
 			amount: number;
+			isScheduled?: boolean;
 		}>
 	>([]);
 	let isLoadingTransactions = $state(false);
@@ -4075,6 +4099,15 @@
 		const categoryIds = targetCategories.map((c) => c.category_id);
 
 		try {
+			const scheduledTxIds = new Set(
+				budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean)
+			);
+			const scheduledParentTxIds = new Set(
+				budgetRepository.scheduledTransactions
+					.map((tx) => tx.transaction_id || (tx as any).parentTransactionId)
+					.filter(Boolean)
+			);
+
 			// A. Query regular transactions from Dexie
 			const regularTxs = await db.transactions
 				.where('category_id')
@@ -4083,18 +4116,30 @@
 					(t) =>
 						!t.deleted &&
 						!t.is_pending &&
-						!t.isPending &&
 						t.source !== 'matched_pending' &&
 						t.source !== 'matched_import' && // Skip shadow half of matched pairs
+						!scheduledTxIds.has(t.id) &&
+						!scheduledParentTxIds.has(t.id) &&
 						t.date.startsWith(yearMonth)
 				)
 				.toArray();
+
+			// Deduplicate matched transaction pairs
+			const matchedImportIds = new Set<string>(
+				regularTxs
+					.filter((t) => t.matched_transaction_id)
+					.map((t) => t.matched_transaction_id as string)
+			);
+			const dedupedRegularTxs = regularTxs.filter((t) => !matchedImportIds.has(t.id));
 
 			// B. Query subtransactions from Dexie
 			const subTxs = await db.subtransactions
 				.where('category_id')
 				.anyOf(categoryIds)
-				.filter((st) => !st.deleted)
+				.filter(
+					(st) =>
+						!st.deleted && !scheduledTxIds.has(st.id) && !scheduledTxIds.has(st.transaction_id)
+				)
 				.toArray();
 
 			let matchedSubTxs: Array<{
@@ -4118,8 +4163,13 @@
 						const parent = parentMap.get(st.transaction_id);
 						if (
 							!parent ||
+							parent.deleted ||
+							parent.is_pending ||
 							!parent.date.startsWith(yearMonth) ||
-							parent.source === 'matched_pending'
+							parent.source === 'matched_pending' ||
+							parent.source === 'matched_import' ||
+							scheduledTxIds.has(parent.id) ||
+							scheduledParentTxIds.has(parent.id)
 						)
 							return null;
 
@@ -4149,7 +4199,7 @@
 					.filter((item): item is any => item !== null);
 			}
 
-			const mappedRegularTxs = regularTxs.map((t) => {
+			const mappedRegularTxs = dedupedRegularTxs.map((t) => {
 				let payeeName = t.payee || 'Transaction';
 				if (isGroup) {
 					const cat = categories.find((c) => c.category_id === t.category_id);
@@ -4180,10 +4230,7 @@
 			if (settingsService.enableScheduledInActivity || includeScheduled) {
 				const matches = budgetRepository.scheduledTransactions.filter(
 					(tx) =>
-						!tx.deleted &&
-						!(tx as any).is_deleted &&
-						categoryIds.includes(tx.category_id) &&
-						tx.date.startsWith(yearMonth)
+						!tx.deleted && categoryIds.includes(tx.category_id) && tx.date.startsWith(yearMonth)
 				);
 
 				mappedSchedTxs = matches.map((t) => {
@@ -4211,13 +4258,22 @@
 				});
 			}
 
-			// D. Combine and sort
-			const results = [
+			// D. Combine, deduplicate by ID, and sort
+			const seenTxIds = new Set<string>();
+			const results: any[] = [];
+			for (const tx of [
+				...mappedSchedTxs,
 				...mappedRegularTxs,
 				...matchedSubTxs,
-				...mappedSchedTxs,
 				...matchedSchedSubTxs
-			].sort((a, b) => b.date.localeCompare(a.date));
+			]) {
+				if (tx.id) {
+					if (seenTxIds.has(tx.id)) continue;
+					seenTxIds.add(tx.id);
+				}
+				results.push(tx);
+			}
+			results.sort((a, b) => b.date.localeCompare(a.date));
 
 			modalTransactions = results;
 		} catch (err) {
