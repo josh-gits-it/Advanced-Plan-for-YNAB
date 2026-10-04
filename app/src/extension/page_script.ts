@@ -84,6 +84,7 @@ function cacheBudgetedValues(mcbs: any[] | undefined) {
 let capturedHeaders: Record<string, string> = {};
 let capturedBudgetId = extractBudgetVersionFromPage();
 let capturedBudgetVersionId = '';
+let capturedSchemaVersion = 42;
 let capturedActiveUserId = extractActiveUserIdFromDOM();
 let hasCapturedAuthHeaders = false; // true once we have session/auth tokens
 let pendingFetchBudget = false; // FETCH_BUDGET arrived before headers captured
@@ -212,6 +213,8 @@ const OriginalXHR = window.XMLHttpRequest;
 						);
 					}
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+					if (typeof reqData.schema_version === 'number')
+						capturedSchemaVersion = reqData.schema_version;
 					capturedBudgetId = extractBudgetVersionFromPage();
 				}
 			} catch (e) {
@@ -488,6 +491,8 @@ const OriginalFetch = window.fetch;
 						);
 					}
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+					if (typeof reqData.schema_version === 'number')
+						capturedSchemaVersion = reqData.schema_version;
 					capturedBudgetId = extractBudgetVersionFromPage();
 				}
 			} catch (e) {
@@ -1698,8 +1703,8 @@ async function triggerBackfill() {
 		ending_device_knowledge: 0,
 		device_knowledge_of_server: 0,
 		calculated_entities_included: true,
-		schema_version: 42,
-		schema_version_of_knowledge: 42,
+		schema_version: capturedSchemaVersion,
+		schema_version_of_knowledge: capturedSchemaVersion,
 		changed_entities: {}
 	});
 
@@ -2305,54 +2310,30 @@ function handleApplyNativeBatchWrite(payload: any) {
 					const groupId = payload.groupId || payload.categoryGroupId || payload.categoryId;
 					const name = payload.name || payload.categoryName || 'New Category';
 					if (groupId) {
-						let created = false;
-						try {
-							const req = getWebpackRequire();
-							if (req) {
-								const CreateSubCategoryUseCase = req(86270)?.N || req(86270)?.default;
-								if (CreateSubCategoryUseCase) {
-									const uc = new CreateSubCategoryUseCase(em);
-									Promise.resolve(uc.perform(groupId, name))
-										.then((res: any) => {
-											if (res && res.ok) {
-												console.log(
-													`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} with ID ${res.value}`
-												);
-											}
-										})
-										.catch((err: any) => {
-											console.warn(
-												`[${getTimestamp()}] [Advanced Plan Bridge] uc.perform error:`,
-												err
-											);
-										});
-									created = true;
-								}
-							}
-						} catch (e) {
-							console.warn(
-								`[${getTimestamp()}] [Advanced Plan Bridge] CreateSubCategory usecase failed, trying budgetService fallback:`,
-								e
-							);
-						}
-
-						if (!created && budgetSvc && typeof budgetSvc.createCategory === 'function') {
+						if (budgetSvc && typeof budgetSvc.createCategory === 'function') {
 							try {
 								const group =
 									em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
 								if (group) {
 									budgetSvc.createCategory(group, name);
-									created = true;
 									console.log(
-										`[${getTimestamp()}] [Advanced Plan Bridge] Created category via budgetService "${name}" in group ${groupId}`
+										`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} via budgetService`
+									);
+								} else {
+									console.warn(
+										`[${getTimestamp()}] [Advanced Plan Bridge] Master category group ${groupId} not found for category creation`
 									);
 								}
-							} catch (e) {
+							} catch (e: any) {
 								console.warn(
 									`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory failed:`,
 									e
 								);
 							}
+						} else {
+							console.warn(
+								`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory not available on Ember budget service`
+							);
 						}
 					}
 				} else if (type === 'rename_category') {

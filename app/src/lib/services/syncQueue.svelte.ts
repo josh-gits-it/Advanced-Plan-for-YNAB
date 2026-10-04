@@ -639,18 +639,27 @@ class SyncManager {
 	 */
 	async updateMonthNote(month: string, note: string | null): Promise<void> {
 		this.addLog(`Local write: Queueing month note update for ${month} to YNAB`, 'info');
+		const currentBudgetId = emberSync.activeBudgetId || '';
+		const recordId = currentBudgetId ? `${currentBudgetId}_${month}` : month;
 
 		await db.transaction('rw', [db.sync_queue, db.monthly_metadata], async () => {
 			// 1. Update local monthly metadata note first
-			let metadata = await db.monthly_metadata.get(month);
+			let metadata = await db.monthly_metadata.get(recordId);
+			if (!metadata) {
+				metadata = await db.monthly_metadata.where('month').equals(month).first();
+			}
 			if (!metadata) {
 				metadata = {
+					id: recordId,
+					budget_id: currentBudgetId,
 					month,
 					income: 0,
 					to_be_budgeted: 0,
 					note: null
 				};
 			}
+			metadata.id = recordId;
+			if (currentBudgetId) metadata.budget_id = currentBudgetId;
 			metadata.note = note;
 			await db.monthly_metadata.put(metadata);
 
@@ -665,10 +674,12 @@ class SyncManager {
 					existingItem.note = note;
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
+					if (currentBudgetId && !existingItem.budget_id) existingItem.budget_id = currentBudgetId;
 					await db.sync_queue.put(existingItem);
 					this.addLog(`Collapsed month note mutation in queue for ${month}`, 'info');
 				} else {
 					await db.sync_queue.add({
+						budget_id: currentBudgetId,
 						category_id: month,
 						month: 'month_note',
 						note,
@@ -679,6 +690,7 @@ class SyncManager {
 				}
 			} else {
 				await db.sync_queue.add({
+					budget_id: currentBudgetId,
 					category_id: month,
 					month: 'month_note',
 					note,
@@ -920,9 +932,12 @@ class SyncManager {
 		const existingCategories = budgetRepository.categories.filter((c) => c.group_id === groupId);
 		const maxSort = existingCategories.reduce((max, c) => Math.max(max, c.sort_order ?? 0), 0);
 
+		const currentBudgetId = emberSync.activeBudgetId || '';
+
 		const newCategory: Category = {
 			category_id: categoryId,
 			group_id: groupId,
+			budget_id: currentBudgetId,
 			name: trimmedName,
 			hidden: false,
 			deleted: false,
@@ -940,11 +955,26 @@ class SyncManager {
 				await db.categories.put(newCategory);
 
 				// Seed monthly budget records for existing months with 0s to prevent undefined lookup issues
-				const months = await db.monthly_metadata.toCollection().primaryKeys();
-				if (months.length > 0) {
-					const initialBudgets = months.map((m) => ({
+				let distinctMonths: string[] = [];
+				if (currentBudgetId) {
+					const records = await db.monthly_metadata
+						.where('budget_id')
+						.equals(currentBudgetId)
+						.toArray();
+					distinctMonths = records.map((r) => r.month);
+				} else {
+					const records = await db.monthly_metadata.toArray();
+					distinctMonths = Array.from(new Set(records.map((r) => r.month)));
+				}
+				if (distinctMonths.length === 0 && budgetRepository.allMonths?.length > 0) {
+					distinctMonths = [...budgetRepository.allMonths];
+				}
+
+				if (distinctMonths.length > 0) {
+					const initialBudgets = distinctMonths.map((m) => ({
 						category_id: categoryId,
-						month: m as string,
+						budget_id: currentBudgetId,
+						month: m,
 						budgeted: 0,
 						activity: 0,
 						balance: 0
@@ -954,6 +984,7 @@ class SyncManager {
 
 				// 4. Queue create mutation in sync_queue
 				await db.sync_queue.add({
+					budget_id: currentBudgetId,
 					category_id: categoryId,
 					category_group_id: groupId,
 					category_name: trimmedName,

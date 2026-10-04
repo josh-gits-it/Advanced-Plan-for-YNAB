@@ -180,6 +180,7 @@ function activateMultiMonth() {
 	if (!contentArea) return;
 
 	// Hide native content (first child) — exactly as Toolkit does
+	contentArea.classList.add('ynab-advanced-plan-active');
 	const nativeContent = contentArea.children[0] as HTMLElement | undefined;
 	if (nativeContent && nativeContent.id !== CONTAINER_ID) {
 		nativeContent.style.display = 'none';
@@ -261,6 +262,7 @@ function deactivateMultiMonth(shouldTransitionToBudget = false) {
 	if (!contentArea) return;
 
 	// Restore native content visibility
+	contentArea.classList.remove('ynab-advanced-plan-active');
 	const nativeContent = contentArea.children[0] as HTMLElement | undefined;
 	if (nativeContent && nativeContent.id !== CONTAINER_ID) {
 		nativeContent.style.display = '';

@@ -102,6 +102,7 @@ export async function ingestYnabBudget(payload: any): Promise<void> {
 
 				groupsToPut.push({
 					group_id: group.id,
+					budget_id: currentBudgetId,
 					name: groupName || 'Unnamed Group',
 					hidden: !!group.hidden,
 					deleted: !!group.deleted,
@@ -126,6 +127,7 @@ export async function ingestYnabBudget(payload: any): Promise<void> {
 
 					categoriesToPut.push({
 						category_id: category.id,
+						budget_id: currentBudgetId,
 						name: category.name || 'Unnamed Category',
 						group_id: category.category_group_id,
 						hidden: !!category.hidden,
@@ -165,6 +167,7 @@ export async function ingestYnabBudget(payload: any): Promise<void> {
 
 							categoriesToPut.push({
 								category_id: category.id,
+								budget_id: currentBudgetId,
 								name: category.name || 'Unnamed Category',
 								group_id: group.id,
 								hidden: !!category.hidden,
@@ -213,6 +216,7 @@ export async function ingestYnabBudget(payload: any): Promise<void> {
 
 						budgetsToPut.push({
 							category_id: mCat.id,
+							budget_id: currentBudgetId,
 							month: monthDateStr,
 							budgeted,
 							activity,
@@ -232,6 +236,8 @@ export async function ingestYnabBudget(payload: any): Promise<void> {
 					continue;
 				}
 				metadataToPut.push({
+					id: `${currentBudgetId}_${month.month}`,
+					budget_id: currentBudgetId,
 					month: month.month,
 					income: (month.income || 0) / 1000,
 					to_be_budgeted: (month.to_be_budgeted || 0) / 1000

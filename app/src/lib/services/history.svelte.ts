@@ -42,12 +42,18 @@ class HistoryManager {
 
 	async undo() {
 		if (!this.canUndo) return;
-		window.postMessage({ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'TRIGGER_NATIVE_UNDO' }, '*');
+		window.postMessage(
+			{ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'TRIGGER_NATIVE_UNDO' },
+			window.location.origin
+		);
 	}
 
 	async redo() {
 		if (!this.canRedo) return;
-		window.postMessage({ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'TRIGGER_NATIVE_REDO' }, '*');
+		window.postMessage(
+			{ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'TRIGGER_NATIVE_REDO' },
+			window.location.origin
+		);
 	}
 
 	clear() {

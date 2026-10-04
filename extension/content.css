@@ -3515,27 +3515,27 @@ html.light .ynab-advanced-plan-root .ynab-assign-button-standalone:hover, body.t
   padding-right: 8px !important;
 }
 
-.border-standard-b {
+.ynab-advanced-plan-root .border-standard-b {
   border-bottom: 1px solid var(--separatorStandard) !important;
 }
 
-.border-standard-r {
+.ynab-advanced-plan-root .border-standard-r {
   border-right: 1px solid var(--separatorStandard) !important;
 }
 
-.border-standard-t-current {
+.ynab-advanced-plan-root .border-standard-t-current {
   border-top: 2px solid #6366f1 !important;
 }
 
-.sticky-border-b {
+.ynab-advanced-plan-root .sticky-border-b {
   box-shadow: inset 0 -1px 0 0 var(--separatorStandard) !important;
 }
 
-.sticky-border-r-b {
+.ynab-advanced-plan-root .sticky-border-r-b {
   box-shadow: inset -1px -1px 0 0 var(--separatorStandard) !important;
 }
 
-.sticky-border-r-b-t-current {
+.ynab-advanced-plan-root .sticky-border-r-b-t-current {
   box-shadow: inset -1px -1px 0 0 var(--separatorStandard),	inset 0 2px 0 0 #6366f1 !important;
 }
 
@@ -4577,7 +4577,7 @@ html.light .ynab-advanced-plan-root .ynab-new-budget-bar-v2-section:not(:last-ch
   display: none !important;
 }
 
-.ynab-u.content {
+.ynab-u.content.ynab-advanced-plan-active, .ynab-u.content:has(#ynab-advanced-plan-container[style*="visibility: visible"]) {
   overflow-x: hidden !important;
 }
 

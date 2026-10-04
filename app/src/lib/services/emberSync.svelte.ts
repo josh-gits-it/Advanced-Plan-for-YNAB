@@ -299,7 +299,10 @@ export class EmberSyncManager {
 	requestBudget(budgetId?: string) {
 		this.setStatus('loading');
 		this.errorMessage = '';
-		window.postMessage({ namespace: NAMESPACE, type: 'FETCH_BUDGET', payload: { budgetId } }, '*');
+		window.postMessage(
+			{ namespace: NAMESPACE, type: 'FETCH_BUDGET', payload: { budgetId } },
+			window.location.origin
+		);
 	}
 
 	// ─── Outbound writes ──────────────────────────────────────────────────────

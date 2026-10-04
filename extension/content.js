@@ -10074,7 +10074,11 @@ var AdvancedPlanDB = class extends Dexie {
 	}
 };
 var db = new AdvancedPlanDB();
-Dexie.delete("YNABCompanionDB");
+if (typeof localStorage !== "undefined" && !localStorage.getItem("ynab_cleaned_companion_db")) Dexie.delete("YNABCompanionDB").finally(() => {
+	try {
+		localStorage.setItem("ynab_cleaned_companion_db", "true");
+	} catch {}
+});
 //#endregion
 //#region src/extension/app-env-stub.ts
 var browser = typeof window !== "undefined";
@@ -10398,14 +10402,14 @@ var HistoryManager = class {
 		window.postMessage({
 			namespace: "YNAB_EXT_DELTA_SYNC",
 			type: "TRIGGER_NATIVE_UNDO"
-		}, "*");
+		}, window.location.origin);
 	}
 	async redo() {
 		if (!this.canRedo) return;
 		window.postMessage({
 			namespace: "YNAB_EXT_DELTA_SYNC",
 			type: "TRIGGER_NATIVE_REDO"
-		}, "*");
+		}, window.location.origin);
 	}
 	clear() {}
 };
@@ -10882,7 +10886,7 @@ var EmberSyncManager = class {
 			namespace: NAMESPACE$1,
 			type: "FETCH_BUDGET",
 			payload: { budgetId }
-		}, "*");
+		}, window.location.origin);
 	}
 	async applyNativeWrite(payload) {
 		window.postMessage({
@@ -12538,6 +12542,7 @@ async function ingestYnabBudget(payload) {
 	const planData = payload?.data?.plan || payload?.data?.budget;
 	if (!payload || !payload.data || !planData) throw new Error("Invalid YNAB plan details payload");
 	const { id: budgetId, category_groups, months } = planData;
+	const currentBudgetId = budgetId || "mock_budget";
 	const categoryGroups = category_groups || [];
 	const apiMonths = months || [];
 	await db.transaction("rw", [
@@ -12555,6 +12560,7 @@ async function ingestYnabBudget(payload) {
 			if (groupName.startsWith("Internal")) continue;
 			groupsToPut.push({
 				group_id: group.id,
+				budget_id: currentBudgetId,
 				name: groupName || "Unnamed Group",
 				hidden: !!group.hidden,
 				deleted: !!group.deleted,
@@ -12568,6 +12574,7 @@ async function ingestYnabBudget(payload) {
 			if (!groupsToPut.some((g) => g.group_id === category.category_group_id)) continue;
 			categoriesToPut.push({
 				category_id: category.id,
+				budget_id: currentBudgetId,
 				name: category.name || "Unnamed Category",
 				group_id: category.category_group_id,
 				hidden: !!category.hidden,
@@ -12591,6 +12598,7 @@ async function ingestYnabBudget(payload) {
 				if (!category || !category.id) continue;
 				categoriesToPut.push({
 					category_id: category.id,
+					budget_id: currentBudgetId,
 					name: category.name || "Unnamed Category",
 					group_id: group.id,
 					hidden: !!category.hidden,
@@ -12621,6 +12629,7 @@ async function ingestYnabBudget(payload) {
 				const balance = (mCat.balance || 0) / 1e3;
 				budgetsToPut.push({
 					category_id: mCat.id,
+					budget_id: currentBudgetId,
 					month: monthDateStr,
 					budgeted,
 					activity,
@@ -12634,6 +12643,8 @@ async function ingestYnabBudget(payload) {
 		for (const month of apiMonths) {
 			if (!month || !month.month) continue;
 			metadataToPut.push({
+				id: `${currentBudgetId}_${month.month}`,
+				budget_id: currentBudgetId,
 				month: month.month,
 				income: (month.income || 0) / 1e3,
 				to_be_budgeted: (month.to_be_budgeted || 0) / 1e3
@@ -12641,247 +12652,6 @@ async function ingestYnabBudget(payload) {
 		}
 		await db.monthly_metadata.bulkPut(metadataToPut);
 	});
-}
-/**
-* Programmatically generates a highly realistic, mathematically consistent YNAB JSON structure.
-* Balance tracking: Month N Balance = Month (N-1) Balance + Budgeted + Activity
-*/
-function generateMockYnabResponse() {
-	const months = [];
-	const startYear = 2011;
-	for (let y = 0; y < 20; y++) {
-		const year = startYear + y;
-		for (let m = 1; m <= 12; m++) {
-			const monthStr = `${year}-${String(m).padStart(2, "0")}-01`;
-			months.push(monthStr);
-		}
-	}
-	const categoryGroups = [
-		{
-			id: "g1",
-			name: "Immediate Obligations",
-			hidden: false,
-			deleted: false,
-			categories: [
-				{
-					id: "c1",
-					name: "Rent/Mortgage",
-					baseBudget: 1400,
-					baseActivity: -1400,
-					goal_type: "NEED",
-					goal_target: 1400,
-					goal_creation_month: "2026-01-01"
-				},
-				{
-					id: "c2",
-					name: "Electric Bill",
-					baseBudget: 120,
-					baseActivity: -110,
-					goal_type: "MF",
-					goal_target: 120,
-					goal_creation_month: "2026-01-01"
-				},
-				{
-					id: "c3",
-					name: "Water & Gas",
-					baseBudget: 75,
-					baseActivity: -68,
-					goal_type: "MF",
-					goal_target: 75,
-					goal_creation_month: "2026-01-01"
-				},
-				{
-					id: "c4",
-					name: "Internet & Phone",
-					baseBudget: 95,
-					baseActivity: -95,
-					goal_type: "NEED",
-					goal_target: 95,
-					goal_creation_month: "2026-01-01",
-					goal_needs_whole_amount: true
-				}
-			]
-		},
-		{
-			id: "g2",
-			name: "True Expenses",
-			hidden: false,
-			deleted: false,
-			categories: [
-				{
-					id: "c5",
-					name: "Groceries",
-					baseBudget: 500,
-					baseActivity: -460,
-					goal_type: "NEED",
-					goal_target: 500,
-					goal_creation_month: "2026-01-01"
-				},
-				{
-					id: "c6",
-					name: "Auto Insurance",
-					baseBudget: 110,
-					baseActivity: 0,
-					goal_type: "TB",
-					goal_target: 660,
-					goal_creation_month: "2026-01-01"
-				},
-				{
-					id: "c7",
-					name: "Medical/Health",
-					baseBudget: 60,
-					baseActivity: -20,
-					goal_type: "MF",
-					goal_target: 60,
-					goal_creation_month: "2026-01-01"
-				}
-			]
-		},
-		{
-			id: "g3",
-			name: "Quality of Life",
-			hidden: false,
-			deleted: false,
-			categories: [
-				{
-					id: "c8",
-					name: "Dining Out",
-					baseBudget: 180,
-					baseActivity: -195,
-					goal_type: "NEED",
-					goal_target: 180,
-					goal_creation_month: "2026-01-01"
-				},
-				{
-					id: "c9",
-					name: "Coffee Shops",
-					baseBudget: 45,
-					baseActivity: -42,
-					goal_type: "NEED",
-					goal_target: 45,
-					goal_creation_month: "2026-01-01",
-					goal_snoozed_at: "2026-06-22T00:00:00Z"
-				},
-				{
-					id: "c10",
-					name: "Gym Membership",
-					baseBudget: 55,
-					baseActivity: -55,
-					goal_type: "NEED",
-					goal_target: 55,
-					goal_creation_month: "2026-01-01"
-				}
-			]
-		},
-		{
-			id: "g4",
-			name: "Savings & Goals",
-			hidden: false,
-			deleted: false,
-			categories: [{
-				id: "c11",
-				name: "Emergency Fund",
-				baseBudget: 250,
-				baseActivity: 0,
-				goal_type: "TB",
-				goal_target: 5e3,
-				goal_creation_month: "2026-01-01"
-			}, {
-				id: "c12",
-				name: "Vacation 2026",
-				baseBudget: 150,
-				baseActivity: 0,
-				goal_type: "TBD",
-				goal_target: 1800,
-				goal_creation_month: "2026-01-01",
-				goal_target_month: "2026-12-01"
-			}]
-		}
-	];
-	const categoryBalances = {};
-	const apiMonths = months.map((mStr, mIdx) => {
-		const monthCategories = [];
-		let totalBudgetedMilliunits = 0;
-		let totalActivityMilliunits = 0;
-		for (const group of categoryGroups) for (const cat of group.categories) {
-			const prevBalance = Math.max(0, categoryBalances[cat.id] || 0);
-			let budgeted = cat.baseBudget;
-			let activity = cat.baseActivity;
-			const monthOfYear = mIdx % 12;
-			if (monthOfYear === 2) {
-				if (cat.id === "c2") {
-					budgeted = 140;
-					activity = -135;
-				}
-				if (cat.id === "c5") activity = -510;
-			} else if (monthOfYear === 4) {
-				if (cat.id === "c12") budgeted = 300;
-				if (cat.id === "c8") activity = -220;
-			} else if (monthOfYear === 11) {
-				if (cat.id === "c6") activity = -660;
-			}
-			if (cat.id === "c9" && mStr.startsWith("2026-06")) {
-				budgeted = 0;
-				activity = 0;
-			}
-			const balance = prevBalance + budgeted + activity;
-			categoryBalances[cat.id] = balance;
-			totalBudgetedMilliunits += budgeted * 1e3;
-			totalActivityMilliunits += activity * 1e3;
-			monthCategories.push({
-				id: cat.id,
-				category_group_id: group.id,
-				name: cat.name,
-				budgeted: budgeted * 1e3,
-				activity: activity * 1e3,
-				balance: balance * 1e3,
-				goal_snoozed_at: cat.id === "c9" && mStr.startsWith("2026-06") ? "2026-06-05T04:10:58.339Z" : null
-			});
-		}
-		return {
-			month: mStr,
-			income: 4e3 * 1e3,
-			budgeted: totalBudgetedMilliunits,
-			activity: totalActivityMilliunits,
-			to_be_budgeted: 450 * 1e3,
-			categories: monthCategories
-		};
-	});
-	return { data: {
-		budget: {
-			id: "mock-ynab-budget-id",
-			name: "Personal Budget (Mock)",
-			category_groups: categoryGroups.map((group) => {
-				return {
-					id: group.id,
-					name: group.name,
-					hidden: group.hidden,
-					deleted: group.deleted,
-					categories: group.categories.map((cat) => {
-						const anyCat = cat;
-						const finalBalance = categoryBalances[anyCat.id] || 0;
-						return {
-							id: anyCat.id,
-							category_group_id: group.id,
-							name: anyCat.name,
-							hidden: false,
-							deleted: false,
-							budgeted: anyCat.baseBudget * 1e3,
-							activity: anyCat.baseActivity * 1e3,
-							balance: finalBalance * 1e3,
-							goal_type: anyCat.goal_type || null,
-							goal_target: anyCat.goal_target ? anyCat.goal_target * 1e3 : null,
-							goal_creation_month: anyCat.goal_creation_month || null,
-							goal_target_month: anyCat.goal_target_month || null,
-							goal_needs_whole_amount: anyCat.goal_needs_whole_amount || false
-						};
-					})
-				};
-			}),
-			months: apiMonths
-		},
-		server_knowledge: 0
-	} };
 }
 //#endregion
 //#region src/lib/services/syncQueue.svelte.ts
@@ -13333,14 +13103,21 @@ var SyncManager = class {
 	*/
 	async updateMonthNote(month, note) {
 		this.addLog(`Local write: Queueing month note update for ${month} to YNAB`, "info");
+		const currentBudgetId = emberSync.activeBudgetId || "";
+		const recordId = currentBudgetId ? `${currentBudgetId}_${month}` : month;
 		await db.transaction("rw", [db.sync_queue, db.monthly_metadata], async () => {
-			let metadata = await db.monthly_metadata.get(month);
+			let metadata = await db.monthly_metadata.get(recordId);
+			if (!metadata) metadata = await db.monthly_metadata.where("month").equals(month).first();
 			if (!metadata) metadata = {
+				id: recordId,
+				budget_id: currentBudgetId,
 				month,
 				income: 0,
 				to_be_budgeted: 0,
 				note: null
 			};
+			metadata.id = recordId;
+			if (currentBudgetId) metadata.budget_id = currentBudgetId;
 			metadata.note = note;
 			await db.monthly_metadata.put(metadata);
 			const existingItem = await db.sync_queue.where("[category_id+month]").equals([month, "month_note"]).first();
@@ -13348,10 +13125,12 @@ var SyncManager = class {
 				existingItem.note = note;
 				existingItem.timestamp = Date.now();
 				existingItem.status = "pending";
+				if (currentBudgetId && !existingItem.budget_id) existingItem.budget_id = currentBudgetId;
 				await db.sync_queue.put(existingItem);
 				this.addLog(`Collapsed month note mutation in queue for ${month}`, "info");
 			} else {
 				await db.sync_queue.add({
+					budget_id: currentBudgetId,
 					category_id: month,
 					month: "month_note",
 					note,
@@ -13362,6 +13141,7 @@ var SyncManager = class {
 			}
 			else {
 				await db.sync_queue.add({
+					budget_id: currentBudgetId,
 					category_id: month,
 					month: "month_note",
 					note,
@@ -13514,13 +13294,16 @@ var SyncManager = class {
 		if (!trimmedName) throw new Error("Category name cannot be empty");
 		const categoryId = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `cat_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 		this.addLog(`Local write: Creating category "${trimmedName}" in group ${groupId} (${categoryId})`, "info");
+		const maxSort = budgetRepository.categories.filter((c) => c.group_id === groupId).reduce((max, c) => Math.max(max, c.sort_order ?? 0), 0);
+		const currentBudgetId = emberSync.activeBudgetId || "";
 		const newCategory = {
 			category_id: categoryId,
 			group_id: groupId,
+			budget_id: currentBudgetId,
 			name: trimmedName,
 			hidden: false,
 			deleted: false,
-			sort_order: budgetRepository.categories.filter((c) => c.group_id === groupId).reduce((max, c) => Math.max(max, c.sort_order ?? 0), 0) + 1e3
+			sort_order: maxSort + 1e3
 		};
 		budgetRepository.optimisticAddCategory(newCategory);
 		await db.transaction("rw", [
@@ -13530,10 +13313,17 @@ var SyncManager = class {
 			db.monthly_metadata
 		], async () => {
 			await db.categories.put(newCategory);
-			const months = await db.monthly_metadata.toCollection().primaryKeys();
-			if (months.length > 0) {
-				const initialBudgets = months.map((m) => ({
+			let distinctMonths = [];
+			if (currentBudgetId) distinctMonths = (await db.monthly_metadata.where("budget_id").equals(currentBudgetId).toArray()).map((r) => r.month);
+			else {
+				const records = await db.monthly_metadata.toArray();
+				distinctMonths = Array.from(new Set(records.map((r) => r.month)));
+			}
+			if (distinctMonths.length === 0 && budgetRepository.allMonths?.length > 0) distinctMonths = [...budgetRepository.allMonths];
+			if (distinctMonths.length > 0) {
+				const initialBudgets = distinctMonths.map((m) => ({
 					category_id: categoryId,
+					budget_id: currentBudgetId,
 					month: m,
 					budgeted: 0,
 					activity: 0,
@@ -13542,6 +13332,7 @@ var SyncManager = class {
 				await db.monthly_budgets.bulkPut(initialBudgets);
 			}
 			await db.sync_queue.add({
+				budget_id: currentBudgetId,
 				category_id: categoryId,
 				category_group_id: groupId,
 				category_name: trimmedName,
@@ -18083,13 +17874,7 @@ function _page($$anchor, $$props) {
 		const remaining = get(allMonths).length - startIdx - get(loadedMonths).length;
 		return remaining > 0 ? remaining * $animatedMonthWidth() : 0;
 	});
-	user_effect(() => {
-		if (budgetRepository.isEmberSyncMode) return;
-		budgetRepository.getCategoryCount().then((count) => {
-			if (budgetRepository.isEmberSyncMode) return;
-			if (count === 0) handleResetMockData();
-		});
-	});
+	user_effect(() => {});
 	user_effect(() => {
 		const handleKeyDownCapture = (e) => {
 			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && !e.altKey) if (document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement) {
@@ -18883,11 +18668,6 @@ function _page($$anchor, $$props) {
 			goal_snoozed_at: budgetForMonth?.goal_snoozed_at || null
 		};
 	});
-	function handleResetMockData() {
-		set(hasAutoAligned, false);
-		const mockResponse = generateMockYnabResponse();
-		syncManager.resetToMockData(mockResponse);
-	}
 	function isGroupBudgeted(groupId, month) {
 		const groupCats = get(categories).filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return false;
@@ -20841,7 +20621,7 @@ function _page($$anchor, $$props) {
 		reset(div_12);
 		reset(div_9);
 		var div_13 = sibling(div_9, 2);
-		each(div_13, 20, () => Array.from({ length: 12 }, (_, i) => i), index, ($$anchor, monthIndex) => {
+		each(div_13, 20, () => Array.from({ length: 12 }, (_, i) => i), (monthIndex) => monthIndex, ($$anchor, monthIndex) => {
 			const monthDate = /* @__PURE__ */ user_derived(() => new Date(get(pickerYear), monthIndex, 1));
 			const mStr = /* @__PURE__ */ user_derived(() => getMonthString(get(monthDate)));
 			const isCurrentMonth = /* @__PURE__ */ user_derived(() => get(mStr) === getMonthString(/* @__PURE__ */ new Date()));
@@ -21266,7 +21046,7 @@ function _page($$anchor, $$props) {
 					var div_56 = root_26();
 					var table_1 = child(div_56);
 					var tbody = sibling(child(table_1), 2);
-					each(tbody, 21, () => get(rtaPopupTransactions), index, ($$anchor, tx) => {
+					each(tbody, 21, () => get(rtaPopupTransactions), (tx) => tx.id || `${tx.accountName}_${tx.date}_${tx.amount}`, ($$anchor, tx) => {
 						var tr_1 = root_27();
 						var td = child(tr_1);
 						var text_21 = child(td, true);
@@ -21931,7 +21711,7 @@ function _page($$anchor, $$props) {
 						id: "avg_spent",
 						label: "Average Spent"
 					}
-				], index, ($$anchor, opt) => {
+				], (opt) => opt.id, ($$anchor, opt) => {
 					var button_37 = root_53();
 					var span_37 = child(button_37);
 					var text_44 = child(span_37, true);
@@ -22349,7 +22129,7 @@ function _page($$anchor, $$props) {
 							var select_4 = child(div_142);
 							var option_15 = child(select_4);
 							option_15.value = (option_15.__value = null, "");
-							each(sibling(option_15), 16, () => Array.from({ length: 31 }, (_, i) => 31 - i), index, ($$anchor, d) => {
+							each(sibling(option_15), 16, () => Array.from({ length: 31 }, (_, i) => 31 - i), (d) => d, ($$anchor, d) => {
 								var option_16 = root_72();
 								var text_66 = child(option_16);
 								reset(option_16);
@@ -22489,7 +22269,7 @@ function _page($$anchor, $$props) {
 								var dd_10 = sibling(child(dl_10), 2);
 								var div_154 = child(dd_10);
 								var select_8 = child(div_154);
-								each(select_8, 20, () => Array.from({ length: 11 }, (_, i) => i + 1), index, ($$anchor, freq) => {
+								each(select_8, 20, () => Array.from({ length: 11 }, (_, i) => i + 1), (freq) => freq, ($$anchor, freq) => {
 									var option_26 = root_76();
 									var text_76 = child(option_26, true);
 									reset(option_26);
@@ -23198,7 +22978,7 @@ function _page($$anchor, $$props) {
 						id: "avg_spent",
 						label: "Average Spent"
 					}
-				], index, ($$anchor, opt) => {
+				], (opt) => opt.id, ($$anchor, opt) => {
 					var button_72 = root_103();
 					var span_70 = child(button_72);
 					var text_104 = child(span_70, true);
@@ -23383,7 +23163,7 @@ function _page($$anchor, $$props) {
 	if_block(node_90, ($$render) => {
 		if (get(showUncategorizedRow)) $$render(consequent_77);
 	});
-	each(sibling(node_90), 17, () => get(gridData), index, ($$anchor, group) => {
+	each(sibling(node_90), 17, () => get(gridData), (group) => group.group.group_id, ($$anchor, group) => {
 		var fragment_33 = root_109();
 		var tr_4 = first_child(fragment_33);
 		var td_9 = child(tr_4);
@@ -23656,7 +23436,7 @@ function _page($$anchor, $$props) {
 			};
 			var alternate_22 = ($$anchor) => {
 				var fragment_41 = comment();
-				each(first_child(fragment_41), 17, () => get(group).rows, index, ($$anchor, row) => {
+				each(first_child(fragment_41), 17, () => get(group).rows, (row) => row.category.category_id, ($$anchor, row) => {
 					const isRowSelected = /* @__PURE__ */ user_derived(() => get(selectedMonth) && get(selectedCategoryIds).has(get(row).category.category_id));
 					var tr_6 = root_125();
 					var td_15 = child(tr_6);
@@ -24116,7 +23896,7 @@ function _page($$anchor, $$props) {
 			var div_252 = root_147();
 			var table_2 = child(div_252);
 			var tbody_2 = sibling(child(table_2), 2);
-			each(tbody_2, 21, () => get(modalTransactions), index, ($$anchor, tx) => {
+			each(tbody_2, 21, () => get(modalTransactions), (tx) => tx.id || `${tx.accountName}_${tx.date}_${tx.amount}`, ($$anchor, tx) => {
 				var tr_7 = root_148();
 				var td_19 = child(tr_7);
 				var text_127 = child(td_19, true);
@@ -24679,6 +24459,7 @@ function handleNativeNavClick(e) {
 function activateMultiMonth() {
 	const contentArea = document.querySelector(YNAB_CONTENT_SELECTOR);
 	if (!contentArea) return;
+	contentArea.classList.add("ynab-advanced-plan-active");
 	const nativeContent = contentArea.children[0];
 	if (nativeContent && nativeContent.id !== CONTAINER_ID) nativeContent.style.display = "none";
 	const container = document.getElementById(CONTAINER_ID);
@@ -24731,6 +24512,7 @@ function activateMultiMonth() {
 function deactivateMultiMonth(shouldTransitionToBudget = false) {
 	const contentArea = document.querySelector(YNAB_CONTENT_SELECTOR);
 	if (!contentArea) return;
+	contentArea.classList.remove("ynab-advanced-plan-active");
 	const nativeContent = contentArea.children[0];
 	if (nativeContent && nativeContent.id !== CONTAINER_ID) nativeContent.style.display = "";
 	const container = document.getElementById(CONTAINER_ID);

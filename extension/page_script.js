@@ -55,6 +55,7 @@ function cacheBudgetedValues(mcbs) {
 var capturedHeaders = {};
 var capturedBudgetId = extractBudgetVersionFromPage();
 var capturedBudgetVersionId = "";
+var capturedSchemaVersion = 42;
 var capturedActiveUserId = extractActiveUserIdFromDOM();
 var hasCapturedAuthHeaders = false;
 var pendingFetchBudget = false;
@@ -130,6 +131,7 @@ window.XMLHttpRequest = function() {
 						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing changed_entities:`, JSON.stringify(reqData.changed_entities));
 					}
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+					if (typeof reqData.schema_version === "number") capturedSchemaVersion = reqData.schema_version;
 					capturedBudgetId = extractBudgetVersionFromPage();
 				}
 			} catch (e) {
@@ -289,6 +291,7 @@ window.fetch = async function(input, init) {
 				} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
 				else if (reqData.changed_entities) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing changed_entities detected in fetch. Keys:`, Object.keys(reqData.changed_entities));
 				if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+				if (typeof reqData.schema_version === "number") capturedSchemaVersion = reqData.schema_version;
 				capturedBudgetId = extractBudgetVersionFromPage();
 			}
 		} catch (e) {
@@ -1049,8 +1052,8 @@ async function triggerBackfill() {
 		ending_device_knowledge: 0,
 		device_knowledge_of_server: 0,
 		calculated_entities_included: true,
-		schema_version: 42,
-		schema_version_of_knowledge: 42,
+		schema_version: capturedSchemaVersion,
+		schema_version_of_knowledge: capturedSchemaVersion,
 		changed_entities: {}
 	});
 	const backfillBody = new URLSearchParams({
@@ -1424,36 +1427,16 @@ function handleApplyNativeBatchWrite(payload) {
 				} else if (type === "create_category") {
 					const groupId = payload.groupId || payload.categoryGroupId || payload.categoryId;
 					const name = payload.name || payload.categoryName || "New Category";
-					if (groupId) {
-						let created = false;
-						try {
-							const req = getWebpackRequire();
-							if (req) {
-								const CreateSubCategoryUseCase = req(86270)?.N || req(86270)?.default;
-								if (CreateSubCategoryUseCase) {
-									const uc = new CreateSubCategoryUseCase(em);
-									Promise.resolve(uc.perform(groupId, name)).then((res) => {
-										if (res && res.ok) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} with ID ${res.value}`);
-									}).catch((err) => {
-										console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] uc.perform error:`, err);
-									});
-									created = true;
-								}
-							}
-						} catch (e) {
-							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] CreateSubCategory usecase failed, trying budgetService fallback:`, e);
-						}
-						if (!created && budgetSvc && typeof budgetSvc.createCategory === "function") try {
-							const group = em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
-							if (group) {
-								budgetSvc.createCategory(group, name);
-								created = true;
-								console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category via budgetService "${name}" in group ${groupId}`);
-							}
-						} catch (e) {
-							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory failed:`, e);
-						}
+					if (groupId) if (budgetSvc && typeof budgetSvc.createCategory === "function") try {
+						const group = em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
+						if (group) {
+							budgetSvc.createCategory(group, name);
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} via budgetService`);
+						} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Master category group ${groupId} not found for category creation`);
+					} catch (e) {
+						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory failed:`, e);
 					}
+					else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory not available on Ember budget service`);
 				} else if (type === "rename_category") {
 					const cat = em.getSubCategoryById?.(categoryId);
 					if (cat) {
@@ -1592,22 +1575,6 @@ function handleApplyNativeBatchWrite(payload) {
 }
 function handleApplyNativeWrite(payload) {
 	handleApplyNativeBatchWrite([payload]);
-}
-var cachedWebpackRequire = null;
-function getWebpackRequire() {
-	if (cachedWebpackRequire) return cachedWebpackRequire;
-	try {
-		if (window.webpackChunkynab_web && typeof window.webpackChunkynab_web.push === "function") window.webpackChunkynab_web.push([
-			["ap_probe_" + Math.random()],
-			{},
-			(r) => {
-				cachedWebpackRequire = r;
-			}
-		]);
-	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Could not capture webpack require:`, e);
-	}
-	return cachedWebpackRequire;
 }
 var cachedEmberOwner = null;
 function getEmberOwner() {
