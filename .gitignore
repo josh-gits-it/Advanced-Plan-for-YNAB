@@ -9,3 +9,4 @@ app/build/
 **/*.log
 .DS_Store
 Thumbs.db
+reference_data/
