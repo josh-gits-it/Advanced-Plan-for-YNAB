@@ -255,7 +255,15 @@ export class AdvancedPlanDB extends Dexie {
 }
 
 export const db = new AdvancedPlanDB();
-Dexie.delete('YNABCompanionDB'); // Clean up the old, orphaned database to save disk space
+
+// One-time cleanup of legacy orphaned database to save disk space without running on every boot
+if (typeof localStorage !== 'undefined' && !localStorage.getItem('ynab_cleaned_companion_db')) {
+	Dexie.delete('YNABCompanionDB').finally(() => {
+		try {
+			localStorage.setItem('ynab_cleaned_companion_db', 'true');
+		} catch {}
+	});
+}
 
 export async function wipeDatabase() {
 	console.warn('[Advanced Plan] Wiping database...');

@@ -1760,8 +1760,9 @@
 		return remaining > 0 ? remaining * $animatedMonthWidth : 0;
 	});
 
-	// Auto-populate mock data on initial load if database is empty
+	// Auto-populate mock data on initial load if database is empty (dev preview only)
 	$effect(() => {
+		if (!import.meta.env.DEV) return;
 		if (budgetRepository.isEmberSyncMode) return; // Never load mock data in extension sync mode
 		budgetRepository.getCategoryCount().then((count) => {
 			// Safeguard against async race: re-verify sync mode before loading mock data
@@ -6455,7 +6456,7 @@
 
 									<!-- Months grid -->
 									<div class="month-picker-months">
-										{#each Array.from({ length: 12 }, (_, i) => i) as monthIndex}
+										{#each Array.from({ length: 12 }, (_, i) => i) as monthIndex (monthIndex)}
 											{@const monthDate = new Date(pickerYear, monthIndex, 1)}
 											{@const mStr = getMonthString(monthDate)}
 											{@const isCurrentMonth = mStr === getMonthString(new Date())}
@@ -7098,7 +7099,7 @@
 																								</tr>
 																							</thead>
 																							<tbody class="ynab-table-body">
-																								{#each rtaPopupTransactions as tx}
+																								{#each rtaPopupTransactions as tx (tx.id || `${tx.accountName}_${tx.date}_${tx.amount}`)}
 																									<tr
 																										class="budget-activity ynab-table-row {tx.id
 																											? 'cursor-pointer'
@@ -7975,7 +7976,7 @@
 
 														<!-- Group 2: History Logic -->
 														<div class="flex flex-col space-y-1.5">
-															{#each [{ id: 'assigned_last', label: 'Assigned Last Month' }, { id: 'spent_last', label: 'Spent Last Month' }, { id: 'avg_assigned', label: 'Average Assigned' }, { id: 'avg_spent', label: 'Average Spent' }] as opt}
+															{#each [{ id: 'assigned_last', label: 'Assigned Last Month' }, { id: 'spent_last', label: 'Spent Last Month' }, { id: 'avg_assigned', label: 'Average Assigned' }, { id: 'avg_spent', label: 'Average Spent' }] as opt (opt.id)}
 																<button
 																	type="button"
 																	onclick={() => runGroupAutoAssign(opt.id)}
@@ -8663,7 +8664,7 @@
 																													<option value={null}
 																														>Last Day of Month</option
 																													>
-																													{#each Array.from({ length: 31 }, (_, i) => 31 - i) as d}
+																													{#each Array.from({ length: 31 }, (_, i) => 31 - i) as d (d)}
 																														<option value={d}
 																															>{d}{d === 1
 																																? 'st'
@@ -8860,7 +8861,7 @@
 																														aria-label="Select Interval"
 																														bind:value={targetFormCadenceFreq}
 																													>
-																														{#each Array.from({ length: 11 }, (_, i) => i + 1) as freq}
+																														{#each Array.from({ length: 11 }, (_, i) => i + 1) as freq (freq)}
 																															<option value={freq}>{freq}</option>
 																														{/each}
 																													</select>
@@ -9648,7 +9649,7 @@
 
 														<!-- Group 2: History Logic -->
 														<div class="flex flex-col space-y-1.5">
-															{#each [{ id: 'assigned_last', label: 'Assigned Last Month' }, { id: 'spent_last', label: 'Spent Last Month' }, { id: 'avg_assigned', label: 'Average Assigned' }, { id: 'avg_spent', label: 'Average Spent' }] as opt}
+															{#each [{ id: 'assigned_last', label: 'Assigned Last Month' }, { id: 'spent_last', label: 'Spent Last Month' }, { id: 'avg_assigned', label: 'Average Assigned' }, { id: 'avg_spent', label: 'Average Spent' }] as opt (opt.id)}
 																<button
 																	type="button"
 																	onclick={() => runAutoAssign(opt.id as any)}
@@ -9870,7 +9871,7 @@
 							</tr>
 						{/if}
 
-						{#each gridData as group}
+						{#each gridData as group (group.group.group_id)}
 							<!-- Category Group Section Header Row -->
 							<tr
 								class="group is-master-category transition-colors duration-150 {group.group
@@ -10272,7 +10273,7 @@
 										</td>
 									</tr>
 								{:else}
-									{#each group.rows as row}
+									{#each group.rows as row (row.category.category_id)}
 										{@const isRowSelected =
 											selectedMonth && selectedCategoryIds.has(row.category.category_id)}
 										<tr class="group is-sub-category transition-colors duration-150">
@@ -10808,7 +10809,7 @@
 								</tr>
 							</thead>
 							<tbody class="ynab-table-body">
-								{#each modalTransactions as tx}
+								{#each modalTransactions as tx (tx.id || `${tx.accountName}_${tx.date}_${tx.amount}`)}
 									<tr
 										class="budget-activity ynab-table-row {tx.id
 											? 'cursor-pointer'
