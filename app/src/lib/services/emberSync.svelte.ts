@@ -3,7 +3,8 @@ import {
 	type CategoryGroup,
 	type Category,
 	type MonthlyBudget,
-	type MonthlyMetadata
+	type MonthlyMetadata,
+	type SyncQueueItem
 } from '../db';
 import { historyManager } from './history.svelte';
 import { budgetRepository } from './budgetRepository.svelte';
@@ -281,14 +282,14 @@ export class EmberSyncManager {
 
 		window.addEventListener(
 			'YNAB_EXT_MESSAGE',
-			this.handleExtensionMessage.bind(this) as EventListener
+			this.handleExtensionMessage.bind(this) as unknown as EventListener
 		);
 
 		// Two-way handshake:
 		// - If page_script.js loads AFTER us:  it fires PAGE_SCRIPT_READY → we send FETCH_BUDGET
 		// - If page_script.js loaded BEFORE us: we send PING → it responds PAGE_SCRIPT_READY → we send FETCH_BUDGET
 		// Either way, FETCH_BUDGET is only sent after the XHR interceptor is confirmed installed.
-		window.postMessage({ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'PING' }, '*');
+		window.postMessage({ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'PING' }, window.location.origin);
 		console.log(
 			`[${getTimestamp()}] [Advanced Plan] emberSync initialized, sent PING to page_script.`
 		);
@@ -304,21 +305,33 @@ export class EmberSyncManager {
 	// ─── Outbound writes ──────────────────────────────────────────────────────
 
 	async applyNativeWrite(payload: any) {
-		window.postMessage({ namespace: NAMESPACE, type: 'APPLY_NATIVE_WRITE', payload }, '*');
+		window.postMessage(
+			{ namespace: NAMESPACE, type: 'APPLY_NATIVE_WRITE', payload },
+			window.location.origin
+		);
 	}
 
-	async applyNativeBatchWrite(payload: any[]) {
-		window.postMessage({ namespace: NAMESPACE, type: 'APPLY_NATIVE_BATCH_WRITE', payload }, '*');
+	async applyNativeBatchWrite(payload: any[] | { batchId?: string; items: any[] }) {
+		window.postMessage(
+			{ namespace: NAMESPACE, type: 'APPLY_NATIVE_BATCH_WRITE', payload },
+			window.location.origin
+		);
 	}
 
 	requestUndoRedoState() {
-		window.postMessage({ namespace: NAMESPACE, type: 'GET_UNDO_REDO_STATE' }, '*');
+		window.postMessage(
+			{ namespace: NAMESPACE, type: 'GET_UNDO_REDO_STATE' },
+			window.location.origin
+		);
 	}
 
 	fetchRecentMoves(): Promise<any> {
 		return new Promise((resolve) => {
 			this.recentMovesResolver = resolve;
-			window.postMessage({ namespace: NAMESPACE, type: 'GET_RECENT_MOVES' }, '*');
+			window.postMessage(
+				{ namespace: NAMESPACE, type: 'GET_RECENT_MOVES' },
+				window.location.origin
+			);
 		});
 	}
 

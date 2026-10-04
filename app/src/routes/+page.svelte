@@ -5,7 +5,8 @@
 		type Category,
 		type MonthlyBudget,
 		type SyncQueueItem,
-		type MonthlyMetadata
+		type MonthlyMetadata,
+		type Transaction
 	} from '$lib/db';
 	import { syncManager, type SyncLog } from '$lib/services/syncQueue.svelte';
 	import { historyManager, type HistorySubUpdate } from '$lib/services/history.svelte';
@@ -18,7 +19,8 @@
 		getGroupBudgetStatus,
 		getGroupCompanionSettings,
 		evaluateMathExpression,
-		safeEvaluate
+		safeEvaluate,
+		getTodayDateStr
 	} from '$lib/utils';
 
 	import { emberSync } from '$lib/services/emberSync.svelte';
@@ -2459,6 +2461,9 @@
 				total: number;
 				prevMonthStr: string;
 				rolloverRta: number;
+				hasScheduledDot?: boolean;
+				nativeLeftover?: number;
+				scheduledInflow?: number;
 			}
 		> = {};
 
@@ -2739,11 +2744,14 @@
 			}
 		};
 		if (typeof window !== 'undefined') {
-			window.addEventListener('YNAB_EXT_MESSAGE', handleExtMessage as EventListener);
+			window.addEventListener('YNAB_EXT_MESSAGE', handleExtMessage as unknown as EventListener);
 		}
 		return () => {
 			if (typeof window !== 'undefined') {
-				window.removeEventListener('YNAB_EXT_MESSAGE', handleExtMessage as EventListener);
+				window.removeEventListener(
+					'YNAB_EXT_MESSAGE',
+					handleExtMessage as unknown as EventListener
+				);
 			}
 		};
 	});
@@ -2778,7 +2786,7 @@
 		}
 	});
 
-	function toggleRtaPopup(monthStr: string, event: MouseEvent) {
+	function toggleRtaPopup(monthStr: string, event: MouseEvent | KeyboardEvent | Event) {
 		event.stopPropagation();
 		if (activeRtaPopupMonth === monthStr) {
 			activeRtaPopupMonth = null;
@@ -3179,11 +3187,8 @@
 			goal_type === 'MF' ||
 			(goal_type === 'NEED' && goal_needs_whole_amount === true && !isDateBased);
 		const percentNumerator = isWholeAmountGoal ? assigned : balance;
-		const percentDenominator = isWholeAmountGoal
-			? required
-			: (targetVal ?? 0) > 0
-				? targetVal
-				: required;
+		const percentDenominator =
+			(isWholeAmountGoal ? required : (targetVal ?? 0) > 0 ? targetVal : required) ?? 0;
 		const calculatedPercent =
 			appliesThisMonth && percentDenominator > 0
 				? Math.min(100, Math.round((percentNumerator / percentDenominator) * 100))
@@ -4301,7 +4306,7 @@
 						transactionId: tx.id
 					}
 				},
-				'*'
+				window.location.origin
 			);
 		} catch (err) {
 			console.warn('[Advanced Plan] Failed to post navigation message:', err);
@@ -6901,7 +6906,7 @@
 																				<div class="flex items-center justify-between">
 																					<span class="relative pr-4 font-medium">
 																						Left over from {breakdown.prevMonthStr}
-																						{#if breakdown.hasScheduledDot && Math.abs(breakdown.leftover - breakdown.nativeLeftover) > 0.001}
+																						{#if breakdown.hasScheduledDot && Math.abs(breakdown.leftover - (breakdown.nativeLeftover ?? 0)) > 0.001}
 																							<span
 																								class="scheduled-indicator-dot"
 																								style="top: 4px !important; right: 0px !important;"
@@ -6952,7 +6957,7 @@
 																				>
 																					<span class="relative pr-4 font-medium">
 																						Inflow this month
-																						{#if breakdown.hasScheduledDot && breakdown.scheduledInflow > 0}
+																						{#if breakdown.hasScheduledDot && (breakdown.scheduledInflow ?? 0) > 0}
 																							<span
 																								class="scheduled-indicator-dot"
 																								style="top: 4px !important; right: 0px !important;"
@@ -8882,17 +8887,17 @@
 																							>
 																								<button
 																									class="ynab-switch {targetFormCreationMonth ===
-																									inspectorMonth.slice(0, 7)
+																									inspectorMonth?.slice(0, 7)
 																										? 'on'
 																										: 'off'} cursor-pointer text-left"
 																									role="checkbox"
 																									aria-checked={targetFormCreationMonth ===
-																										inspectorMonth.slice(0, 7)}
+																										inspectorMonth?.slice(0, 7)}
 																									type="button"
 																									onclick={() => {
 																										if (
 																											targetFormCreationMonth ===
-																											inspectorMonth.slice(0, 7)
+																											inspectorMonth?.slice(0, 7)
 																										) {
 																											targetFormCreationMonth =
 																												targetOriginalCreationMonth;

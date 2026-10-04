@@ -1,5 +1,5 @@
 import { browser } from '$app/environment';
-import { db, type MonthlyBudget } from '../db';
+import { db, type MonthlyBudget, type Category } from '../db';
 import { parseCategoryNote, getGroupBudgetStatus } from '../utils';
 import { budgetRepository } from './budgetRepository.svelte';
 import { emberSync } from './emberSync.svelte';

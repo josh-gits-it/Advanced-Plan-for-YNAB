@@ -56,10 +56,10 @@ class SettingsService {
 			chrome.storage.onChanged.addListener((changes, areaName) => {
 				if (areaName === 'sync') {
 					if (changes.rtaDisplay) {
-						this.rtaDisplay = changes.rtaDisplay.newValue;
+						this.rtaDisplay = changes.rtaDisplay.newValue as RtaDisplayMode;
 					}
 					if (changes.enableScheduledInActivity) {
-						this.enableScheduledInActivity = changes.enableScheduledInActivity.newValue;
+						this.enableScheduledInActivity = Boolean(changes.enableScheduledInActivity.newValue);
 					}
 					if (changes.scheduledProjectionMonths) {
 						this.scheduledProjectionMonths = Number(changes.scheduledProjectionMonths.newValue);

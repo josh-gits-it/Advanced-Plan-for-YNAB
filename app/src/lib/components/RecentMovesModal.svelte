@@ -68,31 +68,33 @@
 		}
 	}
 
-	onMount(async () => {
-		await loadCategoryNames();
-		calculatePosition();
-
+	onMount(() => {
 		const handleResize = () => calculatePosition();
 		window.addEventListener('resize', handleResize);
 		window.addEventListener('scroll', handleResize, { passive: true });
 
-		try {
-			loading = true;
-			const payload = await emberSync.fetchRecentMoves();
-			if (payload.error) {
-				error = payload.error;
-			} else {
-				rawMovements = payload.movements || [];
-				rawGroups = payload.groups || [];
-				membersMap = payload.members || {};
-				activeUserId = payload.activeUserId || '';
+		(async () => {
+			await loadCategoryNames();
+			calculatePosition();
+
+			try {
+				loading = true;
+				const payload = await emberSync.fetchRecentMoves();
+				if (payload.error) {
+					error = payload.error;
+				} else {
+					rawMovements = payload.movements || [];
+					rawGroups = payload.groups || [];
+					membersMap = payload.members || {};
+					activeUserId = payload.activeUserId || '';
+				}
+			} catch (e: any) {
+				error = e.message || 'Failed to fetch movements';
+			} finally {
+				loading = false;
+				setTimeout(calculatePosition, 50);
 			}
-		} catch (e: any) {
-			error = e.message || 'Failed to fetch movements';
-		} finally {
-			loading = false;
-			setTimeout(calculatePosition, 50);
-		}
+		})();
 
 		return () => {
 			window.removeEventListener('resize', handleResize);
@@ -251,7 +253,7 @@
 		try {
 			if (row.fromCategoryId === null) {
 				// Revert Assignment
-				const budgetRecord = await db.monthlyBudgets
+				const budgetRecord = await db.monthly_budgets
 					.where({
 						category_id: row.toCategoryId,
 						month: row.toMonth
@@ -268,13 +270,13 @@
 				);
 			} else {
 				// Revert Move/Transfer
-				const toBudgetRecord = await db.monthlyBudgets
+				const toBudgetRecord = await db.monthly_budgets
 					.where({
 						category_id: row.toCategoryId,
 						month: row.toMonth
 					})
 					.first();
-				const fromBudgetRecord = await db.monthlyBudgets
+				const fromBudgetRecord = await db.monthly_budgets
 					.where({
 						category_id: row.fromCategoryId,
 						month: row.fromMonth

@@ -1,15 +1,3 @@
-// ─── Singleton guard ─────────────────────────────────────────────────────────
-// Chrome can re-run a content script on SPA navigation events that match the
-// manifest `matches` pattern. Throwing here on a duplicate prevents any further
-// module-level code from executing — no BudgetRepository, no Svelte mount,
-// no event listeners — eliminating the "two parallel instances" behaviour seen
-// in Chrome DevTools where every log entry appeared twice simultaneously.
-const _CONTENT_GUARD = '__ynab_ap_content_loaded__';
-if ((window as any)[_CONTENT_GUARD]) {
-	throw new Error('[Advanced Plan] Duplicate content script instance — aborting safely.');
-}
-(window as any)[_CONTENT_GUARD] = true;
-
 import { mount } from 'svelte';
 import ExtensionApp from './ExtensionApp.svelte';
 
@@ -60,7 +48,6 @@ function injectPageScript() {
 	script.onload = () => script.remove();
 	(document.head || document.documentElement).appendChild(script);
 }
-injectPageScript();
 
 // ─── 1b. Inject Svelte component CSS into YNAB's <head> ──────────────────────
 // Since we mount directly into the real DOM (no Shadow DOM), the compiled
@@ -70,7 +57,7 @@ function injectExtensionCSS() {
 	const link = document.createElement('link');
 	link.id = 'ynab-mm-styles';
 	link.rel = 'stylesheet';
-	link.href = chrome.runtime.getURL('content.css') + '?v=' + Date.now();
+	link.href = chrome.runtime.getURL('content.css');
 	document.head.appendChild(link);
 }
 
@@ -236,7 +223,7 @@ function activateMultiMonth() {
 	});
 
 	// console.log('[Advanced Plan] Activated advanced plan view.');
-	window.postMessage({ namespace: NAMESPACE, type: 'ACTIVATED' }, '*');
+	window.postMessage({ namespace: NAMESPACE, type: 'ACTIVATED' }, window.location.origin);
 
 	// Save original URL path (fallback to Plan link href if not already set or if reload happened on the hash)
 	if (!window.location.hash.includes('advanced')) {
@@ -333,7 +320,7 @@ function deactivateMultiMonth(shouldTransitionToBudget = false) {
 				hasEdits: hasEditsInSession
 			}
 		},
-		'*'
+		window.location.origin
 	);
 
 	hasEditsInSession = false;
@@ -368,7 +355,7 @@ function invoke() {
 							type: 'BUDGET_SWITCH_STARTING',
 							payload: { budgetId: pathMatch[1] }
 						},
-						'*'
+						window.location.origin
 					);
 				}
 			}
@@ -431,25 +418,11 @@ function initExtension(): boolean {
 			console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to parse budget ID from URL:`, e);
 		}
 
+		injectPageScript();
 		injectExtensionCSS();
 		invoke();
 		// Keep polling every 500ms to handle SPA route changes that re-render the nav
 		setInterval(invoke, 500);
-
-		try {
-			const origPushState = history.pushState;
-			history.pushState = function (...args) {
-				const ret = origPushState.apply(this, args);
-				invoke();
-				return ret;
-			};
-			const origReplaceState = history.replaceState;
-			history.replaceState = function (...args) {
-				const ret = origReplaceState.apply(this, args);
-				invoke();
-				return ret;
-			};
-		} catch {}
 
 		window.addEventListener('popstate', invoke);
 		window.addEventListener('hashchange', invoke);
@@ -461,7 +434,7 @@ function initExtension(): boolean {
 if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
 	chrome.storage.local.get({ enabled: true }, (result) => {
 		if (!result.enabled) {
-			// console.log('[Advanced Plan] Extension is disabled via popup menu. Injection cancelled.');
+			// Extension is disabled via popup menu. Do not inject or initialize.
 			return;
 		}
 		runInit();
@@ -472,7 +445,6 @@ if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
 
 function runInit() {
 	if (!initExtension()) {
-		// console.log('[Advanced Plan] Waiting for YNAB to load...');
 		const observer = new MutationObserver((_mutations, obs) => {
 			if (initExtension()) {
 				obs.disconnect();
@@ -490,6 +462,10 @@ window.addEventListener('ynab-db-mutated', () => {
 });
 
 window.addEventListener('message', (event) => {
+	// Strict validation: source must be this window and origin must match
+	if (event.source !== window || event.origin !== window.location.origin) {
+		return;
+	}
 	if (!event.data || event.data.namespace !== NAMESPACE) {
 		return;
 	}
@@ -500,12 +476,6 @@ window.addEventListener('message', (event) => {
 		if (fallbackReloadTimeout) {
 			clearTimeout(fallbackReloadTimeout);
 			fallbackReloadTimeout = null;
-		}
-		if (success) {
-			// console.log('[Advanced Plan] YNAB app successfully performed native soft sync/refresh.');
-		} else {
-			// console.log('[Advanced Plan] YNAB app failed to perform soft sync/refresh. Page reload is disabled (on hold).');
-			// window.location.reload();
 		}
 	}
 	const customEvent = new CustomEvent('YNAB_EXT_MESSAGE', { detail: event.data });

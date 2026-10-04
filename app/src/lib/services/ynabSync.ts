@@ -39,6 +39,7 @@ export interface YnabMonthCategory {
 	budgeted: number; // milliunits
 	activity: number; // milliunits
 	balance: number; // milliunits
+	goal_snoozed_at?: string | null;
 }
 
 export interface YnabMonth {

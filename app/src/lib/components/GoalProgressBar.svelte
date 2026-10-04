@@ -15,6 +15,7 @@
 		needsMore: number;
 		goal_target: number;
 		goal_target_month?: string | null;
+		goal_day?: number | null;
 		goal_needs_whole_amount?: boolean | null;
 		creationBalance?: number;
 	}

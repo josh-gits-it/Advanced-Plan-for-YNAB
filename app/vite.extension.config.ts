@@ -43,7 +43,13 @@ export default defineConfig({
 			output: {
 				entryFileNames: '[name].js',
 				assetFileNames: '[name].[ext]',
-				format: 'es'
+				format: 'es',
+				banner: (chunk) => {
+					if (chunk.name === 'content') {
+						return `// Singleton guard - aborts immediately before module execution on duplicate injection\nif (window.__ynab_ap_content_loaded__) { throw new Error('[Advanced Plan] Duplicate content script instance — aborting safely.'); }\nwindow.__ynab_ap_content_loaded__ = true;\n`;
+					}
+					return '';
+				}
 			}
 		}
 	}

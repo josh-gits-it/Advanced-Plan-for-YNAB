@@ -97,7 +97,25 @@ export function safeEvaluate(expr: string): number {
 
 export function evaluateMathExpression(expr: string): number | null {
 	if (!expr) return null;
-	let cleanExpr = expr.replace(/\s+/g, '').replace(/,/g, '').replace(/\$/g, '');
+	const fmt = getCurrencyFormat();
+	let cleanExpr = expr.replace(/\s+/g, '').replace(/\$/g, '');
+	if (fmt.currency_symbol) {
+		cleanExpr = cleanExpr.split(fmt.currency_symbol).join('');
+	}
+
+	if (fmt.decimal_separator === ',') {
+		// European locale: ',' is decimal separator, '.' may be group separator
+		if (fmt.group_separator && cleanExpr.includes(fmt.group_separator) && cleanExpr.includes(',')) {
+			cleanExpr = cleanExpr.split(fmt.group_separator).join('');
+			cleanExpr = cleanExpr.replace(/,/g, '.');
+		} else if (cleanExpr.includes(',')) {
+			cleanExpr = cleanExpr.replace(/,/g, '.');
+		}
+	} else {
+		// Standard locale: ',' is group separator
+		cleanExpr = cleanExpr.replace(/,/g, '');
+	}
+
 	if (!/^[0-9.+\-*/()]+$/.test(cleanExpr)) {
 		return null;
 	}
@@ -193,6 +211,14 @@ export function formatCurrencyWithSymbol(val: any): string {
 		result = '-' + result;
 	}
 	return result;
+}
+
+export function getTodayDateStr(): string {
+	const now = new Date();
+	const y = now.getFullYear();
+	const m = String(now.getMonth() + 1).padStart(2, '0');
+	const d = String(now.getDate()).padStart(2, '0');
+	return `${y}-${m}-${d}`;
 }
 
 export function formatMonthHeader(dateStr: string): string {

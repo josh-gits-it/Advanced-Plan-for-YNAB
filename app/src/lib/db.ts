@@ -14,6 +14,9 @@ export interface Category {
 	budget_id?: string;
 	name: string;
 	group_id: string;
+	category_group_id?: string;
+	master_category_id?: string;
+	type?: string;
 	hidden: boolean;
 	deleted: boolean;
 	sort_order?: number;
@@ -63,6 +66,9 @@ export interface Transaction {
 	transfer_account_id?: string | null;
 	deleted: boolean; // From is_tombstone
 	account_id?: string | null; // From entities_account_id
+	accountId?: string | null;
+	accountName?: string | null;
+	account_name?: string | null;
 	is_pending?: boolean;
 	matched_transaction_id?: string | null;
 	source?: string | null;

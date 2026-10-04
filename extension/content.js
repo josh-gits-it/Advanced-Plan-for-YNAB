@@ -1,3 +1,6 @@
+// Singleton guard - aborts immediately before module execution on duplicate injection
+if (window.__ynab_ap_content_loaded__) throw new Error("[Advanced Plan] Duplicate content script instance — aborting safely.");
+window.__ynab_ap_content_loaded__ = true;
 //#region \0rolldown/runtime.js
 var __create = Object.create;
 var __defProp = Object.defineProperty;
@@ -10147,7 +10150,15 @@ function safeEvaluate(expr) {
 }
 function evaluateMathExpression(expr) {
 	if (!expr) return null;
-	let cleanExpr = expr.replace(/\s+/g, "").replace(/,/g, "").replace(/\$/g, "");
+	const fmt = getCurrencyFormat();
+	let cleanExpr = expr.replace(/\s+/g, "").replace(/\$/g, "");
+	if (fmt.currency_symbol) cleanExpr = cleanExpr.split(fmt.currency_symbol).join("");
+	if (fmt.decimal_separator === ",") {
+		if (fmt.group_separator && cleanExpr.includes(fmt.group_separator) && cleanExpr.includes(",")) {
+			cleanExpr = cleanExpr.split(fmt.group_separator).join("");
+			cleanExpr = cleanExpr.replace(/,/g, ".");
+		} else if (cleanExpr.includes(",")) cleanExpr = cleanExpr.replace(/,/g, ".");
+	} else cleanExpr = cleanExpr.replace(/,/g, "");
 	if (!/^[0-9.+\-*/()]+$/.test(cleanExpr)) return null;
 	cleanExpr = cleanExpr.replace(/[\+\-\*\/]+$/, "");
 	if (cleanExpr === "") return null;
@@ -10201,6 +10212,10 @@ function formatCurrencyWithSymbol(val) {
 	else result = `${formattedNum}${fmt.currency_symbol}`;
 	if (isNegative) result = "-" + result;
 	return result;
+}
+function getTodayDateStr() {
+	const now = /* @__PURE__ */ new Date();
+	return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 }
 function formatMonthHeader(dateStr) {
 	if (!dateStr) return "";
@@ -10856,7 +10871,7 @@ var EmberSyncManager = class {
 		window.postMessage({
 			namespace: "YNAB_EXT_DELTA_SYNC",
 			type: "PING"
-		}, "*");
+		}, window.location.origin);
 		console.log(`[${getTimestamp$2()}] [Advanced Plan] emberSync initialized, sent PING to page_script.`);
 	}
 	/** Called by budgetRepository after page_script signals it is ready */
@@ -10874,20 +10889,20 @@ var EmberSyncManager = class {
 			namespace: NAMESPACE$1,
 			type: "APPLY_NATIVE_WRITE",
 			payload
-		}, "*");
+		}, window.location.origin);
 	}
 	async applyNativeBatchWrite(payload) {
 		window.postMessage({
 			namespace: NAMESPACE$1,
 			type: "APPLY_NATIVE_BATCH_WRITE",
 			payload
-		}, "*");
+		}, window.location.origin);
 	}
 	requestUndoRedoState() {
 		window.postMessage({
 			namespace: NAMESPACE$1,
 			type: "GET_UNDO_REDO_STATE"
-		}, "*");
+		}, window.location.origin);
 	}
 	fetchRecentMoves() {
 		return new Promise((resolve) => {
@@ -10895,7 +10910,7 @@ var EmberSyncManager = class {
 			window.postMessage({
 				namespace: NAMESPACE$1,
 				type: "GET_RECENT_MOVES"
-			}, "*");
+			}, window.location.origin);
 		});
 	}
 	hasSentFetchBudget = false;
@@ -11737,7 +11752,7 @@ var SettingsService = class {
 		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) chrome.storage.onChanged.addListener((changes, areaName) => {
 			if (areaName === "sync") {
 				if (changes.rtaDisplay) this.rtaDisplay = changes.rtaDisplay.newValue;
-				if (changes.enableScheduledInActivity) this.enableScheduledInActivity = changes.enableScheduledInActivity.newValue;
+				if (changes.enableScheduledInActivity) this.enableScheduledInActivity = Boolean(changes.enableScheduledInActivity.newValue);
 				if (changes.scheduledProjectionMonths) this.scheduledProjectionMonths = Number(changes.scheduledProjectionMonths.newValue);
 			}
 		});
@@ -15252,14 +15267,14 @@ var root$5 = /* @__PURE__ */ from_html(`<td><div class="flex w-full min-w-[110px
 function BudgetCell($$anchor, $$props) {
 	push($$props, true);
 	let disabled = prop($$props, "disabled", 3, false), activeEditingCell = prop($$props, "activeEditingCell", 15);
+	let optimisticValue = /* @__PURE__ */ state(null);
+	let lastBudgeted = /* @__PURE__ */ state(0);
+	let isCancelling = false;
 	let inputElement;
 	let isEditingThis = /* @__PURE__ */ user_derived(() => activeEditingCell()?.categoryId === $$props.categoryId && activeEditingCell()?.month === $$props.month);
 	let isSelected = /* @__PURE__ */ user_derived(() => $$props.selectedMonth === $$props.month && $$props.selectedCategoryIds.has($$props.categoryId));
 	let displayVal = /* @__PURE__ */ user_derived(() => get(optimisticValue) !== null ? parseFloat(get(optimisticValue)) || 0 : $$props.budgeted);
 	let calcVal = /* @__PURE__ */ user_derived(() => $$props.liveCalculationResult !== null ? $$props.liveCalculationResult : parseFloat($$props.currentExpression) || $$props.budgeted);
-	let optimisticValue = /* @__PURE__ */ state(null);
-	let lastBudgeted = /* @__PURE__ */ state(0);
-	let isCancelling = false;
 	user_effect(() => {
 		if ($$props.budgeted !== get(lastBudgeted)) {
 			set(optimisticValue, null);
@@ -15463,28 +15478,30 @@ function RecentMovesModal($$anchor, $$props) {
 			console.error("[RecentMovesModal] Error loading category names:", e);
 		}
 	}
-	onMount(async () => {
-		await loadCategoryNames();
-		calculatePosition();
+	onMount(() => {
 		const handleResize = () => calculatePosition();
 		window.addEventListener("resize", handleResize);
 		window.addEventListener("scroll", handleResize, { passive: true });
-		try {
-			set(loading, true);
-			const payload = await emberSync.fetchRecentMoves();
-			if (payload.error) set(error, payload.error, true);
-			else {
-				set(rawMovements, payload.movements || [], true);
-				set(rawGroups, payload.groups || [], true);
-				set(membersMap, payload.members || {}, true);
-				set(activeUserId, payload.activeUserId || "", true);
+		(async () => {
+			await loadCategoryNames();
+			calculatePosition();
+			try {
+				set(loading, true);
+				const payload = await emberSync.fetchRecentMoves();
+				if (payload.error) set(error, payload.error, true);
+				else {
+					set(rawMovements, payload.movements || [], true);
+					set(rawGroups, payload.groups || [], true);
+					set(membersMap, payload.members || {}, true);
+					set(activeUserId, payload.activeUserId || "", true);
+				}
+			} catch (e) {
+				set(error, e.message || "Failed to fetch movements", true);
+			} finally {
+				set(loading, false);
+				setTimeout(calculatePosition, 50);
 			}
-		} catch (e) {
-			set(error, e.message || "Failed to fetch movements", true);
-		} finally {
-			set(loading, false);
-			setTimeout(calculatePosition, 50);
-		}
+		})();
 		return () => {
 			window.removeEventListener("resize", handleResize);
 			window.removeEventListener("scroll", handleResize);
@@ -15598,17 +15615,17 @@ function RecentMovesModal($$anchor, $$props) {
 	async function handleRevertClick(row) {
 		try {
 			if (row.fromCategoryId === null) {
-				const targetBudgeted = ((await db.monthlyBudgets.where({
+				const targetBudgeted = ((await db.monthly_budgets.where({
 					category_id: row.toCategoryId,
 					month: row.toMonth
 				}).first())?.budgeted || 0) - row.amount / 1e3;
 				await syncManager.updateBudget(row.toCategoryId, row.toMonth, targetBudgeted, row.toCategoryName);
 			} else {
-				const toBudgetRecord = await db.monthlyBudgets.where({
+				const toBudgetRecord = await db.monthly_budgets.where({
 					category_id: row.toCategoryId,
 					month: row.toMonth
 				}).first();
-				const fromBudgetRecord = await db.monthlyBudgets.where({
+				const fromBudgetRecord = await db.monthly_budgets.where({
 					category_id: row.fromCategoryId,
 					month: row.fromMonth
 				}).first();
@@ -18832,7 +18849,7 @@ function _page($$anchor, $$props) {
 		const monthlyNeedsMore = appliesThisMonth ? Math.max(0, parseFloat((required - assigned).toFixed(2))) : 0;
 		const isWholeAmountGoal = goal_type === "MF" || goal_type === "NEED" && goal_needs_whole_amount === true && !isDateBased;
 		const percentNumerator = isWholeAmountGoal ? assigned : balance;
-		const percentDenominator = isWholeAmountGoal ? required : (targetVal ?? 0) > 0 ? targetVal : required;
+		const percentDenominator = (isWholeAmountGoal ? required : (targetVal ?? 0) > 0 ? targetVal : required) ?? 0;
 		const calculatedPercent = appliesThisMonth && percentDenominator > 0 ? Math.min(100, Math.round(percentNumerator / percentDenominator * 100)) : isMet ? 100 : 0;
 		const nativePercent = budgetForMonth?.goal_percentage_complete ?? null;
 		return {
@@ -19441,7 +19458,7 @@ function _page($$anchor, $$props) {
 					accountId: tx.accountId || null,
 					transactionId: tx.id
 				}
-			}, "*");
+			}, window.location.origin);
 		} catch (err) {
 			console.warn("[Advanced Plan] Failed to post navigation message:", err);
 		}
@@ -21118,7 +21135,7 @@ function _page($$anchor, $$props) {
 				var consequent_9 = ($$anchor) => {
 					append($$anchor, root_17());
 				};
-				var d_1 = /* @__PURE__ */ user_derived(() => get(breakdown).hasScheduledDot && Math.abs(get(breakdown).leftover - get(breakdown).nativeLeftover) > .001);
+				var d_1 = /* @__PURE__ */ user_derived(() => get(breakdown).hasScheduledDot && Math.abs(get(breakdown).leftover - (get(breakdown).nativeLeftover ?? 0)) > .001);
 				if_block(node_19, ($$render) => {
 					if (get(d_1)) $$render(consequent_9);
 				});
@@ -21171,7 +21188,7 @@ function _page($$anchor, $$props) {
 					append($$anchor, root_20());
 				};
 				if_block(node_22, ($$render) => {
-					if (get(breakdown).hasScheduledDot && get(breakdown).scheduledInflow > 0) $$render(consequent_12);
+					if (get(breakdown).hasScheduledDot && (get(breakdown).scheduledInflow ?? 0) > 0) $$render(consequent_12);
 				});
 				reset(span_17);
 				var node_23 = sibling(span_17, 2);
@@ -22546,13 +22563,13 @@ function _page($$anchor, $$props) {
 								set_text(text_77, $2);
 								set_text(text_78, $3);
 							}, [
-								() => get(targetFormCreationMonth) === get(inspectorMonth).slice(0, 7) ? "on" : "off",
-								() => get(targetFormCreationMonth) === get(inspectorMonth).slice(0, 7),
+								() => get(targetFormCreationMonth) === get(inspectorMonth)?.slice(0, 7) ? "on" : "off",
+								() => get(targetFormCreationMonth) === get(inspectorMonth)?.slice(0, 7),
 								() => formatMonthHeader(get(inspectorMonth)),
 								() => get(targetFormCreationMonth) === get(inspectorMonth).slice(0, 7) ? `Will activate immediately in ${formatMonthHeader(get(inspectorMonth))}` : `Currently scheduled for ${formatMonthHeader(get(targetOriginalCreationMonth))}`
 							]);
 							delegated("click", button_51, () => {
-								if (get(targetFormCreationMonth) === get(inspectorMonth).slice(0, 7)) set(targetFormCreationMonth, get(targetOriginalCreationMonth), true);
+								if (get(targetFormCreationMonth) === get(inspectorMonth)?.slice(0, 7)) set(targetFormCreationMonth, get(targetOriginalCreationMonth), true);
 								else if (get(inspectorMonth)) set(targetFormCreationMonth, get(inspectorMonth).slice(0, 7), true);
 							});
 							append($$anchor, div_156);
@@ -24551,9 +24568,6 @@ function ExtensionApp($$anchor, $$props) {
 }
 //#endregion
 //#region src/extension/content.ts
-var _CONTENT_GUARD = "__ynab_ap_content_loaded__";
-if (window[_CONTENT_GUARD]) throw new Error("[Advanced Plan] Duplicate content script instance — aborting safely.");
-window[_CONTENT_GUARD] = true;
 var NAMESPACE = "YNAB_EXT_DELTA_SYNC";
 var CONTAINER_ID = "ynab-advanced-plan-container";
 var NAV_ID = "ynab-advanced-plan-nav";
@@ -24591,13 +24605,12 @@ function injectPageScript() {
 	script.onload = () => script.remove();
 	(document.head || document.documentElement).appendChild(script);
 }
-injectPageScript();
 function injectExtensionCSS() {
 	if (document.getElementById("ynab-mm-styles")) return;
 	const link = document.createElement("link");
 	link.id = "ynab-mm-styles";
 	link.rel = "stylesheet";
-	link.href = chrome.runtime.getURL("content.css") + "?v=" + Date.now();
+	link.href = chrome.runtime.getURL("content.css");
 	document.head.appendChild(link);
 }
 function injectNavLink() {
@@ -24695,7 +24708,7 @@ function activateMultiMonth() {
 	window.postMessage({
 		namespace: NAMESPACE,
 		type: "ACTIVATED"
-	}, "*");
+	}, window.location.origin);
 	if (!window.location.hash.includes("advanced")) originalUrlPath = window.location.pathname + window.location.search;
 	else if (!originalUrlPath) {
 		const planLink = document.querySelector(".navlink-budget a");
@@ -24754,7 +24767,7 @@ function deactivateMultiMonth(shouldTransitionToBudget = false) {
 			targetMonth,
 			hasEdits: hasEditsInSession
 		}
-	}, "*");
+	}, window.location.origin);
 	hasEditsInSession = false;
 }
 function invoke() {
@@ -24771,7 +24784,7 @@ function invoke() {
 					namespace: NAMESPACE,
 					type: "BUDGET_SWITCH_STARTING",
 					payload: { budgetId: pathMatch[1] }
-				}, "*");
+				}, window.location.origin);
 			}
 		}
 	} catch (e) {
@@ -24803,23 +24816,10 @@ function initExtension() {
 		} catch (e) {
 			console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to parse budget ID from URL:`, e);
 		}
+		injectPageScript();
 		injectExtensionCSS();
 		invoke();
 		setInterval(invoke, 500);
-		try {
-			const origPushState = history.pushState;
-			history.pushState = function(...args) {
-				const ret = origPushState.apply(this, args);
-				invoke();
-				return ret;
-			};
-			const origReplaceState = history.replaceState;
-			history.replaceState = function(...args) {
-				const ret = origReplaceState.apply(this, args);
-				invoke();
-				return ret;
-			};
-		} catch {}
 		window.addEventListener("popstate", invoke);
 		window.addEventListener("hashchange", invoke);
 		return true;
@@ -24843,6 +24843,7 @@ window.addEventListener("ynab-db-mutated", () => {
 	console.warn(`[${getTimestamp()}] [Advanced Plan content.ts] Debug ynab-db-mutated event received!`);
 });
 window.addEventListener("message", (event) => {
+	if (event.source !== window || event.origin !== window.location.origin) return;
 	if (!event.data || event.data.namespace !== NAMESPACE) return;
 	const { type, success } = event.data;
 	if (type === "SYNC_DELTA_SUCCESS") hasEditsInSession = true;
@@ -24851,7 +24852,6 @@ window.addEventListener("message", (event) => {
 			clearTimeout(fallbackReloadTimeout);
 			fallbackReloadTimeout = null;
 		}
-		if (success) {}
 	}
 	const customEvent = new CustomEvent("YNAB_EXT_MESSAGE", { detail: event.data });
 	window.dispatchEvent(customEvent);

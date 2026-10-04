@@ -63,6 +63,11 @@
 		children
 	}: Props = $props();
 
+	// Optimistic UI value tracking to prevent reverting/flickering during database write latency
+	let optimisticValue: string | null = $state(null);
+	let lastBudgeted: number = $state(0);
+	let isCancelling = false;
+
 	// Computed cell selectors
 	let inputElement: HTMLInputElement;
 	let isEditingThis = $derived(
@@ -75,11 +80,6 @@
 			? liveCalculationResult
 			: parseFloat(currentExpression) || budgeted
 	);
-
-	// Optimistic UI value tracking to prevent reverting/flickering during database write latency
-	let optimisticValue: string | null = $state(null);
-	let lastBudgeted: number = $state(0);
-	let isCancelling = false;
 
 	$effect(() => {
 		if (budgeted !== lastBudgeted) {

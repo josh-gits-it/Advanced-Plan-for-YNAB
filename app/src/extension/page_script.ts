@@ -4,6 +4,10 @@
 
 const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 
+function bridgePostMessage(message: any) {
+	window.postMessage(message, window.location.origin || '*');
+}
+
 function safeGet(record: any, prop: string): any {
 	if (!record) return undefined;
 	try {
@@ -188,7 +192,7 @@ const OriginalXHR = window.XMLHttpRequest;
 							capturedBudgetId = extractBudgetVersionFromPage();
 							// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Auth headers captured from:`, requestUrl);
 
-							window.postMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' }, '*');
+							bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
 						}
 					} else if (reqData.sync_type === 'backfill') {
 						isBackfillRequest = true;
@@ -296,10 +300,7 @@ const OriginalXHR = window.XMLHttpRequest;
 						requestUrl.includes('operation_name=getInitialUserData') ||
 						(requestBody && requestBody.includes('getInitialUserData'));
 					if (isInitialUserData) {
-						window.postMessage(
-							{ namespace: NAMESPACE, type: 'INITIAL_USER_DATA', payload: data },
-							'*'
-						);
+						bridgePostMessage({ namespace: NAMESPACE, type: 'INITIAL_USER_DATA', payload: data });
 					} else {
 						setTimeout(() => {
 							forwardCatalogResponse(data, requestBody);
@@ -476,7 +477,7 @@ const OriginalFetch = window.fetch;
 							hasCapturedAuthHeaders = true;
 							capturedBudgetVersionId = reqData.budget_version_id;
 							capturedBudgetId = extractBudgetVersionFromPage();
-							window.postMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' }, '*');
+							bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
 						}
 					} else if (reqData.sync_type === 'backfill') {
 						isBackfillRequest = true;
@@ -525,10 +526,7 @@ const OriginalFetch = window.fetch;
 						url.includes('operation_name=getInitialUserData') ||
 						(requestBody && requestBody.includes('getInitialUserData'));
 					if (isInitialUserData) {
-						window.postMessage(
-							{ namespace: NAMESPACE, type: 'INITIAL_USER_DATA', payload: data },
-							'*'
-						);
+						bridgePostMessage({ namespace: NAMESPACE, type: 'INITIAL_USER_DATA', payload: data });
 					} else {
 						setTimeout(() => {
 							forwardCatalogResponse(data, requestBody);
@@ -1117,24 +1115,21 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 		}
 
 		if (capturedActiveUserId) {
-			window.postMessage(
-				{
-					namespace: NAMESPACE,
-					type: 'BUDGET_DATA_RESPONSE',
-					payload: {
-						budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
-						budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
-						activeUserId: capturedActiveUserId,
-						serverKnowledge,
-						deviceKnowledge,
-						syncType,
-						source,
-						scheduledTransactions: [],
-						scheduledSubtransactions: []
-					}
-				},
-				'*'
-			);
+			bridgePostMessage({
+				namespace: NAMESPACE,
+				type: 'BUDGET_DATA_RESPONSE',
+				payload: {
+					budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
+					budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
+					activeUserId: capturedActiveUserId,
+					serverKnowledge,
+					deviceKnowledge,
+					syncType,
+					source,
+					scheduledTransactions: [],
+					scheduledSubtransactions: []
+				}
+			});
 		}
 		return;
 	}
@@ -1178,14 +1173,11 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 
 	cachedPayloads.push(payload);
 
-	window.postMessage(
-		{
-			namespace: NAMESPACE,
-			type: 'BUDGET_DATA_RESPONSE',
-			payload
-		},
-		'*'
-	);
+	bridgePostMessage({
+		namespace: NAMESPACE,
+		type: 'BUDGET_DATA_RESPONSE',
+		payload
+	});
 }
 
 function serializeEntities(entities: any[]): any[] {
@@ -1484,14 +1476,11 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			`[${getTimestamp()}] [Advanced Plan Bridge] Dispatched SOC reconciliation (${payload.mcbs.length} mcbs, ${payload.mcbcs.length} mcbcs, ${payload.monthlyBudgets.length} monthlyBudgets, ${payload.transactions.length} txs). Reason: ${reason}`
 		);
 
-		window.postMessage(
-			{
-				namespace: NAMESPACE,
-				type: 'BUDGET_DATA_RESPONSE',
-				payload
-			},
-			'*'
-		);
+		bridgePostMessage({
+			namespace: NAMESPACE,
+			type: 'BUDGET_DATA_RESPONSE',
+			payload
+		});
 	} catch (e: any) {
 		console.warn(
 			`[${getTimestamp()}] [Advanced Plan Bridge] triggerSocReconciliation error:`,
@@ -1603,14 +1592,11 @@ function handleFetchBudget(requestedBudgetId?: string) {
 				);
 				continue;
 			}
-			window.postMessage(
-				{
-					namespace: NAMESPACE,
-					type: 'BUDGET_DATA_RESPONSE',
-					payload: payload
-				},
-				'*'
-			);
+			bridgePostMessage({
+				namespace: NAMESPACE,
+				type: 'BUDGET_DATA_RESPONSE',
+				payload: payload
+			});
 		}
 		cachedPayloads = [];
 	}
@@ -1808,14 +1794,11 @@ function hookUndoRedoManager(urm: any) {
 						console.log(
 							`[${getTimestamp()}] [Advanced Plan Bridge] Posting UNDO_REDO_STATE: canUndo=${canUndo}, canRedo=${canRedo}`
 						);
-						window.postMessage(
-							{
-								namespace: NAMESPACE,
-								type: 'UNDO_REDO_STATE',
-								payload: { canUndo, canRedo }
-							},
-							'*'
-						);
+						bridgePostMessage({
+							namespace: NAMESPACE,
+							type: 'UNDO_REDO_STATE',
+							payload: { canUndo, canRedo }
+						});
 					}
 
 					if (source === 'undo' || source === 'redo') {
@@ -1899,14 +1882,11 @@ function hookRouterTransitions() {
 					capturedBudgetId = currentBudget;
 					capturedBudgetVersionId = currentBudget;
 					cachedPayloads = [];
-					window.postMessage(
-						{
-							namespace: NAMESPACE,
-							type: 'BUDGET_SWITCH_STARTING',
-							payload: { budgetId: currentBudget }
-						},
-						'*'
-					);
+					bridgePostMessage({
+						namespace: NAMESPACE,
+						type: 'BUDGET_SWITCH_STARTING',
+						payload: { budgetId: currentBudget }
+					});
 					setTimeout(() => {
 						handleFetchBudget(currentBudget);
 					}, 200);
@@ -2011,14 +1991,11 @@ function handleApplyNativeBatchWrite(payload: any) {
 				`[${getTimestamp()}] [Advanced Plan Bridge] Ember owner not found for native batch write`
 			);
 			if (batchId) {
-				window.postMessage(
-					{
-						namespace: NAMESPACE,
-						type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
-						payload: { batchId, error: 'Ember owner not found' }
-					},
-					'*'
-				);
+				bridgePostMessage({
+					namespace: NAMESPACE,
+					type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+					payload: { batchId, error: 'Ember owner not found' }
+				});
 			}
 			return;
 		}
@@ -2029,14 +2006,11 @@ function handleApplyNativeBatchWrite(payload: any) {
 				`[${getTimestamp()}] [Advanced Plan Bridge] Budget service not found for native batch write`
 			);
 			if (batchId) {
-				window.postMessage(
-					{
-						namespace: NAMESPACE,
-						type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
-						payload: { batchId, error: 'Budget service not found' }
-					},
-					'*'
-				);
+				bridgePostMessage({
+					namespace: NAMESPACE,
+					type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+					payload: { batchId, error: 'Budget service not found' }
+				});
 			}
 			return;
 		}
@@ -2048,14 +2022,11 @@ function handleApplyNativeBatchWrite(payload: any) {
 				`[${getTimestamp()}] [Advanced Plan Bridge] EntityManager not found for native batch write`
 			);
 			if (batchId) {
-				window.postMessage(
-					{
-						namespace: NAMESPACE,
-						type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
-						payload: { batchId, error: 'EntityManager not found' }
-					},
-					'*'
-				);
+				bridgePostMessage({
+					namespace: NAMESPACE,
+					type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+					payload: { batchId, error: 'EntityManager not found' }
+				});
 			}
 			return;
 		}
@@ -2543,14 +2514,11 @@ function handleApplyNativeBatchWrite(payload: any) {
 		);
 
 		if (batchId) {
-			window.postMessage(
-				{
-					namespace: NAMESPACE,
-					type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
-					payload: { batchId, count: items.length }
-				},
-				'*'
-			);
+			bridgePostMessage({
+				namespace: NAMESPACE,
+				type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
+				payload: { batchId, count: items.length }
+			});
 		}
 	} catch (e: any) {
 		console.error(
@@ -2559,14 +2527,11 @@ function handleApplyNativeBatchWrite(payload: any) {
 			e.stack
 		);
 		if (batchId) {
-			window.postMessage(
-				{
-					namespace: NAMESPACE,
-					type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
-					payload: { batchId, error: e.message }
-				},
-				'*'
-			);
+			bridgePostMessage({
+				namespace: NAMESPACE,
+				type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+				payload: { batchId, error: e.message }
+			});
 		}
 	}
 }
@@ -3939,10 +3904,11 @@ function navigateToTransaction(accountId: string, transactionId: string) {
 // ─── Message listener ─────────────────────────────────────────────────────────
 
 window.addEventListener('message', (event) => {
+	if (event.source !== window || event.origin !== window.location.origin) return;
 	if (!event.data || event.data.namespace !== NAMESPACE) return;
 	const { type, payload } = event.data;
 	if (type === 'PING') {
-		window.postMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' }, '*');
+		bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
 	} else if (type === 'FETCH_BUDGET') {
 		handleFetchBudget(payload?.budgetId);
 	} else if (type === 'BUDGET_SWITCH_STARTING') {
@@ -4087,10 +4053,7 @@ window.addEventListener('message', (event) => {
 		openNativeRecentMoves();
 	} else if (type === 'GET_RECENT_MOVES') {
 		const data = getRecentMovesData();
-		window.postMessage(
-			{ namespace: NAMESPACE, type: 'GET_RECENT_MOVES_RESPONSE', payload: data },
-			'*'
-		);
+		bridgePostMessage({ namespace: NAMESPACE, type: 'GET_RECENT_MOVES_RESPONSE', payload: data });
 	} else if (type === 'TRIGGER_NATIVE_REFRESH') {
 		const { targetMonth, hasEdits } = payload || {};
 		// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] TRIGGER_NATIVE_REFRESH received. targetMonth:`, targetMonth, 'hasEdits:', hasEdits);
@@ -4109,14 +4072,11 @@ window.addEventListener('message', (event) => {
 		if (targetMonth && !transitionSuccess) {
 			routeResult = refreshNativeRoute();
 		}
-		window.postMessage(
-			{
-				namespace: NAMESPACE,
-				type: 'TRIGGER_NATIVE_REFRESH_RESULT',
-				success: transitionSuccess || syncResult || routeResult
-			},
-			'*'
-		);
+		bridgePostMessage({
+			namespace: NAMESPACE,
+			type: 'TRIGGER_NATIVE_REFRESH_RESULT',
+			success: transitionSuccess || syncResult || routeResult
+		});
 	} else if (type === 'NAVIGATE_TO_TRANSACTION') {
 		const { accountId, transactionId } = payload;
 		navigateToTransaction(accountId, transactionId);
@@ -4153,7 +4113,7 @@ window.addEventListener('message', (event) => {
 });
 
 // Signal readiness — covers case where Svelte listener registered before us
-window.postMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' }, '*');
+bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
 // console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Ready.`);
 
 // Expose devtools router diagnostics
