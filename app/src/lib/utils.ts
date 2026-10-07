@@ -464,3 +464,38 @@ export function getGroupCompanionSettings(groupCategories: any[]): GroupCompanio
 		groupTargetNeedsWholeAmount
 	};
 }
+
+export function cleanPayeeName(payee: any): string {
+	if (!payee) return '';
+	if (typeof payee === 'object') {
+		return (
+			payee.userImportedPayee ||
+			payee.importedPayee ||
+			payee.payeeName ||
+			payee.name ||
+			String(payee)
+		);
+	}
+	if (typeof payee === 'string' && payee.trim().startsWith('{') && payee.trim().endsWith('}')) {
+		try {
+			const parsed = JSON.parse(payee);
+			return parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee;
+		} catch (e) {
+			return payee;
+		}
+	}
+	return String(payee);
+}
+
+export function formatDateDisplay(dateStr: string): string {
+	if (!dateStr || typeof dateStr !== 'string') return '';
+	const parts = dateStr.split('-');
+	if (parts.length === 3) {
+		return `${parts[1]}/${parts[2]}/${parts[0]}`;
+	}
+	return dateStr;
+}
+
+export function getMonthString(date: Date): string {
+	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-01`;
+}

@@ -1,0 +1,450 @@
+<script lang="ts">
+	import { formatCurrency, cleanPayeeName, formatDateDisplay } from '$lib/utils';
+	import { settingsService } from '$lib/services/settingsService.svelte';
+	import { X, ArrowLeft, RefreshCw } from '@lucide/svelte';
+	import { fade } from 'svelte/transition';
+
+	interface Props {
+		mDate: string;
+		breakdown: {
+			total: number;
+			rolloverRta: number;
+			hasScheduledDot?: boolean;
+			prevMonthStr?: string;
+			leftover: number;
+			nativeLeftover?: number;
+			overspendingPrev: number;
+			assignedThis: number;
+			inflow: number;
+			assignedFuture: number;
+			scheduledInflow?: number;
+		};
+		isOpen: boolean;
+		showTransactions: boolean;
+		isLoadingTransactions: boolean;
+		transactions: Array<{
+			id?: string;
+			accountId?: string | null;
+			accountName?: string;
+			date: string;
+			payee: any;
+			memo?: string;
+			amount: number;
+			isScheduled?: boolean;
+		}>;
+		onToggle: (e: MouseEvent | KeyboardEvent) => void;
+		onClose: () => void;
+		onBackToBreakdown: () => void;
+		onLoadInflowTransactions: () => void;
+		onTransactionClick: (tx: any) => void;
+	}
+
+	let {
+		mDate,
+		breakdown,
+		isOpen,
+		showTransactions,
+		isLoadingTransactions,
+		transactions,
+		onToggle,
+		onClose,
+		onBackToBreakdown,
+		onLoadInflowTransactions,
+		onTransactionClick
+	}: Props = $props();
+
+	function handleModalTableWheel(e: WheelEvent) {
+		e.stopPropagation();
+		if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+			e.preventDefault();
+			return;
+		}
+		const target = e.target as HTMLElement | null;
+		const scrollContainer = target?.closest('.ynab-table-wrapper') as HTMLElement | null;
+		if (!scrollContainer) {
+			e.preventDefault();
+			return;
+		}
+		const { scrollTop, scrollHeight, clientHeight } = scrollContainer;
+		const isScrollable = scrollHeight > clientHeight;
+		if (!isScrollable) {
+			e.preventDefault();
+			return;
+		}
+		const isScrollingDown = e.deltaY > 0;
+		const isScrollingUp = e.deltaY < 0;
+		const isAtTop = scrollTop <= 0.5;
+		const isAtBottom = Math.ceil(scrollTop + clientHeight) >= scrollHeight - 1;
+		if ((isScrollingDown && isAtBottom) || (isScrollingUp && isAtTop)) {
+			e.preventDefault();
+		}
+	}
+</script>
+
+<div class="relative flex w-full flex-col items-center px-2" data-rta-container>
+	<div class="budget-header-item budget-header-totals relative w-full">
+		<div class="flex w-full items-stretch gap-1.5">
+			<!-- Total RTA Card -->
+			{#if settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rta-only'}
+				<div
+					class="to-be-budgeted {breakdown.total > 0
+						? 'is-positive'
+						: breakdown.total < 0
+							? 'is-negative'
+							: 'is-zero'} relative flex-1 cursor-pointer"
+					onclick={(e) => onToggle(e)}
+					role="button"
+					tabindex="0"
+					onkeydown={(e) => {
+						if (e.key === 'Enter' || e.key === ' ') {
+							e.preventDefault();
+							onToggle(e);
+						}
+					}}
+					title={breakdown.hasScheduledDot ? 'Includes scheduled transactions (planning)' : ''}
+				>
+					{#if breakdown.hasScheduledDot}
+						<span class="scheduled-indicator-dot"></span>
+					{/if}
+					<div class="to-be-budgeted-heading-wrapper">
+						<h1 id="rta-heading-total-{mDate}">
+							<div class="to-be-budgeted-amount select-none">
+								<span
+									class="user-data currency {breakdown.total > 0
+										? 'positive'
+										: breakdown.total < 0
+											? 'negative'
+											: 'zero'} tabular-nums"
+								>
+									<bdi>{breakdown.total < 0 ? '-' : ''}$</bdi>{formatCurrency(
+										Math.abs(breakdown.total)
+									)}
+								</span>
+								<svg class="ynab-new-icon" width="10" height="10" aria-hidden="true">
+									<use href="#icon_sprite_info_circle_fill"></use>
+								</svg>
+							</div>
+							<div class="to-be-budgeted-label select-none">Ready to Assign</div>
+						</h1>
+					</div>
+				</div>
+			{/if}
+
+			<!-- Rollover RTA Card -->
+			{#if settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rollover-only'}
+				<div
+					class="to-be-budgeted {breakdown.rolloverRta > 0
+						? 'is-positive'
+						: breakdown.rolloverRta < 0
+							? 'is-negative'
+							: 'is-zero'} relative flex-1 cursor-pointer"
+					onclick={(e) => onToggle(e)}
+					role="button"
+					tabindex="0"
+					onkeydown={(e) => {
+						if (e.key === 'Enter' || e.key === ' ') {
+							e.preventDefault();
+							onToggle(e);
+						}
+					}}
+					title={breakdown.hasScheduledDot ? 'Includes scheduled transactions (planning)' : ''}
+				>
+					{#if breakdown.hasScheduledDot}
+						<span class="scheduled-indicator-dot"></span>
+					{/if}
+					<div class="to-be-budgeted-heading-wrapper">
+						<h1 id="rta-heading-rollover-{mDate}">
+							<div class="to-be-budgeted-amount select-none">
+								<span
+									class="user-data currency {breakdown.rolloverRta > 0
+										? 'positive'
+										: breakdown.rolloverRta < 0
+											? 'negative'
+											: 'zero'} tabular-nums"
+								>
+									<bdi>{breakdown.rolloverRta < 0 ? '-' : ''}$</bdi>{formatCurrency(
+										Math.abs(breakdown.rolloverRta)
+									)}
+								</span>
+								<svg class="ynab-new-icon" width="10" height="10" aria-hidden="true">
+									<use href="#icon_sprite_info_circle_fill"></use>
+								</svg>
+							</div>
+							<div class="to-be-budgeted-label select-none">Rollover RTA</div>
+						</h1>
+					</div>
+				</div>
+			{/if}
+		</div>
+
+		{#if isOpen}
+			<div
+				id="rta-popup-{mDate}"
+				transition:fade={{ duration: 100 }}
+				class="ynab-multimonth-note-popover absolute {showTransactions
+					? 'showing-transactions'
+					: ''}"
+				style="display: block !important; position: absolute !important;"
+				onwheel={handleModalTableWheel}
+			>
+				<div class="rta-popup-inner" style="overflow: hidden; width: 100%;">
+					<div
+						class="rta-popup-wrapper"
+						style="width: 200%; transform: translateX({showTransactions
+							? '-50%'
+							: '0'}); display: flex; transition: transform 0.25s ease-in-out;"
+					>
+						<!-- PANEL 1: BREAKDOWN -->
+						<div
+							class="rta-popup-panel"
+							style="width: 50%; flex-shrink: 0; box-sizing: border-box;"
+						>
+							<div class="flex w-full flex-col space-y-3.5 text-left font-sans select-none">
+								<div class="flex items-center justify-between border-b border-slate-850 pb-2.5">
+									<span
+										class="font-sans text-[11px] font-extrabold tracking-wider text-indigo-400 uppercase"
+										>RTA Breakdown & Rollover</span
+									>
+									<button
+										type="button"
+										onclick={(e) => {
+											e.stopPropagation();
+											onClose();
+										}}
+										class="cursor-pointer rounded-lg border border-slate-850 p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+									>
+										<X class="h-3.5 w-3.5" />
+									</button>
+								</div>
+
+								<div class="flex flex-col space-y-3 text-xs text-slate-350">
+									<div class="flex items-center justify-between">
+										<span class="relative pr-4 font-medium">
+											Left over from {breakdown.prevMonthStr}
+											{#if breakdown.hasScheduledDot && Math.abs(breakdown.leftover - (breakdown.nativeLeftover ?? 0)) > 0.001}
+												<span
+													class="scheduled-indicator-dot"
+													style="top: 4px !important; right: 0px !important;"
+												></span>
+											{/if}
+										</span>
+										<span class="font-mono font-bold text-slate-200">
+											{breakdown.leftover < 0 ? '-' : ''}${formatCurrency(
+												Math.abs(breakdown.leftover)
+											)}
+										</span>
+									</div>
+									{#if breakdown.overspendingPrev > 0}
+										<div class="flex items-center justify-between">
+											<span class="font-medium">Overspending in {breakdown.prevMonthStr}</span>
+											<span class="text-rose-405 font-mono font-bold">
+												-${formatCurrency(breakdown.overspendingPrev)}
+											</span>
+										</div>
+									{/if}
+									<div class="flex items-center justify-between">
+										<span class="font-medium">Assigned this month</span>
+										<span class="font-mono font-bold text-slate-200">
+											-${formatCurrency(breakdown.assignedThis)}
+										</span>
+									</div>
+
+									<!-- Rollover RTA Highlight -->
+									{#if settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rollover-only'}
+										<div
+											class="flex items-center justify-between rounded-lg border border-indigo-500/10 bg-indigo-500/5 px-2 py-1.5"
+										>
+											<span class="font-bold text-indigo-300">Rollover RTA</span>
+											<span class="font-mono font-bold text-indigo-400">
+												{breakdown.rolloverRta < 0
+													? `-$${formatCurrency(Math.abs(breakdown.rolloverRta))}`
+													: `$${formatCurrency(breakdown.rolloverRta)}`}
+											</span>
+										</div>
+									{/if}
+
+									<div class="flex items-center justify-between border-t border-slate-800/40 pt-1">
+										<span class="relative pr-4 font-medium">
+											Inflow this month
+											{#if breakdown.hasScheduledDot && (breakdown.scheduledInflow ?? 0) > 0}
+												<span
+													class="scheduled-indicator-dot"
+													style="top: 4px !important; right: 0px !important;"
+												></span>
+											{/if}
+										</span>
+										{#if breakdown.inflow > 0}
+											<button
+												type="button"
+												onclick={(e) => {
+													e.stopPropagation();
+													onLoadInflowTransactions();
+												}}
+												class="hover:text-emerald-350 cursor-pointer border-0 bg-transparent p-0 font-mono font-bold text-emerald-400 underline transition"
+											>
+												+${formatCurrency(breakdown.inflow)}
+											</button>
+										{:else}
+											<span class="font-mono font-bold text-emerald-400">
+												+${formatCurrency(breakdown.inflow)}
+											</span>
+										{/if}
+									</div>
+									<div class="flex items-center justify-between">
+										<span class="font-medium">Assigned in future months</span>
+										<span class="font-mono font-bold text-slate-200">
+											-${formatCurrency(breakdown.assignedFuture)}
+										</span>
+									</div>
+								</div>
+
+								{#if settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rta-only'}
+									<div
+										class="flex items-center justify-between border-t border-slate-850 pt-3 select-text"
+									>
+										<span class="font-sans text-[12.5px] font-extrabold text-slate-200"
+											>Total RTA</span
+										>
+										<span
+											class="font-mono text-[14.5px] font-black {breakdown.total > 0
+												? 'text-emerald-400'
+												: breakdown.total === 0
+													? 'text-slate-400'
+													: 'text-rose-400'}"
+										>
+											{breakdown.total < 0
+												? `-$${formatCurrency(Math.abs(breakdown.total))}`
+												: `$${formatCurrency(breakdown.total)}`}
+										</span>
+									</div>
+								{/if}
+							</div>
+						</div>
+
+						<!-- PANEL 2: TRANSACTIONS LIST -->
+						<div
+							class="rta-popup-panel"
+							style="width: 50%; flex-shrink: 0; box-sizing: border-box; display: flex; flex-direction: column; height: 100%;"
+						>
+							<div class="flex h-full w-full flex-col text-left font-sans">
+								<div class="flex items-center justify-between pb-2">
+									<button
+										type="button"
+										onclick={(e) => {
+											e.stopPropagation();
+											onBackToBreakdown();
+										}}
+										class="flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-[11px] font-extrabold tracking-wider text-indigo-400 uppercase transition hover:text-indigo-300"
+									>
+										<ArrowLeft class="h-3.5 w-3.5" />
+										Back
+									</button>
+									<button
+										type="button"
+										onclick={(e) => {
+											e.stopPropagation();
+											onClose();
+										}}
+										class="cursor-pointer rounded-lg border border-slate-850 p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+									>
+										<X class="h-3.5 w-3.5" />
+									</button>
+								</div>
+
+								<div
+									class="flex-1 space-y-2 pr-1 text-xs"
+									style="overflow: visible !important; max-height: none !important;"
+								>
+									{#if isLoadingTransactions}
+										<div
+											class="flex animate-pulse flex-col items-center justify-center py-12 text-center"
+										>
+											<RefreshCw
+												class="mb-2 h-5 w-5 animate-spin text-[color:var(--labelSecondary)]"
+											/>
+											<p class="text-[10px] font-semibold text-[color:var(--labelSecondary)]">
+												Loading transactions...
+											</p>
+										</div>
+									{:else if transactions.length === 0}
+										<div class="flex flex-col items-center justify-center py-12 text-center">
+											<p class="text-xs font-semibold text-[color:var(--labelSecondary)]">
+												No Inflow Transactions
+											</p>
+										</div>
+									{:else}
+										<div
+											class="ynab-table-wrapper"
+											style="max-height: 220px !important; overflow-y: auto !important; overscroll-behavior: contain !important;"
+										>
+											<table class="ynab-table ynab-table-5-col">
+												<colgroup>
+													<col style="width: 20%;" />
+													<col style="width: 20%;" />
+													<col style="width: 20%;" />
+													<col style="width: 20%;" />
+													<col style="width: 20%;" />
+												</colgroup>
+												<thead class="ynab-table-head">
+													<tr class="ynab-table-row">
+														<th class="ynab-table-col user-data">Account</th>
+														<th class="ynab-table-col user-data is-sorting">Date</th>
+														<th class="ynab-table-col user-data">Payee</th>
+														<th class="ynab-table-col user-data">Memo</th>
+														<th class="ynab-table-col user-data amount-column">Amount</th>
+													</tr>
+												</thead>
+												<tbody class="ynab-table-body">
+													{#each transactions as tx (tx.id || `${tx.accountName}_${tx.date}_${tx.amount}`)}
+														<tr
+															class="budget-activity ynab-table-row {tx.id
+																? 'cursor-pointer'
+																: ''} {tx.isScheduled ? 'italic opacity-60' : ''}"
+															onclick={() => onTransactionClick(tx)}
+															title={tx.id ? 'Click to view in YNAB register' : ''}
+														>
+															<td
+																class="ynab-table-col user-data account-column"
+																title={tx.accountName}>{tx.accountName}</td
+															>
+															<td class="ynab-table-col user-data date-column"
+																>{formatDateDisplay(tx.date)}</td
+															>
+															<td class="ynab-table-col user-data" title={cleanPayeeName(tx.payee)}
+																>{cleanPayeeName(tx.payee)}</td
+															>
+															<td class="ynab-table-col user-data" title={tx.memo}>{tx.memo}</td>
+															<td
+																class="ynab-table-col user-data amount-column {tx.amount < 0
+																	? 'negative'
+																	: tx.amount > 0
+																		? 'positive'
+																		: ''}"
+																title="{tx.amount < 0 ? '-' : ''}${formatCurrency(
+																	Math.abs(tx.amount)
+																)}"
+															>
+																{tx.amount < 0 ? '-' : ''}<bdi>$</bdi>{formatCurrency(
+																	Math.abs(tx.amount)
+																)}
+															</td>
+														</tr>
+													{/each}
+												</tbody>
+											</table>
+										</div>
+									{/if}
+								</div>
+							</div>
+						</div>
+					</div>
+				</div>
+
+				<!-- Modal Arrow pointing up -->
+				<svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none">
+					<path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path>
+				</svg>
+			</div>
+		{/if}
+	</div>
+</div>

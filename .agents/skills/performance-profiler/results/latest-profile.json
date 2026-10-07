@@ -1,25 +1,82 @@
 {
-  "payloadCounts": {
-    "groups": 10,
-    "categories": 80,
-    "monthlyBudgets": 2880,
-    "transactions": 3000,
-    "subtransactions": 500
-  },
-  "timings": {
-    "ingestTotalMs": 2076,
-    "dbRefreshMs": 1,
-    "framePaintMs": 59,
-    "totalLoadMs": 2138
-  },
-  "renderedTableRows": 0,
-  "renderedCells": 0,
-  "dbRefreshRuns": 0,
-  "longTasks": [
-    {
-      "name": "self",
-      "startTime": 277,
-      "duration": 55
+  "navigation": {
+    "name": "https://app.ynab.com/users/sign_in",
+    "entryType": "navigation",
+    "startTime": 0,
+    "duration": 4678.5,
+    "navigationId": 3104,
+    "initiatorType": "navigation",
+    "deliveryType": "",
+    "nextHopProtocol": "h2",
+    "renderBlockingStatus": "non-blocking",
+    "contentType": "text/html",
+    "contentEncoding": "gzip",
+    "workerStart": 0,
+    "workerRouterEvaluationStart": 0,
+    "workerCacheLookupStart": 0,
+    "workerMatchedSourceType": "",
+    "workerFinalSourceType": "",
+    "redirectStart": 0.7999999523162842,
+    "redirectEnd": 2745.7000000476837,
+    "fetchStart": 2745.7000000476837,
+    "domainLookupStart": 2745.7000000476837,
+    "domainLookupEnd": 2745.7000000476837,
+    "connectStart": 2745.7000000476837,
+    "secureConnectionStart": 2745.7000000476837,
+    "connectEnd": 2745.7000000476837,
+    "requestStart": 2746.5,
+    "responseStart": 3212.7000000476837,
+    "firstInterimResponseStart": 0,
+    "finalResponseHeadersStart": 3212.7000000476837,
+    "responseEnd": 3217,
+    "transferSize": 9299,
+    "encodedBodySize": 8999,
+    "decodedBodySize": 40182,
+    "responseStatus": 200,
+    "serverTiming": [],
+    "unloadEventStart": 0,
+    "unloadEventEnd": 0,
+    "domInteractive": 4521.5,
+    "domContentLoadedEventStart": 4521.600000143051,
+    "domContentLoadedEventEnd": 4595.600000143051,
+    "domComplete": 4670.200000047684,
+    "loadEventStart": 4670.200000047684,
+    "loadEventEnd": 4678.5,
+    "type": "navigate",
+    "redirectCount": 1,
+    "activationStart": 0,
+    "criticalCHRestart": 0,
+    "notRestoredReasons": null,
+    "confidence": {
+      "randomizedTriggerRate": 0.4994798,
+      "value": "low"
     }
-  ]
+  },
+  "apMetrics": {
+    "longTasks": [
+      {
+        "name": "self",
+        "startTime": 3775,
+        "duration": 625
+      },
+      {
+        "name": "self",
+        "startTime": 4404,
+        "duration": 83
+      },
+      {
+        "name": "self",
+        "startTime": 4522,
+        "duration": 76
+      }
+    ],
+    "marks": [],
+    "measures": [],
+    "bridgeMessages": []
+  },
+  "marks": [],
+  "measures": [],
+  "domElementsCount": 303,
+  "hasRootContainer": false,
+  "hasSvelteApp": false
 }
