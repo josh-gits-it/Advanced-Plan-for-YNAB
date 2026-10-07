@@ -945,6 +945,16 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 var pendingBackfill = false;
 var cachedPayloads = [];
 var notifyUndoRedoState = null;
+var isPerformingNativeUndo = false;
+var nativeUndoTimer = null;
+function markNativeUndoStart() {
+	isPerformingNativeUndo = true;
+	if (nativeUndoTimer) clearTimeout(nativeUndoTimer);
+	nativeUndoTimer = setTimeout(() => {
+		isPerformingNativeUndo = false;
+		nativeUndoTimer = null;
+	}, 2e3);
+}
 function handleFetchBudget(requestedBudgetId) {
 	tryHookUndoRedo();
 	const activeBudget = requestedBudgetId || extractBudgetVersionFromPage();
@@ -1142,6 +1152,7 @@ function hookUndoRedoManager(urm) {
 		const orig = proto[methodName];
 		if (typeof orig === "function") proto[methodName] = function() {
 			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} called`);
+			if (methodName === "undo") markNativeUndoStart();
 			const res = orig.apply(this, arguments);
 			if (res && typeof res.then === "function") res.then(() => {
 				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} resolved successfully`);
@@ -1795,16 +1806,14 @@ function runUndoRedoDiagnostic() {
 }
 if (typeof window !== "undefined") window.runUndoRedoDiagnostic = runUndoRedoDiagnostic;
 function autoTombstoneMoneyMovements(reqData) {
-	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements entered.`);
-	if (!reqData || !reqData.changed_entities) {
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: no reqData or changed_entities.`);
-		return;
-	}
+	if (!reqData || !reqData.changed_entities) return;
 	const mcbs = reqData.changed_entities.be_monthly_subcategory_budgets;
-	if (!Array.isArray(mcbs) || mcbs.length === 0) {
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: no be_monthly_subcategory_budgets.`);
+	if (!Array.isArray(mcbs) || mcbs.length === 0) return;
+	if (!isPerformingNativeUndo) {
+		for (const mcb of mcbs) if (mcb && mcb.id && typeof mcb.budgeted === "number") previousBudgetedValues.set(mcb.id, mcb.budgeted);
 		return;
 	}
+	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements active during native Undo operation.`);
 	try {
 		const em = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
 		if (!em) {
@@ -1812,32 +1821,28 @@ function autoTombstoneMoneyMovements(reqData) {
 			return;
 		}
 		const movementsColl = em.budgetSourceCollections?.map?.moneyMovementsCollection;
-		const movementsList = extractListFromCollection(movementsColl);
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: movementsList size = ${movementsList.length}`);
-		const activeMovements = movementsList.filter((m) => {
+		const activeMovements = extractListFromCollection(movementsColl).filter((m) => {
 			return !(getPropertyValue(m, "isTombstone") === true || getPropertyValue(m, "is_tombstone") === true || m.isTombstone === true || m.isDeleted === true);
 		});
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: activeMovements size = ${activeMovements.length}`);
 		const movementsToTombstone = [];
+		const now = Date.now();
+		const MAX_UNDO_RECENCY_MS = 12e4;
 		for (const mcb of mcbs) {
 			const mcbId = mcb.id;
 			const budgetedNew = mcb.budgeted;
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Processing MCB edit. ID: ${mcbId}, budgetedNew: ${budgetedNew}`);
 			if (typeof budgetedNew !== "number") continue;
 			const currentMcb = getRecordFromEm(em, "monthlySubCategoryBudget", mcbId);
-			if (!currentMcb) {
-				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Could not find current MCB in Ember store for ID: ${mcbId}`);
-				continue;
-			}
+			if (!currentMcb) continue;
 			const budgetedCurrent = getPropertyValue(currentMcb, "budgeted") || 0;
-			const budgetedOld = previousBudgetedValues.has(mcbId) ? previousBudgetedValues.get(mcbId) : budgetedCurrent;
-			const delta = budgetedNew - budgetedOld;
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] MCB: ${mcbId}, budgetedNew: ${budgetedNew}, budgetedOld: ${budgetedOld}, budgetedCurrent: ${budgetedCurrent}, delta: ${delta}`);
+			const delta = budgetedNew - (previousBudgetedValues.has(mcbId) ? previousBudgetedValues.get(mcbId) : budgetedCurrent);
 			previousBudgetedValues.set(mcbId, budgetedNew);
 			if (delta === 0) continue;
 			const targetAmount = Math.abs(delta);
 			const matchingMovement = activeMovements.filter((m) => {
 				if ((getPropertyValue(m, "amount") || 0) !== targetAmount) return false;
+				const moveStartedAtStr = getPropertyValue(m, "moveStartedAt") || getPropertyValue(m, "move_started_at");
+				const moveTime = moveStartedAtStr ? new Date(moveStartedAtStr).getTime() : 0;
+				if (!moveTime || now - moveTime > MAX_UNDO_RECENCY_MS || now - moveTime < -5e3) return false;
 				if (delta < 0) return (getPropertyValue(m, "toMonthlySubcategoryBudgetId") || getPropertyValue(m, "to_entities_monthly_subcategory_budget_id")) === mcbId;
 				else return (getPropertyValue(m, "fromMonthlySubcategoryBudgetId") || getPropertyValue(m, "from_entities_monthly_subcategory_budget_id")) === mcbId;
 			}).sort((a, b) => {
@@ -1845,13 +1850,6 @@ function autoTombstoneMoneyMovements(reqData) {
 				return new Date(getPropertyValue(b, "moveStartedAt") || 0).getTime() - timeA;
 			})[0];
 			if (matchingMovement) {
-				console.log(`[${getTimestamp()}] [Advanced Plan Debug] matchingMovement info:`, {
-					id: matchingMovement.id,
-					entityId: matchingMovement.entityId,
-					_id: matchingMovement._id,
-					type: matchingMovement.constructor?.name,
-					rawKeys: Object.keys(matchingMovement)
-				});
 				const serialized = serializeEmberModel(matchingMovement, [
 					"id",
 					"entityId",
@@ -1881,13 +1879,18 @@ function autoTombstoneMoneyMovements(reqData) {
 				};
 				if (!(reqData.changed_entities.be_money_movements || []).some((m) => m.id === snakeObj.id)) {
 					movementsToTombstone.push(snakeObj);
-					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Auto-tombstoning matching money movement for Undo/Redo:`, snakeObj);
+					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Auto-tombstoning matching recent money movement for Undo:`, snakeObj);
 				}
 			}
 		}
 		if (movementsToTombstone.length > 0) {
 			if (!reqData.changed_entities.be_money_movements) reqData.changed_entities.be_money_movements = [];
 			reqData.changed_entities.be_money_movements.push(...movementsToTombstone);
+			isPerformingNativeUndo = false;
+			if (nativeUndoTimer) {
+				clearTimeout(nativeUndoTimer);
+				nativeUndoTimer = null;
+			}
 		}
 	} catch (e) {
 		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in autoTombstoneMoneyMovements:`, e.message);
@@ -2405,6 +2408,7 @@ window.addEventListener("message", (event) => {
 		if (notifyUndoRedoState) notifyUndoRedoState("query");
 	} else if (type === "TRIGGER_NATIVE_UNDO") {
 		tryHookUndoRedo();
+		markNativeUndoStart();
 		try {
 			if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
 			const em = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
