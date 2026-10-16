@@ -215,8 +215,9 @@
 		inset 0 2px 0 0 #6366f1 !important;
 }
 
-html.light .ynab-advanced-plan-root,
-body.theme-light .ynab-advanced-plan-root {
+.ynab-advanced-plan-root.light,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root,
+body.theme-light .ynab-advanced-plan-root:not(.dark) {
 	/* Light mode theme variables */
 	--bg-app-bg: var(--ynab-bg-primary, #f4f5f7);
 	--bg-header-bar: #ffffff;
@@ -284,7 +285,6 @@ body.theme-light .ynab-advanced-plan-root {
 }
 
 /* Custom scrollbars for the dense grid */
-/* Custom scrollbars for the dense grid */
 .ynab-advanced-plan-root ::-webkit-scrollbar {
 	width: 8px;
 	height: 8px;
@@ -304,18 +304,18 @@ body.theme-light .ynab-advanced-plan-root {
 }
 
 /* Dark mode scrollbar overrides */
-html:not(.light) .ynab-advanced-plan-root ::-webkit-scrollbar-track,
-body:not(.theme-light) .ynab-advanced-plan-root ::-webkit-scrollbar-track {
+.ynab-advanced-plan-root.dark ::-webkit-scrollbar-track,
+#ynab-advanced-plan-container.dark .ynab-advanced-plan-root ::-webkit-scrollbar-track {
 	background: var(--backgroundSecondary, #0f172a);
 }
-html:not(.light) .ynab-advanced-plan-root ::-webkit-scrollbar-thumb,
-body:not(.theme-light) .ynab-advanced-plan-root ::-webkit-scrollbar-thumb {
+.ynab-advanced-plan-root.dark ::-webkit-scrollbar-thumb,
+#ynab-advanced-plan-container.dark .ynab-advanced-plan-root ::-webkit-scrollbar-thumb {
 	background: #475569;
 	border-radius: 4px;
 	border: 1.5px solid var(--backgroundSecondary, #0f172a);
 }
-html:not(.light) .ynab-advanced-plan-root ::-webkit-scrollbar-thumb:hover,
-body:not(.theme-light) .ynab-advanced-plan-root ::-webkit-scrollbar-thumb:hover {
+.ynab-advanced-plan-root.dark ::-webkit-scrollbar-thumb:hover,
+#ynab-advanced-plan-container.dark .ynab-advanced-plan-root ::-webkit-scrollbar-thumb:hover {
 	background: #64748b;
 }
 
@@ -450,15 +450,17 @@ body:not(.theme-light) .ynab-advanced-plan-root ::-webkit-scrollbar-thumb:hover 
 }
 
 /* Light mode overrides */
-html.light .ynab-advanced-plan-root .ynab-assign-button-standalone,
-body.theme-light .ynab-advanced-plan-root .ynab-assign-button-standalone {
+.ynab-advanced-plan-root.light .ynab-assign-button-standalone,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root .ynab-assign-button-standalone,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standalone {
 	background-color: rgba(0, 0, 0, 0.06) !important;
 	color: #1c1a1a !important;
 	border: 1px solid rgba(0, 0, 0, 0.15) !important;
 }
 
-html.light .ynab-advanced-plan-root .ynab-assign-button-standalone:hover,
-body.theme-light .ynab-advanced-plan-root .ynab-assign-button-standalone:hover {
+.ynab-advanced-plan-root.light .ynab-assign-button-standalone:hover,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root .ynab-assign-button-standalone:hover,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standalone:hover {
 	background-color: rgba(0, 0, 0, 0.1) !important;
 	border-color: rgba(0, 0, 0, 0.25) !important;
 }
@@ -1327,8 +1329,15 @@ body.theme-light .ynab-advanced-plan-root .ynab-assign-button-standalone:hover {
 }
 
 /* Light mode overrides for textarea background/text */
-html.light .ynab-advanced-plan-root .ynab-multimonth-note-popover textarea.ember-text-area,
-body.theme-light .ynab-advanced-plan-root .ynab-multimonth-note-popover textarea.ember-text-area {
+.ynab-advanced-plan-root.light .ynab-multimonth-note-popover textarea.ember-text-area,
+#ynab-advanced-plan-container.light
+	.ynab-advanced-plan-root
+	.ynab-multimonth-note-popover
+	textarea.ember-text-area,
+body.theme-light
+	.ynab-advanced-plan-root:not(.dark)
+	.ynab-multimonth-note-popover
+	textarea.ember-text-area {
 	background-color: #ffffff !important;
 	color: #1c1a1a !important;
 	border-color: rgba(0, 0, 0, 0.15) !important;
@@ -1402,8 +1411,9 @@ body.theme-light .ynab-advanced-plan-root .ynab-multimonth-note-popover textarea
 }
 
 /* Light mode button stroke color overrides */
-html.light .ynab-advanced-plan-root .header-icon-button,
-body.theme-light .ynab-advanced-plan-root .header-icon-button {
+.ynab-advanced-plan-root.light .header-icon-button,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root .header-icon-button,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .header-icon-button {
 	color: rgba(0, 0, 0, 0.24) !important;
 }
 
@@ -1420,8 +1430,9 @@ body.theme-light .ynab-advanced-plan-root .header-icon-button {
 }
 
 /* Light mode hover background */
-html.light .ynab-advanced-plan-root .header-icon-button:hover,
-body.theme-light .ynab-advanced-plan-root .header-icon-button:hover {
+.ynab-advanced-plan-root.light .header-icon-button:hover,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root .header-icon-button:hover,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .header-icon-button:hover {
 	background-color: rgba(0, 0, 0, 0.05) !important;
 	color: var(--actionPrimary, #4f46e5) !important;
 }
@@ -1490,8 +1501,9 @@ body.theme-light .ynab-advanced-plan-root .header-icon-button:hover {
 }
 
 /* Light mode overrides for modal */
-html.light .ynab-advanced-plan-root .settings-modal-card,
-body.theme-light .ynab-advanced-plan-root .settings-modal-card {
+.ynab-advanced-plan-root.light .settings-modal-card,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root .settings-modal-card,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .settings-modal-card {
 	background-color: #ffffff !important;
 	border-color: rgba(0, 0, 0, 0.1) !important;
 	box-shadow:
@@ -1548,13 +1560,19 @@ body.theme-light .ynab-advanced-plan-root .settings-modal-card {
 	transform: translateX(18px) !important;
 }
 
-html.light .ynab-advanced-plan-root .toggle-slider,
-body.theme-light .ynab-advanced-plan-root .toggle-slider {
+.ynab-advanced-plan-root.light .toggle-slider,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root .toggle-slider,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .toggle-slider {
 	background-color: #cbd5e1 !important;
 }
 
-html.light .ynab-advanced-plan-root .toggle-switch input:checked + .toggle-slider,
-body.theme-light .ynab-advanced-plan-root .toggle-switch input:checked + .toggle-slider {
+.ynab-advanced-plan-root.light .toggle-switch input:checked + .toggle-slider,
+#ynab-advanced-plan-container.light
+	.ynab-advanced-plan-root
+	.toggle-switch
+	input:checked
+	+ .toggle-slider,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .toggle-switch input:checked + .toggle-slider {
 	background-color: #4f46e5 !important;
 }
 
@@ -1571,8 +1589,9 @@ body.theme-light .ynab-advanced-plan-root .toggle-switch input:checked + .toggle
 	z-index: 10 !important;
 }
 
-html.light .ynab-advanced-plan-root .scheduled-indicator-dot,
-body.theme-light .ynab-advanced-plan-root .scheduled-indicator-dot {
+.ynab-advanced-plan-root.light .scheduled-indicator-dot,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root .scheduled-indicator-dot,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .scheduled-indicator-dot {
 	background-color: #0284c7 !important; /* Sky blue dark in light theme */
 }
 
@@ -1598,8 +1617,9 @@ body.theme-light .ynab-advanced-plan-root .scheduled-indicator-dot {
 }
 
 /* Light mode overrides for icon outer border */
-html.light .ynab-advanced-plan-root .icon-circle-progress .outer,
-body.theme-light .ynab-advanced-plan-root .icon-circle-progress .outer {
+.ynab-advanced-plan-root.light .icon-circle-progress .outer,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root .icon-circle-progress .outer,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .icon-circle-progress .outer {
 	stroke: rgba(0, 0, 0, 0.12) !important;
 }
 
@@ -1660,13 +1680,19 @@ body.theme-light .ynab-advanced-plan-root .icon-circle-progress .outer {
 }
 
 /* Light theme overrides */
-html.light .ynab-advanced-plan-root .ynab-new-budget-bar-v2,
-body.theme-light .ynab-advanced-plan-root .ynab-new-budget-bar-v2 {
+.ynab-advanced-plan-root.light .ynab-new-budget-bar-v2,
+#ynab-advanced-plan-container.light .ynab-advanced-plan-root .ynab-new-budget-bar-v2,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-new-budget-bar-v2 {
 	background: rgba(0, 0, 0, 0.08) !important;
 }
 
-html.light .ynab-advanced-plan-root .ynab-new-budget-bar-v2-section:not(:last-child),
-body.theme-light .ynab-advanced-plan-root .ynab-new-budget-bar-v2-section:not(:last-child) {
+.ynab-advanced-plan-root.light .ynab-new-budget-bar-v2-section:not(:last-child),
+#ynab-advanced-plan-container.light
+	.ynab-advanced-plan-root
+	.ynab-new-budget-bar-v2-section:not(:last-child),
+body.theme-light
+	.ynab-advanced-plan-root:not(.dark)
+	.ynab-new-budget-bar-v2-section:not(:last-child) {
 	border-right-color: rgba(0, 0, 0, 0.15) !important;
 }
 
@@ -1784,18 +1810,26 @@ body.theme-light .ynab-advanced-plan-root .ynab-new-budget-bar-v2-section:not(:l
 	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
 }
 
-html.light .ynab-advanced-plan-root .target-inspector-card .segmented-control,
-body.theme-light .ynab-advanced-plan-root .target-inspector-card .segmented-control {
+.ynab-advanced-plan-root.light .target-inspector-card .segmented-control,
+#ynab-advanced-plan-container.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.segmented-control,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .target-inspector-card .segmented-control {
 	background-color: #f1f5f9;
 }
 
-html.light
+.ynab-advanced-plan-root.light
+	.target-inspector-card
+	.segmented-control
+	.segmented-control-button.selected,
+#ynab-advanced-plan-container.light
 	.ynab-advanced-plan-root
 	.target-inspector-card
 	.segmented-control
 	.segmented-control-button.selected,
 body.theme-light
-	.ynab-advanced-plan-root
+	.ynab-advanced-plan-root:not(.dark)
 	.target-inspector-card
 	.segmented-control
 	.segmented-control-button.selected {
@@ -1847,43 +1881,56 @@ body.theme-light
 	width: 100%;
 }
 
-html.light
+.ynab-advanced-plan-root.light .target-inspector-card .ynab-new-inspector-goals-edit-goal select,
+.ynab-advanced-plan-root.light
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='date'],
+.ynab-advanced-plan-root.light
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='number'],
+.ynab-advanced-plan-root.light
+	.target-inspector-card
+	.ynab-new-inspector-goals-edit-goal
+	input[type='text'],
+#ynab-advanced-plan-container.light
 	.ynab-advanced-plan-root
 	.target-inspector-card
 	.ynab-new-inspector-goals-edit-goal
 	select,
-html.light
+#ynab-advanced-plan-container.light
 	.ynab-advanced-plan-root
 	.target-inspector-card
 	.ynab-new-inspector-goals-edit-goal
 	input[type='date'],
-html.light
+#ynab-advanced-plan-container.light
 	.ynab-advanced-plan-root
 	.target-inspector-card
 	.ynab-new-inspector-goals-edit-goal
 	input[type='number'],
-html.light
+#ynab-advanced-plan-container.light
 	.ynab-advanced-plan-root
 	.target-inspector-card
 	.ynab-new-inspector-goals-edit-goal
 	input[type='text'],
 body.theme-light
-	.ynab-advanced-plan-root
+	.ynab-advanced-plan-root:not(.dark)
 	.target-inspector-card
 	.ynab-new-inspector-goals-edit-goal
 	select,
 body.theme-light
-	.ynab-advanced-plan-root
+	.ynab-advanced-plan-root:not(.dark)
 	.target-inspector-card
 	.ynab-new-inspector-goals-edit-goal
 	input[type='date'],
 body.theme-light
-	.ynab-advanced-plan-root
+	.ynab-advanced-plan-root:not(.dark)
 	.target-inspector-card
 	.ynab-new-inspector-goals-edit-goal
 	input[type='number'],
 body.theme-light
-	.ynab-advanced-plan-root
+	.ynab-advanced-plan-root:not(.dark)
 	.target-inspector-card
 	.ynab-new-inspector-goals-edit-goal
 	input[type='text'] {
@@ -1908,8 +1955,15 @@ body.theme-light
 	border-color: var(--actionPrimary, #4f46e5);
 }
 
-html.light .ynab-advanced-plan-root .target-inspector-card .ynab-new-currency-input,
-body.theme-light .ynab-advanced-plan-root .target-inspector-card .ynab-new-currency-input {
+.ynab-advanced-plan-root.light .target-inspector-card .ynab-new-currency-input,
+#ynab-advanced-plan-container.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-new-currency-input,
+body.theme-light
+	.ynab-advanced-plan-root:not(.dark)
+	.target-inspector-card
+	.ynab-new-currency-input {
 	border-color: #cbd5e1;
 	background-color: #ffffff;
 }
@@ -1938,14 +1992,15 @@ body.theme-light .ynab-advanced-plan-root .target-inspector-card .ynab-new-curre
 	text-align: left !important;
 }
 
-html.light
+.ynab-advanced-plan-root.light .target-inspector-card .ynab-new-currency-input .input-wrapper input,
+#ynab-advanced-plan-container.light
 	.ynab-advanced-plan-root
 	.target-inspector-card
 	.ynab-new-currency-input
 	.input-wrapper
 	input,
 body.theme-light
-	.ynab-advanced-plan-root
+	.ynab-advanced-plan-root:not(.dark)
 	.target-inspector-card
 	.ynab-new-currency-input
 	.input-wrapper
@@ -1994,9 +2049,15 @@ body.theme-light
 	fill: var(--fillPrimary, #475569);
 }
 
-html.light .ynab-advanced-plan-root .target-inspector-card .ynab-switch.off .switch-toggle rect,
-body.theme-light
+.ynab-advanced-plan-root.light .target-inspector-card .ynab-switch.off .switch-toggle rect,
+#ynab-advanced-plan-container.light
 	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-switch.off
+	.switch-toggle
+	rect,
+body.theme-light
+	.ynab-advanced-plan-root:not(.dark)
 	.target-inspector-card
 	.ynab-switch.off
 	.switch-toggle
@@ -2099,14 +2160,25 @@ body.theme-light
 	background-color: var(--buttonSecondaryBackgroundActive, rgba(255, 255, 255, 0.14));
 }
 
-html.light .ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary,
-body.theme-light .ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary {
+.ynab-advanced-plan-root.light .target-inspector-card .ynab-button.secondary,
+#ynab-advanced-plan-container.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-button.secondary,
+body.theme-light .ynab-advanced-plan-root:not(.dark) .target-inspector-card .ynab-button.secondary {
 	background-color: #eff2fe;
 	color: #4355ec;
 	border-color: #dbe2fe;
 }
 
-html.light .ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary:hover,
-body.theme-light .ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary:hover {
+.ynab-advanced-plan-root.light .target-inspector-card .ynab-button.secondary:hover,
+#ynab-advanced-plan-container.light
+	.ynab-advanced-plan-root
+	.target-inspector-card
+	.ynab-button.secondary:hover,
+body.theme-light
+	.ynab-advanced-plan-root:not(.dark)
+	.target-inspector-card
+	.ynab-button.secondary:hover {
 	background-color: #e0e7ff;
 }

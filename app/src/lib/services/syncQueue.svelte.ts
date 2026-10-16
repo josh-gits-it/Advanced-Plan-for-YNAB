@@ -43,21 +43,35 @@ class SyncManager {
 
 	private inFlightBatchResolvers = new SvelteMap<
 		string,
-		(result: { success: boolean; error?: string }) => void
+		(result: {
+			success: boolean;
+			error?: string;
+			createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>;
+		}) => void
 	>();
 
-	acknowledgeBatch(batchId: string, success: boolean, error?: string) {
+	acknowledgeBatch(
+		batchId: string,
+		success: boolean,
+		error?: string,
+		createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>
+	) {
 		const resolver = this.inFlightBatchResolvers.get(batchId);
 		if (resolver) {
-			resolver({ success, error });
+			resolver({ success, error, createdCategories });
 			this.inFlightBatchResolvers.delete(batchId);
 		}
 	}
 
 	constructor() {
 		if (browser) {
-			emberSync.onBatchAcknowledged = (batchId: string, success: boolean, error?: string) => {
-				this.acknowledgeBatch(batchId, success, error);
+			emberSync.onBatchAcknowledged = (
+				batchId: string,
+				success: boolean,
+				error?: string,
+				createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>
+			) => {
+				this.acknowledgeBatch(batchId, success, error, createdCategories);
 			};
 
 			// Automatically tag newly created queue items with the active budget ID
@@ -323,10 +337,23 @@ class SyncManager {
 				target.budgeted = parsedBudgeted;
 				target.balance = (target.balance ?? 0) + movementAmount;
 				if (target.goal_under_funded !== undefined && target.goal_under_funded !== null) {
-					target.goal_under_funded = Math.max(
-						0,
-						parseFloat((target.goal_under_funded - movementAmount).toFixed(2))
-					);
+					const monthlyRequirement =
+						target.goal_target !== undefined &&
+						target.goal_target !== null &&
+						target.goal_target > 0
+							? target.goal_target
+							: null;
+					if (monthlyRequirement !== null) {
+						target.goal_under_funded = Math.max(
+							0,
+							parseFloat((monthlyRequirement - parsedBudgeted).toFixed(2))
+						);
+					} else if (movementAmount > 0) {
+						target.goal_under_funded = Math.max(
+							0,
+							parseFloat((target.goal_under_funded - movementAmount).toFixed(2))
+						);
+					}
 				}
 				await db.monthly_budgets.put(target);
 
@@ -1411,11 +1438,19 @@ class SyncManager {
 					.map((i) => i.id)
 					.filter((id): id is number => id !== undefined);
 
-				const ackPromise = new Promise<{ success: boolean; error?: string }>((resolve) => {
+				const ackPromise = new Promise<{
+					success: boolean;
+					error?: string;
+					createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>;
+				}>((resolve) => {
 					this.inFlightBatchResolvers.set(batchId, resolve);
 				});
 
-				const timeoutPromise = new Promise<{ success: boolean; error?: string }>((resolve) => {
+				const timeoutPromise = new Promise<{
+					success: boolean;
+					error?: string;
+					createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>;
+				}>((resolve) => {
 					setTimeout(() => {
 						resolve({
 							success: false,
@@ -1445,6 +1480,59 @@ class SyncManager {
 					}
 
 					if (result.success) {
+						if (result.createdCategories && result.createdCategories.length > 0) {
+							for (const { tempCategoryId, realCategoryId } of result.createdCategories) {
+								if (!tempCategoryId || !realCategoryId || tempCategoryId === realCategoryId) {
+									continue;
+								}
+								await db.transaction(
+									'rw',
+									[db.categories, db.monthly_budgets, db.sync_queue],
+									async () => {
+										const tempCat = await db.categories.get(tempCategoryId);
+										const realCat = await db.categories.get(realCategoryId);
+										if (tempCat && !realCat) {
+											await db.categories.put({
+												...tempCat,
+												category_id: realCategoryId
+											});
+										}
+										await db.categories.delete(tempCategoryId);
+
+										const tempBudgets = await db.monthly_budgets
+											.where('category_id')
+											.equals(tempCategoryId)
+											.toArray();
+										for (const tb of tempBudgets) {
+											const existingRealBudget = await db.monthly_budgets.get([
+												realCategoryId,
+												tb.month
+											]);
+											if (!existingRealBudget) {
+												await db.monthly_budgets.put({
+													...tb,
+													category_id: realCategoryId
+												});
+											}
+											await db.monthly_budgets.delete([tempCategoryId, tb.month]);
+										}
+
+										const remainingQueueItems = await db.sync_queue
+											.where('category_id')
+											.equals(tempCategoryId)
+											.toArray();
+										for (const qi of remainingQueueItems) {
+											if (qi.id !== undefined && !itemIds.includes(qi.id)) {
+												qi.category_id = realCategoryId;
+												await db.sync_queue.put(qi);
+											}
+										}
+									}
+								);
+								budgetRepository.reconcileCreatedCategoryId(tempCategoryId, realCategoryId);
+							}
+						}
+
 						// Keep recent edit timestamp fresh so post-write settlement window is fully protected
 						for (const item of pendingItems) {
 							if (item.budgeted !== undefined && item.category_id && item.month) {

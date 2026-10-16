@@ -189,7 +189,9 @@ class BudgetRepository {
 	constructor() {
 		console.warn(`[${getTimestamp()}] [Advanced Plan] BudgetRepository constructor entered!`);
 		if (browser) {
-			(window as any).db = db;
+			if (import.meta.env.DEV) {
+				(window as any).db = db;
+			}
 			this.initialize();
 
 			// Listen for explicit DB mutation events from emberSync.
@@ -473,7 +475,8 @@ class BudgetRepository {
 				while (curDate && curDate <= horizonMonthStr && safetyCounter < 100) {
 					mappedSchedTxs.push({
 						...t,
-						date: curDate
+						date: curDate,
+						occurrence_id: `${t.id}_${curDate}`
 					});
 
 					if (!t.frequency || t.frequency === 'Once' || t.frequency === 'Never') {
@@ -509,6 +512,7 @@ class BudgetRepository {
 				while (curDate && curDate <= horizonMonthStr && safetyCounter < 100) {
 					mappedSchedSubTxs.push({
 						id: st.id,
+						occurrence_id: `${st.id}_${curDate}`,
 						transaction_id: st.transaction_id,
 						category_id: st.category_id,
 						date: curDate,
@@ -802,6 +806,27 @@ class BudgetRepository {
 		const exists = this._categories.some((c) => c.category_id === category.category_id);
 		if (!exists) {
 			this._categories = [...this._categories, category];
+		}
+	}
+
+	reconcileCreatedCategoryId(tempCategoryId: string, realCategoryId?: string | null) {
+		if (!tempCategoryId || tempCategoryId === realCategoryId) return;
+		if (realCategoryId) {
+			const realAlreadyInMemory = this._categories.some((c) => c.category_id === realCategoryId);
+			if (realAlreadyInMemory) {
+				this._categories = this._categories.filter((c) => c.category_id !== tempCategoryId);
+				this._monthlyBudgets = this._monthlyBudgets.filter((b) => b.category_id !== tempCategoryId);
+			} else {
+				this._categories = this._categories.map((c) =>
+					c.category_id === tempCategoryId ? { ...c, category_id: realCategoryId } : c
+				);
+				this._monthlyBudgets = this._monthlyBudgets.map((b) =>
+					b.category_id === tempCategoryId ? { ...b, category_id: realCategoryId } : b
+				);
+			}
+		} else {
+			this._categories = this._categories.filter((c) => c.category_id !== tempCategoryId);
+			this._monthlyBudgets = this._monthlyBudgets.filter((b) => b.category_id !== tempCategoryId);
 		}
 	}
 

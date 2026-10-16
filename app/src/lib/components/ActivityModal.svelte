@@ -8,6 +8,7 @@
 		isLoadingTransactions: boolean;
 		modalTransactions: Array<{
 			id?: string;
+			rowKey?: string;
 			accountId?: string | null;
 			accountName?: string;
 			date: string;
@@ -138,7 +139,7 @@
 							</tr>
 						</thead>
 						<tbody class="ynab-table-body">
-							{#each modalTransactions as tx (tx.id || `${tx.accountName}_${tx.date}_${tx.amount}`)}
+							{#each modalTransactions as tx, idx (tx.rowKey || (tx.isScheduled && tx.id ? `${tx.id}_${tx.date}_${idx}` : tx.id) || `${tx.accountName}_${tx.date}_${tx.amount}_${idx}`)}
 								<tr
 									class="budget-activity ynab-table-row {tx.id
 										? 'cursor-pointer'

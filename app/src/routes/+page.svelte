@@ -67,7 +67,14 @@
 			}
 		};
 	}
+	function isAdvancedPlanActive(): boolean {
+		if (!budgetRepository.isEmberSyncMode) return true;
+		const container = document.getElementById('ynab-advanced-plan-container');
+		return !!container && container.style.visibility === 'visible';
+	}
+
 	function handleWindowMousedownCapture(e: MouseEvent) {
+		if (!isAdvancedPlanActive()) return;
 		if (!isEditingNote) return;
 		const target = e.target as HTMLElement;
 		if (!target.closest('.inspector-notes')) {
@@ -592,7 +599,7 @@
 	}
 
 	$effect(() => {
-		if (typeof window !== 'undefined') {
+		if (import.meta.env.DEV && typeof window !== 'undefined') {
 			(window as any).budgetRepository = budgetRepository;
 			(window as any).syncManager = syncManager;
 		}
@@ -610,7 +617,8 @@
 		localStorage.setItem('ynab-companion-theme', currentTheme);
 
 		const applyTheme = (theme: 'light' | 'dark' | 'system') => {
-			const root = document.documentElement;
+			const root =
+				document.getElementById('ynab-advanced-plan-container') || document.documentElement;
 			root.classList.remove('light', 'dark');
 
 			let resolvedTheme: 'light' | 'dark';
@@ -1780,6 +1788,7 @@
 	// Capture-phase keydown handler for CTRL+A/CMD+A to bypass YNAB's native app capture
 	$effect(() => {
 		const handleKeyDownCapture = (e: KeyboardEvent) => {
+			if (!isAdvancedPlanActive()) return;
 			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !e.altKey) {
 				const isInputFocused =
 					document.activeElement instanceof HTMLInputElement ||
@@ -2309,7 +2318,7 @@
 				const rows = groupCats.map((c) => {
 					const rowBudgets: Record<string, MonthlyBudget> = {};
 
-					for (const m of allMonths) {
+					for (const m of visibleMonths) {
 						const found = budgetLookupMap.get(`${c.category_id}_${m}`);
 						rowBudgets[m] = found || {
 							category_id: c.category_id,
@@ -2343,7 +2352,7 @@
 			const hiddenRows = hiddenCats.map((c) => {
 				const rowBudgets: Record<string, MonthlyBudget> = {};
 
-				for (const m of allMonths) {
+				for (const m of visibleMonths) {
 					const found = budgetLookupMap.get(`${c.category_id}_${m}`);
 					rowBudgets[m] = found || {
 						category_id: c.category_id,
@@ -2866,6 +2875,7 @@
 
 			let matchedSubTxs: Array<{
 				id?: string;
+				rowKey?: string;
 				accountId?: string | null;
 				accountName?: string;
 				date: string;
@@ -2902,6 +2912,7 @@
 								: 'Unknown Account');
 						return {
 							id: parent.id,
+							rowKey: st.id,
 							accountId: parent.account_id,
 							accountName,
 							date: parent.date,
@@ -2923,6 +2934,7 @@
 						: 'Unknown Account');
 				return {
 					id: t.id,
+					rowKey: t.id,
 					accountId: t.account_id,
 					accountName,
 					date: t.date,
@@ -2936,6 +2948,7 @@
 			// Optionally scheduled transactions (since Ready to Assign can also have scheduled inflows)
 			let mappedSchedTxs: Array<{
 				id?: string;
+				rowKey?: string;
 				accountId?: string | null;
 				accountName?: string;
 				date: string;
@@ -2958,6 +2971,7 @@
 						: 'Unknown Account';
 					return {
 						id: t.id,
+						rowKey: (t as any).occurrence_id || `${t.id}_${t.date}`,
 						accountId: t.account_id,
 						accountName,
 						date: t.date,
@@ -2974,9 +2988,10 @@
 			const seenRtaIds = new Set<string>();
 			const combinedRta: typeof mappedSchedTxs = [];
 			for (const tx of [...mappedSchedTxs, ...mappedRegularTxs, ...matchedSubTxs]) {
-				if (tx.id) {
-					if (seenRtaIds.has(tx.id)) continue;
-					seenRtaIds.add(tx.id);
+				const dedupKey = tx.rowKey || tx.id;
+				if (dedupKey) {
+					if (seenRtaIds.has(dedupKey)) continue;
+					seenRtaIds.add(dedupKey);
 				}
 				combinedRta.push(tx);
 			}
@@ -4197,6 +4212,7 @@
 								: 'Unknown Account');
 						return {
 							id: parent.id,
+							rowKey: st.id,
 							accountId: parent.account_id,
 							accountName,
 							date: parent.date,
@@ -4223,6 +4239,7 @@
 						: 'Unknown Account');
 				return {
 					id: t.id,
+					rowKey: t.id,
 					accountId: t.account_id,
 					accountName,
 					date: t.date,
@@ -4256,6 +4273,7 @@
 						: 'Unknown Account';
 					return {
 						id: t.id,
+						rowKey: (t as any).occurrence_id || `${t.id}_${t.date}`,
 						accountId: t.account_id,
 						accountName,
 						date: t.date,
@@ -4268,7 +4286,7 @@
 				});
 			}
 
-			// D. Combine, deduplicate by ID, and sort
+			// D. Combine, deduplicate by rowKey/ID, and sort
 			const seenTxIds = new Set<string>();
 			const results: any[] = [];
 			for (const tx of [
@@ -4277,9 +4295,10 @@
 				...matchedSubTxs,
 				...matchedSchedSubTxs
 			]) {
-				if (tx.id) {
-					if (seenTxIds.has(tx.id)) continue;
-					seenTxIds.add(tx.id);
+				const dedupKey = tx.rowKey || tx.id;
+				if (dedupKey) {
+					if (seenTxIds.has(dedupKey)) continue;
+					seenTxIds.add(dedupKey);
 				}
 				results.push(tx);
 			}
@@ -5359,25 +5378,34 @@
 
 		if (option === 'avg_assigned') {
 			const trailing = getTrailing12Months(monthStr);
-			const budgets = monthlyBudgets.filter((b) => b.category_id === catId);
-
-			const matched = budgets.filter((b) => trailing.includes(b.month));
-			if (matched.length === 0) return 0;
-			const sum = matched.reduce((acc, curr) => acc + (curr ? safeNum(curr.budgeted) : 0), 0);
-			return parseFloat((sum / matched.length).toFixed(2));
+			let sum = 0;
+			let count = 0;
+			for (const m of trailing) {
+				const key = `${catId}_${m}`;
+				if (rawMonthlyBudgetsMap.has(key)) {
+					const b = budgetLookupMap.get(key);
+					sum += b ? safeNum(b.budgeted) : 0;
+					count++;
+				}
+			}
+			if (count === 0) return 0;
+			return parseFloat((sum / count).toFixed(2));
 		}
 
 		if (option === 'avg_spent') {
 			const trailing = getTrailing12Months(monthStr);
-			const budgets = monthlyBudgets.filter((b) => b.category_id === catId);
-
-			const matched = budgets.filter((b) => trailing.includes(b.month));
-			if (matched.length === 0) return 0;
-			const sum = matched.reduce(
-				(acc, curr) => acc + (curr ? safeNum(Math.abs(safeNum(curr.activity))) : 0),
-				0
-			);
-			return parseFloat((sum / matched.length).toFixed(2));
+			let sum = 0;
+			let count = 0;
+			for (const m of trailing) {
+				const key = `${catId}_${m}`;
+				if (rawMonthlyBudgetsMap.has(key)) {
+					const b = budgetLookupMap.get(key);
+					sum += b ? safeNum(Math.abs(safeNum(b.activity))) : 0;
+					count++;
+				}
+			}
+			if (count === 0) return 0;
+			return parseFloat((sum / count).toFixed(2));
 		}
 
 		return 0;
@@ -6180,12 +6208,15 @@
 </script>
 
 <svelte:head>
-	<title>Advanced Plan for YNAB</title>
+	{#if !budgetRepository.isEmberSyncMode}
+		<title>Advanced Plan for YNAB</title>
+	{/if}
 </svelte:head>
 
 <svelte:window
 	onmousedowncapture={handleWindowMousedownCapture}
 	onclick={(e) => {
+		if (!isAdvancedPlanActive()) return;
 		if (activeRtaPopupMonth !== null) {
 			const target = e.target as HTMLElement;
 			if (!target.closest('[data-rta-container]')) {
@@ -6262,6 +6293,7 @@
 		}
 	}}
 	onkeydown={(e) => {
+		if (!isAdvancedPlanActive()) return;
 		// Keyboard Shortcuts for Undo/Redo
 		if ((e.ctrlKey || e.metaKey) && !e.altKey) {
 			const isInputFocused =
@@ -6326,9 +6358,10 @@
 />
 
 <div
-	class="ynab-advanced-plan-root absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-slate-100 {isEditingNote
+	class="ynab-advanced-plan-root {targetThemeColor} absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-slate-100 {isEditingNote
 		? 'is-editing-note'
 		: ''}"
+	data-theme={targetThemeColor}
 	style="display: grid; grid-template-rows: auto minmax(0, 1fr);"
 	role="none"
 	onkeydown={(e) => {
@@ -9257,7 +9290,7 @@
 									title={group.group.name}
 								>
 									<div class="flex w-full min-w-0 items-center space-x-2 overflow-hidden">
-										{#if isHiddenGroupLoading}
+										{#if group.group.group_id === 'hidden_group_virtual' && isHiddenGroupLoading}
 											<RefreshCw
 												class="mr-1 h-3.5 w-3.5 animate-spin text-[color:var(--labelPrimary)]"
 											/>

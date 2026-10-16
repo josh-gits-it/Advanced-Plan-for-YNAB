@@ -70,7 +70,12 @@ export class EmberSyncManager {
 	onStatusChange?: (status: EmberSyncStatus, errorMessage: string) => void;
 
 	// Callback to notify sync queue when an in-flight batch write is acknowledged by the bridge
-	onBatchAcknowledged?: (batchId: string, success: boolean, error?: string) => void;
+	onBatchAcknowledged?: (
+		batchId: string,
+		success: boolean,
+		error?: string,
+		createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>
+	) => void;
 
 	// In-memory anti-revert TTL shield for recently edited budgets
 	private recentlyEditedBudgets = new SvelteMap<string, { budgeted: number; timestamp: number }>();
@@ -427,9 +432,9 @@ export class EmberSyncManager {
 		} else if (type === 'UNDO_REDO_STATE') {
 			historyManager.setUndoRedoState(payload.canUndo, payload.canRedo);
 		} else if (type === 'APPLY_NATIVE_BATCH_WRITE_SUCCESS') {
-			const { batchId } = payload || {};
+			const { batchId, createdCategories } = payload || {};
 			if (batchId && this.onBatchAcknowledged) {
-				this.onBatchAcknowledged(batchId, true);
+				this.onBatchAcknowledged(batchId, true, undefined, createdCategories);
 			}
 		} else if (type === 'APPLY_NATIVE_BATCH_WRITE_ERROR') {
 			const { batchId, error: batchError } = payload || {};
@@ -1601,31 +1606,7 @@ export class EmberSyncManager {
 			}
 
 			// ── 8. Scheduled Subtransactions (be_scheduled_subtransactions) ──────
-			const mappedSchedSubTxs = [];
-			for (const st of scheduledSubtransactions) {
-				if (!st || st.is_tombstone) continue;
-				const categoryId = st.entities_subcategory_id;
-				const parentId =
-					st.entities_scheduled_transaction_id ||
-					st.entities_transaction_id ||
-					st.scheduled_transaction_id;
-				const parent = schedTxMap.get(parentId);
-				if (!parent) continue;
-
-				mappedSchedSubTxs.push({
-					id: st.id,
-					budget_id: incomingId,
-					transaction_id: parentId,
-					category_id: categoryId,
-					amount: (st.amount || 0) / 1000,
-					memo: st.memo || '',
-					deleted: false,
-					date: parent.date
-				});
-			}
-
-			// Ingest mapped scheduled subtransactions into Dexie
-			const schedSubTxsToDelete = [];
+			const schedSubTxsToDelete: string[] = [];
 			const schedSubTxsToPut = [];
 			const incomingSchedSubTxIds = new Set<string>();
 
@@ -1635,11 +1616,27 @@ export class EmberSyncManager {
 					schedSubTxsToDelete.push(st.id);
 					continue;
 				}
-				const mapped = mappedSchedSubTxs.find((s) => s.id === st.id);
-				if (mapped) {
-					schedSubTxsToPut.push(mapped);
-					incomingSchedSubTxIds.add(st.id);
-				}
+				const categoryId = st.entities_subcategory_id;
+				const parentId =
+					st.entities_scheduled_transaction_id ||
+					st.entities_transaction_id ||
+					st.scheduled_transaction_id;
+				if (!parentId) continue;
+
+				const parent = schedTxMap.get(parentId);
+				if (!isDelta && !parent) continue;
+
+				schedSubTxsToPut.push({
+					id: st.id,
+					budget_id: incomingId,
+					transaction_id: parentId,
+					category_id: categoryId,
+					amount: (st.amount || 0) / 1000,
+					memo: st.memo || '',
+					deleted: false,
+					...(parent?.date ? { date: parent.date } : {})
+				});
+				incomingSchedSubTxIds.add(st.id);
 			}
 
 			if (!isDelta && scheduledSubtransactions.length > 0) {

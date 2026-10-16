@@ -1110,12 +1110,7 @@ function hookUndoRedoManager(urm) {
 	let lastCanRedo = false;
 	const notify = (source, instance) => {
 		const activeUrm = instance || urm;
-		[
-			0,
-			100,
-			350,
-			800
-		].forEach((delay) => {
+		[0, 150].forEach((delay) => {
 			setTimeout(() => {
 				try {
 					const canUndo = (activeUrm._undoStack?.length || 0) > 0;
@@ -1299,6 +1294,7 @@ function handleApplyNativeBatchWrite(payload) {
 		}
 		const mcbs = getEntitiesFromCollection(getCollectionByName(em, "monthlySubCategoryBudgetsCollection"));
 		const activeBudgetVersionId = bvm.budgetVersionId || bvm.get?.("budgetVersionId");
+		const createdCategories = [];
 		em.performAsSingleChangeSet(() => {
 			for (const payload of items) {
 				const { type, categoryId, month, movementAmount, targetBudgeted, note, goalType, goalTarget, goalCreatedOn, goalTargetMonth, goalNeedsWholeAmount, goalCadence, goalCadenceFrequency, goalDay, isSnoozed } = payload;
@@ -1441,8 +1437,22 @@ function handleApplyNativeBatchWrite(payload) {
 					if (groupId) if (budgetSvc && typeof budgetSvc.createCategory === "function") try {
 						const group = em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
 						if (group) {
-							budgetSvc.createCategory(group, name);
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} via budgetService`);
+							const subCollBefore = getCollectionByName(em, "subCategoriesCollection") || em.subCategories;
+							const existingIds = new Set(getEntitiesFromCollection(subCollBefore).map((s) => s.entityId || s.__entityId || s.id));
+							const created = budgetSvc.createCategory(group, name);
+							let realCategoryId = created?.entityId || created?.__entityId || created?.id || created?.subCategory?.entityId || created?.subCategory?.id || null;
+							if (!realCategoryId) {
+								const matchingSub = getEntitiesFromCollection(getCollectionByName(em, "subCategoriesCollection") || em.subCategories).find((s) => {
+									const sid = s.entityId || s.__entityId || s.id;
+									return sid && !existingIds.has(sid);
+								});
+								realCategoryId = matchingSub?.entityId || matchingSub?.__entityId || matchingSub?.id || null;
+							}
+							if (categoryId) createdCategories.push({
+								tempCategoryId: categoryId,
+								realCategoryId
+							});
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} via budgetService (realId: ${realCategoryId})`);
 						} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Master category group ${groupId} not found for category creation`);
 					} catch (e) {
 						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory failed:`, e);
@@ -1569,7 +1579,8 @@ function handleApplyNativeBatchWrite(payload) {
 			type: "APPLY_NATIVE_BATCH_WRITE_SUCCESS",
 			payload: {
 				batchId,
-				count: items.length
+				count: items.length,
+				createdCategories
 			}
 		});
 	} catch (e) {
@@ -2287,9 +2298,6 @@ function findTransactionRecord(transactionId, owner) {
 	} catch (e) {}
 	return null;
 }
-function wrapTransactionForNativeJump(txRecord) {
-	return txRecord;
-}
 function navigateToTransaction(accountId, transactionId) {
 	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] navigateToTransaction called with accountId: "${accountId}", transactionId: "${transactionId}"`);
 	const owner = getEmberOwner();
@@ -2423,23 +2431,6 @@ window.addEventListener("message", (event) => {
 				}
 				urm.undo();
 			}
-			[
-				0,
-				100,
-				300
-			].forEach((delay) => {
-				setTimeout(() => {
-					try {
-						const curEm = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
-						if (curEm) {
-							const extracted = scrapeEmberMemory(curEm, false);
-							if (extracted) forwardCatalogResponse(extracted, "", "undo");
-						}
-					} catch (err) {
-						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Post-undo scrape failed:`, err.message);
-					}
-				}, delay);
-			});
 		} catch (e) {
 			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native undo:`, e.message);
 		}
@@ -2459,23 +2450,6 @@ window.addEventListener("message", (event) => {
 				}
 				urm.redo();
 			}
-			[
-				0,
-				100,
-				300
-			].forEach((delay) => {
-				setTimeout(() => {
-					try {
-						const curEm = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
-						if (curEm) {
-							const extracted = scrapeEmberMemory(curEm, false);
-							if (extracted) forwardCatalogResponse(extracted, "", "redo");
-						}
-					} catch (err) {
-						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Post-redo scrape failed:`, err.message);
-					}
-				}, delay);
-			});
 		} catch (e) {
 			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native redo:`, e.message);
 		}
@@ -2520,403 +2494,6 @@ bridgePostMessage({
 	namespace: NAMESPACE,
 	type: "PAGE_SCRIPT_READY"
 });
-window.__YNAB_DEBUG_ROUTER = function() {
-	console.log("--- YNAB Router Debug Diagnostics ---");
-	try {
-		for (const sel of [
-			".ember-application",
-			"#ynab-app",
-			".ynab-u.content",
-			"body"
-		]) {
-			const el = sel === "body" ? document.body : document.querySelector(sel);
-			if (el) {
-				const eKeys = [...Object.getOwnPropertyNames(el), ...Object.getOwnPropertySymbols(el)].filter((k) => {
-					const s = typeof k === "symbol" ? k.toString() : String(k);
-					return s.includes("ember") || s.includes("glimmer");
-				});
-				console.log(`[DEBUG] Element "${sel}" Ember/Glimmer keys:`, eKeys);
-				for (const key of eKeys) console.log(`  key "${key.toString()}":`, el[key]);
-			} else console.log(`[DEBUG] Element "${sel}" not found in DOM.`);
-		}
-	} catch (e) {
-		console.error("[DEBUG] Failed to log element properties:", e);
-	}
-	const owner = getEmberOwner();
-	if (!owner) {
-		console.error("[DEBUG] Could not locate Ember owner container.");
-		return;
-	}
-	console.log("[DEBUG] Ember Owner Container:", owner);
-	const router = owner.lookup("service:router") || owner.lookup("service:ynab-router") || owner.lookup("router:main");
-	if (!router) {
-		console.error("[DEBUG] Could not locate router service.");
-		return;
-	}
-	console.log("[DEBUG] Router Service:", router);
-	console.log("[DEBUG] Current Route Name:", router.currentRouteName);
-	console.log("[DEBUG] Current URL:", router.currentURL);
-	try {
-		const routerObject = router._router || router._routerMicronode || router.router;
-		if (routerObject && routerObject.recognizer && routerObject.recognizer.names) console.log("[DEBUG] Available Route Names:", Object.keys(routerObject.recognizer.names));
-	} catch (e) {
-		console.log("[DEBUG] Could not fetch route names:", e);
-	}
-	const budgetVersionId = extractBudgetVersionFromPage();
-	console.log("[DEBUG] Extracted Budget Version ID:", budgetVersionId);
-	const testMonth = "202608";
-	const targetUrl = budgetVersionId ? `/${budgetVersionId}/budget/${testMonth}` : `/budget/${testMonth}`;
-	console.log(`[DEBUG] Target URL for test transition: ${targetUrl}`);
-	console.log("[DEBUG] To test a transition SPA-style directly, run:");
-	console.log(`__YNAB_DEBUG_ROUTER_TRANSITION('${targetUrl}')`);
-};
-window.__YNAB_DEBUG_ROUTER_TRANSITION = function(url) {
-	const owner = getEmberOwner();
-	const router = owner?.lookup("service:router") || owner?.lookup("service:ynab-router") || owner?.lookup("router:main");
-	if (!router) {
-		console.error("[DEBUG] Router not found.");
-		return;
-	}
-	console.log(`[DEBUG] Attempting router.transitionTo('${url}')...`);
-	try {
-		router.transitionTo(url);
-		console.log("[DEBUG] URL transition succeeded!");
-	} catch (e) {
-		console.error("[DEBUG] URL transition failed:", e);
-		const prefix = (router.currentRouteName || "").split(".")[0] || "collab";
-		const budgetVersion = extractBudgetVersionFromPage();
-		const monthParam = url.match(/\/budget\/(\d{6})/)?.[1] || "202608";
-		console.log("[DEBUG] Attempting route name transitions as fallbacks...");
-		const routesToTry = [
-			`${prefix}.budget.index`,
-			`${prefix}.budget`,
-			"budget.index",
-			"budget"
-		];
-		for (const routeName of routesToTry) try {
-			if (budgetVersion && routeName.startsWith(prefix)) {
-				console.log(`[DEBUG] Attempting router.transitionTo('${routeName}', '${budgetVersion}', '${monthParam}')...`);
-				router.transitionTo(routeName, budgetVersion, monthParam);
-				console.log(`[DEBUG] Route name transition '${routeName}' succeeded!`);
-				return;
-			} else {
-				console.log(`[DEBUG] Attempting router.transitionTo('${routeName}', '${monthParam}')...`);
-				router.transitionTo(routeName, monthParam);
-				console.log(`[DEBUG] Route name transition '${routeName}' succeeded!`);
-				return;
-			}
-		} catch (e2) {
-			console.error(`[DEBUG] Route name transition '${routeName}' failed:`, e2);
-		}
-	}
-};
-window.__YNAB_TEST_EMBER_DATA = function() {
-	console.log("--- YNAB Ember Budget ViewModel Mutation Scan ---");
-	const owner = getEmberOwner();
-	if (!owner) {
-		console.error("[DEBUG] Could not locate Ember owner container.");
-		return;
-	}
-	const budgetSvc = owner.lookup("service:budget");
-	if (budgetSvc) {
-		const bvm = budgetSvc.budgetViewModel;
-		if (bvm) try {
-			console.log("[DEBUG] Active Month (Raw):", bvm.month);
-			console.log("[DEBUG] Active Month (String):", bvm.month?.toString());
-			const items = bvm.budgetMonthDisplayItemsCollection?.items || [];
-			console.log(`[DEBUG] Found ${items.length} items in display collection.`);
-			console.log("\n[DEBUG] --- First 5 Subcategory Budgets Natively Read ---");
-			let count = 0;
-			for (const item of items) if (item && !item.isMasterCategory) {
-				const mcb = item.monthlySubCategoryBudget || item.__monthlySubCategoryBudget;
-				const mcbc = item.monthlySubCategoryBudgetCalculation || item.__monthlySubCategoryBudgetCalculation;
-				if (mcb) {
-					count++;
-					console.log(`[DEBUG] Category #${count}: "${item.displayName}"`);
-					console.log(`  - Category ID (item.categoryId):`, item.categoryId);
-					console.log(`  - Category ID (mcb.subCategoryId):`, mcb.subCategoryId);
-					console.log(`  - Assigned (mcb.budgeted):`, mcb.budgeted);
-					console.log(`  - Available (mcbc.balance):`, mcbc ? mcbc.balance : "no calc");
-					console.log(`  - Activity (mcbc.cashOutflows):`, mcbc ? mcbc.cashOutflows : "no calc");
-					if (count >= 5) break;
-				}
-			}
-			console.log("\n[DEBUG] --- Peeking Ember Store ---");
-			const store = owner.lookup("service:ynab-store") || owner.lookup("service:store");
-			if (store) for (const name of ["be_transaction", "transaction"]) try {
-				const peeked = store.peekAll(name);
-				if (peeked) {
-					const arr = peeked.toArray();
-					console.log(`[DEBUG] Peeked model "${name}" count:`, arr.length);
-					if (arr.length > 0) {
-						const sampleTx = arr[0];
-						console.log(`  - Sample transaction ID:`, sampleTx.get("id"));
-						console.log(`  - Sample transaction amount:`, sampleTx.get("amount"));
-						console.log(`  - Sample transaction date:`, sampleTx.get("date"));
-						break;
-					}
-				}
-			} catch (peekErr) {
-				console.log(`  - Failed to peek "${name}":`, peekErr.message);
-			}
-			else console.log("[DEBUG] Store service not found.");
-		} catch (e) {
-			console.error("[DEBUG] Read test failed:", e.message, e.stack);
-		}
-	}
-};
-window.__YNAB_SPY_NATIVE_CLICK = function() {
-	console.log("[SPY] Starting YNAB Native Click Spier...");
-	const owner = getEmberOwner();
-	if (!owner) {
-		console.error("[SPY] Ember owner not found.");
-		return;
-	}
-	const router = owner.lookup("service:router") || owner.lookup("service:ynab-router") || owner.lookup("router:main");
-	if (router && !router.__spied) {
-		router.__spied = true;
-		const originalTransition = router.transitionTo;
-		router.transitionTo = function(...args) {
-			console.warn("[SPY] router.transitionTo called with:", args);
-			console.log("[SPY] Stack trace:", (/* @__PURE__ */ new Error()).stack);
-			return originalTransition.apply(this, args);
-		};
-		console.log("[SPY] Spied on router.transitionTo successfully.");
-	}
-	document.addEventListener("click", (event) => {
-		const activityRow = event.target.closest(".modal-budget-activity-transaction, .ynab-grid-body-row, tr");
-		if (activityRow) {
-			console.log("[SPY] Clicked on row element:", activityRow);
-			try {
-				const viewRegistry = owner.lookup("-view-registry:main") || owner.lookup("service:-view-registry");
-				let view = null;
-				let currentEl = activityRow;
-				while (currentEl && !view) {
-					if (currentEl.id && viewRegistry) view = viewRegistry[currentEl.id];
-					currentEl = currentEl.parentElement;
-				}
-				if (view) {
-					console.log("[SPY] Found Ember/Glimmer view metadata on row element:", view);
-					console.log("  - view.row:", view.row || typeof view.get === "function" && view.get("row"));
-					console.log("  - view.content:", view.content || typeof view.get === "function" && view.get("content"));
-					console.log("  - view.context:", view.context || typeof view.get === "function" && view.get("context"));
-					console.log("  - view.transaction:", view.transaction || typeof view.get === "function" && view.get("transaction"));
-					const rowContent = view.row || typeof view.get === "function" && view.get("row");
-					if (rowContent && typeof rowContent === "object") {
-						console.log("  - view.row.content:", rowContent.content || typeof rowContent.get === "function" && rowContent.get("content"));
-						console.log("  - view.row.transaction:", rowContent.transaction || typeof rowContent.get === "function" && rowContent.get("transaction"));
-					}
-				} else {
-					const eKey = [...Object.getOwnPropertyNames(activityRow), ...Object.getOwnPropertySymbols(activityRow)].find((k) => String(k).includes("ember") || String(k).includes("glimmer"));
-					if (eKey) {
-						const directView = activityRow[eKey];
-						console.log("[SPY] Found direct Glimmer view property:", directView);
-					} else console.log("[SPY] No Ember View found in registry or direct properties.");
-				}
-			} catch (viewErr) {
-				console.warn("[SPY] Failed to dump Ember view properties from DOM element:", viewErr);
-			}
-			try {
-				const accountsController = owner.lookup("controller:accounts");
-				const accountController = owner.lookup("controller:accounts/account");
-				console.log("[SPY] accountsController state prior to/during click:");
-				if (accountsController) {
-					console.log("  - selectedTransactionIds:", accountsController.get("selectedTransactionIds"));
-					console.log("  - selectedTransactionId:", accountsController.get("selectedTransactionId"));
-					console.log("  - focusedTransactionId:", accountsController.get("focusedTransactionId"));
-				}
-				console.log("[SPY] accountController state prior to/during click:");
-				if (accountController) {
-					console.log("  - selectedTransactionIds:", accountController.get("selectedTransactionIds"));
-					console.log("  - selectedTransactionId:", accountController.get("selectedTransactionId"));
-					console.log("  - focusedTransactionId:", accountController.get("focusedTransactionId"));
-					console.log("  - focusedTransaction:", accountController.get("focusedTransaction"));
-				}
-			} catch (e) {
-				console.error("[SPY] Failed to inspect controllers during click:", e);
-			}
-		}
-	}, true);
-};
-window.__YNAB_FIND_JUMP = function() {
-	console.log("--- YNAB Search for jumpToTransaction ---");
-	const owner = getEmberOwner();
-	if (!owner) {
-		console.error("Ember owner not found");
-		return;
-	}
-	const cache = (owner.__container__ || owner).cache || {};
-	for (const key of Object.keys(cache)) {
-		const obj = cache[key];
-		if (obj) try {
-			for (const prop of Object.keys(obj)) try {
-				if (typeof obj[prop] === "function" && prop.includes("jumpToTransaction")) {
-					console.log(`Found jumpToTransaction on cached object "${key}.${prop}":`);
-					console.log(obj[prop].toString());
-				}
-			} catch (e) {}
-			if (typeof obj.jumpToTransaction === "function") {
-				console.log(`Found jumpToTransaction on cached object "${key}":`);
-				console.log(obj.jumpToTransaction.toString());
-			}
-		} catch (e) {}
-	}
-	for (const type of [
-		"controller:accounts",
-		"controller:accounts/account",
-		"service:router",
-		"service:ynab-router",
-		"service:ynab-register",
-		"service:register"
-	]) try {
-		const obj = owner.lookup(type);
-		if (obj) {
-			if (typeof obj.jumpToTransaction === "function") {
-				console.log(`Found jumpToTransaction on looked-up object "${type}":`);
-				console.log(obj.jumpToTransaction.toString());
-			}
-			const proto = Object.getPrototypeOf(obj);
-			if (proto) {
-				for (const prop of Object.getOwnPropertyNames(proto)) if (typeof obj[prop] === "function" && prop.includes("jumpToTransaction")) {
-					console.log(`Found jumpToTransaction on prototype of "${type}" -> "${prop}":`);
-					console.log(obj[prop].toString());
-				}
-			}
-		}
-	} catch (e) {}
-};
-window.__YNAB_TEST_JUMP = function(transactionId) {
-	console.log(`--- YNAB Test Jump for ID: "${transactionId}" ---`);
-	const owner = getEmberOwner();
-	if (!owner) {
-		console.error("[TEST] Ember owner not found");
-		return;
-	}
-	const store = getStoreService(owner);
-	const accountsService = owner.lookup("service:accounts");
-	console.log("[TEST] store found:", !!store, "accountsService:", !!accountsService);
-	const txRecord = findTransactionRecord(transactionId, owner);
-	console.log("[TEST] txRecord found:", !!txRecord);
-	if (!txRecord) {
-		console.warn("[TEST] Record not found in EntityManager or Store cache.");
-		if (store) try {
-			const txModel = store.peekAll("be_transaction").length > 0 ? "be_transaction" : "transaction";
-			const txs = store.peekAll(txModel).toArray();
-			console.log(`[TEST] Total cached transactions in store: ${txs.length}`);
-			console.log("[TEST] First 10 cached transaction IDs:", txs.slice(0, 10).map((t) => t.id || t.get?.("id")));
-		} catch (e) {
-			console.warn("[TEST] Failed to peek all:", e);
-		}
-		return;
-	}
-	const wrappedRecord = wrapTransactionForNativeJump(txRecord);
-	console.log("[TEST] wrappedRecord:", wrappedRecord);
-	console.log("[TEST] wrappedRecord.entityId:", wrappedRecord.entityId);
-	console.log("[TEST] wrappedRecord.accountId:", wrappedRecord.accountId);
-	console.log("[TEST] Calling accountsService.jumpToTransaction...");
-	try {
-		accountsService.jumpToTransaction(wrappedRecord);
-		console.log("[TEST] Called accountsService.jumpToTransaction successfully.");
-	} catch (e) {
-		console.error("[TEST] Call failed with error:", e);
-	}
-};
-window.__YNAB_FIND_STORE = function() {
-	console.log("--- YNAB Search for Store Service ---");
-	const owner = getEmberOwner();
-	if (!owner) {
-		console.error("Ember owner not found");
-		return;
-	}
-	const cache = (owner.__container__ || owner).cache || {};
-	for (const key of Object.keys(cache)) {
-		const obj = cache[key];
-		if (obj && typeof obj.peekRecord === "function" && typeof obj.peekAll === "function") console.log(`Found Store in cache: "${key}"!`);
-	}
-	for (const cand of [
-		"service:store",
-		"store:main",
-		"service:ynab-store",
-		"service:-store",
-		"store:ynab",
-		"store:application",
-		"service:data-store",
-		"service:ember-data"
-	]) try {
-		const obj = owner.lookup(cand);
-		if (obj && typeof obj.peekRecord === "function" && typeof obj.peekAll === "function") console.log(`Found Store via lookup("${cand}")!`);
-	} catch (e) {}
-};
-window.__YNAB_DUMP_SERVICES = function() {
-	console.log("--- YNAB Dump Services and Cache Keys ---");
-	const owner = getEmberOwner();
-	if (!owner) {
-		console.error("Ember owner not found");
-		return;
-	}
-	const cache = (owner.__container__ || owner).cache || {};
-	console.log(`Total cached objects in container: ${Object.keys(cache).length}`);
-	const keys = Object.keys(cache).sort();
-	console.log("All cached keys:", keys);
-	const storeLikeKeys = keys.filter((k) => k.includes("store") || k.includes("database") || k.includes("entity") || k.includes("data") || k.includes("schema") || k.includes("record"));
-	console.log("Store-like cached keys:", storeLikeKeys);
-	for (const key of storeLikeKeys) try {
-		const obj = cache[key];
-		if (obj) {
-			const methods = [];
-			for (const prop in obj) if (typeof obj[prop] === "function") methods.push(prop);
-			console.log(`  key "${key}" methods:`, methods);
-		}
-	} catch (e) {}
-};
-window.__YNAB_FIND_ENTITY_MANAGER = function() {
-	console.log("--- YNAB Search for Entity Manager ---");
-	const owner = getEmberOwner();
-	if (!owner) {
-		console.error("Ember owner not found");
-		return;
-	}
-	const cache = (owner.__container__ || owner).cache || {};
-	for (const key of Object.keys(cache)) {
-		const obj = cache[key];
-		if (obj) try {
-			if (typeof obj.getTransactionById === "function" || typeof obj.getTransactionByEntityId === "function" || typeof obj.getTransactionsByAccountId === "function") {
-				console.log(`Found Entity Manager in cache: "${key}"!`);
-				const methods = [];
-				for (const prop in obj) if (typeof obj[prop] === "function") methods.push(prop);
-				console.log(`  methods:`, methods);
-			}
-			if (typeof obj.getEntityManager === "function") {
-				console.log(`Found getEntityManager() on cached key: "${key}"!`);
-				try {
-					const em = obj.getEntityManager();
-					console.log("  Successfully retrieved entity manager:", em);
-					const emMethods = [];
-					for (const prop in em) if (typeof em[prop] === "function") emMethods.push(prop);
-					console.log(`  entity manager methods:`, emMethods);
-				} catch (e) {}
-			}
-		} catch (e) {}
-	}
-};
-window.__YNAB_INSPECT_ACCOUNTS = function() {
-	console.log("--- Inspect service:accounts ---");
-	const owner = getEmberOwner();
-	if (!owner) return;
-	const accountsService = owner.lookup("service:accounts");
-	if (!accountsService) {
-		console.error("service:accounts not found");
-		return;
-	}
-	console.log("accountsService:", accountsService);
-	const keys = Object.keys(accountsService);
-	console.log("Properties:", keys);
-	for (const key of keys) try {
-		const val = accountsService[key];
-		if (val && typeof val === "object") console.log(`  - ${key} (Object):`, Object.keys(val).slice(0, 15));
-		else console.log(`  - ${key} (${typeof val}):`, val);
-	} catch (e) {}
-};
 [
 	3e3,
 	6e3,
