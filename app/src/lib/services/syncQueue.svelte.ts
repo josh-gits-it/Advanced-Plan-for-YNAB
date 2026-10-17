@@ -1,5 +1,12 @@
 import { browser } from '$app/environment';
-import { db, type MonthlyBudget, type Category } from '../db';
+import {
+	db,
+	type MonthlyBudget,
+	type Category,
+	type SyncQueueItem,
+	isBudgetAssignmentItem
+} from '../db';
+export { isBudgetAssignmentItem };
 import { parseCategoryNote, getGroupBudgetStatus } from '../utils';
 import { budgetRepository } from './budgetRepository.svelte';
 import { emberSync } from './emberSync.svelte';
@@ -72,6 +79,10 @@ class SyncManager {
 				createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>
 			) => {
 				this.acknowledgeBatch(batchId, success, error, createdCategories);
+			};
+
+			emberSync.onBudgetSwitched = () => {
+				this.updateQueueLength();
 			};
 
 			// Automatically tag newly created queue items with the active budget ID
@@ -242,6 +253,7 @@ class SyncManager {
 					existingItem.movement_amount = prevMovement + movementAmount;
 
 					existingItem.budgeted = parsedBudgeted;
+					existingItem.operation_type = 'budget';
 					if (!existingItem.budget_id && currentBudgetId) {
 						existingItem.budget_id = currentBudgetId;
 					}
@@ -257,6 +269,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: categoryId,
 						month,
+						operation_type: 'budget',
 						budgeted: parsedBudgeted,
 						movement_amount: movementAmount,
 						status: 'pending',
@@ -272,6 +285,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: categoryId,
 					month,
+					operation_type: 'budget',
 					budgeted: parsedBudgeted,
 					movement_amount: movementAmount,
 					status: 'pending',
@@ -368,6 +382,7 @@ class SyncManager {
 						const prevMovement = existingItem.movement_amount ?? 0;
 						existingItem.movement_amount = prevMovement + movementAmount;
 						existingItem.budgeted = parsedBudgeted;
+						existingItem.operation_type = 'budget';
 						if (!existingItem.budget_id && currentBudgetId) {
 							existingItem.budget_id = currentBudgetId;
 						}
@@ -378,6 +393,7 @@ class SyncManager {
 						await db.sync_queue.add({
 							category_id: u.categoryId,
 							month: u.month,
+							operation_type: 'budget',
 							budgeted: parsedBudgeted,
 							movement_amount: movementAmount,
 							status: 'pending',
@@ -389,6 +405,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: u.categoryId,
 						month: u.month,
+						operation_type: 'budget',
 						budgeted: parsedBudgeted,
 						movement_amount: movementAmount,
 						status: 'pending',
@@ -428,7 +445,7 @@ class SyncManager {
 			'info'
 		);
 
-		await db.transaction('rw', [db.sync_queue, db.categories], async () => {
+		await db.transaction('rw', [db.sync_queue, db.categories, db.monthly_budgets], async () => {
 			// 1. Update local category model optimistically
 			const category = await db.categories.get(categoryId);
 			if (category) {
@@ -445,6 +462,38 @@ class SyncManager {
 				}
 				if (categoryName) category.name = categoryName;
 				await db.categories.put(category);
+			}
+
+			// 1b. Clear stale native goal calculation fields on months prior to goalCreatedOn (or all months when deleting a target)
+			const existingBudgets = await db.monthly_budgets
+				.where('category_id')
+				.equals(categoryId)
+				.toArray();
+			const budgetsToUpdate = [];
+			for (const mb of existingBudgets) {
+				if (goalType === null || (goalCreatedOn && mb.month.localeCompare(goalCreatedOn) < 0)) {
+					if (
+						mb.goal_target !== null ||
+						mb.goal_under_funded !== null ||
+						mb.goal_percentage_complete !== null
+					) {
+						mb.goal_target = null;
+						mb.goal_under_funded = null;
+						mb.goal_percentage_complete = null;
+						mb.goal_overall_left = null;
+						mb.goal_overall_funded = null;
+						budgetsToUpdate.push(mb);
+					}
+				} else if (goalCreatedOn && mb.month.localeCompare(goalCreatedOn) >= 0) {
+					// Clear cached native calc so optimistic UI immediately recalculates using the new target amount
+					mb.goal_target = null;
+					mb.goal_under_funded = null;
+					mb.goal_percentage_complete = null;
+					budgetsToUpdate.push(mb);
+				}
+			}
+			if (budgetsToUpdate.length > 0) {
+				await db.monthly_budgets.bulkPut(budgetsToUpdate);
 			}
 
 			// 2. Check for existing pending target config item for this category to collapse/overwrite
@@ -465,6 +514,7 @@ class SyncManager {
 					if (goalCreatedOn !== undefined) {
 						existingItem.goal_created_on = goalCreatedOn;
 					}
+					existingItem.operation_type = 'target';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -477,6 +527,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: categoryId,
 						month: 'target',
+						operation_type: 'target',
 						goal_type: goalType,
 						goal_target: goalTarget,
 						goal_created_on: goalCreatedOn,
@@ -497,6 +548,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: categoryId,
 					month: 'target',
+					operation_type: 'target',
 					goal_type: goalType,
 					goal_target: goalTarget,
 					goal_created_on: goalCreatedOn,
@@ -568,6 +620,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.goal_snoozed_at = snoozeVal;
+					existingItem.operation_type = 'snooze';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -575,6 +628,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: categoryId,
 						month: queueMonthKey,
+						operation_type: 'snooze',
 						goal_snoozed_at: snoozeVal,
 						status: 'pending',
 						timestamp: Date.now()
@@ -584,6 +638,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: categoryId,
 					month: queueMonthKey,
+					operation_type: 'snooze',
 					goal_snoozed_at: snoozeVal,
 					status: 'pending',
 					timestamp: Date.now()
@@ -623,6 +678,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.note = note;
+					existingItem.operation_type = 'note';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -631,6 +687,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: categoryId,
 						month: 'note',
+						operation_type: 'note',
 						note,
 						status: 'pending',
 						timestamp: Date.now()
@@ -644,6 +701,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: categoryId,
 					month: 'note',
+					operation_type: 'note',
 					note,
 					status: 'pending',
 					timestamp: Date.now()
@@ -699,6 +757,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.note = note;
+					existingItem.operation_type = 'month_note';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					if (currentBudgetId && !existingItem.budget_id) existingItem.budget_id = currentBudgetId;
@@ -709,6 +768,7 @@ class SyncManager {
 						budget_id: currentBudgetId,
 						category_id: month,
 						month: 'month_note',
+						operation_type: 'month_note',
 						note,
 						status: 'pending',
 						timestamp: Date.now()
@@ -720,6 +780,7 @@ class SyncManager {
 					budget_id: currentBudgetId,
 					category_id: month,
 					month: 'month_note',
+					operation_type: 'month_note',
 					note,
 					status: 'pending',
 					timestamp: Date.now()
@@ -765,6 +826,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.category_name = trimmedName;
+					existingItem.operation_type = 'rename_category';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -772,6 +834,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: categoryId,
 						month: 'rename_category',
+						operation_type: 'rename_category',
 						category_name: trimmedName,
 						status: 'pending',
 						timestamp: Date.now()
@@ -781,6 +844,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: categoryId,
 					month: 'rename_category',
+					operation_type: 'rename_category',
 					category_name: trimmedName,
 					status: 'pending',
 					timestamp: Date.now()
@@ -821,6 +885,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.is_hidden = true;
+					existingItem.operation_type = 'hide_category';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -828,6 +893,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: categoryId,
 						month: 'hide_category',
+						operation_type: 'hide_category',
 						is_hidden: true,
 						status: 'pending',
 						timestamp: Date.now()
@@ -837,6 +903,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: categoryId,
 					month: 'hide_category',
+					operation_type: 'hide_category',
 					is_hidden: true,
 					status: 'pending',
 					timestamp: Date.now()
@@ -877,6 +944,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.is_hidden = false;
+					existingItem.operation_type = 'unhide_category';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -884,6 +952,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: categoryId,
 						month: 'unhide_category',
+						operation_type: 'unhide_category',
 						is_hidden: false,
 						status: 'pending',
 						timestamp: Date.now()
@@ -893,6 +962,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: categoryId,
 					month: 'unhide_category',
+					operation_type: 'unhide_category',
 					is_hidden: false,
 					status: 'pending',
 					timestamp: Date.now()
@@ -926,6 +996,7 @@ class SyncManager {
 			await db.sync_queue.add({
 				category_id: categoryId,
 				month: 'delete_category',
+				operation_type: 'delete_category',
 				status: 'pending',
 				timestamp: Date.now()
 			});
@@ -1016,6 +1087,7 @@ class SyncManager {
 					category_group_id: groupId,
 					category_name: trimmedName,
 					month: 'create_category',
+					operation_type: 'create_category',
 					status: 'pending',
 					timestamp: Date.now()
 				});
@@ -1060,6 +1132,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.category_name = trimmedName;
+					existingItem.operation_type = 'rename_master_category';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -1067,6 +1140,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: groupId,
 						month: 'rename_master_category',
+						operation_type: 'rename_master_category',
 						category_name: trimmedName,
 						status: 'pending',
 						timestamp: Date.now()
@@ -1076,6 +1150,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: groupId,
 					month: 'rename_master_category',
+					operation_type: 'rename_master_category',
 					category_name: trimmedName,
 					status: 'pending',
 					timestamp: Date.now()
@@ -1116,6 +1191,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.is_hidden = true;
+					existingItem.operation_type = 'hide_master_category';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -1123,6 +1199,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: groupId,
 						month: 'hide_master_category',
+						operation_type: 'hide_master_category',
 						is_hidden: true,
 						status: 'pending',
 						timestamp: Date.now()
@@ -1132,6 +1209,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: groupId,
 					month: 'hide_master_category',
+					operation_type: 'hide_master_category',
 					is_hidden: true,
 					status: 'pending',
 					timestamp: Date.now()
@@ -1172,6 +1250,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.is_hidden = false;
+					existingItem.operation_type = 'unhide_master_category';
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
@@ -1179,6 +1258,7 @@ class SyncManager {
 					await db.sync_queue.add({
 						category_id: groupId,
 						month: 'unhide_master_category',
+						operation_type: 'unhide_master_category',
 						is_hidden: false,
 						status: 'pending',
 						timestamp: Date.now()
@@ -1188,6 +1268,7 @@ class SyncManager {
 				await db.sync_queue.add({
 					category_id: groupId,
 					month: 'unhide_master_category',
+					operation_type: 'unhide_master_category',
 					is_hidden: false,
 					status: 'pending',
 					timestamp: Date.now()
@@ -1230,6 +1311,7 @@ class SyncManager {
 			await db.sync_queue.add({
 				category_id: groupId,
 				month: 'delete_master_category',
+				operation_type: 'delete_master_category',
 				status: 'pending',
 				timestamp: Date.now()
 			});
@@ -1340,7 +1422,7 @@ class SyncManager {
 				});
 
 				const batchPayloads = pendingItems.map((item) => {
-					if (item.month === 'target') {
+					if (item.operation_type === 'target' || item.month === 'target') {
 						return {
 							type: 'target',
 							categoryId: item.category_id,
@@ -1353,69 +1435,105 @@ class SyncManager {
 							goalCadenceFrequency: item.goal_cadence_frequency ?? null,
 							goalDay: item.goal_day ?? null
 						};
-					} else if (item.month === 'note') {
+					} else if (item.operation_type === 'note' || item.month === 'note') {
 						return {
 							type: 'note',
 							categoryId: item.category_id,
 							note: item.note || null
 						};
-					} else if (item.month === 'month_note') {
+					} else if (item.operation_type === 'month_note' || item.month === 'month_note') {
 						return {
 							type: 'month_note',
 							categoryId: item.category_id,
 							month: item.category_id,
 							note: item.note || null
 						};
-					} else if (item.month === 'rename_category' || item.month === 'rename') {
+					} else if (
+						item.operation_type === 'rename_category' ||
+						item.month === 'rename_category' ||
+						item.month === 'rename'
+					) {
 						return {
 							type: 'rename_category',
 							categoryId: item.category_id,
 							name: item.category_name || ''
 						};
-					} else if (item.month === 'rename_master_category' || item.month === 'rename_group') {
+					} else if (
+						item.operation_type === 'rename_master_category' ||
+						item.month === 'rename_master_category' ||
+						item.month === 'rename_group'
+					) {
 						return {
 							type: 'rename_master_category',
 							categoryId: item.category_id,
 							name: item.category_name || ''
 						};
-					} else if (item.month === 'hide_category' || item.month === 'hide') {
+					} else if (
+						item.operation_type === 'hide_category' ||
+						item.month === 'hide_category' ||
+						item.month === 'hide'
+					) {
 						return {
 							type: 'hide_category',
 							categoryId: item.category_id
 						};
-					} else if (item.month === 'unhide_category' || item.month === 'unhide') {
+					} else if (
+						item.operation_type === 'unhide_category' ||
+						item.month === 'unhide_category' ||
+						item.month === 'unhide'
+					) {
 						return {
 							type: 'unhide_category',
 							categoryId: item.category_id
 						};
-					} else if (item.month === 'hide_master_category' || item.month === 'hide_group') {
+					} else if (
+						item.operation_type === 'hide_master_category' ||
+						item.month === 'hide_master_category' ||
+						item.month === 'hide_group'
+					) {
 						return {
 							type: 'hide_master_category',
 							categoryId: item.category_id
 						};
-					} else if (item.month === 'unhide_master_category' || item.month === 'unhide_group') {
+					} else if (
+						item.operation_type === 'unhide_master_category' ||
+						item.month === 'unhide_master_category' ||
+						item.month === 'unhide_group'
+					) {
 						return {
 							type: 'unhide_master_category',
 							categoryId: item.category_id
 						};
-					} else if (item.month === 'delete_category' || item.month === 'delete') {
+					} else if (
+						item.operation_type === 'delete_category' ||
+						item.month === 'delete_category' ||
+						item.month === 'delete'
+					) {
 						return {
 							type: 'delete_category',
 							categoryId: item.category_id
 						};
-					} else if (item.month === 'delete_master_category' || item.month === 'delete_group') {
+					} else if (
+						item.operation_type === 'delete_master_category' ||
+						item.month === 'delete_master_category' ||
+						item.month === 'delete_group'
+					) {
 						return {
 							type: 'delete_master_category',
 							categoryId: item.category_id
 						};
-					} else if (item.month === 'create_category' || item.month === 'create') {
+					} else if (
+						item.operation_type === 'create_category' ||
+						item.month === 'create_category' ||
+						item.month === 'create'
+					) {
 						return {
 							type: 'create_category',
 							categoryId: item.category_id,
 							groupId: item.category_group_id,
 							name: item.category_name || 'New Category'
 						};
-					} else if (item.month.endsWith('_snooze')) {
+					} else if (item.operation_type === 'snooze' || item.month.endsWith('_snooze')) {
 						const realMonth = item.month.replace('_snooze', '');
 						return {
 							type: 'snooze',
@@ -1535,7 +1653,12 @@ class SyncManager {
 
 						// Keep recent edit timestamp fresh so post-write settlement window is fully protected
 						for (const item of pendingItems) {
-							if (item.budgeted !== undefined && item.category_id && item.month) {
+							if (
+								isBudgetAssignmentItem(item) &&
+								item.budgeted !== undefined &&
+								item.category_id &&
+								item.month
+							) {
 								emberSync.recordRecentEdit(
 									item.category_id,
 									item.month,
@@ -1704,6 +1827,49 @@ class SyncManager {
 	}
 
 	/**
+	 * Returns true if an item is an actual monthly budget assignment,
+	 * rather than metadata, category structure, note, or target mutation.
+	 */
+	isBudgetAssignmentItem(item: SyncQueueItem): boolean {
+		return isBudgetAssignmentItem(item);
+	}
+
+	/**
+	 * Reverts pending budget mutations in the local DB.
+	 * Only targets actual monthly budget assignments, leaving structural operations intact.
+	 */
+	async revertPendingMutations(): Promise<void> {
+		const pendingItems = await db.sync_queue.toArray();
+		const budgetItems = pendingItems.filter(isBudgetAssignmentItem);
+		if (budgetItems.length > 0) {
+			const ids = budgetItems.map((i) => i.id).filter((id): id is number => id !== undefined);
+			await db.sync_queue.bulkDelete(ids);
+			await this.updateQueueLength();
+		}
+	}
+
+	/**
+	 * Clears all pending or failed items from the sync queue for the active budget.
+	 */
+	async clearQueue(): Promise<void> {
+		this.addLog('Manual Action: Clearing sync queue.', 'warn');
+		const activeBudgetId = emberSync.activeBudgetId;
+		if (activeBudgetId) {
+			const items = await db.sync_queue
+				.filter((i) => !i.budget_id || i.budget_id === activeBudgetId)
+				.toArray();
+			const ids = items.map((i) => i.id).filter((id): id is number => id !== undefined);
+			if (ids.length > 0) {
+				await db.sync_queue.bulkDelete(ids);
+			}
+		} else {
+			await db.sync_queue.clear();
+		}
+		await this.updateQueueLength();
+		this._status = 'idle';
+	}
+
+	/**
 	 * Resets all failed queue items to pending and restarts the sync worker.
 	 */
 	async retryQueue(): Promise<void> {
@@ -1826,6 +1992,7 @@ class SyncManager {
 								if (existingItem) {
 									if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 										existingItem.budgeted = newBudgeted;
+										existingItem.operation_type = 'budget';
 										existingItem.timestamp = Date.now();
 										existingItem.status = 'pending';
 										await db.sync_queue.put(existingItem);
@@ -1833,6 +2000,7 @@ class SyncManager {
 										await db.sync_queue.add({
 											category_id: cat.category_id,
 											month,
+											operation_type: 'budget',
 											budgeted: newBudgeted,
 											status: 'pending',
 											timestamp: Date.now()
@@ -1842,6 +2010,7 @@ class SyncManager {
 									await db.sync_queue.add({
 										category_id: cat.category_id,
 										month,
+										operation_type: 'budget',
 										budgeted: newBudgeted,
 										status: 'pending',
 										timestamp: Date.now()

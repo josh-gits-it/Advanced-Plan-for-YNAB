@@ -1,16 +1,14 @@
 <script lang="ts">
 	import {
 		db,
-		type CategoryGroup,
 		type Category,
 		type MonthlyBudget,
-		type SyncQueueItem,
 		type MonthlyMetadata,
 		type Transaction
 	} from '$lib/db';
-	import { syncManager, type SyncLog } from '$lib/services/syncQueue.svelte';
+	import { syncManager } from '$lib/services/syncQueue.svelte';
 	import { historyManager, type HistorySubUpdate } from '$lib/services/history.svelte';
-	import { generateMockYnabResponse, ingestYnabBudget } from '$lib/services/ynabSync';
+	import { generateMockYnabResponse } from '$lib/services/ynabSync';
 	import {
 		formatCurrency,
 		formatMonthHeader,
@@ -19,7 +17,6 @@
 		getGroupBudgetStatus,
 		getGroupCompanionSettings,
 		evaluateMathExpression,
-		safeEvaluate,
 		getTodayDateStr
 	} from '$lib/utils';
 
@@ -85,54 +82,24 @@
 	import {
 		ChevronDown,
 		ChevronRight,
-		ChevronLeft,
 		AlertTriangle,
-		Plus,
-		HelpCircle,
 		Calendar,
-		FolderOpen,
 		Info,
-		CheckSquare,
-		Square,
-		AlertCircle,
 		Settings,
-		Eye,
-		EyeOff,
-		Clock,
-		FileCheck,
-		TrendingUp,
-		DollarSign,
 		RefreshCw,
-		BookOpen,
 		Search,
 		Sparkles,
-		Terminal,
 		Activity,
 		Check,
 		X,
 		Target,
-		Calculator,
-		Maximize,
-		Minimize,
-		Sun,
-		Moon,
-		Monitor,
-		ExternalLink,
-		Trash2,
 		Undo,
 		Redo,
 		FileText,
 		Link,
 		Unlink,
-		Wifi,
-		WifiOff,
-		Database,
-		Wallet,
-		Sliders,
-		CheckCircle,
 		Zap,
-		ArrowRight,
-		ArrowLeft
+		ArrowRight
 	} from '@lucide/svelte';
 
 	function safeNum(val: any): number {
@@ -1293,11 +1260,29 @@
 				? `${currentMonthStr}-01`
 				: currentMonthStr;
 
-		const createdOn = targetFormCreationMonth
+		const existingCreatedOn = category.goal_created_on || category.goal_creation_month || null;
+		const normalizedFormCreationMonth = targetFormCreationMonth
 			? targetFormCreationMonth.length === 7
 				? `${targetFormCreationMonth}-01`
 				: targetFormCreationMonth
-			: category.goal_created_on || category.goal_creation_month || effectiveMonth;
+			: null;
+		const normalizedOriginalCreationMonth = targetOriginalCreationMonth
+			? targetOriginalCreationMonth.length === 7
+				? `${targetOriginalCreationMonth}-01`
+				: targetOriginalCreationMonth
+			: null;
+
+		let createdOn: string;
+		if (
+			normalizedFormCreationMonth &&
+			normalizedFormCreationMonth !== normalizedOriginalCreationMonth
+		) {
+			createdOn = normalizedFormCreationMonth;
+		} else if (existingCreatedOn && effectiveMonth.localeCompare(existingCreatedOn) > 0) {
+			createdOn = effectiveMonth;
+		} else {
+			createdOn = normalizedFormCreationMonth || existingCreatedOn || effectiveMonth;
+		}
 
 		await syncManager.updateTarget(
 			categoryId,
@@ -2309,11 +2294,22 @@
 			groups.filter((g) => g.hidden && !g.deleted).map((g) => g.group_id)
 		);
 
+		// Pre-group non-hidden, non-deleted categories by group_id in a single O(C) pass
+		const catsByGroup = new Map<string, Category[]>();
+		for (const c of filteredCats) {
+			if (!c.hidden && !c.deleted) {
+				const list = catsByGroup.get(c.group_id);
+				if (list) {
+					list.push(c);
+				} else {
+					catsByGroup.set(c.group_id, [c]);
+				}
+			}
+		}
+
 		const mappedVisible = visibleGroupsList
 			.map((g) => {
-				const groupCats = filteredCats.filter(
-					(c) => c.group_id === g.group_id && !c.hidden && !c.deleted
-				);
+				const groupCats = catsByGroup.get(g.group_id) || [];
 
 				const rows = groupCats.map((c) => {
 					const rowBudgets: Record<string, MonthlyBudget> = {};
@@ -2409,6 +2405,15 @@
 			}
 		> = {};
 
+		const schedMonthSums = new Map<string, number>();
+		if (settingsService.enableScheduledInActivity) {
+			for (const tx of budgetRepository.scheduledTransactions) {
+				if (!tx.category_id || !tx.date || tx.deleted || (tx as any).is_deleted) continue;
+				const month = tx.date.slice(0, 7) + '-01';
+				schedMonthSums.set(month, (schedMonthSums.get(month) || 0) + tx.amount);
+			}
+		}
+
 		for (const m of visibleMonths) {
 			let budgeted = 0;
 			let activity = 0;
@@ -2437,16 +2442,7 @@
 				rawAvailableTotal += uncat.balance;
 			}
 
-			let schedMonthSum = 0;
-			if (settingsService.enableScheduledInActivity) {
-				for (const tx of budgetRepository.scheduledTransactions) {
-					if (!tx.category_id || !tx.date || tx.deleted || (tx as any).is_deleted) continue;
-					const month = tx.date.slice(0, 7) + '-01';
-					if (month === m) {
-						schedMonthSum += tx.amount;
-					}
-				}
-			}
+			const schedMonthSum = schedMonthSums.get(m) || 0;
 
 			stats[m] = {
 				budgeted,
@@ -2486,18 +2482,20 @@
 		// Pre-compute scheduled inflow per month in a single O(k) pass, where k = scheduled
 		// transactions. Previously getScheduledInflowForMonth() was called once per month in
 		// each of the two loops below, running the full .filter().reduce() every time.
+		const currentYearMonth = currentMonthStr.slice(0, 7);
 		const scheduledInflowByMonth = new Map<string, number>();
 		if (settingsService.enableScheduledInActivity && incomeCategoryIds.length > 0) {
 			for (const tx of budgetRepository.scheduledTransactions) {
 				if (!tx.category_id || !tx.date || tx.deleted || (tx as any).is_deleted) continue;
 				if (!incomeCategoryIds.includes(tx.category_id)) continue;
 				const yearMonth = tx.date.slice(0, 7);
-				// If YNAB has populated upcoming_instances, use it to determine whether
-				// this specific occurrence has already been cleared. Cleared occurrences
-				// are removed from upcoming_instances by YNAB, so if this month's date
-				// doesn't appear there the transaction was already counted in
-				// meta.immediate_income and we must not add it again.
-				if (tx.upcoming_instances && tx.upcoming_instances.length > 0) {
+				// YNAB only populates upcoming_instances for the near term (~30 days), so only
+				// consult it for the current/past month to avoid dropping projected future months.
+				if (
+					yearMonth <= currentYearMonth &&
+					tx.upcoming_instances &&
+					tx.upcoming_instances.length > 0
+				) {
 					const stillUpcoming = tx.upcoming_instances.some((d: string) => d.startsWith(yearMonth));
 					if (!stillUpcoming) continue;
 				}
@@ -2675,28 +2673,11 @@
 	});
 
 	$effect(() => {
-		if (typeof window !== 'undefined') {
+		if (import.meta.env.DEV && typeof window !== 'undefined') {
 			(window as any).rtaBreakdowns = rtaBreakdowns;
 			(window as any).currentMonthStr = currentMonthStr;
 			(window as any).db = db;
 		}
-	});
-
-	function getTimestamp(): string {
-		const d = new Date();
-		return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
-	}
-
-	$effect(() => {
-		console.log(
-			`[${getTimestamp()}] [Advanced Plan Svelte] uncategorizedTransactions updated:`,
-			uncategorizedTransactions.length,
-			uncategorizedTransactions
-		);
-		console.log(
-			`[${getTimestamp()}] [Advanced Plan Svelte] showUncategorizedRow is:`,
-			showUncategorizedRow
-		);
 	});
 
 	// Sync active month from native YNAB URL when Multi-Month view is activated
@@ -3762,60 +3743,6 @@
 		}
 	}
 
-	// Helper to dynamically format log messages to clean natural language elements
-	function formatLogMessage(msg: string): string {
-		let html = msg;
-		// Bold double quoted parts
-		html = html.replace(/"([^"]+)"/g, '<strong class="text-slate-100 font-semibold">$1</strong>');
-		// Format specific dates like 2026-05
-		html = html.replace(/\b(\d{4}-\d{2})\b/g, (match) => {
-			return `<span class="px-1.5 py-0.5 rounded bg-slate-800/80 text-[10.5px] font-semibold text-slate-300 font-sans select-none border border-slate-850/50">${formatMonthHeader(match)}</span>`;
-		});
-		// Highlight money values
-		html = html.replace(
-			/\$(\d+(?:\.\d{2})?)/g,
-			'<strong class="text-indigo-400 font-mono font-bold">$$$1</strong>'
-		);
-		// Highlight arrows
-		html = html.replace(/→/g, '<span class="text-slate-500 font-bold mx-1">→</span>');
-		return html;
-	}
-
-	function handleEditTargetInYnab(categoryId: string) {
-		const budgetId = emberSync.activeBudgetId || 'mock-ynab-budget-id';
-		const monthParam = (inspectorMonth || currentMonthStr).replace(/-/g, '').slice(0, 6);
-		const ynabUrl = `https://app.ynab.com/${budgetId}/budget/${monthParam}`;
-
-		if (window.opener) {
-			try {
-				// Send postMessage directly. The Chrome extension background worker will activate and focus the tab/window.
-				window.opener.postMessage(
-					{
-						type: 'YNAB_NAVIGATE_BUDGET',
-						budgetId,
-						month: monthParam,
-						categoryId
-					},
-					'https://app.ynab.com'
-				);
-
-				syncManager.addLog(
-					`Sent target edit request to YNAB parent tab for category "${selectedCategoryName}" (${monthParam}).`,
-					'success'
-				);
-				return;
-			} catch (e) {
-				console.warn('Failed to postMessage to opener:', e);
-			}
-		}
-
-		window.open(ynabUrl, '_blank');
-		syncManager.addLog(
-			`Opened YNAB budget page in a new window for category "${selectedCategoryName}".`,
-			'info'
-		);
-	}
-
 	// Move Money Modal States
 	let showMoveMoneyModal = $state(false);
 	let moveMoneySourceCatId = $state('');
@@ -4590,6 +4517,15 @@
 			};
 		}
 
+		// Enforce target creation month constraint before reading monthly calculation fields
+		if (
+			goal_creation_month &&
+			typeof goal_creation_month === 'string' &&
+			monthStr.localeCompare(goal_creation_month) < 0
+		) {
+			return null;
+		}
+
 		// Query current month budget stats reactively
 		const budgetForMonth = budgetLookupMap.get(`${category_id}_${monthStr}`);
 
@@ -4661,15 +4597,6 @@
 				: typeof goal_target === 'string'
 					? parseFloat(goal_target) || 0
 					: 0;
-
-		// Enforce target creation month constraint
-		if (
-			goal_creation_month &&
-			typeof goal_creation_month === 'string' &&
-			monthStr.localeCompare(goal_creation_month) < 0
-		) {
-			return null;
-		}
 
 		// Find current month budget stats reactively (already defined above)
 		const assigned = budgetForMonth ? safeNum(budgetForMonth.budgeted) : 0;
@@ -6517,7 +6444,7 @@
 								</div>
 							</th>
 
-							{#each visibleMonths as mDate, mIdx (mDate)}
+							{#each visibleMonths as mDate (mDate)}
 								{@const isCurrent = mDate === currentMonthStr}
 								{@const isOdd = parseInt(mDate.split('-')[1]) % 2 === 1}
 								{@const solidBg = isCurrent
@@ -6924,7 +6851,7 @@
 						<tr
 							class="border-b border-slate-800 bg-ynab-bg-even-header text-[9px] font-bold text-slate-400 uppercase select-none"
 						>
-							{#each visibleMonths as mDate, mIdx (mDate)}
+							{#each visibleMonths as mDate (mDate)}
 								{@const isCurrent = mDate === currentMonthStr}
 								{@const isOdd = parseInt(mDate.split('-')[1]) % 2 === 1}
 								{@const solidBg = isCurrent
@@ -7102,6 +7029,8 @@
 												<div class="flex items-center justify-between">
 													<div
 														class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 cursor-pointer items-center space-x-1.5"
+														role="button"
+														tabindex="0"
 														onclick={(e) => {
 															if (
 																currentGroup &&
@@ -7115,6 +7044,24 @@
 																	true,
 																	!!currentGroup.hidden
 																);
+															}
+														}}
+														onkeydown={(e) => {
+															if (e.key === 'Enter' || e.key === ' ') {
+																if (
+																	currentGroup &&
+																	currentGroup.group_id !== 'hidden_group_virtual'
+																) {
+																	e.preventDefault();
+																	e.stopPropagation();
+																	openEditCategoryModal(
+																		currentGroup.group_id,
+																		currentGroup.name,
+																		e.currentTarget,
+																		true,
+																		!!currentGroup.hidden
+																	);
+																}
 															}
 														}}
 													>
@@ -7478,6 +7425,8 @@
 														>
 															<div
 																class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 cursor-pointer items-center space-x-1.5"
+																role="button"
+																tabindex="0"
 																onclick={(e) => {
 																	e.stopPropagation();
 																	openEditCategoryModal(
@@ -7487,6 +7436,19 @@
 																		false,
 																		!!status.category.hidden
 																	);
+																}}
+																onkeydown={(e) => {
+																	if (e.key === 'Enter' || e.key === ' ') {
+																		e.preventDefault();
+																		e.stopPropagation();
+																		openEditCategoryModal(
+																			status.category.category_id,
+																			status.category.name,
+																			e.currentTarget,
+																			false,
+																			!!status.category.hidden
+																		);
+																	}
 																}}
 															>
 																<div class="user-entered-text min-w-0 flex-1">
@@ -7694,7 +7656,7 @@
 																id="controls-available-balance"
 															>
 																<div class="ynab-breakdown">
-																	<div tabindex="0">
+																	<div>
 																		<div>Cash Left Over From Last Month</div>
 																		<div
 																			class="user-data"
@@ -7709,7 +7671,7 @@
 																		</div>
 																	</div>
 
-																	<div tabindex="0">
+																	<div>
 																		<div>Assigned This Month</div>
 																		<div
 																			class="user-data"
@@ -7729,7 +7691,7 @@
 																		</div>
 																	</div>
 
-																	<div tabindex="0">
+																	<div>
 																		<div>Cash Spending</div>
 																		<div title="${formatCurrency(cashSpending)}">
 																			<span
@@ -7743,7 +7705,7 @@
 																		</div>
 																	</div>
 
-																	<div tabindex="0">
+																	<div>
 																		<div>Credit Spending</div>
 																		<div title="${formatCurrency(creditSpending)}">
 																			<span
@@ -7761,11 +7723,10 @@
 																{#if upcomingCount > 0}
 																	<div
 																		class="loan-account-inspector-record-payment-message inspector-message positive mt-2"
-																		tabindex="0"
 																	>
 																		<div class="inspector-message-row">
 																			<a
-																				href="#"
+																				href="#record-payment"
 																				onclick={(e) => {
 																					e.preventDefault();
 																					openTransactionModal(
@@ -8672,7 +8633,11 @@
 																							class="info-icon-tooltip"
 																							title="Snoozing a target ignores its funding requirement in the budget cell alerts for this month."
 																						>
-																							<a href="#" onclick={(e) => e.preventDefault()}>
+																							<a
+																								href="#snooze-help"
+																								aria-label="About snoozing a target"
+																								onclick={(e) => e.preventDefault()}
+																							>
 																								<svg class="ynab-new-icon" width="16" height="16">
 																									<use href="#icon_sprite_question_mark_circle"
 																									></use>
@@ -8930,6 +8895,7 @@
 															onmousedown={(e) => e.stopPropagation()}
 															onmouseup={(e) => e.stopPropagation()}
 															onclick={(e) => e.stopPropagation()}
+															onkeydown={(e) => e.stopPropagation()}
 															onmouseenter={() => (isMouseOverNotesCard = true)}
 															onmouseleave={() => (isMouseOverNotesCard = false)}
 														>
@@ -9174,7 +9140,7 @@
 								</td>
 
 								<!-- In-Grid Month Cells -->
-								{#each visibleMonths as mStr, mIdx (mStr)}
+								{#each visibleMonths as mStr (mStr)}
 									{@const stats = uncategorizedMonthStats[mStr] || { activity: 0, balance: 0 }}
 									{@const isCurrent = mStr === currentMonthStr}
 									{@const isOdd = parseInt(mStr.split('-')[1]) % 2 === 1}
@@ -9375,7 +9341,7 @@
 									</div>
 								</td>
 
-								{#each visibleMonths as mStr, mIdx (mStr)}
+								{#each visibleMonths as mStr (mStr)}
 									{@const isCurrent = mStr === currentMonthStr}
 									{@const isOdd = parseInt(mStr.split('-')[1]) % 2 === 1}
 									{@const bgClass = isCurrent
@@ -9716,7 +9682,7 @@
 											</td>
 
 											<!-- In-Grid Month Cells -->
-											{#each visibleMonths as mStr, mIdx (mStr)}
+											{#each visibleMonths as mStr (mStr)}
 												{@const budget = row.budgets[mStr] || {
 													budgeted: 0,
 													activity: 0,

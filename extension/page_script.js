@@ -1,7 +1,8 @@
 //#region src/extension/page_script.ts
 var NAMESPACE = "YNAB_EXT_DELTA_SYNC";
 function bridgePostMessage(message) {
-	window.postMessage(message, window.location.origin || "*");
+	if (!window.location.origin || window.location.origin === "null") return;
+	window.postMessage(message, window.location.origin);
 }
 function safeGet(record, prop) {
 	if (!record) return void 0;
@@ -121,15 +122,6 @@ window.XMLHttpRequest = function() {
 							});
 						}
 					} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
-					else if (reqData.changed_entities && Object.keys(reqData.changed_entities).length > 0) {
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing request sync metadata:`, JSON.stringify({
-							starting_device_knowledge: reqData.starting_device_knowledge,
-							ending_device_knowledge: reqData.ending_device_knowledge,
-							device_knowledge_of_server: reqData.device_knowledge_of_server,
-							sync_type: reqData.sync_type
-						}));
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing changed_entities:`, JSON.stringify(reqData.changed_entities));
-					}
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
 					if (typeof reqData.schema_version === "number") capturedSchemaVersion = reqData.schema_version;
 					capturedBudgetId = extractBudgetVersionFromPage();
@@ -609,7 +601,13 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		}
 		for (const item of primary) {
 			const id = item?.id || item?.entity_id || item?.entityId;
-			if (id) map.set(id, item);
+			if (id) {
+				const prev = map.get(id);
+				map.set(id, prev ? {
+					...prev,
+					...item
+				} : item);
+			}
 		}
 		return Array.from(map.values());
 	}
@@ -638,6 +636,33 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 			subtxs
 		};
 	}
+	function unpackScheduledTransactionGroups(groups) {
+		const schedTxs = [];
+		const schedSubtxs = [];
+		for (const group of groups) {
+			if (!group) continue;
+			const isTombstone = Boolean(group.is_tombstone);
+			const rawSchedTx = group.be_scheduled_transaction || group.scheduled_transaction;
+			if (rawSchedTx) {
+				const tx = { ...rawSchedTx };
+				if (isTombstone) tx.is_tombstone = true;
+				schedTxs.push(tx);
+			} else if (isTombstone && group.id) schedTxs.push({
+				id: group.id,
+				is_tombstone: true
+			});
+			const rawSchedSubtxs = group.be_scheduled_subtransactions || group.scheduled_subtransactions;
+			if (rawSchedSubtxs && Array.isArray(rawSchedSubtxs)) for (const st of rawSchedSubtxs) {
+				const sub = { ...st };
+				if (isTombstone) sub.is_tombstone = true;
+				schedSubtxs.push(sub);
+			}
+		}
+		return {
+			schedTxs,
+			schedSubtxs
+		};
+	}
 	let transactions = entities.be_transactions || [];
 	let subtransactions = entities.be_subtransactions || [];
 	if (entities.be_transaction_groups && Array.isArray(entities.be_transaction_groups)) {
@@ -660,9 +685,30 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 	const accounts = entities.be_accounts || [];
 	let scheduledTransactions = entities.be_scheduled_transactions || [];
 	let scheduledSubtransactions = entities.be_scheduled_subtransactions || [];
+	if (entities.be_scheduled_transaction_groups && Array.isArray(entities.be_scheduled_transaction_groups)) {
+		const unpackedSched = unpackScheduledTransactionGroups(entities.be_scheduled_transaction_groups);
+		scheduledTransactions = [...scheduledTransactions, ...unpackedSched.schedTxs];
+		scheduledSubtransactions = [...scheduledSubtransactions, ...unpackedSched.schedSubtxs];
+	}
 	if (reqChangedEntities) {
-		if (reqChangedEntities.be_scheduled_transactions) scheduledTransactions = mergeEntityArrays(scheduledTransactions, reqChangedEntities.be_scheduled_transactions);
-		if (reqChangedEntities.be_scheduled_subtransactions) scheduledSubtransactions = mergeEntityArrays(scheduledSubtransactions, reqChangedEntities.be_scheduled_subtransactions);
+		let reqSchedTxs = reqChangedEntities.be_scheduled_transactions || [];
+		let reqSchedSubtxs = reqChangedEntities.be_scheduled_subtransactions || [];
+		if (reqChangedEntities.be_scheduled_transaction_groups && Array.isArray(reqChangedEntities.be_scheduled_transaction_groups)) {
+			const unpackedReqSched = unpackScheduledTransactionGroups(reqChangedEntities.be_scheduled_transaction_groups);
+			reqSchedTxs = [...reqSchedTxs, ...unpackedReqSched.schedTxs];
+			reqSchedSubtxs = [...reqSchedSubtxs, ...unpackedReqSched.schedSubtxs];
+		}
+		if (reqSchedTxs.length > 0) scheduledTransactions = mergeEntityArrays(scheduledTransactions, reqSchedTxs);
+		if (reqSchedSubtxs.length > 0) scheduledSubtransactions = mergeEntityArrays(scheduledSubtransactions, reqSchedSubtxs);
+	}
+	let isFullScheduledSnapshot = false;
+	if (scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0 || transactions.length > 0 || subtransactions.length > 0) {
+		const liveSched = getScheduledEntitiesFromEmber();
+		if (liveSched) {
+			scheduledTransactions = mergeEntityArrays(liveSched.scheduledTransactions, scheduledTransactions);
+			scheduledSubtransactions = mergeEntityArrays(liveSched.scheduledSubtransactions, scheduledSubtransactions);
+			isFullScheduledSnapshot = true;
+		}
 	}
 	let monthlyBudgets = entities.be_monthly_budgets || [];
 	if (!monthlyBudgets || monthlyBudgets.length === 0) monthlyBudgets = getMonthlyBudgetsFromEmber();
@@ -743,7 +789,8 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		syncType,
 		source,
 		scheduledTransactions,
-		scheduledSubtransactions
+		scheduledSubtransactions,
+		isFullScheduledSnapshot
 	};
 	cachedPayloads.push(payload);
 	bridgePostMessage({
@@ -751,6 +798,23 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		type: "BUDGET_DATA_RESPONSE",
 		payload
 	});
+}
+function getScheduledEntitiesFromEmber() {
+	try {
+		const budgetService = getEmberOwner()?.lookup?.("service:budget");
+		const bvm = budgetService?.budgetViewModel;
+		const em = bvm?.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager || budgetService?.entityManager;
+		if (!em) return null;
+		const rawSchedTxs = em.getAllScheduledTransactions?.() || getEntitiesFromCollection(getCollectionByName(em, "scheduledTransactionsCollection"));
+		const rawSchedSubTxs = em.getAllScheduledSubTransactions?.() || getEntitiesFromCollection(getCollectionByName(em, "scheduledSubTransactionsCollection"));
+		if (!Array.isArray(rawSchedTxs)) return null;
+		return {
+			scheduledTransactions: convertObjectKeysToSnakeCase(serializeEntities(rawSchedTxs)),
+			scheduledSubtransactions: convertObjectKeysToSnakeCase(serializeEntities(Array.isArray(rawSchedSubTxs) ? rawSchedSubTxs : []))
+		};
+	} catch (e) {
+		return null;
+	}
 }
 function serializeEntities(entities) {
 	if (!entities || !Array.isArray(entities)) return [];
@@ -1202,14 +1266,9 @@ function hookRouterTransitions() {
 						const navA = navLink.querySelector("a");
 						if (navA && !navA.classList.contains("active")) navA.classList.add("active");
 					}
-					[
-						"navlink-budget",
-						"navlink-reports",
-						"navlink-accounts"
-					].forEach((cls) => {
-						const el = document.querySelector(`.${cls}`);
-						el?.classList.remove("active");
-						el?.querySelector("a")?.classList.remove("active");
+					document.querySelectorAll(".navlink:not(#ynab-advanced-plan-nav)").forEach((el) => {
+						el.classList.remove("active");
+						el.querySelector("a")?.classList.remove("active");
 					});
 					notifyUndoRedoState?.("routeDidChange");
 				}
@@ -1350,10 +1409,10 @@ function handleApplyNativeBatchWrite(payload) {
 						const gCadenceFreq = goalCadenceFrequency !== void 0 ? goalCadenceFrequency : null;
 						const gDay = goalDay !== void 0 ? goalDay : null;
 						const gCreatedOn = goalCreatedOn || null;
-						const DateWithoutTime = window.ynab?.utilities?.DateWithoutTime || window.DateWithoutTime;
 						const toYnabDate = (dStr) => {
 							if (!dStr) return null;
 							const cleanStr = dStr.length === 7 ? `${dStr}-01` : dStr;
+							const DateWithoutTime = getDateWithoutTime(cat, bvm);
 							if (DateWithoutTime && typeof DateWithoutTime.createFromString === "function") try {
 								return DateWithoutTime.createFromString(cleanStr, "YYYY-MM-DD");
 							} catch (e) {}
@@ -1362,8 +1421,9 @@ function handleApplyNativeBatchWrite(payload) {
 						const budgetMonthDate = toYnabDate(gCreatedOn);
 						const targetDateObj = toYnabDate(gTargetMonth);
 						if (typeof cat.getCategoryEditor === "function") try {
-							const editor = cat.getCategoryEditor();
+							const editor = cat.getCategoryEditor(budgetMonthDate);
 							if (editor) {
+								if (budgetMonthDate && "budgetMonth" in editor) editor.budgetMonth = budgetMonthDate;
 								if (gType === null) {
 									if (typeof editor.clearTarget === "function") editor.clearTarget();
 								} else if (typeof editor.createOrUpdateTargetByType === "function") editor.createOrUpdateTargetByType(gType, gTarget, targetDateObj, gCadence, gCadenceFreq, gDay, budgetMonthDate);
@@ -1380,8 +1440,10 @@ function handleApplyNativeBatchWrite(payload) {
 							if (typeof cat.setMonthlyFunding === "function") cat.setMonthlyFunding(gType === "MF" ? gTarget : 0);
 							else cat.monthlyFunding = gType === "MF" ? gTarget : 0;
 							if (budgetMonthDate) if (typeof cat.setGoalCreatedOn === "function") cat.setGoalCreatedOn(budgetMonthDate);
+							else if (typeof cat.set === "function") cat.set("goalCreatedOn", budgetMonthDate);
 							else cat.goalCreatedOn = budgetMonthDate;
 							else if (gType === null) if (typeof cat.setGoalCreatedOn === "function") cat.setGoalCreatedOn(null);
+							else if (typeof cat.set === "function") cat.set("goalCreatedOn", null);
 							else cat.goalCreatedOn = null;
 							if (typeof cat.setGoalCadence === "function") cat.setGoalCadence(gCadence);
 							else cat.goalCadence = gCadence;
@@ -1395,8 +1457,10 @@ function handleApplyNativeBatchWrite(payload) {
 							cat.monthlyFunding = gType === "MF" ? gTarget : 0;
 							cat.goalTargetDate = targetDateObj;
 							cat.goalNeedsWholeAmount = gWholeAmount;
-							if (budgetMonthDate) cat.goalCreatedOn = budgetMonthDate;
-							else if (gType === null) cat.goalCreatedOn = null;
+							if (budgetMonthDate) if (typeof cat.set === "function") cat.set("goalCreatedOn", budgetMonthDate);
+							else cat.goalCreatedOn = budgetMonthDate;
+							else if (gType === null) if (typeof cat.set === "function") cat.set("goalCreatedOn", null);
+							else cat.goalCreatedOn = null;
 							cat.goalCadence = gCadence;
 							cat.goalCadenceFrequency = gCadenceFreq;
 							cat.goalDay = gDay;
@@ -1597,6 +1661,43 @@ function handleApplyNativeBatchWrite(payload) {
 }
 function handleApplyNativeWrite(payload) {
 	handleApplyNativeBatchWrite([payload]);
+}
+var cachedWebpackRequire = null;
+function getWebpackRequire() {
+	if (cachedWebpackRequire) return cachedWebpackRequire;
+	try {
+		if (window.webpackChunkynab_web && typeof window.webpackChunkynab_web.push === "function") window.webpackChunkynab_web.push([
+			["ap_probe_" + Math.random()],
+			{},
+			(r) => {
+				cachedWebpackRequire = r;
+			}
+		]);
+	} catch (e) {
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Could not capture webpack require:`, e);
+	}
+	return cachedWebpackRequire;
+}
+var cachedDateWithoutTime = null;
+function getDateWithoutTime(cat, bvm) {
+	if (cachedDateWithoutTime && typeof cachedDateWithoutTime.createFromString === "function") return cachedDateWithoutTime;
+	const candidate = window.ynab?.utilities?.DateWithoutTime || window.DateWithoutTime || cat?.goalCreatedOn?.constructor || cat?.goalTargetDate?.constructor || bvm?.month?.constructor;
+	if (candidate && typeof candidate.createFromString === "function") {
+		cachedDateWithoutTime = candidate;
+		return cachedDateWithoutTime;
+	}
+	if (typeof getWebpackRequire === "function") try {
+		const req = getWebpackRequire();
+		if (req && req.c) for (const modId of Object.keys(req.c)) {
+			const exp = req.c[modId]?.exports;
+			const c = exp?.DateWithoutTime || exp?.default?.DateWithoutTime || exp;
+			if (c && typeof c.createFromString === "function") {
+				cachedDateWithoutTime = c;
+				break;
+			}
+		}
+	} catch (e) {}
+	return cachedDateWithoutTime;
 }
 var cachedEmberOwner = null;
 function getEmberOwner() {
@@ -2385,15 +2486,51 @@ function navigateToTransaction(accountId, transactionId) {
 		}, delay);
 	});
 }
+var ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
+	"PING",
+	"ACTIVATED",
+	"FETCH_BUDGET",
+	"BUDGET_SWITCH_STARTING",
+	"APPLY_NATIVE_WRITE",
+	"APPLY_NATIVE_BATCH_WRITE",
+	"GET_UNDO_REDO_STATE",
+	"TRIGGER_NATIVE_UNDO",
+	"TRIGGER_NATIVE_REDO",
+	"TRIGGER_RECENT_MOVES",
+	"GET_RECENT_MOVES",
+	"TRIGGER_NATIVE_REFRESH",
+	"NAVIGATE_TO_TRANSACTION",
+	"NAVIGATE_TO_URL"
+]);
 window.addEventListener("message", (event) => {
 	if (event.source !== window || event.origin !== window.location.origin) return;
-	if (!event.data || event.data.namespace !== NAMESPACE) return;
+	if (!event.data || typeof event.data !== "object" || event.data.namespace !== NAMESPACE) return;
 	const { type, payload } = event.data;
+	if (typeof type !== "string" || !ALLOWED_INBOUND_MESSAGE_TYPES.has(type)) return;
 	if (type === "PING") bridgePostMessage({
 		namespace: NAMESPACE,
 		type: "PAGE_SCRIPT_READY"
 	});
-	else if (type === "FETCH_BUDGET") handleFetchBudget(payload?.budgetId);
+	else if (type === "ACTIVATED") {
+		const liveSched = getScheduledEntitiesFromEmber();
+		if (liveSched) {
+			const activeBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
+			bridgePostMessage({
+				namespace: NAMESPACE,
+				type: "BUDGET_DATA_RESPONSE",
+				payload: {
+					budgetVersionId: activeBudget,
+					budgetId: capturedBudgetId || activeBudget,
+					activeUserId: capturedActiveUserId,
+					syncType: "delta",
+					source: "activated_scheduled_sync",
+					scheduledTransactions: liveSched.scheduledTransactions,
+					scheduledSubtransactions: liveSched.scheduledSubtransactions,
+					isFullScheduledSnapshot: true
+				}
+			});
+		}
+	} else if (type === "FETCH_BUDGET") handleFetchBudget(payload?.budgetId);
 	else if (type === "BUDGET_SWITCH_STARTING") {
 		const newBudgetId = payload?.budgetId || extractBudgetVersionFromPage();
 		if (newBudgetId) if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
@@ -2477,7 +2614,7 @@ window.addEventListener("message", (event) => {
 		navigateToTransaction(accountId, transactionId);
 	} else if (type === "NAVIGATE_TO_URL") {
 		const { url } = payload || {};
-		if (url) {
+		if (typeof url === "string" && url.startsWith("/") && !url.startsWith("//")) {
 			const owner = getEmberOwner();
 			const router = owner?.lookup("service:router") || owner?.lookup("service:ynab-router") || owner?.lookup("router:main");
 			if (router && typeof router.transitionTo === "function") try {

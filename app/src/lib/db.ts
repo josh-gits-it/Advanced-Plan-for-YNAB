@@ -113,6 +113,7 @@ export interface SyncQueueItem {
 	status: 'pending' | 'syncing' | 'failed';
 	timestamp: number;
 	errorMessage?: string;
+	operation_type?: string;
 
 	// Goal / target config updates (optional)
 	goal_type?: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
@@ -128,6 +129,13 @@ export interface SyncQueueItem {
 	category_name?: string | null;
 	category_group_id?: string | null;
 	is_hidden?: boolean;
+}
+
+export function isBudgetAssignmentItem(item: SyncQueueItem): boolean {
+	if (!item) return false;
+	return item.operation_type
+		? item.operation_type === 'budget'
+		: /^\d{4}-\d{2}-\d{2}$/.test(item.month);
 }
 
 export interface CustomSortOrder {

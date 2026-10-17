@@ -7,15 +7,39 @@ const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 const CONTAINER_ID = 'ynab-advanced-plan-container';
 const NAV_ID = 'ynab-advanced-plan-nav';
 const NAVLINK_CLASS = 'navlink-advanced-plan';
-const NATIVE_NAVLINK_CLASSES = ['navlink-budget', 'navlink-reports', 'navlink-accounts'];
+const OTHER_NAVLINK_SELECTOR = `.navlink:not(#${NAV_ID})`;
 const YNAB_CONTENT_SELECTOR = '.ynab-u.content';
 
 let hasEditsInSession = false;
 let fallbackReloadTimeout: any = null;
 let originalUrlPath = '';
+let savedNativeDocumentTitle = '';
 let initialUrlHadHash = window.location.hash.includes('advanced');
 if (initialUrlHadHash) {
 	window.history.replaceState(null, '', window.location.pathname + window.location.search);
+}
+
+function getAdvancedPlanDocumentTitle(): string {
+	const currentTitle = savedNativeDocumentTitle || document.title || '';
+	const parts = currentTitle.split(' | ');
+	if (parts.length >= 2) {
+		return ['Advanced Plan', ...parts.slice(1)].join(' | ');
+	}
+	return 'Advanced Plan | YNAB';
+}
+
+function syncDocumentTitle(active: boolean) {
+	if (active) {
+		if (!document.title.startsWith('Advanced Plan')) {
+			savedNativeDocumentTitle = document.title;
+		}
+		const targetTitle = getAdvancedPlanDocumentTitle();
+		if (document.title !== targetTitle) {
+			document.title = targetTitle;
+		}
+	} else if (savedNativeDocumentTitle && document.title.startsWith('Advanced Plan')) {
+		document.title = savedNativeDocumentTitle;
+	}
 }
 
 function updateHash(active: boolean, targetHref?: string) {
@@ -128,23 +152,52 @@ function injectContentContainer() {
 	);
 }
 
-function handleNativeNavClick(e: Event) {
-	// Clean up listeners
-	NATIVE_NAVLINK_CLASSES.forEach((cls) => {
-		const el = document.querySelector(`.${cls}`);
-		el?.removeEventListener('click', handleNativeNavClick, { capture: true });
+function registerDeactivationListeners() {
+	document.querySelectorAll(OTHER_NAVLINK_SELECTOR).forEach((el) => {
+		el.addEventListener('click', handleNativeNavClick, { capture: true });
+	});
+	document.querySelectorAll('.nav-account-row').forEach((el) => {
+		el.addEventListener('click', handleNativeNavClick, { capture: true });
+	});
+}
+
+function removeDeactivationListeners() {
+	document.querySelectorAll(OTHER_NAVLINK_SELECTOR).forEach((el) => {
+		el.removeEventListener('click', handleNativeNavClick, { capture: true });
 	});
 	document.querySelectorAll('.nav-account-row').forEach((el) => {
 		el.removeEventListener('click', handleNativeNavClick, { capture: true });
 	});
+}
+
+function isToolkitNavElement(el: Element | null): boolean {
+	if (!el) return false;
+	return (
+		el.classList.contains('tk-react-reports-link') ||
+		el.classList.contains('tk-navlink-reports-link') ||
+		el.id === 'tk-react-reports-link' ||
+		el.id === 'tk-navlink-reports-link' ||
+		!!el.querySelector('.tk-react-reports-link, .tk-navlink-reports-link, .tk-navlink')
+	);
+}
+
+function getToolkitReportsContainer(): HTMLElement | null {
+	return (
+		document.getElementById('toolkit-reports') || document.getElementById('ynab-toolkit-reports')
+	);
+}
+
+function handleNativeNavClick(e: Event) {
+	removeDeactivationListeners();
 
 	const target = e.currentTarget as HTMLElement | null;
 	const isBudgetLink = target && target.classList.contains('navlink-budget');
+	const isToolkitLink = isToolkitNavElement(target);
 
 	if (isBudgetLink) {
 		e.preventDefault();
 		e.stopPropagation();
-		deactivateMultiMonth(true);
+		deactivateMultiMonth(true, false);
 	} else {
 		// For account row clicks we must take full ownership of navigation.
 		// Ember's internal router still thinks it is on whatever route was active
@@ -156,14 +209,18 @@ function handleNativeNavClick(e: Event) {
 		//  4. Dispatch a PopStateEvent so Ember's router listener re-evaluates the
 		//     URL and performs a real transition, resetting is-selected.
 		const isAccountRow = target?.classList.contains('nav-account-row') ?? false;
-		const accountHref = isAccountRow ? (target as HTMLElement).getAttribute('href') : null;
+		const rawAccountHref = isAccountRow ? (target as HTMLElement).getAttribute('href') : null;
+		const accountHref =
+			rawAccountHref && rawAccountHref.startsWith('/') && !rawAccountHref.startsWith('//')
+				? rawAccountHref
+				: null;
 
 		if (isAccountRow && accountHref) {
 			e.preventDefault();
 			e.stopPropagation();
 		}
 
-		deactivateMultiMonth(false);
+		deactivateMultiMonth(false, isToolkitLink);
 
 		if (accountHref) {
 			// Push the account URL so Ember's popstate handler sees a URL it hasn't
@@ -179,11 +236,15 @@ function activateMultiMonth() {
 	const contentArea = document.querySelector<HTMLElement>(YNAB_CONTENT_SELECTOR);
 	if (!contentArea) return;
 
-	// Hide native content (first child) — exactly as Toolkit does
+	// Hide native YNAB content (first child) and hide Toolkit container if open
 	contentArea.classList.add('ynab-advanced-plan-active');
 	const nativeContent = contentArea.children[0] as HTMLElement | undefined;
 	if (nativeContent && nativeContent.id !== CONTAINER_ID) {
 		nativeContent.style.display = 'none';
+	}
+	const toolkitContainer = getToolkitReportsContainer();
+	if (toolkitContainer) {
+		toolkitContainer.style.display = 'none';
 	}
 
 	// Show our container
@@ -194,11 +255,10 @@ function activateMultiMonth() {
 		container.style.zIndex = '30';
 	}
 
-	// Update active nav state
-	NATIVE_NAVLINK_CLASSES.forEach((cls) => {
-		const el = document.querySelector(`.${cls}`);
-		el?.classList.remove('active');
-		el?.querySelector('a')?.classList.remove('active');
+	// Update active nav state across all other navlinks (native + Toolkit)
+	document.querySelectorAll(OTHER_NAVLINK_SELECTOR).forEach((el) => {
+		el.classList.remove('active');
+		el.querySelector('a')?.classList.remove('active');
 	});
 	const navLink = document.getElementById(NAV_ID);
 	navLink?.classList.add('active');
@@ -211,25 +271,21 @@ function activateMultiMonth() {
 		el.classList.remove('is-selected');
 	});
 
-	// Register deactivation handlers in capture phase to intercept before Ember's router click handlers
-	NATIVE_NAVLINK_CLASSES.forEach((cls) => {
-		const el = document.querySelector(`.${cls}`);
-		if (el) {
-			el.addEventListener('click', handleNativeNavClick, { capture: true });
-		}
-	});
-	// Also handle account rows in the sidebar
-	document.querySelectorAll('.nav-account-row').forEach((el) => {
-		el.addEventListener('click', handleNativeNavClick, { capture: true });
-	});
+	// Register deactivation handlers in capture phase to intercept before Ember's or Toolkit's click handlers
+	registerDeactivationListeners();
+
+	syncDocumentTitle(true);
 
 	// console.log('[Advanced Plan] Activated advanced plan view.');
 	window.postMessage({ namespace: NAMESPACE, type: 'ACTIVATED' }, window.location.origin);
 
 	// Save original URL path (fallback to Plan link href if not already set or if reload happened on the hash)
-	if (!window.location.hash.includes('advanced')) {
+	if (
+		!window.location.hash.includes('advanced') &&
+		!window.location.pathname.includes('/toolkit-reports')
+	) {
 		originalUrlPath = window.location.pathname + window.location.search;
-	} else if (!originalUrlPath) {
+	} else if (!originalUrlPath || originalUrlPath.includes('/toolkit-reports')) {
 		const planLink = document.querySelector<HTMLAnchorElement>('.navlink-budget a');
 		if (planLink) {
 			const href = planLink.getAttribute('href');
@@ -257,15 +313,29 @@ function activateMultiMonth() {
 }
 
 // ─── 5. Deactivate — restore native content ──────────────────────────────────
-function deactivateMultiMonth(shouldTransitionToBudget = false) {
+function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningToToolkit = false) {
 	const contentArea = document.querySelector<HTMLElement>(YNAB_CONTENT_SELECTOR);
 	if (!contentArea) return;
 
-	// Restore native content visibility
 	contentArea.classList.remove('ynab-advanced-plan-active');
 	const nativeContent = contentArea.children[0] as HTMLElement | undefined;
-	if (nativeContent && nativeContent.id !== CONTAINER_ID) {
-		nativeContent.style.display = '';
+	const toolkitContainer = getToolkitReportsContainer();
+
+	if (isTransitioningToToolkit) {
+		// Toolkit Reports hides children[0] and renders into #toolkit-reports without resetting display:none
+		if (nativeContent && nativeContent.id !== CONTAINER_ID) {
+			nativeContent.style.display = 'none';
+		}
+		if (toolkitContainer) {
+			toolkitContainer.style.display = '';
+		}
+	} else {
+		if (nativeContent && nativeContent.id !== CONTAINER_ID) {
+			nativeContent.style.display = '';
+		}
+		if (toolkitContainer) {
+			toolkitContainer.style.display = 'none';
+		}
 	}
 
 	// Hide ours
@@ -281,23 +351,29 @@ function deactivateMultiMonth(shouldTransitionToBudget = false) {
 	navLink?.classList.remove('active');
 	navLink?.querySelector('a')?.classList.remove('active');
 
-	// Add active state back to native Plan link if budget pathname matches
-	if (window.location.pathname.includes('/budget')) {
+	// Add active state back to native Plan link only when explicitly returning to the Budget view
+	if (shouldTransitionToBudget && window.location.pathname.includes('/budget')) {
 		const el = document.querySelector('.navlink-budget');
 		el?.classList.add('active');
 		el?.querySelector('a')?.classList.add('active');
 	}
 
+	syncDocumentTitle(false);
+
 	// Always clear the #advanced hash immediately so the 500ms polling loop
 	// cannot see hasHash=true / isActive=false and snap back to Advanced Plan.
 	updateHash(false);
+
+	if (isTransitioningToToolkit) {
+		return;
+	}
 
 	// Extract target month if we need to transition to it
 	let targetMonth = '';
 	if (shouldTransitionToBudget) {
 		// Set browser URL pathname back to originalUrlPath BEFORE triggering transition
 		// This ensures Ember's router sees a different URL and executes the transition.
-		if (originalUrlPath) {
+		if (originalUrlPath && !originalUrlPath.includes('/toolkit-reports')) {
 			window.history.replaceState(null, '', originalUrlPath);
 		}
 
@@ -369,9 +445,44 @@ function invoke() {
 		);
 	}
 
+	const toolkitNavLink = document.querySelector<HTMLElement>(
+		'.tk-react-reports-link, .tk-navlink-reports-link'
+	);
+	if (toolkitNavLink && !toolkitNavLink.hasAttribute('data-ap-tk-bound')) {
+		toolkitNavLink.setAttribute('data-ap-tk-bound', 'true');
+		toolkitNavLink.addEventListener(
+			'click',
+			() => {
+				const tkContainer = getToolkitReportsContainer();
+				if (tkContainer) {
+					tkContainer.style.display = '';
+				}
+			},
+			{ capture: true }
+		);
+	}
+
 	const hasHash = window.location.hash.includes('advanced') || initialUrlHadHash;
 	const navLink = document.getElementById(NAV_ID);
 	const isActive = navLink?.classList.contains('active');
+
+	// Keep deactivation listeners attached to any late-mounted navlinks (e.g., Toolkit Reports) and keep document.title synced while active
+	if (isActive) {
+		registerDeactivationListeners();
+		syncDocumentTitle(true);
+
+		// If another extension (like Toolkit Reports) took active state without triggering our capture listener, yield cleanly
+		const toolkitLinkActive = toolkitNavLink?.classList.contains('active');
+		if (toolkitLinkActive) {
+			deactivateMultiMonth(false, true);
+			return;
+		}
+	} else if (toolkitNavLink?.classList.contains('active')) {
+		const tkContainer = getToolkitReportsContainer();
+		if (tkContainer && tkContainer.style.display === 'none') {
+			tkContainer.style.display = '';
+		}
+	}
 
 	if (hasHash && navLink && !isActive) {
 		initialUrlHadHash = false;
@@ -457,21 +568,41 @@ function runInit() {
 }
 
 // ─── 8. Secure postMessage bridge (page_script.js → content script) ──────────
-window.addEventListener('ynab-db-mutated', () => {
-	console.warn(
-		`[${getTimestamp()}] [Advanced Plan content.ts] Debug ynab-db-mutated event received!`
-	);
-});
+const ALLOWED_BRIDGE_MESSAGE_TYPES = new Set([
+	'PAGE_SCRIPT_READY',
+	'ACTIVATED',
+	'BUDGET_SWITCH_STARTING',
+	'BUDGET_DATA_RESPONSE',
+	'BUDGET_DATA_ERROR',
+	'GET_RECENT_MOVES_RESPONSE',
+	'UNDO_REDO_STATE',
+	'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
+	'APPLY_NATIVE_BATCH_WRITE_ERROR',
+	'SYNC_DELTA_SUCCESS',
+	'TRIGGER_NATIVE_REFRESH_RESULT',
+	'INITIAL_USER_DATA'
+]);
+
+if (import.meta.env.DEV) {
+	window.addEventListener('ynab-db-mutated', () => {
+		console.warn(
+			`[${getTimestamp()}] [Advanced Plan content.ts] Debug ynab-db-mutated event received!`
+		);
+	});
+}
 
 window.addEventListener('message', (event) => {
 	// Strict validation: source must be this window and origin must match
 	if (event.source !== window || event.origin !== window.location.origin) {
 		return;
 	}
-	if (!event.data || event.data.namespace !== NAMESPACE) {
+	if (!event.data || typeof event.data !== 'object' || event.data.namespace !== NAMESPACE) {
 		return;
 	}
-	const { type, success } = event.data;
+	const { type } = event.data;
+	if (typeof type !== 'string' || !ALLOWED_BRIDGE_MESSAGE_TYPES.has(type)) {
+		return;
+	}
 	if (type === 'SYNC_DELTA_SUCCESS') {
 		hasEditsInSession = true;
 	} else if (type === 'TRIGGER_NATIVE_REFRESH_RESULT') {

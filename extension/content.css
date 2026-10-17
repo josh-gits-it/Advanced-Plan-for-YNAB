@@ -588,10 +588,6 @@
     }
   }
 
-  #ynab-advanced-plan-container .mx-1 {
-    margin-inline: calc(var(--spacing) * 1);
-  }
-
   #ynab-advanced-plan-container .mx-auto {
     margin-inline: auto;
   }
@@ -1430,14 +1426,8 @@
     }
   }
 
-  #ynab-advanced-plan-container .border-slate-850, #ynab-advanced-plan-container .border-slate-850\/50 {
+  #ynab-advanced-plan-container .border-slate-850 {
     border-color: var(--color-slate-850);
-  }
-
-  @supports (color: color-mix(in lab, red, red)) {
-    #ynab-advanced-plan-container .border-slate-850\/50 {
-      border-color: color-mix(in oklab, var(--color-slate-850) 50%, transparent);
-    }
   }
 
   #ynab-advanced-plan-container .border-slate-900\/30 {

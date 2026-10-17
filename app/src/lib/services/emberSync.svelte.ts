@@ -4,7 +4,8 @@ import {
 	type Category,
 	type MonthlyBudget,
 	type MonthlyMetadata,
-	type SyncQueueItem
+	type SyncQueueItem,
+	isBudgetAssignmentItem
 } from '../db';
 import { historyManager } from './history.svelte';
 import { budgetRepository } from './budgetRepository.svelte';
@@ -76,6 +77,9 @@ export class EmberSyncManager {
 		error?: string,
 		createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>
 	) => void;
+
+	// Callback to notify sync queue when a budget switch occurs or queue length refresh is needed
+	onBudgetSwitched?: () => void;
 
 	// In-memory anti-revert TTL shield for recently edited budgets
 	private recentlyEditedBudgets = new SvelteMap<string, { budgeted: number; timestamp: number }>();
@@ -585,6 +589,7 @@ export class EmberSyncManager {
 			this.saveSessionState(idToStore || incomingId);
 		}
 
+		const isFullScheduledSnapshot = Boolean(payload.isFullScheduledSnapshot);
 		const hasEntities =
 			masterCategories.length > 0 ||
 			subcategories.length > 0 ||
@@ -597,7 +602,8 @@ export class EmberSyncManager {
 			payees.length > 0 ||
 			accounts.length > 0 ||
 			scheduledTransactions.length > 0 ||
-			scheduledSubtransactions.length > 0;
+			scheduledSubtransactions.length > 0 ||
+			isFullScheduledSnapshot;
 
 		if (!hasEntities) {
 			console.warn(
@@ -667,7 +673,7 @@ export class EmberSyncManager {
 			if (!transactionTables.includes(db.subtransactions))
 				transactionTables.push(db.subtransactions);
 		}
-		if (scheduledTransactions.length > 0) {
+		if (scheduledTransactions.length > 0 || isFullScheduledSnapshot) {
 			if (!transactionTables.includes(db.scheduled_transactions))
 				transactionTables.push(db.scheduled_transactions);
 			if (!transactionTables.includes(db.scheduled_subtransactions))
@@ -676,7 +682,7 @@ export class EmberSyncManager {
 			if (!transactionTables.includes(db.subtransactions))
 				transactionTables.push(db.subtransactions);
 		}
-		if (scheduledSubtransactions.length > 0) {
+		if (scheduledSubtransactions.length > 0 || isFullScheduledSnapshot) {
 			if (!transactionTables.includes(db.scheduled_subtransactions))
 				transactionTables.push(db.scheduled_subtransactions);
 		}
@@ -693,6 +699,7 @@ export class EmberSyncManager {
 			const existingMetadataMap = new Map<string, MonthlyMetadata>();
 			const existingTxsMap = new Map<string, any>();
 			const existingSubTxsMap = new Map<string, any>();
+			const existingSchedTxsMap = new Map<string, any>();
 
 			// Optimize: Load only the specific budgets referenced in the payload's update collections
 			// using Dexie's compound primary index to avoid scanning/loading the entire monthly_budgets table.
@@ -768,6 +775,20 @@ export class EmberSyncManager {
 					for (const est of existingSubTxs) {
 						existingSubTxsMap.set(est.id, est);
 					}
+				}
+			}
+
+			// Pre-load existing scheduled transactions for delta merging
+			const incomingSchedIdsForLookup = scheduledTransactions
+				.map((t: any) => t?.id)
+				.filter(Boolean);
+			if (incomingSchedIdsForLookup.length > 0 && syncType !== 'backfill') {
+				const existingSchedTxs = await db.scheduled_transactions
+					.where('id')
+					.anyOf(incomingSchedIdsForLookup)
+					.toArray();
+				for (const est of existingSchedTxs) {
+					existingSchedTxsMap.set(est.id, est);
 				}
 			}
 
@@ -933,10 +954,7 @@ export class EmberSyncManager {
 			}
 			if (isUndoRedo && pendingQueueItems.length > 0) {
 				const budgetItemIds = pendingQueueItems
-					.filter(
-						(item) =>
-							item.month !== 'target' && item.month !== 'note' && item.month !== 'month_note'
-					)
+					.filter(isBudgetAssignmentItem)
 					.map((item) => item.id)
 					.filter((id): id is number => id !== undefined);
 				if (budgetItemIds.length > 0) {
@@ -948,18 +966,13 @@ export class EmberSyncManager {
 			const pendingSnoozeMap = new SvelteMap<string, string | null>();
 			if (!isUndoRedo) {
 				for (const item of pendingQueueItems) {
-					if (
-						item.month !== 'target' &&
-						item.month !== 'note' &&
-						item.month !== 'month_note' &&
-						!item.month.endsWith('_snooze')
-					) {
+					if (isBudgetAssignmentItem(item)) {
 						const key = `${item.category_id}_${item.month}`;
 						const existingPending = pendingQueueMap.get(key);
 						if (!existingPending || (item.timestamp || 0) >= (existingPending.timestamp || 0)) {
 							pendingQueueMap.set(key, item);
 						}
-					} else if (item.month.endsWith('_snooze')) {
+					} else if (item.operation_type === 'snooze' || item.month.endsWith('_snooze')) {
 						const realMonth = item.month.replace('_snooze', '');
 						pendingSnoozeMap.set(`${item.category_id}_${realMonth}`, item.goal_snoozed_at ?? null);
 					}
@@ -1512,17 +1525,34 @@ export class EmberSyncManager {
 			const schedTxMap = new Map<string, any>();
 			for (const t of scheduledTransactions) {
 				if (!t || t.is_tombstone) continue;
-				const categoryId = t.entities_subcategory_id;
+				const existing = existingSchedTxsMap.get(t.id) || null;
+				const categoryId =
+					t.entities_subcategory_id !== undefined
+						? t.entities_subcategory_id
+						: (existing?.category_id ?? null);
 				let parsedUpcoming: string[] = [];
 				if (Array.isArray(t.upcoming_instances)) {
 					parsedUpcoming = t.upcoming_instances;
 				} else if (typeof t.upcoming_instances === 'string') {
 					const cleaned = t.upcoming_instances.replace(/^{|}$/g, '');
 					parsedUpcoming = cleaned ? cleaned.split(',').map((s: string) => s.trim()) : [];
+				} else if (t.upcoming_instances === undefined && existing?.upcoming_instances) {
+					parsedUpcoming = existing.upcoming_instances;
 				}
 
-				const date = parsedUpcoming.length > 0 ? parsedUpcoming[0] : t.date;
-				const amount = (t.amount || 0) / 1000;
+				const rawDate =
+					t.date !== undefined ? t.date : t.date_next !== undefined ? t.date_next : existing?.date;
+				if (rawDate) {
+					// Strip any stale upcoming_instances earlier than the scheduled transaction's current date (e.g. after "Enter Now")
+					parsedUpcoming = parsedUpcoming.filter((d: string) => d >= rawDate);
+				}
+
+				const dateChangedExplicitly = Boolean(
+					existing?.date && rawDate && rawDate !== existing.date
+				);
+				const date =
+					dateChangedExplicitly || parsedUpcoming.length === 0 ? rawDate : parsedUpcoming[0];
+				const amount = t.amount !== undefined ? t.amount / 1000 : existing ? existing.amount : 0;
 
 				let payeeName = '';
 				if (t.entities_payee_id) {
@@ -1531,6 +1561,9 @@ export class EmberSyncManager {
 				if (!payeeName && t.transfer_account_id) {
 					const accName = accountMap.get(t.transfer_account_id);
 					payeeName = accName ? `Transfer: ${accName}` : 'Transfer';
+				}
+				if (!payeeName && existing?.payee && existing.payee !== 'Scheduled Transaction') {
+					payeeName = existing.payee;
 				}
 				if (!payeeName) {
 					payeeName = 'Scheduled Transaction';
@@ -1543,10 +1576,16 @@ export class EmberSyncManager {
 					date,
 					amount,
 					payee: payeeName,
-					memo: t.memo || '',
+					memo: t.memo !== undefined ? t.memo || '' : existing ? existing.memo : '',
 					deleted: false,
-					account_id: t.entities_account_id || null,
-					frequency: t.frequency || null,
+					account_id:
+						t.entities_account_id !== undefined
+							? t.entities_account_id || null
+							: existing
+								? existing.account_id
+								: null,
+					frequency:
+						t.frequency !== undefined ? t.frequency || null : existing ? existing.frequency : null,
 					upcoming_instances: parsedUpcoming
 				};
 				mappedSchedTxs.push(item);
@@ -1571,7 +1610,7 @@ export class EmberSyncManager {
 				}
 			}
 
-			if (!isDelta && scheduledTransactions.length > 0) {
+			if ((!isDelta && scheduledTransactions.length > 0) || isFullScheduledSnapshot) {
 				const dbKeys = (await db.scheduled_transactions
 					.where('budget_id')
 					.equals(incomingId)
@@ -1639,7 +1678,7 @@ export class EmberSyncManager {
 				incomingSchedSubTxIds.add(st.id);
 			}
 
-			if (!isDelta && scheduledSubtransactions.length > 0) {
+			if ((!isDelta && scheduledSubtransactions.length > 0) || isFullScheduledSnapshot) {
 				const dbSubKeys = (await db.scheduled_subtransactions
 					.where('budget_id')
 					.equals(incomingId)
@@ -1686,13 +1725,7 @@ export class EmberSyncManager {
 
 		// Refresh sync manager queue length if budget switch occurred
 		if (isBudgetSwitch) {
-			import('./syncQueue.svelte')
-				.then(({ syncManager }) => {
-					syncManager.updateQueueLength();
-				})
-				.catch((err) => {
-					console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to refresh queue length:`, err);
-				});
+			this.onBudgetSwitched?.();
 		}
 
 		// Mark that we have ingested real data successfully
