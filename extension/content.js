@@ -11072,6 +11072,7 @@ var EmberSyncManager = class {
 			const existingTxsMap = /* @__PURE__ */ new Map();
 			const existingSubTxsMap = /* @__PURE__ */ new Map();
 			const existingSchedTxsMap = /* @__PURE__ */ new Map();
+			const existingSchedSubTxsMap = /* @__PURE__ */ new Map();
 			const compositeKeysToFetch = [];
 			for (const mcb of mcbs) {
 				const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
@@ -11116,9 +11117,14 @@ var EmberSyncManager = class {
 				for (const est of existingSubTxs) existingSubTxsMap.set(est.id, est);
 			}
 			const incomingSchedIdsForLookup = scheduledTransactions.map((t) => t?.id).filter(Boolean);
-			if (incomingSchedIdsForLookup.length > 0 && syncType !== "backfill") {
+			if (incomingSchedIdsForLookup.length > 0) {
 				const existingSchedTxs = await db.scheduled_transactions.where("id").anyOf(incomingSchedIdsForLookup).toArray();
 				for (const est of existingSchedTxs) existingSchedTxsMap.set(est.id, est);
+			}
+			const incomingSchedSubIdsForLookup = scheduledSubtransactions.map((st) => st?.id).filter(Boolean);
+			if (incomingSchedSubIdsForLookup.length > 0) {
+				const existingSchedSubTxs = await db.scheduled_subtransactions.where("id").anyOf(incomingSchedSubIdsForLookup).toArray();
+				for (const esst of existingSchedSubTxs) existingSchedSubTxsMap.set(esst.id, esst);
 			}
 			const groupsToPut = [];
 			for (const group of masterCategories) {
@@ -11519,28 +11525,42 @@ var EmberSyncManager = class {
 			}
 			const mappedSchedTxs = [];
 			const schedTxMap = /* @__PURE__ */ new Map();
+			const now = /* @__PURE__ */ new Date();
+			const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+			const normalizeDateStr = (val) => {
+				if (typeof val === "string") {
+					const trimmed = val.trim();
+					return /^\d{4}-\d{2}-\d{2}/.test(trimmed) ? trimmed.slice(0, 10) : void 0;
+				}
+			};
 			for (const t of scheduledTransactions) {
 				if (!t || t.is_tombstone) continue;
 				const existing = existingSchedTxsMap.get(t.id) || null;
-				const categoryId = t.entities_subcategory_id !== void 0 ? t.entities_subcategory_id : existing?.category_id ?? null;
+				const rawCategoryId = t.entities_subcategory_id !== void 0 ? t.entities_subcategory_id : t.sub_category_id !== void 0 ? t.sub_category_id : t.category_id;
+				const categoryId = rawCategoryId !== void 0 ? rawCategoryId : existing?.category_id ?? null;
+				const frequency = t.frequency !== void 0 ? t.frequency || null : existing ? existing.frequency : null;
+				const isSingleInstance = !frequency || frequency === "Never" || frequency === "Once";
 				let parsedUpcoming = [];
-				if (Array.isArray(t.upcoming_instances)) parsedUpcoming = t.upcoming_instances;
+				if (Array.isArray(t.upcoming_instances)) parsedUpcoming = t.upcoming_instances.map((d) => normalizeDateStr(d)).filter(Boolean);
 				else if (typeof t.upcoming_instances === "string") {
 					const cleaned = t.upcoming_instances.replace(/^{|}$/g, "");
-					parsedUpcoming = cleaned ? cleaned.split(",").map((s) => s.trim()) : [];
+					parsedUpcoming = cleaned ? cleaned.split(",").map((s) => normalizeDateStr(s)).filter(Boolean) : [];
 				} else if (t.upcoming_instances === void 0 && existing?.upcoming_instances) parsedUpcoming = existing.upcoming_instances;
-				const rawDate = t.date !== void 0 ? t.date : t.date_next !== void 0 ? t.date_next : existing?.date;
+				const rawDate = normalizeDateStr(t.date) ?? normalizeDateStr(t.date_next) ?? normalizeDateStr(existing?.date);
 				if (rawDate) parsedUpcoming = parsedUpcoming.filter((d) => d >= rawDate);
-				const date = Boolean(existing?.date && rawDate && rawDate !== existing.date) || parsedUpcoming.length === 0 ? rawDate : parsedUpcoming[0];
+				const dateChangedExplicitly = Boolean(existing?.date && rawDate && rawDate !== existing.date);
+				const date = rawDate && (isSingleInstance || rawDate >= todayStr || dateChangedExplicitly || parsedUpcoming.length === 0) ? rawDate : parsedUpcoming.length > 0 ? parsedUpcoming[0] : rawDate;
 				const amount = t.amount !== void 0 ? t.amount / 1e3 : existing ? existing.amount : 0;
+				const rawPayeeId = t.entities_payee_id !== void 0 ? t.entities_payee_id : t.payee_id;
 				let payeeName = "";
-				if (t.entities_payee_id) payeeName = payeeMap.get(t.entities_payee_id) || this.payees[t.entities_payee_id] || "";
+				if (rawPayeeId) payeeName = payeeMap.get(rawPayeeId) || this.payees[rawPayeeId] || "";
 				if (!payeeName && t.transfer_account_id) {
 					const accName = accountMap.get(t.transfer_account_id);
 					payeeName = accName ? `Transfer: ${accName}` : "Transfer";
 				}
 				if (!payeeName && existing?.payee && existing.payee !== "Scheduled Transaction") payeeName = existing.payee;
 				if (!payeeName) payeeName = "Scheduled Transaction";
+				const rawAccountId = t.entities_account_id !== void 0 ? t.entities_account_id : t.account_id;
 				const item = {
 					id: t.id,
 					budget_id: incomingId,
@@ -11550,9 +11570,9 @@ var EmberSyncManager = class {
 					payee: payeeName,
 					memo: t.memo !== void 0 ? t.memo || "" : existing ? existing.memo : "",
 					deleted: false,
-					account_id: t.entities_account_id !== void 0 ? t.entities_account_id || null : existing ? existing.account_id : null,
-					frequency: t.frequency !== void 0 ? t.frequency || null : existing ? existing.frequency : null,
-					upcoming_instances: parsedUpcoming
+					account_id: rawAccountId !== void 0 ? rawAccountId || null : existing ? existing.account_id : null,
+					frequency,
+					upcoming_instances: isSingleInstance && date ? [date] : parsedUpcoming
 				};
 				mappedSchedTxs.push(item);
 				schedTxMap.set(t.id, item);
@@ -11598,18 +11618,20 @@ var EmberSyncManager = class {
 					schedSubTxsToDelete.push(st.id);
 					continue;
 				}
-				const categoryId = st.entities_subcategory_id;
-				const parentId = st.entities_scheduled_transaction_id || st.entities_transaction_id || st.scheduled_transaction_id;
+				const existingSub = existingSchedSubTxsMap.get(st.id) || null;
+				const rawSubCatId = st.entities_subcategory_id !== void 0 ? st.entities_subcategory_id : st.sub_category_id !== void 0 ? st.sub_category_id : st.category_id;
+				const categoryId = rawSubCatId !== void 0 ? rawSubCatId : existingSub?.category_id ?? null;
+				const parentId = st.entities_scheduled_transaction_id || st.entities_transaction_id || st.scheduled_transaction_id || st.transaction_id || existingSub?.transaction_id;
 				if (!parentId) continue;
-				const parent = schedTxMap.get(parentId);
+				const parent = schedTxMap.get(parentId) || existingSchedTxsMap.get(parentId);
 				if (!isDelta && !parent) continue;
 				schedSubTxsToPut.push({
 					id: st.id,
 					budget_id: incomingId,
 					transaction_id: parentId,
 					category_id: categoryId,
-					amount: (st.amount || 0) / 1e3,
-					memo: st.memo || "",
+					amount: st.amount !== void 0 ? st.amount / 1e3 : existingSub ? existingSub.amount : 0,
+					memo: st.memo !== void 0 ? st.memo || "" : existingSub ? existingSub.memo : "",
 					deleted: false,
 					...parent?.date ? { date: parent.date } : {}
 				});

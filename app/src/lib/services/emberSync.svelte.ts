@@ -700,6 +700,7 @@ export class EmberSyncManager {
 			const existingTxsMap = new Map<string, any>();
 			const existingSubTxsMap = new Map<string, any>();
 			const existingSchedTxsMap = new Map<string, any>();
+			const existingSchedSubTxsMap = new Map<string, any>();
 
 			// Optimize: Load only the specific budgets referenced in the payload's update collections
 			// using Dexie's compound primary index to avoid scanning/loading the entire monthly_budgets table.
@@ -778,17 +779,30 @@ export class EmberSyncManager {
 				}
 			}
 
-			// Pre-load existing scheduled transactions for delta merging
+			// Pre-load existing scheduled transactions for merging
 			const incomingSchedIdsForLookup = scheduledTransactions
 				.map((t: any) => t?.id)
 				.filter(Boolean);
-			if (incomingSchedIdsForLookup.length > 0 && syncType !== 'backfill') {
+			if (incomingSchedIdsForLookup.length > 0) {
 				const existingSchedTxs = await db.scheduled_transactions
 					.where('id')
 					.anyOf(incomingSchedIdsForLookup)
 					.toArray();
 				for (const est of existingSchedTxs) {
 					existingSchedTxsMap.set(est.id, est);
+				}
+			}
+
+			const incomingSchedSubIdsForLookup = scheduledSubtransactions
+				.map((st: any) => st?.id)
+				.filter(Boolean);
+			if (incomingSchedSubIdsForLookup.length > 0) {
+				const existingSchedSubTxs = await db.scheduled_subtransactions
+					.where('id')
+					.anyOf(incomingSchedSubIdsForLookup)
+					.toArray();
+				for (const esst of existingSchedSubTxs) {
+					existingSchedSubTxsMap.set(esst.id, esst);
 				}
 			}
 
@@ -1523,25 +1537,52 @@ export class EmberSyncManager {
 			// ── 7. Scheduled Transactions (be_scheduled_transactions) ────────────
 			const mappedSchedTxs = [];
 			const schedTxMap = new Map<string, any>();
+			const now = new Date();
+			const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+			const normalizeDateStr = (val: any): string | undefined => {
+				if (typeof val === 'string') {
+					const trimmed = val.trim();
+					return /^\d{4}-\d{2}-\d{2}/.test(trimmed) ? trimmed.slice(0, 10) : undefined;
+				}
+				return undefined;
+			};
+
 			for (const t of scheduledTransactions) {
 				if (!t || t.is_tombstone) continue;
 				const existing = existingSchedTxsMap.get(t.id) || null;
-				const categoryId =
+				const rawCategoryId =
 					t.entities_subcategory_id !== undefined
 						? t.entities_subcategory_id
-						: (existing?.category_id ?? null);
+						: t.sub_category_id !== undefined
+							? t.sub_category_id
+							: t.category_id;
+				const categoryId =
+					rawCategoryId !== undefined ? rawCategoryId : (existing?.category_id ?? null);
+				const frequency =
+					t.frequency !== undefined ? t.frequency || null : existing ? existing.frequency : null;
+				const isSingleInstance = !frequency || frequency === 'Never' || frequency === 'Once';
+
 				let parsedUpcoming: string[] = [];
 				if (Array.isArray(t.upcoming_instances)) {
-					parsedUpcoming = t.upcoming_instances;
+					parsedUpcoming = t.upcoming_instances
+						.map((d: any) => normalizeDateStr(d))
+						.filter(Boolean) as string[];
 				} else if (typeof t.upcoming_instances === 'string') {
 					const cleaned = t.upcoming_instances.replace(/^{|}$/g, '');
-					parsedUpcoming = cleaned ? cleaned.split(',').map((s: string) => s.trim()) : [];
+					parsedUpcoming = cleaned
+						? (cleaned
+								.split(',')
+								.map((s: string) => normalizeDateStr(s))
+								.filter(Boolean) as string[])
+						: [];
 				} else if (t.upcoming_instances === undefined && existing?.upcoming_instances) {
 					parsedUpcoming = existing.upcoming_instances;
 				}
 
 				const rawDate =
-					t.date !== undefined ? t.date : t.date_next !== undefined ? t.date_next : existing?.date;
+					normalizeDateStr(t.date) ??
+					normalizeDateStr(t.date_next) ??
+					normalizeDateStr(existing?.date);
 				if (rawDate) {
 					// Strip any stale upcoming_instances earlier than the scheduled transaction's current date (e.g. after "Enter Now")
 					parsedUpcoming = parsedUpcoming.filter((d: string) => d >= rawDate);
@@ -1550,13 +1591,24 @@ export class EmberSyncManager {
 				const dateChangedExplicitly = Boolean(
 					existing?.date && rawDate && rawDate !== existing.date
 				);
+				// In YNAB's register, t.date is the authoritative scheduled date for all single-instance
+				// transactions and any recurring transaction whose date is today or in the future.
 				const date =
-					dateChangedExplicitly || parsedUpcoming.length === 0 ? rawDate : parsedUpcoming[0];
+					rawDate &&
+					(isSingleInstance ||
+						rawDate >= todayStr ||
+						dateChangedExplicitly ||
+						parsedUpcoming.length === 0)
+						? rawDate
+						: parsedUpcoming.length > 0
+							? parsedUpcoming[0]
+							: rawDate;
 				const amount = t.amount !== undefined ? t.amount / 1000 : existing ? existing.amount : 0;
 
+				const rawPayeeId = t.entities_payee_id !== undefined ? t.entities_payee_id : t.payee_id;
 				let payeeName = '';
-				if (t.entities_payee_id) {
-					payeeName = payeeMap.get(t.entities_payee_id) || this.payees[t.entities_payee_id] || '';
+				if (rawPayeeId) {
+					payeeName = payeeMap.get(rawPayeeId) || this.payees[rawPayeeId] || '';
 				}
 				if (!payeeName && t.transfer_account_id) {
 					const accName = accountMap.get(t.transfer_account_id);
@@ -1569,6 +1621,9 @@ export class EmberSyncManager {
 					payeeName = 'Scheduled Transaction';
 				}
 
+				const rawAccountId =
+					t.entities_account_id !== undefined ? t.entities_account_id : t.account_id;
+
 				const item = {
 					id: t.id,
 					budget_id: incomingId,
@@ -1579,14 +1634,13 @@ export class EmberSyncManager {
 					memo: t.memo !== undefined ? t.memo || '' : existing ? existing.memo : '',
 					deleted: false,
 					account_id:
-						t.entities_account_id !== undefined
-							? t.entities_account_id || null
+						rawAccountId !== undefined
+							? rawAccountId || null
 							: existing
 								? existing.account_id
 								: null,
-					frequency:
-						t.frequency !== undefined ? t.frequency || null : existing ? existing.frequency : null,
-					upcoming_instances: parsedUpcoming
+					frequency,
+					upcoming_instances: isSingleInstance && date ? [date] : parsedUpcoming
 				};
 				mappedSchedTxs.push(item);
 				schedTxMap.set(t.id, item);
@@ -1655,14 +1709,24 @@ export class EmberSyncManager {
 					schedSubTxsToDelete.push(st.id);
 					continue;
 				}
-				const categoryId = st.entities_subcategory_id;
+				const existingSub = existingSchedSubTxsMap.get(st.id) || null;
+				const rawSubCatId =
+					st.entities_subcategory_id !== undefined
+						? st.entities_subcategory_id
+						: st.sub_category_id !== undefined
+							? st.sub_category_id
+							: st.category_id;
+				const categoryId =
+					rawSubCatId !== undefined ? rawSubCatId : (existingSub?.category_id ?? null);
 				const parentId =
 					st.entities_scheduled_transaction_id ||
 					st.entities_transaction_id ||
-					st.scheduled_transaction_id;
+					st.scheduled_transaction_id ||
+					st.transaction_id ||
+					existingSub?.transaction_id;
 				if (!parentId) continue;
 
-				const parent = schedTxMap.get(parentId);
+				const parent = schedTxMap.get(parentId) || existingSchedTxsMap.get(parentId);
 				if (!isDelta && !parent) continue;
 
 				schedSubTxsToPut.push({
@@ -1670,8 +1734,8 @@ export class EmberSyncManager {
 					budget_id: incomingId,
 					transaction_id: parentId,
 					category_id: categoryId,
-					amount: (st.amount || 0) / 1000,
-					memo: st.memo || '',
+					amount: st.amount !== undefined ? st.amount / 1000 : existingSub ? existingSub.amount : 0,
+					memo: st.memo !== undefined ? st.memo || '' : existingSub ? existingSub.memo : '',
 					deleted: false,
 					...(parent?.date ? { date: parent.date } : {})
 				});

@@ -705,8 +705,8 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 	if (scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0 || transactions.length > 0 || subtransactions.length > 0) {
 		const liveSched = getScheduledEntitiesFromEmber();
 		if (liveSched) {
-			scheduledTransactions = mergeEntityArrays(liveSched.scheduledTransactions, scheduledTransactions);
-			scheduledSubtransactions = mergeEntityArrays(liveSched.scheduledSubtransactions, scheduledSubtransactions);
+			scheduledTransactions = mergeEntityArrays(scheduledTransactions, liveSched.scheduledTransactions);
+			scheduledSubtransactions = mergeEntityArrays(scheduledSubtransactions, liveSched.scheduledSubtransactions);
 			isFullScheduledSnapshot = true;
 		}
 	}
@@ -799,18 +799,95 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		payload
 	});
 }
-function getScheduledEntitiesFromEmber() {
+function extractDateStr(val) {
+	if (!val) return null;
+	if (typeof val === "string") {
+		const trimmed = val.trim();
+		return /^\d{4}-\d{2}-\d{2}/.test(trimmed) ? trimmed.slice(0, 10) : null;
+	}
+	if (typeof val === "object" && !(val instanceof Date)) {
+		if (typeof val.format === "function") try {
+			const formatted = val.format("YYYY-MM-DD");
+			if (typeof formatted === "string" && /^\d{4}-\d{2}-\d{2}/.test(formatted)) return formatted.slice(0, 10);
+		} catch {}
+		if (typeof val.toISOString === "function") try {
+			const iso = val.toISOString();
+			if (typeof iso === "string" && /^\d{4}-\d{2}-\d{2}/.test(iso)) return iso.slice(0, 10);
+		} catch {}
+		if (typeof val.toString === "function" && val.toString !== Object.prototype.toString) try {
+			const str = val.toString();
+			if (typeof str === "string" && /^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0, 10);
+		} catch {}
+	}
+	return null;
+}
+function getScheduledEntitiesFromEmber(emOverride) {
 	try {
-		const budgetService = getEmberOwner()?.lookup?.("service:budget");
-		const bvm = budgetService?.budgetViewModel;
-		const em = bvm?.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager || budgetService?.entityManager;
+		let em = emOverride;
+		if (!em) {
+			const budgetService = getEmberOwner()?.lookup?.("service:budget");
+			const bvm = budgetService?.budgetViewModel;
+			em = bvm?.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager || budgetService?.entityManager;
+		}
 		if (!em) return null;
-		const rawSchedTxs = em.getAllScheduledTransactions?.() || getEntitiesFromCollection(getCollectionByName(em, "scheduledTransactionsCollection"));
-		const rawSchedSubTxs = em.getAllScheduledSubTransactions?.() || getEntitiesFromCollection(getCollectionByName(em, "scheduledSubTransactionsCollection"));
+		const schedTxColl = getCollectionByName(em, "scheduledTransactionsCollection");
+		const schedSubTxColl = getCollectionByName(em, "scheduledSubTransactionsCollection");
+		const rawSchedTxs = em.getAllScheduledTransactions?.() || getEntitiesFromCollection(schedTxColl);
+		const rawSchedSubTxs = em.getAllScheduledSubTransactions?.() || getEntitiesFromCollection(schedSubTxColl);
 		if (!Array.isArray(rawSchedTxs)) return null;
 		return {
-			scheduledTransactions: convertObjectKeysToSnakeCase(serializeEntities(rawSchedTxs)),
-			scheduledSubtransactions: convertObjectKeysToSnakeCase(serializeEntities(Array.isArray(rawSchedSubTxs) ? rawSchedSubTxs : []))
+			scheduledTransactions: rawSchedTxs.map((e) => {
+				let base = e;
+				if (e && typeof e.toServerObject === "function") base = { ...e.toServerObject() };
+				else if (e && typeof e.toDatabaseObject === "function") base = { ...e.toDatabaseObject() };
+				else if (e && typeof e === "object") base = { ...e };
+				const snake = convertObjectKeysToSnakeCase(base);
+				const id = getPropertyValue(e, "entityId") || getPropertyValue(e, "id") || snake.id || snake.entity_id;
+				const date = extractDateStr(getPropertyValue(e, "date")) || extractDateStr(getPropertyValue(e, "dateNext")) || extractDateStr(snake.date) || extractDateStr(snake.date_next);
+				const amount = getPropertyValue(e, "amount") ?? snake.amount;
+				const frequency = getPropertyValue(e, "frequency") ?? snake.frequency;
+				const memo = getPropertyValue(e, "memo") ?? snake.memo;
+				const isTombstone = Boolean(getPropertyValue(e, "isTombstone") ?? getPropertyValue(e, "is_tombstone") ?? snake.is_tombstone);
+				const subCatId = getPropertyValue(e, "entitiesSubcategoryId") ?? getPropertyValue(e, "subCategoryId") ?? snake.entities_subcategory_id ?? snake.sub_category_id;
+				const payeeId = getPropertyValue(e, "entitiesPayeeId") ?? getPropertyValue(e, "payeeId") ?? snake.entities_payee_id ?? snake.payee_id;
+				const accountId = getPropertyValue(e, "entitiesAccountId") ?? getPropertyValue(e, "accountId") ?? snake.entities_account_id ?? snake.account_id;
+				const transferAccountId = getPropertyValue(e, "transferAccountId") ?? snake.transfer_account_id;
+				return {
+					...snake,
+					...id ? { id } : {},
+					...date ? { date } : {},
+					...amount !== void 0 && amount !== null ? { amount } : {},
+					...frequency !== void 0 && frequency !== null ? { frequency } : {},
+					...memo !== void 0 && memo !== null ? { memo } : {},
+					is_tombstone: isTombstone,
+					...subCatId !== void 0 ? { entities_subcategory_id: subCatId } : {},
+					...payeeId !== void 0 ? { entities_payee_id: payeeId } : {},
+					...accountId !== void 0 ? { entities_account_id: accountId } : {},
+					...transferAccountId !== void 0 ? { transfer_account_id: transferAccountId } : {}
+				};
+			}),
+			scheduledSubtransactions: (Array.isArray(rawSchedSubTxs) ? rawSchedSubTxs : []).map((st) => {
+				let base = st;
+				if (st && typeof st.toServerObject === "function") base = { ...st.toServerObject() };
+				else if (st && typeof st.toDatabaseObject === "function") base = { ...st.toDatabaseObject() };
+				else if (st && typeof st === "object") base = { ...st };
+				const snake = convertObjectKeysToSnakeCase(base);
+				const id = getPropertyValue(st, "entityId") || getPropertyValue(st, "id") || snake.id || snake.entity_id;
+				const amount = getPropertyValue(st, "amount") ?? snake.amount;
+				const memo = getPropertyValue(st, "memo") ?? snake.memo;
+				const isTombstone = Boolean(getPropertyValue(st, "isTombstone") ?? getPropertyValue(st, "is_tombstone") ?? snake.is_tombstone);
+				const subCatId = getPropertyValue(st, "entitiesSubcategoryId") ?? getPropertyValue(st, "subCategoryId") ?? snake.entities_subcategory_id ?? snake.sub_category_id;
+				const parentId = getPropertyValue(st, "entitiesScheduledTransactionId") ?? getPropertyValue(st, "scheduledTransactionId") ?? getPropertyValue(st, "entitiesTransactionId") ?? getPropertyValue(st, "transactionId") ?? snake.entities_scheduled_transaction_id ?? snake.scheduled_transaction_id ?? snake.entities_transaction_id;
+				return {
+					...snake,
+					...id ? { id } : {},
+					...amount !== void 0 && amount !== null ? { amount } : {},
+					...memo !== void 0 && memo !== null ? { memo } : {},
+					is_tombstone: isTombstone,
+					...subCatId !== void 0 ? { entities_subcategory_id: subCatId } : {},
+					...parentId ? { entities_scheduled_transaction_id: parentId } : {}
+				};
+			})
 		};
 	} catch (e) {
 		return null;
@@ -852,7 +929,8 @@ function camelToSnake(str) {
 }
 function convertObjectKeysToSnakeCase(obj) {
 	if (obj === null || typeof obj !== "object" || obj instanceof Date) return obj;
-	if (obj.constructor && (obj.constructor.name === "DateWithoutTime" || obj.constructor.name === "Date")) return typeof obj.toString === "function" ? obj.toString() : obj;
+	const dateStr = extractDateStr(obj);
+	if (dateStr) return dateStr;
 	if (Array.isArray(obj)) return obj.map(convertObjectKeysToSnakeCase);
 	const newObj = {};
 	for (const key of Object.keys(obj)) {
@@ -932,10 +1010,14 @@ function scrapeServerObjectCollections(em) {
 		const subtransactions = Object.values(subTxColl?.collectionByEntityId?.dictionaryObj || {}).map((st) => st.toServerObject ? st.toServerObject() : st);
 		const payees = Object.values(payeeColl?.collectionByEntityId?.dictionaryObj || {}).map((p) => p.toServerObject ? p.toServerObject() : p);
 		const accounts = Object.values(accColl?.collectionByEntityId?.dictionaryObj || {}).map((a) => a.toServerObject ? a.toServerObject() : a);
-		const scheduledTransactions = Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {}).map((st) => st.toServerObject ? st.toServerObject() : st);
-		const scheduledSubtransactions = Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {}).map((sst) => sst.toServerObject ? sst.toServerObject() : sst);
+		const liveSched = getScheduledEntitiesFromEmber(em);
+		const scheduledTransactions = liveSched?.scheduledTransactions || convertObjectKeysToSnakeCase(Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {}).map((st) => st.toServerObject ? st.toServerObject() : st));
+		const scheduledSubtransactions = liveSched?.scheduledSubtransactions || convertObjectKeysToSnakeCase(Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {}).map((sst) => sst.toServerObject ? sst.toServerObject() : sst));
 		const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
 		const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
+		const budgetVersionId = capturedBudgetVersionId || extractBudgetVersionFromPage();
+		const budgetId = capturedBudgetId || extractBudgetVersionFromPage();
+		const activeUserId = capturedActiveUserId || extractActiveUserIdFromDOM();
 		return {
 			masterCategories,
 			subcategories,
@@ -949,9 +1031,10 @@ function scrapeServerObjectCollections(em) {
 			accounts,
 			scheduledTransactions,
 			scheduledSubtransactions,
-			budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
-			budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
-			activeUserId: capturedActiveUserId || extractActiveUserIdFromDOM(),
+			isFullScheduledSnapshot: Boolean(liveSched),
+			budgetVersionId,
+			budgetId,
+			activeUserId,
 			serverKnowledge,
 			deviceKnowledge,
 			syncType: "backfill",
