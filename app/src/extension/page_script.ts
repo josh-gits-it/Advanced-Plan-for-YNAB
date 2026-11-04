@@ -2,70 +2,35 @@
 // Runs in the MAIN page context. Intercepts YNAB's XHR calls.
 // YNAB uses XMLHttpRequest (via Ember/jQuery), not window.fetch.
 
-const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
-
-function bridgePostMessage(message: any) {
-	if (!window.location.origin || window.location.origin === 'null') return;
-	window.postMessage(message, window.location.origin);
-}
-
-function safeGet(record: any, prop: string): any {
-	if (!record) return undefined;
-	try {
-		const direct = record[prop];
-		if (direct !== undefined) return direct;
-	} catch (e) {}
-	try {
-		if (typeof record.get === 'function') {
-			return record.get(prop);
-		}
-	} catch (e) {}
-	return undefined;
-}
-
-function safeGetDateString(record: any, prop: string): string {
-	const val = safeGet(record, prop);
-	if (!val) return '';
-	if (typeof val === 'string') return val;
-	if (typeof val.toString === 'function') {
-		const str = val.toString();
-		if (str !== '[object Object]') return str;
-	}
-	return '';
-}
-
-function getTimestamp(): string {
-	const d = new Date();
-	return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
-}
+import {
+	NAMESPACE,
+	bridgePostMessage,
+	convertObjectKeysToSnakeCase,
+	extractActiveUserIdFromDOM,
+	extractBudgetVersionFromPage,
+	extractDateStr,
+	generateUUID,
+	getCollectionByName,
+	getDateWithoutTime,
+	getEmberOwner,
+	getEntitiesFromCollection,
+	getRecordFromEm,
+	getStoreService,
+	getTimestamp,
+	safeGet,
+	safeGetDateString,
+	serializeEntities
+} from './bridge/emberOwnerAndStore';
+import {
+	navigateToTransaction,
+	refreshNativeRoute,
+	registerDevtoolsDiagnostics,
+	runUndoRedoDiagnostic,
+	transitionToNativeMonth,
+	triggerNativeSync
+} from './bridge/navigationAndDiagnostics';
 
 console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Page script injected and listening.`);
-
-function generateUUID(): string {
-	return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-		const r = (Math.random() * 16) | 0;
-		return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
-	});
-}
-
-function extractActiveUserIdFromDOM(): string {
-	try {
-		const el = document.getElementById('ynab_client_constants');
-		if (el && el.textContent) {
-			const data = JSON.parse(el.textContent);
-			if (data && data.USER && data.USER.id) {
-				// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Extracted user ID from DOM:`, data.USER.id);
-				return data.USER.id;
-			}
-		}
-	} catch (e) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse ynab_client_constants:`,
-			e
-		);
-	}
-	return '';
-}
 
 const extDeviceId = generateUUID();
 
@@ -1260,41 +1225,6 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 	});
 }
 
-function extractDateStr(val: any): string | null {
-	if (!val) return null;
-	if (typeof val === 'string') {
-		const trimmed = val.trim();
-		return /^\d{4}-\d{2}-\d{2}/.test(trimmed) ? trimmed.slice(0, 10) : null;
-	}
-	if (typeof val === 'object' && !(val instanceof Date)) {
-		if (typeof val.format === 'function') {
-			try {
-				const formatted = val.format('YYYY-MM-DD');
-				if (typeof formatted === 'string' && /^\d{4}-\d{2}-\d{2}/.test(formatted)) {
-					return formatted.slice(0, 10);
-				}
-			} catch {}
-		}
-		if (typeof val.toISOString === 'function') {
-			try {
-				const iso = val.toISOString();
-				if (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}/.test(iso)) {
-					return iso.slice(0, 10);
-				}
-			} catch {}
-		}
-		if (typeof val.toString === 'function' && val.toString !== Object.prototype.toString) {
-			try {
-				const str = val.toString();
-				if (typeof str === 'string' && /^\d{4}-\d{2}-\d{2}/.test(str)) {
-					return str.slice(0, 10);
-				}
-			} catch {}
-		}
-	}
-	return null;
-}
-
 function getScheduledEntitiesFromEmber(emOverride?: any): {
 	scheduledTransactions: any[];
 	scheduledSubtransactions: any[];
@@ -1313,6 +1243,7 @@ function getScheduledEntitiesFromEmber(emOverride?: any): {
 
 		const schedTxColl = getCollectionByName(em, 'scheduledTransactionsCollection');
 		const schedSubTxColl = getCollectionByName(em, 'scheduledSubTransactionsCollection');
+		const socDict = schedTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
 
 		const rawSchedTxs =
 			em.getAllScheduledTransactions?.() || getEntitiesFromCollection(schedTxColl);
@@ -1333,41 +1264,66 @@ function getScheduledEntitiesFromEmber(emOverride?: any): {
 			const snake = convertObjectKeysToSnakeCase(base);
 			const id =
 				getPropertyValue(e, 'entityId') || getPropertyValue(e, 'id') || snake.id || snake.entity_id;
+			const socEntry = id ? socDict[id] : null;
 			const date =
 				extractDateStr(getPropertyValue(e, 'date')) ||
-				extractDateStr(getPropertyValue(e, 'dateNext')) ||
 				extractDateStr(snake.date) ||
-				extractDateStr(snake.date_next);
-			const amount = getPropertyValue(e, 'amount') ?? snake.amount;
-			const frequency = getPropertyValue(e, 'frequency') ?? snake.frequency;
-			const memo = getPropertyValue(e, 'memo') ?? snake.memo;
+				extractDateStr(socEntry?.date);
+			const dateNext =
+				extractDateStr(getPropertyValue(e, 'dateNext')) ||
+				extractDateStr(snake.date_next) ||
+				extractDateStr(socEntry?.date_next);
+			const amount = getPropertyValue(e, 'amount') ?? snake.amount ?? socEntry?.amount;
+			const frequency = getPropertyValue(e, 'frequency') ?? snake.frequency ?? socEntry?.frequency;
+			const memo = getPropertyValue(e, 'memo') ?? snake.memo ?? socEntry?.memo;
 			const isTombstone = Boolean(
 				getPropertyValue(e, 'isTombstone') ??
 				getPropertyValue(e, 'is_tombstone') ??
-				snake.is_tombstone
+				snake.is_tombstone ??
+				socEntry?.is_tombstone
 			);
 			const subCatId =
 				getPropertyValue(e, 'entitiesSubcategoryId') ??
 				getPropertyValue(e, 'subCategoryId') ??
 				snake.entities_subcategory_id ??
-				snake.sub_category_id;
+				snake.sub_category_id ??
+				socEntry?.entities_subcategory_id;
 			const payeeId =
 				getPropertyValue(e, 'entitiesPayeeId') ??
 				getPropertyValue(e, 'payeeId') ??
 				snake.entities_payee_id ??
-				snake.payee_id;
+				snake.payee_id ??
+				socEntry?.entities_payee_id;
 			const accountId =
 				getPropertyValue(e, 'entitiesAccountId') ??
 				getPropertyValue(e, 'accountId') ??
 				snake.entities_account_id ??
-				snake.account_id;
+				snake.account_id ??
+				socEntry?.entities_account_id;
 			const transferAccountId =
-				getPropertyValue(e, 'transferAccountId') ?? snake.transfer_account_id;
+				getPropertyValue(e, 'transferAccountId') ??
+				snake.transfer_account_id ??
+				socEntry?.transfer_account_id;
+
+			let upcomingInstances = snake.upcoming_instances;
+			if (
+				!upcomingInstances ||
+				(Array.isArray(upcomingInstances) && upcomingInstances.length === 0)
+			) {
+				const liveUpcoming = getPropertyValue(e, 'upcomingInstances');
+				if (Array.isArray(liveUpcoming) && liveUpcoming.length > 0) {
+					upcomingInstances = liveUpcoming.map((d: any) => extractDateStr(d)).filter(Boolean);
+				} else if (socEntry?.upcoming_instances) {
+					upcomingInstances = socEntry.upcoming_instances;
+				}
+			}
 
 			return {
+				...(socEntry || {}),
 				...snake,
 				...(id ? { id } : {}),
 				...(date ? { date } : {}),
+				...(dateNext ? { date_next: dateNext } : {}),
 				...(amount !== undefined && amount !== null ? { amount } : {}),
 				...(frequency !== undefined && frequency !== null ? { frequency } : {}),
 				...(memo !== undefined && memo !== null ? { memo } : {}),
@@ -1375,7 +1331,8 @@ function getScheduledEntitiesFromEmber(emOverride?: any): {
 				...(subCatId !== undefined ? { entities_subcategory_id: subCatId } : {}),
 				...(payeeId !== undefined ? { entities_payee_id: payeeId } : {}),
 				...(accountId !== undefined ? { entities_account_id: accountId } : {}),
-				...(transferAccountId !== undefined ? { transfer_account_id: transferAccountId } : {})
+				...(transferAccountId !== undefined ? { transfer_account_id: transferAccountId } : {}),
+				...(upcomingInstances !== undefined ? { upcoming_instances: upcomingInstances } : {})
 			};
 		});
 
@@ -1435,71 +1392,6 @@ function getScheduledEntitiesFromEmber(emOverride?: any): {
 	} catch (e) {
 		return null;
 	}
-}
-
-function serializeEntities(entities: any[]): any[] {
-	if (!entities || !Array.isArray(entities)) return [];
-	return entities.map((e) => {
-		let obj = e;
-		if (e && typeof e.toServerObject === 'function') {
-			obj = e.toServerObject();
-		} else if (e && typeof e.toDatabaseObject === 'function') {
-			obj = e.toDatabaseObject();
-		}
-		if (obj && typeof obj === 'object' && !obj.id) {
-			if (obj.entityId) {
-				obj.id = obj.entityId;
-			} else if (obj.entity_id) {
-				obj.id = obj.entity_id;
-			}
-		}
-		return obj;
-	});
-}
-
-function getCollectionByName(em: any, colName: string | null): any {
-	if (!em || !colName) return null;
-	if (em.budgetSourceCollections?.map?.[colName]) return em.budgetSourceCollections.map[colName];
-	if (em.budgetCalcCollections?.map?.[colName]) return em.budgetCalcCollections.map[colName];
-	if (em.catalogCollections?.map?.[colName]) return em.catalogCollections.map[colName];
-	if (em.familyCollections?.map?.[colName]) return em.familyCollections.map[colName];
-	return null;
-}
-
-function getEntitiesFromCollection(coll: any): any[] {
-	if (!coll) return [];
-	if (coll.collectionByEntityId && coll.collectionByEntityId.dictionaryObj) {
-		return Object.values(coll.collectionByEntityId.dictionaryObj);
-	}
-	if (coll.collectionById && coll.collectionById.dictionaryObj) {
-		return Object.values(coll.collectionById.dictionaryObj);
-	}
-	for (const key of Object.keys(coll)) {
-		const val = coll[key];
-		if (val && typeof val === 'object' && val.dictionaryObj) {
-			return Object.values(val.dictionaryObj);
-		}
-	}
-	return [];
-}
-
-function camelToSnake(str: string) {
-	return str.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
-}
-
-function convertObjectKeysToSnakeCase(obj: any): any {
-	if (obj === null || typeof obj !== 'object' || obj instanceof Date) return obj;
-	const dateStr = extractDateStr(obj);
-	if (dateStr) return dateStr;
-	if (Array.isArray(obj)) {
-		return obj.map(convertObjectKeysToSnakeCase);
-	}
-	const newObj: any = {};
-	for (const key of Object.keys(obj)) {
-		const snakeKey = camelToSnake(key);
-		newObj[snakeKey] = convertObjectKeysToSnakeCase(obj[key]);
-	}
-	return newObj;
 }
 
 function scrapeEmberMemory(em: any, includeTransactions = true): any {
@@ -1594,25 +1486,59 @@ function scrapeServerObjectCollections(em: any): any {
 		const schedTxColl = em.budgetSourceCollections?.map?.['scheduledTransactionsCollection'];
 		const schedSubTxColl = em.budgetSourceCollections?.map?.['scheduledSubTransactionsCollection'];
 
-		const mcbDict = mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
-		const mcbcDict = mcbcColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+		const mergeDefinedFields = (base: Record<string, any> | undefined, overlay: any) => {
+			if (!base) return overlay;
+			const merged: Record<string, any> = { ...base };
+			for (const [k, v] of Object.entries(overlay || {})) {
+				if (v !== undefined) {
+					merged[k] = v;
+				}
+			}
+			return merged;
+		};
 
-		const mcbs = Object.values(mcbDict);
-		const mcbcs = Object.values(mcbcDict);
+		const mergedMcbDict: Record<string, any> = {
+			...(mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj || {})
+		};
+		const liveMcbItems = convertObjectKeysToSnakeCase(
+			serializeEntities(Object.values(mcbColl?.collectionByEntityId?.dictionaryObj || {}))
+		);
+		for (const item of liveMcbItems) {
+			const key = item?.id || item?.entity_id;
+			if (key && typeof item === 'object') {
+				mergedMcbDict[key] = mergeDefinedFields(mergedMcbDict[key], item);
+			}
+		}
+
+		const mergedMcbcDict: Record<string, any> = {
+			...(mcbcColl?.serverObjectCollection?.collectionById?.dictionaryObj || {})
+		};
+		const liveMcbcItems = convertObjectKeysToSnakeCase(
+			serializeEntities(Object.values(mcbcColl?.collectionByEntityId?.dictionaryObj || {}))
+		);
+		for (const item of liveMcbcItems) {
+			const key = item?.id || item?.entity_id;
+			if (key && typeof item === 'object') {
+				mergedMcbcDict[key] = mergeDefinedFields(mergedMcbcDict[key], item);
+			}
+		}
+
+		const mcbs = Object.values(mergedMcbDict);
+		const mcbcs = Object.values(mergedMcbcDict);
 
 		cacheBudgetedValues(mcbs);
 
-		const monthlyBudgets = Object.values(mbColl?.collectionByEntityId?.dictionaryObj || {}).map(
-			(m: any) => (m.toServerObject ? m.toServerObject() : m)
+		const monthlyBudgets = convertObjectKeysToSnakeCase(
+			serializeEntities(Object.values(mbColl?.collectionByEntityId?.dictionaryObj || {}))
 		);
-		const monthlyBudgetCalculations = Object.values(
-			mbcColl?.collectionByEntityId?.dictionaryObj || {}
-		).map((m: any) => (m.toServerObject ? m.toServerObject() : m));
-		const masterCategories = Object.values(
-			groupColl?.collectionByEntityId?.dictionaryObj || {}
-		).map((g: any) => (g.toServerObject ? g.toServerObject() : g));
-		const subcategories = Object.values(catColl?.collectionByEntityId?.dictionaryObj || {}).map(
-			(c: any) => (c.toServerObject ? c.toServerObject() : c)
+		const monthlyBudgetCalculations = convertObjectKeysToSnakeCase(
+			serializeEntities(Object.values(mbcColl?.collectionByEntityId?.dictionaryObj || {}))
+		);
+		const masterCategories = convertObjectKeysToSnakeCase(
+			serializeEntities(Object.values(groupColl?.collectionByEntityId?.dictionaryObj || {}))
+		);
+		const subcategories = convertObjectKeysToSnakeCase(
+			serializeEntities(Object.values(catColl?.collectionByEntityId?.dictionaryObj || {}))
 		);
 		const transactions = Object.values(txColl?.collectionByEntityId?.dictionaryObj || {}).map(
 			(t: any) => (t.toServerObject ? t.toServerObject() : t)
@@ -1898,52 +1824,6 @@ function handleFetchBudget(requestedBudgetId?: string) {
 	if (!emberScrapeSuccess && !hasNativeBootstrap) {
 		pendingFetchBudget = true;
 	}
-}
-
-function extractBudgetVersionFromPage(): string {
-	// 1. Try URL pathname matching first (most up-to-date representation of active route)
-	try {
-		const pathMatch = window.location.pathname.match(
-			/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i
-		);
-		if (pathMatch && /^[0-9a-f-]{36}$/i.test(pathMatch[1])) {
-			return pathMatch[1].trim();
-		}
-	} catch {}
-
-	// 2. Try data attribute set on documentElement by content script
-	try {
-		const docBudget = document.documentElement.getAttribute('data-ynab-active-budget-id');
-		if (docBudget && /^[0-9a-f-]{36}$/i.test(docBudget.trim())) {
-			return docBudget.trim();
-		}
-	} catch {}
-
-	// 3. Try Ember service:budget / budgetViewModel
-	try {
-		const owner = getEmberOwner();
-		if (owner) {
-			const budgetService = owner.lookup('service:budget');
-			const bvm = budgetService?.budgetViewModel;
-			const bvmVersionId = bvm?.budgetVersionId || bvm?.get?.('budgetVersionId');
-			if (bvmVersionId && /^[0-9a-f-]{36}$/i.test(bvmVersionId.trim())) {
-				return bvmVersionId.trim();
-			}
-
-			const activeBudget = budgetService?.activeBudget || budgetService?.budget;
-			if (activeBudget) {
-				const budgetId =
-					safeGet(activeBudget, 'budgetId') ||
-					safeGet(activeBudget, 'budget_id') ||
-					safeGet(activeBudget, 'id');
-				if (budgetId && /^[0-9a-f-]{36}$/i.test(budgetId.trim())) {
-					return budgetId.trim();
-				}
-			}
-		}
-	} catch {}
-
-	return '';
 }
 
 // triggerBootstrap has been removed as it was redundant and slow.
@@ -2307,507 +2187,795 @@ function handleApplyNativeBatchWrite(payload: any) {
 		}
 
 		const mcbColl = getCollectionByName(em, 'monthlySubCategoryBudgetsCollection');
+		const mcbcColl = getCollectionByName(em, 'monthlySubCategoryBudgetCalculationsCollection');
+		const mbColl = getCollectionByName(em, 'monthlyBudgetsCollection');
+		const mbcColl = getCollectionByName(em, 'monthlyBudgetCalculationsCollection');
 		const mcbs = getEntitiesFromCollection(mcbColl);
 		const activeBudgetVersionId = bvm.budgetVersionId || bvm.get?.('budgetVersionId');
 		const createdCategories: Array<{ tempCategoryId: string; realCategoryId: string | null }> = [];
+		const tempToRealCategoryId = new Map<string, string>();
+
+		const touchedCategoryIds = new Set<string>();
+		const touchedGroupIds = new Set<string>();
+		let hasTargetOrCategoryChange = false;
+		let hasBudgetOrMonthChange = false;
+		let earliestTouchedMonth: string | null = null;
+		const recordTouchedMonth = (monthPrefix: string) => {
+			if (!monthPrefix) return;
+			if (!earliestTouchedMonth || monthPrefix < earliestTouchedMonth) {
+				earliestTouchedMonth = monthPrefix;
+			}
+		};
+
+		const toDateWithoutTime = (fullDateStr: string, refCat?: any): any => {
+			const DateWithoutTime = getDateWithoutTime(refCat, bvm);
+			if (DateWithoutTime && typeof DateWithoutTime.createFromString === 'function') {
+				try {
+					return DateWithoutTime.createFromString(fullDateStr, 'YYYY-MM-DD');
+				} catch {}
+			}
+			return null;
+		};
+
+		const resolveMcbForWrite = (catId: string, monthPrefix: string): any => {
+			const mcbId = `mcb/${monthPrefix}/${catId}`;
+			const fullDateStr = `${monthPrefix}-01`;
+			const dwt = toDateWithoutTime(fullDateStr);
+
+			const queryLoadedMcb = (): any => {
+				let found: any = null;
+				if (typeof em.getMonthlySubCategoryBudgetById === 'function') {
+					found = em.getMonthlySubCategoryBudgetById(mcbId);
+				}
+				if (!found && mcbColl?.collectionByEntityId?.dictionaryObj?.[mcbId]) {
+					found = mcbColl.collectionByEntityId.dictionaryObj[mcbId];
+				}
+				if (!found && typeof em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth === 'function') {
+					try {
+						found = em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth(catId, monthPrefix);
+					} catch {}
+					if (!found) {
+						try {
+							found = em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth(catId, fullDateStr);
+						} catch {}
+					}
+					if (!found && dwt) {
+						try {
+							found = em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth(catId, dwt);
+						} catch {}
+					}
+				}
+				if (!found) {
+					const currentMcbs = getEntitiesFromCollection(mcbColl);
+					const searchPool = currentMcbs.length >= mcbs.length ? currentMcbs : mcbs;
+					found = searchPool.find(
+						(m: any) =>
+							(m.entityId || m.__entityId || m.id) === mcbId ||
+							((m.subCategoryId || m.sub_category_id || m.entitiesSubcategoryId) === catId &&
+								(m.month === monthPrefix ||
+									m.month === fullDateStr ||
+									m.month?.toString?.()?.slice?.(0, 7) === monthPrefix))
+					);
+				}
+				return found || null;
+			};
+
+			let target = queryLoadedMcb();
+			if (target) return target;
+
+			// Attempt 1: Hydrate unloaded historical month from Server Object Collection (SOC)
+			const socEntry = mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj?.[mcbId];
+			if (socEntry) {
+				try {
+					if (typeof em.mergeEntityFromServerObject === 'function') {
+						em.mergeEntityFromServerObject('monthlySubCategoryBudget', socEntry);
+					}
+				} catch {}
+				try {
+					if (!queryLoadedMcb() && typeof mcbColl?.loadEntityFromServerObject === 'function') {
+						mcbColl.loadEntityFromServerObject(socEntry);
+					}
+				} catch {}
+				target = queryLoadedMcb();
+				if (target) return target;
+			}
+
+			// Attempt 2: Materialize unloaded future month on BudgetViewModel / EntityManager
+			const dateArg = dwt || fullDateStr;
+			const monthInitializers: Array<() => void> = [
+				() => bvm?.ensureMonthlyBudgetExistsForMonth?.(dateArg),
+				() => em?.createNewMonthlyBudgetIfNeeded?.(dateArg),
+				() => em?.getOrCreateMonthlyBudgetByMonth?.(dateArg),
+				() => em?.addMonthlyBudgetIfNeeded?.(dateArg),
+				() => budgetSvc?.ensureMonthlyBudgetExistsForMonth?.(dateArg)
+			];
+			for (const initFn of monthInitializers) {
+				try {
+					initFn();
+					target = queryLoadedMcb();
+					if (target) return target;
+				} catch {}
+			}
+
+			return null;
+		};
+
+		let appliedCount = 0;
+		const itemErrors: string[] = [];
 
 		// Wrap all operations inside a single transactional changeset
 		em.performAsSingleChangeSet(() => {
 			for (const payload of items) {
-				const {
-					type,
-					categoryId,
-					month,
-					movementAmount,
-					targetBudgeted,
-					note,
-					goalType,
-					goalTarget,
-					goalCreatedOn,
-					goalTargetMonth,
-					goalNeedsWholeAmount,
-					goalCadence,
-					goalCadenceFrequency,
-					goalDay,
-					isSnoozed
-				} = payload;
+				try {
+					const {
+						type,
+						categoryId: rawCategoryId,
+						month,
+						movementAmount,
+						targetBudgeted,
+						note,
+						goalType,
+						goalTarget,
+						goalCreatedOn,
+						goalTargetMonth,
+						goalNeedsWholeAmount,
+						goalCadence,
+						goalCadenceFrequency,
+						goalDay,
+						isSnoozed
+					} = payload;
 
-				if (type === 'budget') {
-					const monthPrefix = month.slice(0, 7);
-					const mcbId = `mcb/${monthPrefix}/${categoryId}`;
+					const categoryId =
+						rawCategoryId && tempToRealCategoryId.has(rawCategoryId)
+							? tempToRealCategoryId.get(rawCategoryId)!
+							: rawCategoryId;
 
-					let target: any = null;
-					if (typeof em.getMonthlySubCategoryBudgetById === 'function') {
-						target = em.getMonthlySubCategoryBudgetById(mcbId);
-					}
-					if (
-						!target &&
-						typeof em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth === 'function'
-					) {
-						target = em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth(categoryId, monthPrefix);
-					}
-					if (
-						!target &&
-						typeof em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth === 'function'
-					) {
-						target = em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth(
-							categoryId,
-							`${monthPrefix}-01`
-						);
-					}
-					if (!target) {
-						target = mcbs.find(
-							(m: any) =>
-								(m.entityId || m.__entityId || m.id) === mcbId ||
-								((m.subCategoryId || m.sub_category_id) === categoryId &&
-									(m.month === monthPrefix ||
-										m.month === `${monthPrefix}-01` ||
-										m.month?.slice?.(0, 7) === monthPrefix))
-						);
-					}
+					if (type === 'budget') {
+						const monthPrefix = month.slice(0, 7);
+						const mcbId = `mcb/${monthPrefix}/${categoryId}`;
+						const target = resolveMcbForWrite(categoryId, monthPrefix);
 
-					if (!target) {
-						console.error(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Target MCB not found for native write:`,
-							mcbId
-						);
-						throw new Error(`Target MCB not found: ${mcbId}`);
-					}
-
-					const currentBudgetedMilliunits = (target as any).budgeted || 0;
-					const targetBudgetedMilliunits =
-						targetBudgeted !== undefined
-							? Math.round(targetBudgeted * 1000)
-							: currentBudgetedMilliunits + Math.round((movementAmount || 0) * 1000);
-
-					const deltaMilliunits = targetBudgetedMilliunits - currentBudgetedMilliunits;
-					if (deltaMilliunits === 0) {
-						continue;
-					}
-
-					if (typeof bvm?.moveMoneyBetweenMonthlySubCategoryBudgets === 'function') {
-						try {
-							if (deltaMilliunits > 0) {
-								bvm.moveMoneyBetweenMonthlySubCategoryBudgets(null, target, deltaMilliunits);
-							} else {
-								bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
-							}
-						} catch (e: any) {
-							console.warn(
-								`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`,
-								e.message
+						if (!target) {
+							console.error(
+								`[${getTimestamp()}] [Advanced Plan Bridge] Target MCB not found for native write:`,
+								mcbId
 							);
+							throw new Error(`Target MCB not found: ${mcbId}`);
 						}
-					}
 
-					// Ensure target.budgeted is explicitly set to targetBudgetedMilliunits on the Ember entity
-					if (typeof (target as any).set === 'function') {
-						(target as any).set('budgeted', targetBudgetedMilliunits);
-					} else {
-						(target as any).budgeted = targetBudgetedMilliunits;
-					}
-				} else if (type === 'note') {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						const currentNote = cat.note || null;
-						const targetNote = note || null;
-						if (currentNote !== targetNote) {
-							if (typeof cat.setNote === 'function') {
-								cat.setNote(targetNote);
-							} else {
-								cat.note = targetNote;
-							}
+						touchedCategoryIds.add(categoryId);
+						recordTouchedMonth(monthPrefix);
+						hasBudgetOrMonthChange = true;
+
+						const currentBudgetedMilliunits = (target as any).budgeted || 0;
+						const targetBudgetedMilliunits =
+							targetBudgeted !== undefined
+								? Math.round(targetBudgeted * 1000)
+								: currentBudgetedMilliunits + Math.round((movementAmount || 0) * 1000);
+
+						const deltaMilliunits = targetBudgetedMilliunits - currentBudgetedMilliunits;
+						if (deltaMilliunits === 0) {
+							appliedCount++;
+							continue;
 						}
-					}
-				} else if (type === 'month_note') {
-					const monthPrefix = month.slice(0, 7);
-					const mbId = `mb/${monthPrefix}/${activeBudgetVersionId}`;
-					const mb = em.getMonthlyBudgetById?.(mbId);
-					if (mb) {
-						const currentNote = mb.note || null;
-						const targetNote = note || null;
-						if (currentNote !== targetNote) {
-							if (typeof mb.setNote === 'function') {
-								mb.setNote(targetNote);
-							} else {
-								mb.note = targetNote;
-							}
-						}
-					}
-				} else if (type === 'target') {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						const gType = goalType || null;
-						const gTarget = goalTarget ? Math.round(goalTarget * 1000) : 0;
-						const gTargetMonth = goalTargetMonth || null;
-						const gWholeAmount = goalNeedsWholeAmount ? 1 : 0;
-						const gCadence = goalCadence !== undefined ? goalCadence : null;
-						const gCadenceFreq = goalCadenceFrequency !== undefined ? goalCadenceFrequency : null;
-						const gDay = goalDay !== undefined ? goalDay : null;
-						const gCreatedOn = goalCreatedOn || null;
 
-						const toYnabDate = (dStr: string | null) => {
-							if (!dStr) return null;
-							const cleanStr = dStr.length === 7 ? `${dStr}-01` : dStr;
-							const DateWithoutTime = getDateWithoutTime(cat, bvm);
-							if (DateWithoutTime && typeof DateWithoutTime.createFromString === 'function') {
-								try {
-									return DateWithoutTime.createFromString(cleanStr, 'YYYY-MM-DD');
-								} catch (e) {}
-							}
-							return cleanStr;
-						};
-
-						const budgetMonthDate = toYnabDate(gCreatedOn);
-						const targetDateObj = toYnabDate(gTargetMonth);
-
-						// 1. Invoke native CategoryEditor if available
-						if (typeof cat.getCategoryEditor === 'function') {
+						if (typeof bvm?.moveMoneyBetweenMonthlySubCategoryBudgets === 'function') {
 							try {
-								const editor = cat.getCategoryEditor(budgetMonthDate);
-								if (editor) {
-									if (budgetMonthDate && 'budgetMonth' in editor) {
-										editor.budgetMonth = budgetMonthDate;
+								if (deltaMilliunits > 0) {
+									bvm.moveMoneyBetweenMonthlySubCategoryBudgets(null, target, deltaMilliunits);
+								} else {
+									bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
+								}
+							} catch (e: any) {
+								console.warn(
+									`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`,
+									e.message
+								);
+							}
+						}
+
+						// Ensure target.budgeted is explicitly set to targetBudgetedMilliunits on the Ember entity
+						if (typeof (target as any).set === 'function') {
+							(target as any).set('budgeted', targetBudgetedMilliunits);
+						} else {
+							(target as any).budgeted = targetBudgetedMilliunits;
+						}
+						appliedCount++;
+					} else if (type === 'note') {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							const currentNote = cat.note || null;
+							const targetNote = note || null;
+							if (currentNote !== targetNote) {
+								if (typeof cat.setNote === 'function') {
+									cat.setNote(targetNote);
+								} else {
+									cat.note = targetNote;
+								}
+							}
+							touchedCategoryIds.add(categoryId);
+							appliedCount++;
+						}
+					} else if (type === 'month_note') {
+						const monthPrefix = month.slice(0, 7);
+						const mbId = `mb/${monthPrefix}/${activeBudgetVersionId}`;
+						let mb = em.getMonthlyBudgetById?.(mbId);
+						if (!mb) {
+							const socMb = mbColl?.serverObjectCollection?.collectionById?.dictionaryObj?.[mbId];
+							if (socMb && typeof em.mergeEntityFromServerObject === 'function') {
+								try {
+									em.mergeEntityFromServerObject('monthlyBudget', socMb);
+									mb = em.getMonthlyBudgetById?.(mbId);
+								} catch {}
+							}
+							if (!mb) {
+								const dwt = toDateWithoutTime(`${monthPrefix}-01`);
+								try {
+									mb = em.getOrCreateMonthlyBudgetByMonth?.(dwt || `${monthPrefix}-01`);
+								} catch {}
+							}
+						}
+						if (mb) {
+							const currentNote = mb.note || null;
+							const targetNote = note || null;
+							if (currentNote !== targetNote) {
+								if (typeof mb.setNote === 'function') {
+									mb.setNote(targetNote);
+								} else {
+									mb.note = targetNote;
+								}
+							}
+							recordTouchedMonth(monthPrefix);
+							hasBudgetOrMonthChange = true;
+							appliedCount++;
+						}
+					} else if (type === 'target') {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							const gType = goalType || null;
+							const gTarget = gType && goalTarget ? Math.round(goalTarget * 1000) : 0;
+							const gTargetMonth = gType ? goalTargetMonth || null : null;
+							const gWholeAmount = gType ? Boolean(goalNeedsWholeAmount) : false;
+							const gCadence = gType && goalCadence !== undefined ? goalCadence : null;
+							const gCadenceFreq =
+								gType && goalCadenceFrequency !== undefined ? goalCadenceFrequency : null;
+							const gDay = gType && goalDay !== undefined ? goalDay : null;
+							const gCreatedOn = gType ? goalCreatedOn || null : null;
+
+							const toYnabDate = (dStr: string | null) => {
+								if (!dStr) return null;
+								const cleanStr = dStr.length === 7 ? `${dStr}-01` : dStr;
+								return toDateWithoutTime(cleanStr, cat) || cleanStr;
+							};
+
+							const budgetMonthDate = toYnabDate(gCreatedOn);
+							const targetDateObj = toYnabDate(gTargetMonth);
+
+							// 1. Invoke native CategoryEditor if available
+							if (typeof cat.getCategoryEditor === 'function') {
+								try {
+									const editor = cat.getCategoryEditor(budgetMonthDate);
+									if (editor) {
+										if (budgetMonthDate && 'budgetMonth' in editor) {
+											editor.budgetMonth = budgetMonthDate;
+										}
+										if (gType === null) {
+											if (typeof editor.clearTarget === 'function') editor.clearTarget();
+										} else if (typeof editor.createOrUpdateTargetByType === 'function') {
+											editor.createOrUpdateTargetByType(
+												gType,
+												gTarget,
+												targetDateObj,
+												gCadence,
+												gCadenceFreq,
+												gDay,
+												budgetMonthDate
+											);
+											if (typeof editor.setGoalNeedsWholeAmount === 'function') {
+												editor.setGoalNeedsWholeAmount(gWholeAmount);
+											} else if ('goalNeedsWholeAmount' in editor) {
+												editor.goalNeedsWholeAmount = gWholeAmount;
+											}
+										}
+										if (typeof editor.saveChanges === 'function') {
+											editor.saveChanges();
+										}
 									}
-									if (gType === null) {
-										if (typeof editor.clearTarget === 'function') editor.clearTarget();
-									} else if (typeof editor.createOrUpdateTargetByType === 'function') {
-										editor.createOrUpdateTargetByType(
-											gType,
-											gTarget,
-											targetDateObj,
-											gCadence,
-											gCadenceFreq,
-											gDay,
-											budgetMonthDate
+								} catch (editorErr) {
+									console.warn(
+										`[${getTimestamp()}] [Advanced Plan] Category editor failed, falling back to direct setters:`,
+										editorErr
+									);
+								}
+							}
+
+							// 2. Direct Ember model setters & properties
+							if (typeof cat.setGoalType === 'function') {
+								cat.setGoalType(gType);
+								cat.setGoalTargetAmount(gTarget);
+								cat.setGoalTargetDate(targetDateObj);
+								cat.setGoalNeedsWholeAmount(gWholeAmount);
+								if (typeof cat.setMonthlyFunding === 'function') {
+									cat.setMonthlyFunding(gType === 'MF' ? gTarget : 0);
+								} else {
+									cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
+								}
+								if (budgetMonthDate) {
+									if (typeof cat.setGoalCreatedOn === 'function')
+										cat.setGoalCreatedOn(budgetMonthDate);
+									else if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
+									else cat.goalCreatedOn = budgetMonthDate;
+								} else if (gType === null) {
+									if (typeof cat.setGoalCreatedOn === 'function') cat.setGoalCreatedOn(null);
+									else if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
+									else cat.goalCreatedOn = null;
+								}
+								if (typeof cat.setGoalCadence === 'function') cat.setGoalCadence(gCadence);
+								else cat.goalCadence = gCadence;
+								if (typeof cat.setGoalCadenceFrequency === 'function')
+									cat.setGoalCadenceFrequency(gCadenceFreq);
+								else cat.goalCadenceFrequency = gCadenceFreq;
+								if (typeof cat.setGoalDay === 'function') cat.setGoalDay(gDay);
+								else cat.goalDay = gDay;
+							} else {
+								cat.goalType = gType;
+								cat.goalTargetAmount = gTarget;
+								cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
+								cat.goalTargetDate = targetDateObj;
+								cat.goalNeedsWholeAmount = gWholeAmount;
+								if (budgetMonthDate) {
+									if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
+									else cat.goalCreatedOn = budgetMonthDate;
+								} else if (gType === null) {
+									if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
+									else cat.goalCreatedOn = null;
+								}
+								cat.goalCadence = gCadence;
+								cat.goalCadenceFrequency = gCadenceFreq;
+								cat.goalDay = gDay;
+							}
+
+							touchedCategoryIds.add(categoryId);
+							hasTargetOrCategoryChange = true;
+							appliedCount++;
+						}
+					} else if (type === 'snooze') {
+						const monthPrefix = month.slice(0, 7);
+						const mcbId = `mcb/${monthPrefix}/${categoryId}`;
+						const mcb = resolveMcbForWrite(categoryId, monthPrefix);
+						if (mcb) {
+							const currentlySnoozed = !!(
+								mcb.goal_snoozed_at ||
+								mcb.goalSnoozedAt ||
+								mcb.isGoalSnoozed ||
+								mcb.isSnoozed
+							);
+							const targetSnoozed = !!isSnoozed;
+							if (currentlySnoozed !== targetSnoozed) {
+								if (typeof mcb.toggleGoalSnooze === 'function') {
+									mcb.toggleGoalSnooze();
+								} else if (typeof mcb.toggleSnooze === 'function') {
+									mcb.toggleSnooze();
+								} else if (typeof mcb.setGoalSnoozedAt === 'function') {
+									mcb.setGoalSnoozedAt(targetSnoozed ? new Date().toISOString() : null);
+								} else {
+									const isoString = targetSnoozed ? new Date().toISOString() : null;
+									if (typeof mcb.set === 'function') {
+										mcb.set('goal_snoozed_at', isoString);
+										mcb.set('goalSnoozedAt', isoString);
+									} else {
+										mcb.goal_snoozed_at = isoString;
+										mcb.goalSnoozedAt = isoString;
+									}
+								}
+								console.log(
+									`[${getTimestamp()}] [Advanced Plan Bridge] Executed goal snooze toggle for ${mcbId} (targetSnoozed: ${targetSnoozed})`
+								);
+							}
+							touchedCategoryIds.add(categoryId);
+							recordTouchedMonth(monthPrefix);
+							appliedCount++;
+						} else {
+							throw new Error(`Target MCB not found for snooze: ${mcbId}`);
+						}
+					} else if (type === 'create_category') {
+						const groupId = payload.groupId || payload.categoryGroupId || categoryId;
+						const name = payload.name || payload.categoryName || 'New Category';
+						if (groupId) {
+							if (budgetSvc && typeof budgetSvc.createCategory === 'function') {
+								try {
+									const group =
+										em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
+									if (group) {
+										const subCollBefore =
+											getCollectionByName(em, 'subCategoriesCollection') || em.subCategories;
+										const existingIds = new Set(
+											getEntitiesFromCollection(subCollBefore).map(
+												(s: any) => s.entityId || s.__entityId || s.id
+											)
+										);
+										const created = budgetSvc.createCategory(group, name);
+										let realCategoryId: string | null =
+											created?.entityId ||
+											created?.__entityId ||
+											created?.id ||
+											created?.subCategory?.entityId ||
+											created?.subCategory?.id ||
+											null;
+										if (!realCategoryId) {
+											const subCollAfter =
+												getCollectionByName(em, 'subCategoriesCollection') || em.subCategories;
+											const afterSubs = getEntitiesFromCollection(subCollAfter);
+											const matchingSub = afterSubs.find((s: any) => {
+												const sid = s.entityId || s.__entityId || s.id;
+												return sid && !existingIds.has(sid);
+											});
+											realCategoryId =
+												matchingSub?.entityId || matchingSub?.__entityId || matchingSub?.id || null;
+										}
+										if (rawCategoryId) {
+											createdCategories.push({
+												tempCategoryId: rawCategoryId,
+												realCategoryId
+											});
+											if (realCategoryId) {
+												tempToRealCategoryId.set(rawCategoryId, realCategoryId);
+											}
+										}
+										if (realCategoryId) {
+											touchedCategoryIds.add(realCategoryId);
+										}
+										touchedGroupIds.add(groupId);
+										hasTargetOrCategoryChange = true;
+										appliedCount++;
+										console.log(
+											`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} via budgetService (realId: ${realCategoryId})`
+										);
+									} else {
+										console.warn(
+											`[${getTimestamp()}] [Advanced Plan Bridge] Master category group ${groupId} not found for category creation`
 										);
 									}
-									if (typeof editor.saveChanges === 'function') {
-										editor.saveChanges();
-									}
-								}
-							} catch (editorErr) {
-								console.warn(
-									`[${getTimestamp()}] [Advanced Plan] Category editor failed, falling back to direct setters:`,
-									editorErr
-								);
-							}
-						}
-
-						// 2. Direct Ember model setters & properties
-						if (typeof cat.setGoalType === 'function') {
-							cat.setGoalType(gType);
-							cat.setGoalTargetAmount(gTarget);
-							cat.setGoalTargetDate(targetDateObj);
-							cat.setGoalNeedsWholeAmount(gWholeAmount);
-							if (typeof cat.setMonthlyFunding === 'function') {
-								cat.setMonthlyFunding(gType === 'MF' ? gTarget : 0);
-							} else {
-								cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
-							}
-							if (budgetMonthDate) {
-								if (typeof cat.setGoalCreatedOn === 'function')
-									cat.setGoalCreatedOn(budgetMonthDate);
-								else if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
-								else cat.goalCreatedOn = budgetMonthDate;
-							} else if (gType === null) {
-								if (typeof cat.setGoalCreatedOn === 'function') cat.setGoalCreatedOn(null);
-								else if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
-								else cat.goalCreatedOn = null;
-							}
-							if (typeof cat.setGoalCadence === 'function') cat.setGoalCadence(gCadence);
-							else cat.goalCadence = gCadence;
-							if (typeof cat.setGoalCadenceFrequency === 'function')
-								cat.setGoalCadenceFrequency(gCadenceFreq);
-							else cat.goalCadenceFrequency = gCadenceFreq;
-							if (typeof cat.setGoalDay === 'function') cat.setGoalDay(gDay);
-							else cat.goalDay = gDay;
-						} else {
-							cat.goalType = gType;
-							cat.goalTargetAmount = gTarget;
-							cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
-							cat.goalTargetDate = targetDateObj;
-							cat.goalNeedsWholeAmount = gWholeAmount;
-							if (budgetMonthDate) {
-								if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
-								else cat.goalCreatedOn = budgetMonthDate;
-							} else if (gType === null) {
-								if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
-								else cat.goalCreatedOn = null;
-							}
-							cat.goalCadence = gCadence;
-							cat.goalCadenceFrequency = gCadenceFreq;
-							cat.goalDay = gDay;
-						}
-					}
-				} else if (type === 'snooze') {
-					const monthPrefix = month.slice(0, 7);
-					const mcbId = `mcb/${monthPrefix}/${categoryId}`;
-					let mcb = em.getMonthlySubCategoryBudgetById?.(mcbId);
-					if (!mcb && em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth) {
-						mcb = em.getMonthlySubCategoryBudgetBySubCategoryIdAndMonth(categoryId, monthPrefix);
-					}
-					if (!mcb && mcbs) {
-						const rawTarget = mcbs.find((m: any) => (m.entityId || m.__entityId) === mcbId);
-						if (rawTarget) {
-							mcb = rawTarget;
-						}
-					}
-					if (mcb) {
-						const currentlySnoozed = !!(
-							mcb.goal_snoozed_at ||
-							mcb.goalSnoozedAt ||
-							mcb.isGoalSnoozed ||
-							mcb.isSnoozed
-						);
-						const targetSnoozed = !!isSnoozed;
-						if (currentlySnoozed !== targetSnoozed) {
-							if (typeof mcb.toggleGoalSnooze === 'function') {
-								mcb.toggleGoalSnooze();
-							} else if (typeof mcb.toggleSnooze === 'function') {
-								mcb.toggleSnooze();
-							} else if (typeof mcb.setGoalSnoozedAt === 'function') {
-								mcb.setGoalSnoozedAt(targetSnoozed ? new Date().toISOString() : null);
-							} else {
-								const isoString = targetSnoozed ? new Date().toISOString() : null;
-								if (typeof mcb.set === 'function') {
-									mcb.set('goal_snoozed_at', isoString);
-									mcb.set('goalSnoozedAt', isoString);
-								} else {
-									mcb.goal_snoozed_at = isoString;
-									mcb.goalSnoozedAt = isoString;
-								}
-							}
-							console.log(
-								`[${getTimestamp()}] [Advanced Plan Bridge] Executed goal snooze toggle for ${mcbId} (targetSnoozed: ${targetSnoozed})`
-							);
-						}
-					}
-				} else if (type === 'create_category') {
-					const groupId = payload.groupId || payload.categoryGroupId || payload.categoryId;
-					const name = payload.name || payload.categoryName || 'New Category';
-					if (groupId) {
-						if (budgetSvc && typeof budgetSvc.createCategory === 'function') {
-							try {
-								const group =
-									em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
-								if (group) {
-									const subCollBefore =
-										getCollectionByName(em, 'subCategoriesCollection') || em.subCategories;
-									const existingIds = new Set(
-										getEntitiesFromCollection(subCollBefore).map(
-											(s: any) => s.entityId || s.__entityId || s.id
-										)
-									);
-									const created = budgetSvc.createCategory(group, name);
-									let realCategoryId: string | null =
-										created?.entityId ||
-										created?.__entityId ||
-										created?.id ||
-										created?.subCategory?.entityId ||
-										created?.subCategory?.id ||
-										null;
-									if (!realCategoryId) {
-										const subCollAfter =
-											getCollectionByName(em, 'subCategoriesCollection') || em.subCategories;
-										const afterSubs = getEntitiesFromCollection(subCollAfter);
-										const matchingSub = afterSubs.find((s: any) => {
-											const sid = s.entityId || s.__entityId || s.id;
-											return sid && !existingIds.has(sid);
-										});
-										realCategoryId =
-											matchingSub?.entityId || matchingSub?.__entityId || matchingSub?.id || null;
-									}
-									if (categoryId) {
-										createdCategories.push({
-											tempCategoryId: categoryId,
-											realCategoryId
-										});
-									}
-									console.log(
-										`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} via budgetService (realId: ${realCategoryId})`
-									);
-								} else {
+								} catch (e: any) {
 									console.warn(
-										`[${getTimestamp()}] [Advanced Plan Bridge] Master category group ${groupId} not found for category creation`
+										`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory failed:`,
+										e
 									);
 								}
-							} catch (e: any) {
-								console.warn(
-									`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory failed:`,
-									e
-								);
-							}
-						} else {
-							console.warn(
-								`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory not available on Ember budget service`
-							);
-						}
-					}
-				} else if (type === 'rename_category') {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						const targetName = payload.name;
-						if (targetName && cat.name !== targetName) {
-							if (typeof cat.setName === 'function') {
-								cat.setName(targetName);
-							} else if (typeof cat.set === 'function') {
-								cat.set('name', targetName);
 							} else {
-								cat.name = targetName;
+								console.warn(
+									`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory not available on Ember budget service`
+								);
 							}
+						}
+					} else if (type === 'rename_category') {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							const targetName = payload.name;
+							if (targetName && cat.name !== targetName) {
+								if (typeof cat.setName === 'function') {
+									cat.setName(targetName);
+								} else if (typeof cat.set === 'function') {
+									cat.set('name', targetName);
+								} else {
+									cat.name = targetName;
+								}
+								console.log(
+									`[${getTimestamp()}] [Advanced Plan Bridge] Renamed category ${categoryId} to "${targetName}"`
+								);
+							}
+							touchedCategoryIds.add(categoryId);
+							appliedCount++;
+						}
+					} else if (type === 'hide_category') {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							if (typeof cat.setIsHidden === 'function') {
+								cat.setIsHidden(true);
+							} else if (typeof cat.set === 'function') {
+								cat.set('isHidden', true);
+								cat.set('hidden', true);
+								cat.set('is_hidden', true);
+							} else {
+								cat.hidden = true;
+								cat.is_hidden = true;
+							}
+							touchedCategoryIds.add(categoryId);
+							appliedCount++;
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid category ${categoryId}`);
+						}
+					} else if (type === 'unhide_category') {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							if (typeof cat.setIsHidden === 'function') {
+								cat.setIsHidden(false);
+							} else if (typeof cat.set === 'function') {
+								cat.set('isHidden', false);
+								cat.set('hidden', false);
+								cat.set('is_hidden', false);
+							} else {
+								cat.hidden = false;
+								cat.is_hidden = false;
+							}
+							touchedCategoryIds.add(categoryId);
+							appliedCount++;
 							console.log(
-								`[${getTimestamp()}] [Advanced Plan Bridge] Renamed category ${categoryId} to "${targetName}"`
+								`[${getTimestamp()}] [Advanced Plan Bridge] Unhid category ${categoryId}`
 							);
 						}
-					}
-				} else if (type === 'hide_category') {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						if (typeof cat.setIsHidden === 'function') {
-							cat.setIsHidden(true);
-						} else if (typeof cat.set === 'function') {
-							cat.set('isHidden', true);
-							cat.set('hidden', true);
-							cat.set('is_hidden', true);
-						} else {
-							cat.hidden = true;
-							cat.is_hidden = true;
-						}
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid category ${categoryId}`);
-					}
-				} else if (type === 'unhide_category') {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						if (typeof cat.setIsHidden === 'function') {
-							cat.setIsHidden(false);
-						} else if (typeof cat.set === 'function') {
-							cat.set('isHidden', false);
-							cat.set('hidden', false);
-							cat.set('is_hidden', false);
-						} else {
-							cat.hidden = false;
-							cat.is_hidden = false;
-						}
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Unhid category ${categoryId}`);
-					}
-				} else if (type === 'delete_category') {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						if (budgetSvc && typeof budgetSvc.deleteCategory === 'function') {
-							try {
-								budgetSvc.deleteCategory(cat);
-							} catch (e: any) {
-								console.warn(
-									`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed, marking tombstone:`,
-									e
-								);
+					} else if (type === 'delete_category') {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							if (budgetSvc && typeof budgetSvc.deleteCategory === 'function') {
+								try {
+									budgetSvc.deleteCategory(cat);
+								} catch (e: any) {
+									console.warn(
+										`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed, marking tombstone:`,
+										e
+									);
+									cat.is_tombstone = true;
+									cat.isTombstone = true;
+								}
+							} else if (typeof cat.deleteRecord === 'function') {
+								cat.deleteRecord();
+							} else {
 								cat.is_tombstone = true;
 								cat.isTombstone = true;
 							}
-						} else if (typeof cat.deleteRecord === 'function') {
-							cat.deleteRecord();
-						} else {
-							cat.is_tombstone = true;
-							cat.isTombstone = true;
-						}
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Deleted category ${categoryId}`
-						);
-					}
-				} else if (type === 'rename_master_category') {
-					const group =
-						em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
-					if (group) {
-						const targetName = payload.name;
-						if (targetName && group.name !== targetName) {
-							if (typeof group.setName === 'function') {
-								group.setName(targetName);
-							} else if (typeof group.set === 'function') {
-								group.set('name', targetName);
-							} else {
-								group.name = targetName;
-							}
+							hasBudgetOrMonthChange = true;
+							appliedCount++;
 							console.log(
-								`[${getTimestamp()}] [Advanced Plan Bridge] Renamed master category group ${categoryId} to "${targetName}"`
+								`[${getTimestamp()}] [Advanced Plan Bridge] Deleted category ${categoryId}`
 							);
 						}
-					}
-				} else if (type === 'hide_master_category') {
-					const group =
-						em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
-					if (group) {
-						if (typeof group.setIsHidden === 'function') {
-							group.setIsHidden(true);
-						} else if (typeof group.set === 'function') {
-							group.set('isHidden', true);
-							group.set('hidden', true);
-							group.set('is_hidden', true);
-						} else {
-							group.hidden = true;
-							group.is_hidden = true;
-						}
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Hid master category group ${categoryId}`
-						);
-					}
-				} else if (type === 'unhide_master_category') {
-					const group =
-						em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
-					if (group) {
-						if (typeof group.setIsHidden === 'function') {
-							group.setIsHidden(false);
-						} else if (typeof group.set === 'function') {
-							group.set('isHidden', false);
-							group.set('hidden', false);
-							group.set('is_hidden', false);
-						} else {
-							group.hidden = false;
-							group.is_hidden = false;
-						}
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Unhid master category group ${categoryId}`
-						);
-					}
-				} else if (type === 'delete_master_category') {
-					const group =
-						em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
-					if (group) {
-						if (budgetSvc && typeof budgetSvc.deleteCategory === 'function') {
-							try {
-								budgetSvc.deleteCategory(group);
-							} catch (e: any) {
-								console.warn(
-									`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed for group, marking tombstone:`,
-									e
+					} else if (type === 'rename_master_category') {
+						const group =
+							em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
+						if (group) {
+							const targetName = payload.name;
+							if (targetName && group.name !== targetName) {
+								if (typeof group.setName === 'function') {
+									group.setName(targetName);
+								} else if (typeof group.set === 'function') {
+									group.set('name', targetName);
+								} else {
+									group.name = targetName;
+								}
+								console.log(
+									`[${getTimestamp()}] [Advanced Plan Bridge] Renamed master category group ${categoryId} to "${targetName}"`
 								);
+							}
+							touchedGroupIds.add(categoryId);
+							appliedCount++;
+						}
+					} else if (type === 'hide_master_category') {
+						const group =
+							em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
+						if (group) {
+							if (typeof group.setIsHidden === 'function') {
+								group.setIsHidden(true);
+							} else if (typeof group.set === 'function') {
+								group.set('isHidden', true);
+								group.set('hidden', true);
+								group.set('is_hidden', true);
+							} else {
+								group.hidden = true;
+								group.is_hidden = true;
+							}
+							touchedGroupIds.add(categoryId);
+							appliedCount++;
+							console.log(
+								`[${getTimestamp()}] [Advanced Plan Bridge] Hid master category group ${categoryId}`
+							);
+						}
+					} else if (type === 'unhide_master_category') {
+						const group =
+							em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
+						if (group) {
+							if (typeof group.setIsHidden === 'function') {
+								group.setIsHidden(false);
+							} else if (typeof group.set === 'function') {
+								group.set('isHidden', false);
+								group.set('hidden', false);
+								group.set('is_hidden', false);
+							} else {
+								group.hidden = false;
+								group.is_hidden = false;
+							}
+							touchedGroupIds.add(categoryId);
+							appliedCount++;
+							console.log(
+								`[${getTimestamp()}] [Advanced Plan Bridge] Unhid master category group ${categoryId}`
+							);
+						}
+					} else if (type === 'delete_master_category') {
+						const group =
+							em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
+						if (group) {
+							if (budgetSvc && typeof budgetSvc.deleteCategory === 'function') {
+								try {
+									budgetSvc.deleteCategory(group);
+								} catch (e: any) {
+									console.warn(
+										`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed for group, marking tombstone:`,
+										e
+									);
+									group.is_tombstone = true;
+									group.isTombstone = true;
+								}
+							} else if (typeof group.deleteRecord === 'function') {
+								group.deleteRecord();
+							} else {
 								group.is_tombstone = true;
 								group.isTombstone = true;
 							}
-						} else if (typeof group.deleteRecord === 'function') {
-							group.deleteRecord();
-						} else {
-							group.is_tombstone = true;
-							group.isTombstone = true;
+							hasBudgetOrMonthChange = true;
+							appliedCount++;
+							console.log(
+								`[${getTimestamp()}] [Advanced Plan Bridge] Deleted master category group ${categoryId}`
+							);
 						}
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Deleted master category group ${categoryId}`
-						);
 					}
+				} catch (itemErr: any) {
+					itemErrors.push(itemErr?.message || String(itemErr));
+					console.warn(
+						`[${getTimestamp()}] [Advanced Plan Bridge] Item write error in batch (${payload?.type}):`,
+						itemErr?.message || itemErr
+					);
 				}
 			}
 		});
 
+		if (appliedCount === 0 && itemErrors.length > 0) {
+			throw new Error(itemErrors.join('; '));
+		}
+
+		if (itemErrors.length > 0) {
+			console.warn(
+				`[${getTimestamp()}] [Advanced Plan Bridge] Partial batch write succeeded (${appliedCount}/${items.length}); ${itemErrors.length} item(s) skipped:`,
+				itemErrors
+			);
+		}
+
 		console.log(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Applied batch write for ${items.length} operations in single changeset.`
+			`[${getTimestamp()}] [Advanced Plan Bridge] Applied batch write for ${appliedCount}/${items.length} operations in single changeset.`
 		);
 
 		if (batchId) {
 			bridgePostMessage({
 				namespace: NAMESPACE,
 				type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
-				payload: { batchId, count: items.length, createdCategories }
+				payload: { batchId, count: appliedCount, createdCategories }
 			});
+		}
+
+		// Immediate post-write authoritative readback (<10ms delta sync) so YNAB's recalculated
+		// goal_under_funded, goal_overall_funded, balances, and Ready to Assign flow into Dexie
+		// immediately without waiting for the network XHR roundtrip.
+		try {
+			const ackMasterCategories = convertObjectKeysToSnakeCase(
+				serializeEntities(
+					Array.from(touchedGroupIds)
+						.map((gid) => em.getMasterCategoryById?.(gid) || em.getCategoryGroupById?.(gid))
+						.filter(Boolean)
+				)
+			);
+			const ackSubcategories = convertObjectKeysToSnakeCase(
+				serializeEntities(
+					Array.from(touchedCategoryIds)
+						.map((cid) => em.getSubCategoryById?.(cid))
+						.filter(Boolean)
+				)
+			);
+
+			const filterRelevantMonthEntities = (rawList: any[]) => {
+				if (touchedCategoryIds.size === 0) return [];
+				const matched: any[] = [];
+				for (const item of rawList) {
+					if (!item) continue;
+					const idStr: string = item.entityId || item.__entityId || item.id || '';
+					const parts = idStr ? idStr.split('/') : [];
+					const itemMonthPrefix =
+						parts.length >= 3 ? parts[1] : (item.month?.toString?.() || '').slice(0, 7);
+					const itemCatId =
+						parts.length >= 3
+							? parts[2]
+							: item.subCategoryId || item.sub_category_id || item.entitiesSubcategoryId || '';
+					if (!itemCatId || !touchedCategoryIds.has(itemCatId)) continue;
+					if (
+						!hasTargetOrCategoryChange &&
+						earliestTouchedMonth &&
+						itemMonthPrefix &&
+						itemMonthPrefix < earliestTouchedMonth
+					) {
+						continue;
+					}
+					matched.push(item);
+				}
+				return convertObjectKeysToSnakeCase(serializeEntities(matched));
+			};
+
+			const ackMcbs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl));
+			const ackMcbcs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
+			cacheBudgetedValues(ackMcbs);
+
+			let ackMonthlyBudgets: any[] = [];
+			let ackMonthlyBudgetCalculations: any[] = [];
+			if (hasBudgetOrMonthChange || hasTargetOrCategoryChange) {
+				ackMonthlyBudgets = convertObjectKeysToSnakeCase(
+					serializeEntities(em.getAllMonthlyBudgets?.() || getEntitiesFromCollection(mbColl))
+				);
+				const emberStoreMbs = getMonthlyBudgetsFromEmber();
+				if (emberStoreMbs.length > 0 && ackMonthlyBudgets.length > 0) {
+					const storeMbByMonth = new Map(emberStoreMbs.map((m) => [m.month, m]));
+					ackMonthlyBudgets = ackMonthlyBudgets.map((mb: any) => {
+						const parts = typeof mb.id === 'string' ? mb.id.split('/') : [];
+						const mKey =
+							parts.length >= 2
+								? `${parts[1]}-01`
+								: typeof mb.month === 'string' && mb.month.length >= 7
+									? `${mb.month.slice(0, 7)}-01`
+									: '';
+						const match = mKey ? storeMbByMonth.get(mKey) : null;
+						if (match && match.to_be_budgeted !== undefined) {
+							return {
+								...mb,
+								to_be_budgeted: match.to_be_budgeted
+							};
+						}
+						return mb;
+					});
+				}
+				ackMonthlyBudgetCalculations = convertObjectKeysToSnakeCase(
+					serializeEntities(
+						em.getAllMonthlyBudgetCalculations?.() || getEntitiesFromCollection(mbcColl)
+					)
+				);
+			}
+
+			if (
+				ackMasterCategories.length > 0 ||
+				ackSubcategories.length > 0 ||
+				ackMcbs.length > 0 ||
+				ackMcbcs.length > 0 ||
+				ackMonthlyBudgets.length > 0 ||
+				ackMonthlyBudgetCalculations.length > 0
+			) {
+				const serverKnowledge =
+					em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
+				const deviceKnowledge =
+					em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge;
+				bridgePostMessage({
+					namespace: NAMESPACE,
+					type: 'BUDGET_DATA_RESPONSE',
+					payload: {
+						masterCategories: ackMasterCategories,
+						subcategories: ackSubcategories,
+						mcbs: ackMcbs,
+						mcbcs: ackMcbcs,
+						monthlyBudgets: ackMonthlyBudgets,
+						monthlyBudgetCalculations: ackMonthlyBudgetCalculations,
+						transactions: [],
+						subtransactions: [],
+						payees: [],
+						accounts: [],
+						budgetVersionId:
+							capturedBudgetVersionId || activeBudgetVersionId || extractBudgetVersionFromPage(),
+						budgetId: capturedBudgetId || activeBudgetVersionId || extractBudgetVersionFromPage(),
+						activeUserId: capturedActiveUserId || extractActiveUserIdFromDOM(),
+						serverKnowledge,
+						deviceKnowledge,
+						syncType: 'delta',
+						source: 'native_write_ack'
+					}
+				});
+			}
+		} catch (ackErr: any) {
+			console.warn(
+				`[${getTimestamp()}] [Advanced Plan Bridge] Non-fatal post-write readback warning:`,
+				ackErr?.message || ackErr
+			);
 		}
 	} catch (e: any) {
 		console.error(
@@ -2827,427 +2995,6 @@ function handleApplyNativeBatchWrite(payload: any) {
 
 function handleApplyNativeWrite(payload: any) {
 	handleApplyNativeBatchWrite([payload]);
-}
-
-let cachedWebpackRequire: any = null;
-
-function getWebpackRequire(): any {
-	if (cachedWebpackRequire) return cachedWebpackRequire;
-	try {
-		if (
-			(window as any).webpackChunkynab_web &&
-			typeof (window as any).webpackChunkynab_web.push === 'function'
-		) {
-			(window as any).webpackChunkynab_web.push([
-				['ap_probe_' + Math.random()],
-				{},
-				(r: any) => {
-					cachedWebpackRequire = r;
-				}
-			]);
-		}
-	} catch (e) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Could not capture webpack require:`,
-			e
-		);
-	}
-	return cachedWebpackRequire;
-}
-
-let cachedDateWithoutTime: any = null;
-
-function getDateWithoutTime(cat?: any, bvm?: any): any {
-	if (cachedDateWithoutTime && typeof cachedDateWithoutTime.createFromString === 'function') {
-		return cachedDateWithoutTime;
-	}
-
-	const candidate =
-		(window as any).ynab?.utilities?.DateWithoutTime ||
-		(window as any).DateWithoutTime ||
-		cat?.goalCreatedOn?.constructor ||
-		cat?.goalTargetDate?.constructor ||
-		bvm?.month?.constructor;
-
-	if (candidate && typeof candidate.createFromString === 'function') {
-		cachedDateWithoutTime = candidate;
-		return cachedDateWithoutTime;
-	}
-
-	if (typeof getWebpackRequire === 'function') {
-		try {
-			const req = getWebpackRequire();
-			if (req && req.c) {
-				for (const modId of Object.keys(req.c)) {
-					const exp = req.c[modId]?.exports;
-					const c = exp?.DateWithoutTime || exp?.default?.DateWithoutTime || exp;
-					if (c && typeof c.createFromString === 'function') {
-						cachedDateWithoutTime = c;
-						break;
-					}
-				}
-			}
-		} catch (e) {}
-	}
-
-	return cachedDateWithoutTime;
-}
-
-// Removed duplicate generateUUID function
-
-// ─── Ember/YNAB native refresh utilities ──────────────────────────────────────
-
-let cachedEmberOwner: any = null;
-
-function getEmberOwner(): any {
-	if (cachedEmberOwner) return cachedEmberOwner;
-
-	// 1. Try YNAB namespaces (fast-path, independent of other extensions)
-	try {
-		const ynabApp = (window as any).YNAB?.NAMESPACES?.[0];
-		if (ynabApp) {
-			const owner = ynabApp.__deprecatedInstance__ || ynabApp.__container__;
-			if (owner && typeof owner.lookup === 'function') {
-				cachedEmberOwner = owner;
-				return owner;
-			}
-		}
-	} catch (e) {}
-
-	// 2. Try to get getOwner function from window.Ember or Loader.js
-	let getOwnerFn: any = null;
-	let emberInstance: any = null;
-
-	try {
-		getOwnerFn = (window as any).Ember?.getOwner;
-	} catch (e) {}
-
-	if (typeof (window as any).require === 'function') {
-		const req = (window as any).require;
-		try {
-			const emberAppModule = req('@ember/application');
-			if (emberAppModule && typeof emberAppModule.getOwner === 'function') {
-				getOwnerFn = emberAppModule.getOwner;
-			}
-		} catch {}
-
-		if (!getOwnerFn) {
-			try {
-				const emberOwnerModule = req('@ember/owner');
-				if (emberOwnerModule && typeof emberOwnerModule.getOwner === 'function') {
-					getOwnerFn = emberOwnerModule.getOwner;
-				}
-			} catch {}
-		}
-
-		try {
-			const emberModule = req('ember');
-			emberInstance = emberModule?.default || emberModule;
-			if (emberInstance && !getOwnerFn && typeof emberInstance.getOwner === 'function') {
-				getOwnerFn = emberInstance.getOwner;
-			}
-		} catch {}
-	}
-
-	// Helper to extract owner from any framework object
-	function getOwnerFromObject(obj: any): any {
-		if (!obj) return null;
-		if (typeof obj.lookup === 'function') return obj;
-
-		// Use the native getOwner function if available
-		if (getOwnerFn) {
-			try {
-				const owner = getOwnerFn(obj);
-				if (owner && typeof owner.lookup === 'function') return owner;
-			} catch (e) {}
-		}
-
-		let current = obj;
-		while (current && current !== Object.prototype) {
-			// A. Check symbols (e.g. Symbol(OWNER) or Symbol(owner))
-			const symbols = Object.getOwnPropertySymbols(current);
-			for (const sym of symbols) {
-				try {
-					const symStr = sym.toString();
-					if (
-						symStr === 'Symbol(OWNER)' ||
-						symStr === 'Symbol(owner)' ||
-						sym.description === 'OWNER' ||
-						sym.description === 'owner'
-					) {
-						const owner = current[sym];
-						if (owner && typeof owner.lookup === 'function') return owner;
-					}
-				} catch (e) {}
-			}
-
-			// B. Check standard property names
-			const props = [
-				'owner',
-				'container',
-				'__container__',
-				'__deprecatedInstance__',
-				'application',
-				'context'
-			];
-			for (const prop of props) {
-				try {
-					const owner = current[prop];
-					if (owner) {
-						if (typeof owner.lookup === 'function') return owner;
-						if (owner.__container__ && typeof owner.__container__.lookup === 'function')
-							return owner.__container__;
-					}
-				} catch (e) {}
-			}
-			current = Object.getPrototypeOf(current);
-		}
-		return null;
-	}
-
-	// Global properties scan
-	for (const key of Object.keys(window)) {
-		try {
-			const val = (window as any)[key];
-			const owner = getOwnerFromObject(val);
-			if (owner) {
-				cachedEmberOwner = owner;
-				return owner;
-			}
-		} catch {}
-	}
-
-	// Inner helper to check a DOM element for the Ember owner
-	function checkElementForOwner(el: any): any {
-		if (!el) return null;
-
-		// Check element itself
-		const directOwner = getOwnerFromObject(el);
-		if (directOwner) return directOwner;
-
-		// Check glimmer/ember component instances attached to the element
-		try {
-			const keys = [...Object.getOwnPropertyNames(el), ...Object.getOwnPropertySymbols(el)];
-			for (const key of keys) {
-				try {
-					const val = el[key];
-					if (val && val !== el) {
-						const owner = getOwnerFromObject(val);
-						if (owner) return owner;
-					}
-				} catch (e) {}
-			}
-		} catch (e) {}
-
-		// Check __ember_meta__
-		try {
-			if (el.__ember_meta__?.source) {
-				const owner = getOwnerFromObject(el.__ember_meta__.source);
-				if (owner) return owner;
-			}
-		} catch (e) {}
-
-		return null;
-	}
-
-	// 3. Try standard candidate containers first (extremely fast & reliable)
-	const candidates = [
-		document.querySelector('.ember-application'),
-		document.querySelector('#ynab-app'),
-		document.querySelector('.ynab-app'),
-		document.querySelector('.ynab-u.content'),
-		document.querySelector('.budget-header'),
-		document.querySelector('.budget-table'),
-		document.body
-	];
-	for (const cand of candidates) {
-		const owner = checkElementForOwner(cand);
-		if (owner) {
-			cachedEmberOwner = owner;
-			return owner;
-		}
-	}
-
-	// 4. Try to query all auto-generated Ember elements or views
-	const views = document.querySelectorAll('.ember-view, [id^="ember"]');
-	for (const view of views) {
-		const owner = checkElementForOwner(view);
-		if (owner) {
-			cachedEmberOwner = owner;
-			return owner;
-		}
-	}
-
-	// 5. Try to find the application from Ember NAMESPACES if available
-	try {
-		if (emberInstance && emberInstance.Namespace && emberInstance.Namespace.NAMESPACES) {
-			const namespaces = emberInstance.Namespace.NAMESPACES;
-			for (const ns of namespaces) {
-				if (ns && ns.__container__ && typeof ns.__container__.lookup === 'function') {
-					cachedEmberOwner = ns.__container__;
-					return ns.__container__;
-				}
-			}
-		}
-	} catch {}
-
-	return null;
-}
-
-function getRecordFromEm(em: any, entityType: string, id: string): any {
-	try {
-		if (entityType === 'monthlySubCategoryBudget') {
-			return em.getMonthlySubCategoryBudgetById?.(id);
-		}
-		if (entityType === 'subCategory') {
-			return em.getSubCategoryById?.(id);
-		}
-		if (entityType === 'masterCategory') {
-			return em.getMasterCategoryById?.(id);
-		}
-		if (entityType === 'monthlySubCategoryBudgetCalculation') {
-			return em.getMonthlySubCategoryBudgetCalculationById?.(id);
-		}
-		if (entityType === 'monthlyBudget') {
-			return em.getMonthlyBudgetById?.(id);
-		}
-		if (entityType === 'monthlyBudgetCalculation') {
-			return em.getMonthlyBudgetCalculationById?.(id);
-		}
-	} catch (e) {}
-	return null;
-}
-
-function runUndoRedoDiagnostic() {
-	try {
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Ember owner not found.`);
-			return;
-		}
-
-		console.log(
-			`[${getTimestamp()}] [Advanced Plan Diagnostic] --- Running Undo/Redo Diagnostic ---`
-		);
-
-		// 1. Scan the Ember registry for any registration keys matching undo/redo/history/stack
-		try {
-			const keys: string[] = [];
-			const registry =
-				owner.__registry__ || owner.registry || owner.base?.registry || owner.application?.registry;
-			if (registry && registry.registrations) {
-				keys.push(...Object.keys(registry.registrations));
-			}
-			const fallback = registry?.fallback || registry?.fallbackRegistry;
-			if (fallback && fallback.registrations) {
-				keys.push(...Object.keys(fallback.registrations));
-			}
-
-			// Also scan container factory cache if available
-			const container = owner.__container__ || owner.container;
-			if (container && container.factoryCache) {
-				keys.push(...Object.keys(container.factoryCache));
-			}
-
-			const uniqueKeys = Array.from(new Set(keys));
-			const matchingKeys = uniqueKeys.filter(
-				(k) =>
-					k.toLowerCase().includes('undo') ||
-					k.toLowerCase().includes('redo') ||
-					k.toLowerCase().includes('history') ||
-					k.toLowerCase().includes('stack')
-			);
-			console.log(
-				`[${getTimestamp()}] [Advanced Plan Diagnostic] Matching Ember registry keys:`,
-				matchingKeys
-			);
-
-			// Look up all matching keys to inspect their values
-			matchingKeys.forEach((srvName) => {
-				try {
-					const service = owner.lookup(srvName);
-					if (service) {
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Diagnostic] Found service "${srvName}":`,
-							service
-						);
-						const props = [
-							'canUndo',
-							'canRedo',
-							'undoStack',
-							'redoStack',
-							'undoActions',
-							'redoActions',
-							'stack',
-							'undo',
-							'redo'
-						];
-						const info: Record<string, any> = {};
-						props.forEach((p) => {
-							try {
-								const val = service.get ? service.get(p) : service[p];
-								if (val !== undefined) info[p] = val;
-							} catch {}
-						});
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Diagnostic] Service "${srvName}" states:`,
-							info
-						);
-					}
-				} catch {}
-			});
-		} catch (registryErr: any) {
-			console.log(
-				`[${getTimestamp()}] [Advanced Plan Diagnostic] Registry scan failed:`,
-				registryErr.message
-			);
-		}
-
-		// 2. Scan all DOM buttons for undo/redo matches
-		try {
-			const allButtons = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
-			const undoRelated = allButtons.filter((btn) => {
-				const text = (btn.textContent || '').toLowerCase();
-				const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-				const title = (btn.getAttribute('title') || '').toLowerCase();
-				const cls = btn.className.toLowerCase();
-				return (
-					text.includes('undo') ||
-					aria.includes('undo') ||
-					title.includes('undo') ||
-					cls.includes('undo') ||
-					text.includes('redo') ||
-					aria.includes('redo') ||
-					title.includes('redo') ||
-					cls.includes('redo')
-				);
-			});
-			console.log(
-				`[${getTimestamp()}] [Advanced Plan Diagnostic] Undo/Redo related DOM elements:`,
-				undoRelated.map((btn) => ({
-					tagName: btn.tagName,
-					className: btn.className,
-					text: (btn.textContent || '').trim().slice(0, 30),
-					title: btn.getAttribute('title'),
-					aria: btn.getAttribute('aria-label'),
-					disabledAttribute: btn.hasAttribute('disabled'),
-					disabledProperty: (btn as any).disabled
-				}))
-			);
-		} catch (domErr: any) {
-			console.log(
-				`[${getTimestamp()}] [Advanced Plan Diagnostic] DOM button scan failed:`,
-				domErr.message
-			);
-		}
-	} catch (err: any) {
-		console.error(`[${getTimestamp()}] [Advanced Plan Diagnostic] Diagnostic error:`, err.message);
-	}
-}
-
-// Expose diagnostic globally for manual debugging
-if (typeof window !== 'undefined') {
-	(window as any).runUndoRedoDiagnostic = runUndoRedoDiagnostic;
 }
 
 function syncYnabDeviceKnowledge(result: any, syncType = 'delta') {
@@ -3505,732 +3252,6 @@ function pushToEmberStore(result: any, isOptimistic = false): boolean {
 	return false;
 }
 
-function triggerNativeSync(): boolean {
-	let eventSuccess = false;
-	try {
-		// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Dispatching focus and visibilitychange events...`);
-		window.dispatchEvent(new Event('focus'));
-		document.dispatchEvent(new Event('visibilitychange'));
-		document.body.dispatchEvent(new Event('focus'));
-		eventSuccess = true;
-	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to dispatch events:`, e);
-	}
-
-	try {
-		const owner = getEmberOwner();
-		if (owner) {
-			// Print sync services for debugging
-			if (owner.__container__) {
-				const factoryCache = owner.__container__.factoryCache || {};
-				const registry = owner.__container__.registry?.fallback || {};
-				const allKeys = [...new Set([...Object.keys(factoryCache), ...Object.keys(registry)])];
-				const syncKeys = allKeys.filter((k: string) => k.toLowerCase().includes('sync'));
-				// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] All sync-related services found in Ember container:`, syncKeys);
-			}
-
-			// Look up sync service
-			const syncService =
-				owner.lookup('service:ynab-sync') ||
-				owner.lookup('service:sync') ||
-				owner.lookup('service:ynab-sync-service') ||
-				owner.lookup('service:sync-service') ||
-				owner.lookup('service:syncManager') ||
-				owner.lookup('service:sync-manager');
-
-			if (syncService) {
-				// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found sync service:`, syncService);
-				// Inspect methods
-				const proto = Object.getPrototypeOf(syncService);
-				const syncMethods = Object.getOwnPropertyNames(proto).filter(
-					(k) => typeof syncService[k] === 'function'
-				);
-				// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Sync service methods:`, syncMethods);
-
-				const syncMethod =
-					syncService.syncBudgetData ||
-					syncService.sync ||
-					syncService.triggerSync ||
-					syncService.syncBudget;
-
-				if (typeof syncMethod === 'function') {
-					// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Triggering native YNAB sync service method...`);
-					syncMethod.call(syncService);
-					return true;
-				}
-			}
-		}
-	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to trigger native sync:`, e);
-	}
-	return false;
-}
-
-function transitionToNativeMonth(monthParam: string): boolean {
-	if (!monthParam) return false;
-	try {
-		const owner = getEmberOwner();
-		if (owner) {
-			const router =
-				owner.lookup('service:router') ||
-				owner.lookup('service:ynab-router') ||
-				owner.lookup('router:main');
-			if (router) {
-				const budgetVersionId = extractBudgetVersionFromPage();
-				const targetUrl = budgetVersionId
-					? `/${budgetVersionId}/budget/${monthParam}`
-					: `/budget/${monthParam}`;
-
-				if (typeof router.transitionTo === 'function') {
-					// 1. Try URL transition (standard in modern Ember)
-					try {
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${targetUrl})...`
-						);
-						router.transitionTo(targetUrl);
-						return true;
-					} catch (e1) {
-						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] URL transition failed:`, e1);
-					}
-
-					// 2. Try route name transition by guessing based on current route prefix
-					const budgetVersion = budgetVersionId || extractBudgetVersionFromPage();
-					const currentRoute = router.currentRouteName || '';
-					const prefix = currentRoute.split('.')[0] || 'collab';
-
-					const routesToTry = [
-						`${prefix}.budget.index`,
-						`${prefix}.budget`,
-						'budget.index',
-						'budget'
-					];
-
-					for (const routeName of routesToTry) {
-						try {
-							if (budgetVersion && routeName.startsWith(prefix)) {
-								console.log(
-									`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${budgetVersion}, ${monthParam})...`
-								);
-								router.transitionTo(routeName, budgetVersion, monthParam);
-								return true;
-							} else {
-								console.log(
-									`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${monthParam})...`
-								);
-								router.transitionTo(routeName, monthParam);
-								return true;
-							}
-						} catch (err) {
-							console.warn(
-								`[${getTimestamp()}] [Advanced Plan Bridge] Route transition for ${routeName} failed:`,
-								err
-							);
-						}
-					}
-				} else {
-					console.error(
-						`[${getTimestamp()}] [Advanced Plan Bridge] router.transitionTo is not a function:`,
-						typeof router.transitionTo
-					);
-				}
-			} else {
-				console.error(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Could not locate router service.`
-				);
-			}
-		} else {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Could not locate Ember owner.`);
-		}
-	} catch (e) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Failed to transition native month:`,
-			e
-		);
-	}
-	return false;
-}
-
-function refreshNativeRoute(): boolean {
-	try {
-		const owner = getEmberOwner();
-		if (owner) {
-			if (owner.__container__) {
-				const factoryCache = owner.__container__.factoryCache || {};
-				const registry = owner.__container__.registry?.fallback || {};
-				const allKeys = [...new Set([...Object.keys(factoryCache), ...Object.keys(registry)])];
-				const routerKeys = allKeys.filter((k: string) => k.toLowerCase().includes('router'));
-				// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Router-related services found:`, routerKeys);
-			}
-
-			const router = owner.lookup('service:router') || owner.lookup('service:ynab-router');
-			if (router && typeof router.refresh === 'function') {
-				// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Triggering native Ember route refresh...`);
-				router.refresh();
-				return true;
-			}
-		}
-	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to refresh native route:`, e);
-	}
-	return false;
-}
-
-// ─── Get Transactions from YNAB Ember Store ───────────────────────────────────
-
-function getStoreService(owner: any): any {
-	const container = owner?.__container__ || owner;
-	if (!container) return null;
-
-	// Helpers for wrapping EntityManager
-	function mapModelNameToGetAllMethod(modelName: string): string | null {
-		const clean = modelName.replace(/-/g, '_').toLowerCase();
-		const mapping: Record<string, string> = {
-			be_transaction: 'getAllTransactions',
-			transaction: 'getAllTransactions',
-			be_subtransaction: 'getAllSubTransactions',
-			subtransaction: 'getAllSubTransactions',
-			be_account: 'getAllAccounts',
-			account: 'getAllAccounts',
-			be_subcategory: 'getAllSubCategories',
-			subcategory: 'getAllSubCategories',
-			be_master_category: 'getAllMasterCategories',
-			master_category: 'getAllMasterCategories',
-			be_monthly_budget: 'getAllMonthlyBudgets',
-			monthly_budget: 'getAllMonthlyBudgets',
-			be_monthly_budget_calculation: 'getAllMonthlyBudgetCalculations',
-			monthly_budget_calculation: 'getAllMonthlyBudgetCalculations',
-			be_payee: 'getAllPayees',
-			payee: 'getAllPayees',
-			be_scheduled_transaction: 'getAllScheduledTransactions',
-			scheduled_transaction: 'getAllScheduledTransactions',
-			be_scheduled_subtransaction: 'getAllScheduledSubTransactions',
-			scheduled_subtransaction: 'getAllScheduledSubTransactions'
-		};
-		return mapping[clean] || null;
-	}
-
-	function mapModelNameToFindMethod(modelName: string): string | null {
-		const clean = modelName.replace(/-/g, '_').toLowerCase();
-		const mapping: Record<string, string> = {
-			be_transaction: 'getTransactionById',
-			transaction: 'getTransactionById',
-			be_subtransaction: 'getSubTransactionById',
-			subtransaction: 'getSubTransactionById',
-			be_account: 'getAccountById',
-			account: 'getAccountById',
-			be_subcategory: 'getSubCategoryById',
-			subcategory: 'getSubCategoryById',
-			be_master_category: 'getMasterCategoryById',
-			master_category: 'getMasterCategoryById',
-			be_monthly_budget: 'getMonthlyBudgetById',
-			monthly_budget: 'getMonthlyBudgetById',
-			be_monthly_subcategory_budget: 'getMonthlySubCategoryBudgetById',
-			monthly_subcategory_budget: 'getMonthlySubCategoryBudgetById',
-			be_monthly_subcategory_budget_calculation: 'getMonthlySubCategoryBudgetCalculationById',
-			monthly_subcategory_budget_calculation: 'getMonthlySubCategoryBudgetCalculationById',
-			be_scheduled_transaction: 'getScheduledTransactionById',
-			scheduled_transaction: 'getScheduledTransactionById',
-			be_scheduled_subtransaction: 'getScheduledSubTransactionById',
-			scheduled_subtransaction: 'getScheduledSubTransactionById'
-		};
-		return mapping[clean] || null;
-	}
-
-	function mapModelNameToCollectionName(modelName: string): string | null {
-		const clean = modelName.replace(/-/g, '_').toLowerCase();
-		const mapping: Record<string, string> = {
-			be_transaction: 'transactionsCollection',
-			transaction: 'transactionsCollection',
-			be_subtransaction: 'subTransactionsCollection',
-			subtransaction: 'subTransactionsCollection',
-			be_account: 'accountsCollection',
-			account: 'accountsCollection',
-			be_subcategory: 'subCategoriesCollection',
-			subcategory: 'subCategoriesCollection',
-			be_master_category: 'masterCategoriesCollection',
-			master_category: 'masterCategoriesCollection',
-			be_monthly_subcategory_budget: 'monthlySubCategoryBudgetsCollection',
-			monthly_subcategory_budget: 'monthlySubCategoryBudgetsCollection',
-			be_monthly_subcategory_budget_calculation: 'monthlySubCategoryBudgetCalculationsCollection',
-			monthly_subcategory_budget_calculation: 'monthlySubCategoryBudgetCalculationsCollection',
-			be_monthly_budget: 'monthlyBudgetsCollection',
-			monthly_budget: 'monthlyBudgetsCollection',
-			be_monthly_budget_calculation: 'monthlyBudgetCalculationsCollection',
-			monthly_budget_calculation: 'monthlyBudgetCalculationsCollection',
-			be_payee: 'payeesCollection',
-			payee: 'payeesCollection',
-			be_scheduled_transaction: 'scheduledTransactionsCollection',
-			scheduled_transaction: 'scheduledTransactionsCollection',
-			be_scheduled_subtransaction: 'scheduledSubTransactionsCollection',
-			scheduled_subtransaction: 'scheduledSubTransactionsCollection'
-		};
-		return mapping[clean] || null;
-	}
-
-	function createStoreAdapter(em: any): any {
-		return {
-			peekAll(modelName: string) {
-				const nativeMethodName = mapModelNameToGetAllMethod(modelName);
-				if (nativeMethodName && typeof em[nativeMethodName] === 'function') {
-					const items = em[nativeMethodName]();
-					return {
-						length: items.length,
-						toArray() {
-							return items;
-						},
-						map(cb: any) {
-							return items.map(cb);
-						},
-						filter(cb: any) {
-							return items.filter(cb);
-						}
-					};
-				}
-
-				const colName = mapModelNameToCollectionName(modelName);
-				const coll = getCollectionByName(em, colName);
-				const items = getEntitiesFromCollection(coll);
-				return {
-					length: items.length,
-					toArray() {
-						return items;
-					},
-					map(cb: any) {
-						return items.map(cb);
-					},
-					filter(cb: any) {
-						return items.filter(cb);
-					}
-				};
-			},
-			peekRecord(modelName: string, id: string) {
-				const nativeMethodName = mapModelNameToFindMethod(modelName);
-				if (nativeMethodName && typeof em[nativeMethodName] === 'function') {
-					const rec = em[nativeMethodName](id);
-					if (rec) return rec;
-				}
-
-				const colName = mapModelNameToCollectionName(modelName);
-				const coll = getCollectionByName(em, colName);
-				if (coll && coll.collectionByEntityId?.dictionaryObj) {
-					const rec = coll.collectionByEntityId.dictionaryObj[id];
-					if (rec) return rec;
-				}
-				if (coll && coll.collectionById?.dictionaryObj) {
-					const rec = coll.collectionById.dictionaryObj[id];
-					if (rec) return rec;
-				}
-
-				const all = this.peekAll(modelName).toArray();
-				return (
-					all.find((r: any) => r.id === id || r.entityId === id || safeGet(r, 'id') === id) || null
-				);
-			},
-			_isAdapter: true,
-			_underlyingEntityManager: em
-		};
-	}
-
-	// 1. Try active budget view model EntityManager first (most accurate for live YNAB data)
-	try {
-		const budgetService = container.lookup('service:budget');
-		const bvm = budgetService?.budgetViewModel;
-		const em = bvm?.getEntityManager?.() || bvm?.entityManager;
-		if (em) {
-			return createStoreAdapter(em);
-		}
-	} catch (e) {}
-
-	// 2. Deep scanning cache for any getEntityManager or getTransactionById
-	try {
-		const cache = container.cache || {};
-		for (const key of Object.keys(cache)) {
-			const obj = cache[key];
-			if (!obj) continue;
-
-			if (typeof obj.getEntityManager === 'function') {
-				const em = obj.getEntityManager();
-				if (em) {
-					return createStoreAdapter(em);
-				}
-			}
-
-			if (typeof obj.getTransactionById === 'function') {
-				return createStoreAdapter(obj);
-			}
-
-			const props = ['budgetViewModel', 'entityManager', 'syncService'];
-			for (const prop of props) {
-				try {
-					const val = obj[prop];
-					if (val) {
-						if (typeof val.getEntityManager === 'function') {
-							const em = val.getEntityManager();
-							if (em) return createStoreAdapter(em);
-						}
-						if (typeof val.getTransactionById === 'function') {
-							return createStoreAdapter(val);
-						}
-					}
-				} catch (e) {}
-			}
-		}
-	} catch (e) {}
-
-	// 3. Fallback to standard store service in cache
-	try {
-		const cache = container.cache || {};
-		for (const key of Object.keys(cache)) {
-			const obj = cache[key];
-			if (
-				obj &&
-				typeof obj.peekRecord === 'function' &&
-				typeof obj.peekAll === 'function' &&
-				!obj._isAdapter
-			) {
-				return obj;
-			}
-		}
-	} catch (e) {}
-
-	// 4. Fallback to standard lookup keys for standard store
-	const storeKeys = [
-		'service:ynab-store-service',
-		'service:store',
-		'store:main',
-		'service:ynab-store'
-	];
-	for (const key of storeKeys) {
-		try {
-			const store = container.lookup(key);
-			if (
-				store &&
-				typeof store.peekRecord === 'function' &&
-				typeof store.peekAll === 'function' &&
-				!store._isAdapter
-			) {
-				return store;
-			}
-		} catch (e) {}
-	}
-
-	return null;
-}
-
-function safePeekAll(store: any, modelName: string): any[] {
-	if (!store) return [];
-	try {
-		const res = store.peekAll(modelName);
-		if (res) {
-			if (typeof res.toArray === 'function') return res.toArray() || [];
-			if (Array.isArray(res)) return res;
-			if (res.length !== undefined) return Array.from(res);
-		}
-	} catch (e) {
-		// console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] safePeekAll failed for ${modelName}:`, e);
-	}
-	return [];
-}
-
-function findElementForTransaction(transactionId: string, owner: any): HTMLElement | null {
-	const rows = document.querySelectorAll('.ynab-grid-body-row, .ynab-grid-row, tr');
-	const viewRegistry =
-		owner.lookup('-view-registry:main') || owner.lookup('service:-view-registry');
-	if (!viewRegistry) return null;
-
-	for (const row of Array.from(rows)) {
-		let view: any = null;
-		let currentEl: HTMLElement | null = row as HTMLElement;
-		while (currentEl && !view) {
-			if (currentEl.id) {
-				view = viewRegistry[currentEl.id];
-			}
-			currentEl = currentEl.parentElement;
-		}
-
-		if (view) {
-			const tx = view.transaction || safeGet(view, 'transaction');
-			if (tx && (tx.id === transactionId || safeGet(tx, 'id') === transactionId)) {
-				return row as HTMLElement;
-			}
-			const rowContent = view.row || safeGet(view, 'row');
-			if (rowContent) {
-				const rowTx = rowContent.transaction || safeGet(rowContent, 'transaction');
-				if (rowTx && (rowTx.id === transactionId || safeGet(rowTx, 'id') === transactionId)) {
-					return row as HTMLElement;
-				}
-				const rowContentTx = rowContent.content || safeGet(rowContent, 'content');
-				if (
-					rowContentTx &&
-					(rowContentTx.id === transactionId || safeGet(rowContentTx, 'id') === transactionId)
-				) {
-					return row as HTMLElement;
-				}
-			}
-		}
-	}
-	return null;
-}
-
-function applySelectionAndScroll(owner: any, transactionId: string) {
-	try {
-		const store = owner.lookup('service:store');
-		let txRecord: any = null;
-		if (store) {
-			const txModelName =
-				store.peekAll('be_transaction').length > 0 ? 'be_transaction' : 'transaction';
-			txRecord = store.peekRecord(txModelName, transactionId);
-		}
-
-		// Update controller:accounts/account
-		const accountController = owner.lookup('controller:accounts/account');
-		if (accountController) {
-			try {
-				accountController.set('focusedTransactionId', transactionId);
-			} catch (e) {}
-			if (txRecord) {
-				try {
-					accountController.set('focusedTransaction', txRecord);
-				} catch (e) {}
-			}
-			try {
-				accountController.set('selectedTransactionId', transactionId);
-			} catch (e) {}
-			try {
-				const currentSelected = accountController.get('selectedTransactionIds');
-				if (currentSelected && typeof currentSelected.clear === 'function') {
-					currentSelected.clear();
-					if (typeof currentSelected.addObject === 'function') {
-						currentSelected.addObject(transactionId);
-					} else if (typeof currentSelected.add === 'function') {
-						currentSelected.add(transactionId);
-					}
-				} else {
-					accountController.set('selectedTransactionIds', [transactionId]);
-				}
-			} catch (e) {}
-		}
-
-		// Update controller:accounts
-		const accountsController = owner.lookup('controller:accounts');
-		if (accountsController) {
-			try {
-				accountsController.set('focusedTransactionId', transactionId);
-			} catch (e) {}
-			try {
-				accountsController.set('selectedTransactionId', transactionId);
-			} catch (e) {}
-			try {
-				const currentSelected = accountsController.get('selectedTransactionIds');
-				if (currentSelected && typeof currentSelected.clear === 'function') {
-					currentSelected.clear();
-					if (typeof currentSelected.addObject === 'function') {
-						currentSelected.addObject(transactionId);
-					} else if (typeof currentSelected.add === 'function') {
-						currentSelected.add(transactionId);
-					}
-				} else {
-					accountsController.set('selectedTransactionIds', [transactionId]);
-				}
-			} catch (e) {}
-		}
-
-		// Find DOM element and scroll
-		const el = findElementForTransaction(transactionId, owner);
-		if (el) {
-			console.log(
-				`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction DOM element, scrolling into view:`,
-				el
-			);
-			el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-
-			// Highlight effect
-			const originalBg = el.style.backgroundColor;
-			el.style.transition = 'background-color 0.5s ease';
-			el.style.backgroundColor = 'rgba(255, 235, 59, 0.4)'; // bright soft yellow
-			setTimeout(() => {
-				el.style.backgroundColor = originalBg;
-			}, 1500);
-		}
-	} catch (err) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Error in applySelectionAndScroll:`,
-			err
-		);
-	}
-}
-
-function findTransactionRecord(transactionId: string, owner: any): any {
-	// 1. Try YNAB's native database/EntityManager (from budget service)
-	try {
-		const budgetService = owner.lookup('service:budget');
-		const bvm = budgetService?.budgetViewModel;
-		const em = bvm?.getEntityManager?.() || bvm?.entityManager;
-		if (em) {
-			const record =
-				em.getTransactionById?.(transactionId) ||
-				em.getSubTransactionById?.(transactionId) ||
-				em.getScheduledTransactionById?.(transactionId) ||
-				em.getScheduledSubTransactionById?.(transactionId);
-			if (record) {
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record in EntityManager:`,
-					record
-				);
-				return record;
-			}
-		}
-	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to peek in EntityManager:`, e);
-	}
-
-	// 2. Try store service
-	const store = getStoreService(owner);
-	if (store) {
-		try {
-			const record =
-				store.peekRecord('be_transaction', transactionId) ||
-				store.peekRecord('transaction', transactionId) ||
-				store.peekRecord('be_subtransaction', transactionId) ||
-				store.peekRecord('subtransaction', transactionId);
-			if (record) {
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record in Store:`,
-					record
-				);
-				return record;
-			}
-		} catch (e) {}
-	}
-
-	return null;
-}
-
-function wrapTransactionForNativeJump(txRecord: any): any {
-	return txRecord;
-}
-
-function navigateToTransaction(accountId: string, transactionId: string) {
-	console.log(
-		`[${getTimestamp()}] [Advanced Plan Bridge] navigateToTransaction called with accountId: "${accountId}", transactionId: "${transactionId}"`
-	);
-
-	const owner = getEmberOwner();
-	if (!owner) return;
-
-	const accountsService = owner.lookup('service:accounts');
-
-	// Helper to call native jump
-	const tryNativeJump = () => {
-		if (accountsService && typeof accountsService.jumpToTransaction === 'function') {
-			const txRecord = findTransactionRecord(transactionId, owner);
-			if (txRecord) {
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record, calling native accountsService.jumpToTransaction:`,
-					txRecord
-				);
-				accountsService.jumpToTransaction(txRecord);
-
-				// Apply highlight overlay when DOM element shows up
-				const highlightIntervals = [100, 300, 600, 1000, 1500, 2000];
-				highlightIntervals.forEach((delay) => {
-					setTimeout(() => {
-						const el = findElementForTransaction(transactionId, owner);
-						if (el && !(el as any).__highlighted) {
-							(el as any).__highlighted = true;
-							const originalBg = el.style.backgroundColor;
-							el.style.transition = 'background-color 0.5s ease';
-							el.style.backgroundColor = 'rgba(255, 235, 59, 0.4)';
-							setTimeout(() => {
-								el.style.backgroundColor = originalBg;
-								delete (el as any).__highlighted;
-							}, 1500);
-						}
-					}, delay);
-				});
-				return true;
-			}
-		}
-		return false;
-	};
-
-	// 1. Try immediately if already loaded
-	if (tryNativeJump()) {
-		return;
-	}
-
-	// 2. Not loaded yet. Transition to the account register first
-	console.log(
-		`[${getTimestamp()}] [Advanced Plan Bridge] Transaction not in store cache. Transitioning to account register first...`
-	);
-	const router =
-		owner.lookup('service:router') ||
-		owner.lookup('service:ynab-router') ||
-		owner.lookup('router:main');
-	if (!router) return;
-
-	const selectParam = accountId;
-	try {
-		console.log(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Attempting transition to accounts.select for account: ${selectParam}`
-		);
-		router.transitionTo('accounts.select', selectParam);
-	} catch (err) {
-		const currentRoute = router.currentRouteName || '';
-		const prefix = currentRoute.split('.')[0] || 'collab';
-		const prefixedSelectRoute = `${prefix}.accounts.select`;
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Relative transition failed, trying prefixed fallback:`,
-			prefixedSelectRoute,
-			err
-		);
-		try {
-			router.transitionTo(prefixedSelectRoute, selectParam);
-		} catch (err2) {
-			console.error(
-				`[${getTimestamp()}] [Advanced Plan Bridge] Select transition failed, trying direct URL navigation as final fallback`,
-				err2
-			);
-			const budgetId = extractBudgetVersionFromPage();
-			if (budgetId && accountId) {
-				try {
-					router.transitionTo(`/${budgetId}/accounts/${accountId}`);
-				} catch (err3) {
-					console.error(
-						`[${getTimestamp()}] [Advanced Plan Bridge] Direct URL transition failed`,
-						err3
-					);
-				}
-			}
-		}
-	}
-
-	// Staggered checks to run native jump once the account transactions are loaded,
-	// or fallback to custom selection if it never loads.
-	let jumpSuccessful = false;
-	const checkIntervals = [50, 150, 300, 450, 600, 800, 1000, 1500, 2000, 3000];
-
-	checkIntervals.forEach((delay) => {
-		setTimeout(() => {
-			if (jumpSuccessful) return;
-
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Staggered check (${delay}ms)...`);
-			if (tryNativeJump()) {
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Native jump succeeded at ${delay}ms!`
-				);
-				jumpSuccessful = true;
-			} else if (delay === 3000) {
-				// Last resort fallback
-				console.warn(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Native jump failed after 3000ms. Applying manual custom selection/scroll.`
-				);
-				applySelectionAndScroll(owner, transactionId);
-			}
-		}, delay);
-	});
-}
-
 // ─── Message listener ─────────────────────────────────────────────────────────
 
 const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
@@ -4441,603 +3462,7 @@ bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
 // console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Ready.`);
 
 // Expose devtools router diagnostics in development builds only
-if (import.meta.env.DEV) {
-	(window as any).__YNAB_DEBUG_ROUTER = function () {
-		console.log('--- YNAB Router Debug Diagnostics ---');
-
-		// Inspect properties on document.body and other elements to see what is there
-		try {
-			const candidatesToLog = ['.ember-application', '#ynab-app', '.ynab-u.content', 'body'];
-			for (const sel of candidatesToLog) {
-				const el = sel === 'body' ? document.body : document.querySelector(sel);
-				if (el) {
-					const keys = [...Object.getOwnPropertyNames(el), ...Object.getOwnPropertySymbols(el)];
-					const eKeys = keys.filter((k) => {
-						const s = typeof k === 'symbol' ? k.toString() : String(k);
-						return s.includes('ember') || s.includes('glimmer');
-					});
-					console.log(`[DEBUG] Element "${sel}" Ember/Glimmer keys:`, eKeys);
-					for (const key of eKeys) {
-						console.log(`  key "${key.toString()}":`, (el as any)[key]);
-					}
-				} else {
-					console.log(`[DEBUG] Element "${sel}" not found in DOM.`);
-				}
-			}
-		} catch (e) {
-			console.error('[DEBUG] Failed to log element properties:', e);
-		}
-
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.error('[DEBUG] Could not locate Ember owner container.');
-			return;
-		}
-		console.log('[DEBUG] Ember Owner Container:', owner);
-		const router =
-			owner.lookup('service:router') ||
-			owner.lookup('service:ynab-router') ||
-			owner.lookup('router:main');
-		if (!router) {
-			console.error('[DEBUG] Could not locate router service.');
-			return;
-		}
-		console.log('[DEBUG] Router Service:', router);
-		console.log('[DEBUG] Current Route Name:', router.currentRouteName);
-		console.log('[DEBUG] Current URL:', router.currentURL);
-		try {
-			const routerObject = router._router || router._routerMicronode || router.router;
-			if (routerObject && routerObject.recognizer && routerObject.recognizer.names) {
-				console.log('[DEBUG] Available Route Names:', Object.keys(routerObject.recognizer.names));
-			}
-		} catch (e) {
-			console.log('[DEBUG] Could not fetch route names:', e);
-		}
-
-		const budgetVersionId = extractBudgetVersionFromPage();
-		console.log('[DEBUG] Extracted Budget Version ID:', budgetVersionId);
-
-		const testMonth = '202608';
-		const targetUrl = budgetVersionId
-			? `/${budgetVersionId}/budget/${testMonth}`
-			: `/budget/${testMonth}`;
-		console.log(`[DEBUG] Target URL for test transition: ${targetUrl}`);
-
-		console.log('[DEBUG] To test a transition SPA-style directly, run:');
-		console.log(`__YNAB_DEBUG_ROUTER_TRANSITION('${targetUrl}')`);
-	};
-
-	(window as any).__YNAB_DEBUG_ROUTER_TRANSITION = function (url: string) {
-		const owner = getEmberOwner();
-		const router =
-			owner?.lookup('service:router') ||
-			owner?.lookup('service:ynab-router') ||
-			owner?.lookup('router:main');
-		if (!router) {
-			console.error('[DEBUG] Router not found.');
-			return;
-		}
-		console.log(`[DEBUG] Attempting router.transitionTo('${url}')...`);
-		try {
-			router.transitionTo(url);
-			console.log('[DEBUG] URL transition succeeded!');
-		} catch (e) {
-			console.error('[DEBUG] URL transition failed:', e);
-			const prefix = (router.currentRouteName || '').split('.')[0] || 'collab';
-			const budgetVersion = extractBudgetVersionFromPage();
-			const monthParam = url.match(/\/budget\/(\d{6})/)?.[1] || '202608';
-
-			console.log('[DEBUG] Attempting route name transitions as fallbacks...');
-			const routesToTry = [`${prefix}.budget.index`, `${prefix}.budget`, 'budget.index', 'budget'];
-			for (const routeName of routesToTry) {
-				try {
-					if (budgetVersion && routeName.startsWith(prefix)) {
-						console.log(
-							`[DEBUG] Attempting router.transitionTo('${routeName}', '${budgetVersion}', '${monthParam}')...`
-						);
-						router.transitionTo(routeName, budgetVersion, monthParam);
-						console.log(`[DEBUG] Route name transition '${routeName}' succeeded!`);
-						return;
-					} else {
-						console.log(
-							`[DEBUG] Attempting router.transitionTo('${routeName}', '${monthParam}')...`
-						);
-						router.transitionTo(routeName, monthParam);
-						console.log(`[DEBUG] Route name transition '${routeName}' succeeded!`);
-						return;
-					}
-				} catch (e2) {
-					console.error(`[DEBUG] Route name transition '${routeName}' failed:`, e2);
-				}
-			}
-		}
-	};
-
-	(window as any).__YNAB_TEST_EMBER_DATA = function () {
-		console.log('--- YNAB Ember Budget ViewModel Mutation Scan ---');
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.error('[DEBUG] Could not locate Ember owner container.');
-			return;
-		}
-
-		const budgetSvc = owner.lookup('service:budget');
-		if (budgetSvc) {
-			const bvm = budgetSvc.budgetViewModel;
-			if (bvm) {
-				try {
-					// 1. Read active month
-					console.log('[DEBUG] Active Month (Raw):', bvm.month);
-					console.log('[DEBUG] Active Month (String):', bvm.month?.toString());
-
-					// 2. Read display items collection
-					const collection = bvm.budgetMonthDisplayItemsCollection;
-					const items = collection?.items || [];
-					console.log(`[DEBUG] Found ${items.length} items in display collection.`);
-
-					// 3. Print first 5 subcategories using native getters
-					console.log('\n[DEBUG] --- First 5 Subcategory Budgets Natively Read ---');
-					let count = 0;
-					for (const item of items) {
-						if (item && !item.isMasterCategory) {
-							const mcb = item.monthlySubCategoryBudget || item.__monthlySubCategoryBudget;
-							const mcbc =
-								item.monthlySubCategoryBudgetCalculation ||
-								item.__monthlySubCategoryBudgetCalculation;
-							if (mcb) {
-								count++;
-								console.log(`[DEBUG] Category #${count}: "${item.displayName}"`);
-								console.log(`  - Category ID (item.categoryId):`, item.categoryId);
-								console.log(`  - Category ID (mcb.subCategoryId):`, mcb.subCategoryId);
-								console.log(`  - Assigned (mcb.budgeted):`, mcb.budgeted);
-								console.log(`  - Available (mcbc.balance):`, mcbc ? mcbc.balance : 'no calc');
-								console.log(
-									`  - Activity (mcbc.cashOutflows):`,
-									mcbc ? mcbc.cashOutflows : 'no calc'
-								);
-								if (count >= 5) break;
-							}
-						}
-					}
-
-					// 4. Test peeking from Ember store
-					console.log('\n[DEBUG] --- Peeking Ember Store ---');
-					const store = owner.lookup('service:ynab-store') || owner.lookup('service:store');
-					if (store) {
-						const txModelNames = ['be_transaction', 'transaction'];
-						for (const name of txModelNames) {
-							try {
-								const peeked = store.peekAll(name);
-								if (peeked) {
-									const arr = peeked.toArray();
-									console.log(`[DEBUG] Peeked model "${name}" count:`, arr.length);
-									if (arr.length > 0) {
-										const sampleTx = arr[0];
-										console.log(`  - Sample transaction ID:`, sampleTx.get('id'));
-										console.log(`  - Sample transaction amount:`, sampleTx.get('amount'));
-										console.log(`  - Sample transaction date:`, sampleTx.get('date'));
-										break;
-									}
-								}
-							} catch (peekErr: any) {
-								console.log(`  - Failed to peek "${name}":`, peekErr.message);
-							}
-						}
-					} else {
-						console.log('[DEBUG] Store service not found.');
-					}
-				} catch (e: any) {
-					console.error('[DEBUG] Read test failed:', e.message, e.stack);
-				}
-			}
-		}
-	};
-
-	(window as any).__YNAB_SPY_NATIVE_CLICK = function () {
-		console.log('[SPY] Starting YNAB Native Click Spier...');
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.error('[SPY] Ember owner not found.');
-			return;
-		}
-
-		const router =
-			owner.lookup('service:router') ||
-			owner.lookup('service:ynab-router') ||
-			owner.lookup('router:main');
-		if (router && !router.__spied) {
-			router.__spied = true;
-			const originalTransition = router.transitionTo;
-			router.transitionTo = function (...args: any[]) {
-				console.warn('[SPY] router.transitionTo called with:', args);
-				console.log('[SPY] Stack trace:', new Error().stack);
-				return originalTransition.apply(this, args);
-			};
-			console.log('[SPY] Spied on router.transitionTo successfully.');
-		}
-
-		// Watch the budget activity popup click events
-		document.addEventListener(
-			'click',
-			(event) => {
-				const target = event.target as HTMLElement;
-				const activityRow = target.closest(
-					'.modal-budget-activity-transaction, .ynab-grid-body-row, tr'
-				);
-				if (activityRow) {
-					console.log('[SPY] Clicked on row element:', activityRow);
-
-					// Inspect internal Glimmer/Ember view properties associated with this row element
-					try {
-						const viewRegistry =
-							owner.lookup('-view-registry:main') || owner.lookup('service:-view-registry');
-						let view: any = null;
-						let currentEl: HTMLElement | null = activityRow as HTMLElement;
-						while (currentEl && !view) {
-							if (currentEl.id && viewRegistry) {
-								view = viewRegistry[currentEl.id];
-							}
-							currentEl = currentEl.parentElement;
-						}
-
-						if (view) {
-							console.log('[SPY] Found Ember/Glimmer view metadata on row element:', view);
-							console.log(
-								'  - view.row:',
-								view.row || (typeof view.get === 'function' && view.get('row'))
-							);
-							console.log(
-								'  - view.content:',
-								view.content || (typeof view.get === 'function' && view.get('content'))
-							);
-							console.log(
-								'  - view.context:',
-								view.context || (typeof view.get === 'function' && view.get('context'))
-							);
-							console.log(
-								'  - view.transaction:',
-								view.transaction || (typeof view.get === 'function' && view.get('transaction'))
-							);
-							const rowContent = view.row || (typeof view.get === 'function' && view.get('row'));
-							if (rowContent && typeof rowContent === 'object') {
-								console.log(
-									'  - view.row.content:',
-									rowContent.content ||
-										(typeof rowContent.get === 'function' && rowContent.get('content'))
-								);
-								console.log(
-									'  - view.row.transaction:',
-									rowContent.transaction ||
-										(typeof rowContent.get === 'function' && rowContent.get('transaction'))
-								);
-							}
-						} else {
-							// Fallback property search
-							const keys = [
-								...Object.getOwnPropertyNames(activityRow),
-								...Object.getOwnPropertySymbols(activityRow)
-							];
-							const eKey = keys.find(
-								(k) => String(k).includes('ember') || String(k).includes('glimmer')
-							);
-							if (eKey) {
-								const directView = (activityRow as any)[eKey];
-								console.log('[SPY] Found direct Glimmer view property:', directView);
-							} else {
-								console.log('[SPY] No Ember View found in registry or direct properties.');
-							}
-						}
-					} catch (viewErr) {
-						console.warn('[SPY] Failed to dump Ember view properties from DOM element:', viewErr);
-					}
-
-					// Log controller states
-					try {
-						const accountsController = owner.lookup('controller:accounts');
-						const accountController = owner.lookup('controller:accounts/account');
-
-						console.log('[SPY] accountsController state prior to/during click:');
-						if (accountsController) {
-							console.log(
-								'  - selectedTransactionIds:',
-								accountsController.get('selectedTransactionIds')
-							);
-							console.log(
-								'  - selectedTransactionId:',
-								accountsController.get('selectedTransactionId')
-							);
-							console.log(
-								'  - focusedTransactionId:',
-								accountsController.get('focusedTransactionId')
-							);
-						}
-
-						console.log('[SPY] accountController state prior to/during click:');
-						if (accountController) {
-							console.log(
-								'  - selectedTransactionIds:',
-								accountController.get('selectedTransactionIds')
-							);
-							console.log(
-								'  - selectedTransactionId:',
-								accountController.get('selectedTransactionId')
-							);
-							console.log(
-								'  - focusedTransactionId:',
-								accountController.get('focusedTransactionId')
-							);
-							console.log('  - focusedTransaction:', accountController.get('focusedTransaction'));
-						}
-					} catch (e) {
-						console.error('[SPY] Failed to inspect controllers during click:', e);
-					}
-				}
-			},
-			true
-		);
-	};
-
-	(window as any).__YNAB_FIND_JUMP = function () {
-		console.log('--- YNAB Search for jumpToTransaction ---');
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.error('Ember owner not found');
-			return;
-		}
-
-		const container = owner.__container__ || owner;
-		const cache = container.cache || {};
-
-		// 1. Search in cached objects
-		for (const key of Object.keys(cache)) {
-			const obj = cache[key];
-			if (obj) {
-				try {
-					for (const prop of Object.keys(obj)) {
-						try {
-							if (typeof obj[prop] === 'function' && prop.includes('jumpToTransaction')) {
-								console.log(`Found jumpToTransaction on cached object "${key}.${prop}":`);
-								console.log(obj[prop].toString());
-							}
-						} catch (e) {}
-					}
-					if (typeof obj.jumpToTransaction === 'function') {
-						console.log(`Found jumpToTransaction on cached object "${key}":`);
-						console.log(obj.jumpToTransaction.toString());
-					}
-				} catch (e) {}
-			}
-		}
-
-		// 2. Search common classes
-		const searchTypes = [
-			'controller:accounts',
-			'controller:accounts/account',
-			'service:router',
-			'service:ynab-router',
-			'service:ynab-register',
-			'service:register'
-		];
-		for (const type of searchTypes) {
-			try {
-				const obj = owner.lookup(type);
-				if (obj) {
-					if (typeof obj.jumpToTransaction === 'function') {
-						console.log(`Found jumpToTransaction on looked-up object "${type}":`);
-						console.log(obj.jumpToTransaction.toString());
-					}
-					// Look at prototype/methods
-					const proto = Object.getPrototypeOf(obj);
-					if (proto) {
-						for (const prop of Object.getOwnPropertyNames(proto)) {
-							if (typeof obj[prop] === 'function' && prop.includes('jumpToTransaction')) {
-								console.log(`Found jumpToTransaction on prototype of "${type}" -> "${prop}":`);
-								console.log(obj[prop].toString());
-							}
-						}
-					}
-				}
-			} catch (e) {}
-		}
-	};
-
-	(window as any).__YNAB_TEST_JUMP = function (transactionId: string) {
-		console.log(`--- YNAB Test Jump for ID: "${transactionId}" ---`);
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.error('[TEST] Ember owner not found');
-			return;
-		}
-
-		const store = getStoreService(owner);
-		const accountsService = owner.lookup('service:accounts');
-		console.log('[TEST] store found:', !!store, 'accountsService:', !!accountsService);
-
-		const txRecord = findTransactionRecord(transactionId, owner);
-		console.log('[TEST] txRecord found:', !!txRecord);
-		if (!txRecord) {
-			console.warn('[TEST] Record not found in EntityManager or Store cache.');
-			if (store) {
-				try {
-					const txModel =
-						store.peekAll('be_transaction').length > 0 ? 'be_transaction' : 'transaction';
-					const txs = store.peekAll(txModel).toArray();
-					console.log(`[TEST] Total cached transactions in store: ${txs.length}`);
-					console.log(
-						'[TEST] First 10 cached transaction IDs:',
-						txs.slice(0, 10).map((t: any) => t.id || t.get?.('id'))
-					);
-				} catch (e) {
-					console.warn('[TEST] Failed to peek all:', e);
-				}
-			}
-			return;
-		}
-
-		const wrappedRecord = wrapTransactionForNativeJump(txRecord);
-		console.log('[TEST] wrappedRecord:', wrappedRecord);
-		console.log('[TEST] wrappedRecord.entityId:', wrappedRecord.entityId);
-		console.log('[TEST] wrappedRecord.accountId:', wrappedRecord.accountId);
-		console.log('[TEST] Calling accountsService.jumpToTransaction...');
-		try {
-			accountsService.jumpToTransaction(wrappedRecord);
-			console.log('[TEST] Called accountsService.jumpToTransaction successfully.');
-		} catch (e) {
-			console.error('[TEST] Call failed with error:', e);
-		}
-	};
-
-	(window as any).__YNAB_FIND_STORE = function () {
-		console.log('--- YNAB Search for Store Service ---');
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.error('Ember owner not found');
-			return;
-		}
-
-		const container = owner.__container__ || owner;
-		const cache = container.cache || {};
-
-		// 1. Check cached objects
-		for (const key of Object.keys(cache)) {
-			const obj = cache[key];
-			if (obj && typeof obj.peekRecord === 'function' && typeof obj.peekAll === 'function') {
-				console.log(`Found Store in cache: "${key}"!`);
-			}
-		}
-
-		// 2. Check candidates
-		const candidates = [
-			'service:store',
-			'store:main',
-			'service:ynab-store',
-			'service:-store',
-			'store:ynab',
-			'store:application',
-			'service:data-store',
-			'service:ember-data'
-		];
-		for (const cand of candidates) {
-			try {
-				const obj = owner.lookup(cand);
-				if (obj && typeof obj.peekRecord === 'function' && typeof obj.peekAll === 'function') {
-					console.log(`Found Store via lookup("${cand}")!`);
-				}
-			} catch (e) {}
-		}
-	};
-
-	(window as any).__YNAB_DUMP_SERVICES = function () {
-		console.log('--- YNAB Dump Services and Cache Keys ---');
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.error('Ember owner not found');
-			return;
-		}
-
-		const container = owner.__container__ || owner;
-		const cache = container.cache || {};
-		console.log(`Total cached objects in container: ${Object.keys(cache).length}`);
-
-		const keys = Object.keys(cache).sort();
-		console.log('All cached keys:', keys);
-
-		const storeLikeKeys = keys.filter(
-			(k) =>
-				k.includes('store') ||
-				k.includes('database') ||
-				k.includes('entity') ||
-				k.includes('data') ||
-				k.includes('schema') ||
-				k.includes('record')
-		);
-		console.log('Store-like cached keys:', storeLikeKeys);
-
-		// Log methods for each store-like key
-		for (const key of storeLikeKeys) {
-			try {
-				const obj = cache[key];
-				if (obj) {
-					const methods = [];
-					for (const prop in obj) {
-						if (typeof obj[prop] === 'function') methods.push(prop);
-					}
-					console.log(`  key "${key}" methods:`, methods);
-				}
-			} catch (e) {}
-		}
-	};
-
-	(window as any).__YNAB_FIND_ENTITY_MANAGER = function () {
-		console.log('--- YNAB Search for Entity Manager ---');
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.error('Ember owner not found');
-			return;
-		}
-
-		const container = owner.__container__ || owner;
-		const cache = container.cache || {};
-
-		for (const key of Object.keys(cache)) {
-			const obj = cache[key];
-			if (obj) {
-				try {
-					if (
-						typeof obj.getTransactionById === 'function' ||
-						typeof obj.getTransactionByEntityId === 'function' ||
-						typeof obj.getTransactionsByAccountId === 'function'
-					) {
-						console.log(`Found Entity Manager in cache: "${key}"!`);
-						const methods = [];
-						for (const prop in obj) {
-							if (typeof obj[prop] === 'function') methods.push(prop);
-						}
-						console.log(`  methods:`, methods);
-					}
-					if (typeof obj.getEntityManager === 'function') {
-						console.log(`Found getEntityManager() on cached key: "${key}"!`);
-						try {
-							const em = obj.getEntityManager();
-							console.log('  Successfully retrieved entity manager:', em);
-							const emMethods = [];
-							for (const prop in em) {
-								if (typeof em[prop] === 'function') emMethods.push(prop);
-							}
-							console.log(`  entity manager methods:`, emMethods);
-						} catch (e) {}
-					}
-				} catch (e) {}
-			}
-		}
-	};
-
-	(window as any).__YNAB_INSPECT_ACCOUNTS = function () {
-		console.log('--- Inspect service:accounts ---');
-		const owner = getEmberOwner();
-		if (!owner) return;
-
-		const accountsService = owner.lookup('service:accounts');
-		if (!accountsService) {
-			console.error('service:accounts not found');
-			return;
-		}
-
-		console.log('accountsService:', accountsService);
-		const keys = Object.keys(accountsService);
-		console.log('Properties:', keys);
-		for (const key of keys) {
-			try {
-				const val = accountsService[key];
-				if (val && typeof val === 'object') {
-					console.log(`  - ${key} (Object):`, Object.keys(val).slice(0, 15));
-				} else {
-					console.log(`  - ${key} (${typeof val}):`, val);
-				}
-			} catch (e) {}
-		}
-	};
-}
+registerDevtoolsDiagnostics();
 
 // Periodic watchdog to reconcile SOC if page opened after native YNAB already booted
 [3000, 6000, 10000].forEach((delay) => {

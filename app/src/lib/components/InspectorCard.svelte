@@ -23,7 +23,7 @@
 </script>
 
 <div
-	class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-separator-standard,#e2e8f0)] bg-[var(--backgroundPrimary,#ffffff)] p-3.5 font-sans text-[var(--labelPrimary,#1e293b)] shadow-sm"
+	class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-border-default,var(--ynab-separator-standard))] bg-[var(--ynab-color-background,var(--backgroundPrimary))] p-3.5 font-sans text-[var(--ynab-color-text-primary,var(--labelPrimary))] shadow-sm"
 >
 	{#if collapsible}
 		<button
@@ -32,7 +32,7 @@
 			class="flex w-full cursor-pointer items-center justify-between px-0.5 text-left transition duration-150 outline-none focus:outline-none"
 		>
 			<div
-				class="flex items-center space-x-1.5 text-xs font-bold text-[var(--labelHeading,#0f172a)]"
+				class="flex items-center space-x-1.5 text-xs font-bold text-[var(--ynab-color-text-primary,var(--labelHeading))]"
 			>
 				{#if icon}
 					{@render icon()}
@@ -44,16 +44,20 @@
 					{@render headerRight()}
 				{/if}
 				{#if collapsed}
-					<ChevronDown class="h-3.5 w-3.5 text-slate-500" />
+					<ChevronDown
+						class="h-3.5 w-3.5 text-[var(--ynab-color-text-secondary,var(--labelSecondary))]"
+					/>
 				{:else}
-					<ChevronUp class="h-3.5 w-3.5 text-slate-500" />
+					<ChevronUp
+						class="h-3.5 w-3.5 text-[var(--ynab-color-text-secondary,var(--labelSecondary))]"
+					/>
 				{/if}
 			</div>
 		</button>
 	{:else}
 		<div class="flex items-center justify-between px-0.5">
 			<div
-				class="flex items-center space-x-1.5 text-xs font-bold text-[var(--labelHeading,#0f172a)]"
+				class="flex items-center space-x-1.5 text-xs font-bold text-[var(--ynab-color-text-primary,var(--labelHeading))]"
 			>
 				{#if icon}
 					{@render icon()}

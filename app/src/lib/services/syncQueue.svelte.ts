@@ -1,17 +1,19 @@
 import { browser } from '$app/environment';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
 	db,
 	type MonthlyBudget,
+	type MonthlyMetadata,
 	type Category,
 	type SyncQueueItem,
 	isBudgetAssignmentItem
 } from '../db';
 export { isBudgetAssignmentItem };
 import { parseCategoryNote, getGroupBudgetStatus } from '../utils';
-import { budgetRepository } from './budgetRepository.svelte';
+import { budgetRepository, adjustOptimisticGoalUnderFunded } from './budgetRepository.svelte';
 import { emberSync } from './emberSync.svelte';
 import { ingestYnabBudget } from './ynabSync';
-import { SvelteMap } from 'svelte/reactivity';
+import { roundToCent } from './targetAndAutoAssignEngine';
 
 function generateUUID(): string {
 	return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
@@ -176,6 +178,242 @@ class SyncManager {
 	}
 
 	/**
+	 * Persists one or more budget assignment updates to IndexedDB, propagating rollover-clamped
+	 * balances across future months, updating monthly_metadata (budgeted + RTA), and collapsing
+	 * or enqueueing sync_queue mutations inside a single atomic transaction.
+	 */
+	private async persistBudgetUpdatesToDexie(
+		updates: { categoryId: string; month: string; newBudgeted: number; categoryName: string }[],
+		currentBudgetId: string,
+		logIndividual: boolean
+	): Promise<void> {
+		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
+		const uniqueCategoryIds = [...new Set(sortedUpdates.map((u) => u.categoryId))];
+
+		await db.transaction(
+			'rw',
+			[db.monthly_budgets, db.monthly_metadata, db.sync_queue],
+			async () => {
+				const existingMetaList = currentBudgetId
+					? await db.monthly_metadata.where('budget_id').equals(currentBudgetId).toArray()
+					: await db.monthly_metadata.toArray();
+				const metaByMonth = new SvelteMap<string, MonthlyMetadata>();
+				for (const meta of existingMetaList) {
+					metaByMonth.set(meta.month, meta);
+				}
+				const dirtyMetaMonths = new SvelteSet<string>();
+
+				// Preload all monthly_budgets rows for the affected categories so rollover propagation
+				// across future months is exact and requires only a single bulkPut at the end.
+				const catBudgetsByCategory = new SvelteMap<string, SvelteMap<string, MonthlyBudget>>();
+				for (const catId of uniqueCategoryIds) {
+					const rows = await db.monthly_budgets.where('category_id').equals(catId).toArray();
+					const byMonth = new SvelteMap<string, MonthlyBudget>();
+					for (const r of rows) {
+						if (!currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId) {
+							byMonth.set(r.month, r);
+						}
+					}
+					catBudgetsByCategory.set(catId, byMonth);
+				}
+				const dirtyBudgets = new SvelteMap<string, MonthlyBudget>();
+				const allMonthsInRepo = budgetRepository.allMonths;
+
+				for (const u of sortedUpdates) {
+					const parsedBudgeted = roundToCent(isNaN(u.newBudgeted) ? 0 : u.newBudgeted);
+					const byMonth = catBudgetsByCategory.get(u.categoryId)!;
+					let target = byMonth.get(u.month);
+
+					const oldBudgeted = roundToCent(target?.budgeted ?? 0);
+					const movementAmount = roundToCent(parsedBudgeted - oldBudgeted);
+
+					if (!target) {
+						const prevMonthStr = getPreviousMonthStr(u.month);
+						const prevB = byMonth.get(prevMonthStr);
+						const rollover = prevB ? Math.max(0, roundToCent(prevB.balance)) : 0;
+						target = {
+							category_id: u.categoryId,
+							month: u.month,
+							budgeted: parsedBudgeted,
+							activity: 0,
+							balance: rollover,
+							goal_under_funded: null,
+							budget_id: currentBudgetId || undefined
+						};
+						byMonth.set(u.month, target);
+					} else {
+						if (!target.budget_id && currentBudgetId) {
+							target.budget_id = currentBudgetId;
+						}
+						adjustOptimisticGoalUnderFunded(target, oldBudgeted, parsedBudgeted);
+						target.budgeted = parsedBudgeted;
+					}
+
+					// Propagate balance delta forward with YNAB overspending rollover clamping
+					const monthTimeline =
+						allMonthsInRepo.length > 0 && allMonthsInRepo.includes(u.month)
+							? allMonthsInRepo
+							: Array.from(new Set([...byMonth.keys(), u.month])).sort((a, b) =>
+									a.localeCompare(b)
+								);
+					const editIdx = monthTimeline.indexOf(u.month);
+					if (editIdx === -1) {
+						target.balance = roundToCent((target.balance ?? 0) + movementAmount);
+						dirtyBudgets.set(`${u.categoryId}_${u.month}`, target);
+					} else {
+						let incomingDelta = movementAmount;
+						for (let i = editIdx; i < monthTimeline.length; i++) {
+							const m = monthTimeline[i];
+							const b = byMonth.get(m);
+							if (!b) {
+								if (i > editIdx && Math.abs(incomingDelta) >= 0.001) {
+									const prevM = monthTimeline[i - 1];
+									const prevB = byMonth.get(prevM);
+									const newBal = prevB
+										? Math.max(0, roundToCent(prevB.balance))
+										: Math.max(0, incomingDelta);
+									const oldBal = Math.max(0, roundToCent(newBal - incomingDelta));
+									const created: MonthlyBudget = {
+										category_id: u.categoryId,
+										month: m,
+										budgeted: 0,
+										activity: 0,
+										balance: newBal,
+										goal_under_funded: null,
+										budget_id: currentBudgetId || undefined
+									};
+									byMonth.set(m, created);
+									dirtyBudgets.set(`${u.categoryId}_${m}`, created);
+									incomingDelta = roundToCent(Math.max(0, newBal) - Math.max(0, oldBal));
+								}
+								continue;
+							}
+
+							if (i > editIdx) {
+								b.goal_under_funded = null;
+								b.goal_percentage_complete = null;
+								b.goal_overall_funded = null;
+								b.goal_overall_left = null;
+								dirtyBudgets.set(`${u.categoryId}_${m}`, b);
+							}
+
+							if (Math.abs(incomingDelta) >= 0.001) {
+								const oldBal = roundToCent(b.balance ?? 0);
+								const newBal = roundToCent(oldBal + incomingDelta);
+								b.balance = newBal;
+								dirtyBudgets.set(`${u.categoryId}_${m}`, b);
+								incomingDelta = roundToCent(Math.max(0, newBal) - Math.max(0, oldBal));
+							} else if (i === editIdx) {
+								dirtyBudgets.set(`${u.categoryId}_${m}`, b);
+							}
+						}
+					}
+
+					// Update monthly_metadata for u.month and subsequent months
+					if (Math.abs(movementAmount) >= 0.001) {
+						for (const [m, meta] of metaByMonth.entries()) {
+							if (m === u.month) {
+								meta.budgeted = roundToCent((meta.budgeted || 0) + movementAmount);
+								meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - movementAmount);
+								if (meta.available_to_budget !== undefined) {
+									meta.available_to_budget = roundToCent(
+										(meta.available_to_budget || 0) - movementAmount
+									);
+								}
+								dirtyMetaMonths.add(m);
+							} else if (m > u.month) {
+								meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - movementAmount);
+								if (meta.available_to_budget !== undefined) {
+									meta.available_to_budget = roundToCent(
+										(meta.available_to_budget || 0) - movementAmount
+									);
+								}
+								dirtyMetaMonths.add(m);
+							}
+						}
+					}
+
+					// Collapse or enqueue sync_queue item
+					const existingItem = await db.sync_queue
+						.where('[category_id+month]')
+						.equals([u.categoryId, u.month])
+						.first();
+
+					if (existingItem) {
+						if (existingItem.status === 'pending' || existingItem.status === 'failed') {
+							const prevVal = existingItem.budgeted ?? 0;
+							const prevMovement = existingItem.movement_amount ?? 0;
+							existingItem.movement_amount = roundToCent(prevMovement + movementAmount);
+							existingItem.budgeted = parsedBudgeted;
+							existingItem.operation_type = 'budget';
+							if (!existingItem.budget_id && currentBudgetId) {
+								existingItem.budget_id = currentBudgetId;
+							}
+							existingItem.timestamp = Date.now();
+							existingItem.status = 'pending';
+							await db.sync_queue.put(existingItem);
+							if (logIndividual) {
+								this.addLog(
+									`Collapsed mutation in queue for ${u.categoryName} (${u.month}): $${prevVal.toFixed(2)} → $${parsedBudgeted.toFixed(2)}`,
+									'info'
+								);
+							}
+						} else {
+							await db.sync_queue.add({
+								category_id: u.categoryId,
+								month: u.month,
+								operation_type: 'budget',
+								budgeted: parsedBudgeted,
+								movement_amount: movementAmount,
+								status: 'pending',
+								timestamp: Date.now(),
+								budget_id: currentBudgetId || undefined
+							});
+							if (logIndividual) {
+								this.addLog(
+									`Queued mutation for "${u.categoryName}" (${u.month}): $${parsedBudgeted.toFixed(2)} (Cell was active in sync)`,
+									'info'
+								);
+							}
+						}
+					} else {
+						await db.sync_queue.add({
+							category_id: u.categoryId,
+							month: u.month,
+							operation_type: 'budget',
+							budgeted: parsedBudgeted,
+							movement_amount: movementAmount,
+							status: 'pending',
+							timestamp: Date.now(),
+							budget_id: currentBudgetId || undefined
+						});
+						if (logIndividual) {
+							this.addLog(
+								`Queued mutation for "${u.categoryName}" (${u.month}): $${parsedBudgeted.toFixed(2)}`,
+								'info'
+							);
+						}
+					}
+				}
+
+				if (dirtyBudgets.size > 0) {
+					await db.monthly_budgets.bulkPut(Array.from(dirtyBudgets.values()));
+				}
+				if (dirtyMetaMonths.size > 0) {
+					const metasToPut: MonthlyMetadata[] = [];
+					for (const m of dirtyMetaMonths) {
+						const meta = metaByMonth.get(m);
+						if (meta) metasToPut.push(meta);
+					}
+					if (metasToPut.length > 0) {
+						await db.monthly_metadata.bulkPut(metasToPut);
+					}
+				}
+			}
+		);
+	}
+
+	/**
 	 * Instantly updates the local IndexedDB database, propagates the balance changes
 	 * forward through future months, and queues the change in the sync queue.
 	 */
@@ -185,7 +423,7 @@ class SyncManager {
 		newBudgeted: number,
 		categoryName: string
 	): Promise<void> {
-		const parsedBudgeted = isNaN(newBudgeted) ? 0 : newBudgeted;
+		const parsedBudgeted = roundToCent(isNaN(newBudgeted) ? 0 : newBudgeted);
 
 		this.addLog(
 			`Local write: Updating "${categoryName}" for ${month} to $${parsedBudgeted.toFixed(2)}`,
@@ -194,110 +432,15 @@ class SyncManager {
 
 		// 1. Optimistic update in memory (Tier 1)
 		budgetRepository.optimisticUpdate(categoryId, month, parsedBudgeted);
-		const currentBudgetId = emberSync.activeBudgetId;
+		const currentBudgetId = emberSync.activeBudgetId || '';
 		emberSync.recordRecentEdit(categoryId, month, parsedBudgeted, currentBudgetId);
 
-		await db.transaction('rw', [db.monthly_budgets, db.sync_queue], async () => {
-			// 2. Fetch the target monthly budget
-			const compositeKey = [categoryId, month];
-			let target = await db.monthly_budgets.get(compositeKey);
-
-			const oldBudgeted = target?.budgeted ?? 0;
-			const movementAmount = parsedBudgeted - oldBudgeted;
-
-			if (!target) {
-				target = {
-					category_id: categoryId,
-					month,
-					budgeted: 0,
-					activity: 0,
-					balance: 0,
-					budget_id: currentBudgetId
-				};
-			} else if (!target.budget_id && currentBudgetId) {
-				target.budget_id = currentBudgetId;
-			}
-
-			target.budgeted = parsedBudgeted;
-			target.balance = (target.balance ?? 0) + movementAmount;
-			if (target.goal_under_funded !== undefined && target.goal_under_funded !== null) {
-				const monthlyRequirement =
-					target.goal_target !== undefined && target.goal_target !== null && target.goal_target > 0
-						? target.goal_target
-						: null;
-				if (monthlyRequirement !== null) {
-					target.goal_under_funded = Math.max(
-						0,
-						parseFloat((monthlyRequirement - parsedBudgeted).toFixed(2))
-					);
-				} else if (movementAmount > 0) {
-					target.goal_under_funded = Math.max(
-						0,
-						parseFloat((target.goal_under_funded - movementAmount).toFixed(2))
-					);
-				}
-			}
-			await db.monthly_budgets.put(target);
-
-			// 4. Queue the patch mutation
-			// Look for existing pending sync item for this cell to overwrite/collapse
-			const existingItem = await db.sync_queue
-				.where('[category_id+month]')
-				.equals([categoryId, month])
-				.first();
-
-			if (existingItem) {
-				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
-					const prevVal = existingItem.budgeted ?? 0;
-					const prevMovement = existingItem.movement_amount ?? 0;
-					existingItem.movement_amount = prevMovement + movementAmount;
-
-					existingItem.budgeted = parsedBudgeted;
-					existingItem.operation_type = 'budget';
-					if (!existingItem.budget_id && currentBudgetId) {
-						existingItem.budget_id = currentBudgetId;
-					}
-					existingItem.timestamp = Date.now();
-					existingItem.status = 'pending';
-					await db.sync_queue.put(existingItem);
-					this.addLog(
-						`Collapsed mutation in queue for ${categoryName} (${month}): $${prevVal.toFixed(2)} → $${parsedBudgeted.toFixed(2)}`,
-						'info'
-					);
-				} else {
-					// Currently syncing, so create a new pending queue item
-					await db.sync_queue.add({
-						category_id: categoryId,
-						month,
-						operation_type: 'budget',
-						budgeted: parsedBudgeted,
-						movement_amount: movementAmount,
-						status: 'pending',
-						timestamp: Date.now(),
-						budget_id: currentBudgetId
-					});
-					this.addLog(
-						`Queued mutation for "${categoryName}" (${month}): $${parsedBudgeted.toFixed(2)} (Cell was active in sync)`,
-						'info'
-					);
-				}
-			} else {
-				await db.sync_queue.add({
-					category_id: categoryId,
-					month,
-					operation_type: 'budget',
-					budgeted: parsedBudgeted,
-					movement_amount: movementAmount,
-					status: 'pending',
-					timestamp: Date.now(),
-					budget_id: currentBudgetId
-				});
-				this.addLog(
-					`Queued mutation for "${categoryName}" (${month}): $${parsedBudgeted.toFixed(2)}`,
-					'info'
-				);
-			}
-		});
+		// 2. Persist atomically to IndexedDB + sync_queue
+		await this.persistBudgetUpdatesToDexie(
+			[{ categoryId, month, newBudgeted: parsedBudgeted, categoryName }],
+			currentBudgetId,
+			true
+		);
 
 		await this.updateQueueLength();
 
@@ -317,104 +460,19 @@ class SyncManager {
 			'info'
 		);
 
-		// 1. Optimistic updates in memory (Tier 1)
-		const currentBudgetId = emberSync.activeBudgetId;
-		for (const u of updates) {
-			const parsedBudgeted = isNaN(u.newBudgeted) ? 0 : u.newBudgeted;
-			budgetRepository.optimisticUpdate(u.categoryId, u.month, parsedBudgeted);
-			emberSync.recordRecentEdit(u.categoryId, u.month, parsedBudgeted, currentBudgetId);
+		// 1. Single-pass optimistic batch update in memory (Tier 1)
+		const currentBudgetId = emberSync.activeBudgetId || '';
+		const normalizedUpdates = updates.map((u) => ({
+			...u,
+			newBudgeted: roundToCent(isNaN(u.newBudgeted) ? 0 : u.newBudgeted)
+		}));
+		budgetRepository.optimisticBulkUpdate(normalizedUpdates);
+		for (const u of normalizedUpdates) {
+			emberSync.recordRecentEdit(u.categoryId, u.month, u.newBudgeted, currentBudgetId);
 		}
 
 		// 2. Perform all database writes inside a single transaction
-		await db.transaction('rw', [db.monthly_budgets, db.sync_queue], async () => {
-			for (const u of updates) {
-				const parsedBudgeted = isNaN(u.newBudgeted) ? 0 : u.newBudgeted;
-				const compositeKey = [u.categoryId, u.month];
-				let target = await db.monthly_budgets.get(compositeKey);
-
-				const oldBudgeted = target?.budgeted ?? 0;
-				const movementAmount = parsedBudgeted - oldBudgeted;
-
-				if (!target) {
-					target = {
-						category_id: u.categoryId,
-						month: u.month,
-						budgeted: 0,
-						activity: 0,
-						balance: 0,
-						budget_id: currentBudgetId
-					};
-				} else if (!target.budget_id && currentBudgetId) {
-					target.budget_id = currentBudgetId;
-				}
-
-				target.budgeted = parsedBudgeted;
-				target.balance = (target.balance ?? 0) + movementAmount;
-				if (target.goal_under_funded !== undefined && target.goal_under_funded !== null) {
-					const monthlyRequirement =
-						target.goal_target !== undefined &&
-						target.goal_target !== null &&
-						target.goal_target > 0
-							? target.goal_target
-							: null;
-					if (monthlyRequirement !== null) {
-						target.goal_under_funded = Math.max(
-							0,
-							parseFloat((monthlyRequirement - parsedBudgeted).toFixed(2))
-						);
-					} else if (movementAmount > 0) {
-						target.goal_under_funded = Math.max(
-							0,
-							parseFloat((target.goal_under_funded - movementAmount).toFixed(2))
-						);
-					}
-				}
-				await db.monthly_budgets.put(target);
-
-				// Queue the sync queue item
-				const existingItem = await db.sync_queue
-					.where('[category_id+month]')
-					.equals([u.categoryId, u.month])
-					.first();
-
-				if (existingItem) {
-					if (existingItem.status === 'pending' || existingItem.status === 'failed') {
-						const prevMovement = existingItem.movement_amount ?? 0;
-						existingItem.movement_amount = prevMovement + movementAmount;
-						existingItem.budgeted = parsedBudgeted;
-						existingItem.operation_type = 'budget';
-						if (!existingItem.budget_id && currentBudgetId) {
-							existingItem.budget_id = currentBudgetId;
-						}
-						existingItem.timestamp = Date.now();
-						existingItem.status = 'pending';
-						await db.sync_queue.put(existingItem);
-					} else {
-						await db.sync_queue.add({
-							category_id: u.categoryId,
-							month: u.month,
-							operation_type: 'budget',
-							budgeted: parsedBudgeted,
-							movement_amount: movementAmount,
-							status: 'pending',
-							timestamp: Date.now(),
-							budget_id: currentBudgetId
-						});
-					}
-				} else {
-					await db.sync_queue.add({
-						category_id: u.categoryId,
-						month: u.month,
-						operation_type: 'budget',
-						budgeted: parsedBudgeted,
-						movement_amount: movementAmount,
-						status: 'pending',
-						timestamp: Date.now(),
-						budget_id: currentBudgetId
-					});
-				}
-			}
-		});
+		await this.persistBudgetUpdatesToDexie(normalizedUpdates, currentBudgetId, false);
 
 		await this.updateQueueLength();
 
@@ -445,12 +503,30 @@ class SyncManager {
 			'info'
 		);
 
+		const currentBudgetId = emberSync.activeBudgetId || undefined;
+		const roundedGoalTarget =
+			goalTarget !== null && !isNaN(goalTarget) ? roundToCent(goalTarget) : null;
+
+		// 1. Instant 0ms optimistic update in memory
+		budgetRepository.optimisticUpdateTarget(
+			categoryId,
+			goalType,
+			roundedGoalTarget,
+			goalTargetMonth,
+			goalNeedsWholeAmount,
+			goalCadence,
+			goalCadenceFrequency,
+			goalDay,
+			categoryName,
+			goalCreatedOn
+		);
+
 		await db.transaction('rw', [db.sync_queue, db.categories, db.monthly_budgets], async () => {
-			// 1. Update local category model optimistically
+			// 2. Update local category model in Dexie
 			const category = await db.categories.get(categoryId);
 			if (category) {
 				category.goal_type = goalType;
-				category.goal_target = goalTarget;
+				category.goal_target = roundedGoalTarget;
 				category.goal_target_month = goalTargetMonth;
 				category.goal_needs_whole_amount = goalNeedsWholeAmount;
 				category.goal_cadence = goalCadence;
@@ -464,31 +540,26 @@ class SyncManager {
 				await db.categories.put(category);
 			}
 
-			// 1b. Clear stale native goal calculation fields on months prior to goalCreatedOn (or all months when deleting a target)
+			// 2b. Clear cached native goal calculation fields on all monthly_budgets of this category
+			// so computeUnifiedTargetStatus immediately evaluates the updated target cleanly
 			const existingBudgets = await db.monthly_budgets
 				.where('category_id')
 				.equals(categoryId)
 				.toArray();
-			const budgetsToUpdate = [];
+			const budgetsToUpdate: MonthlyBudget[] = [];
 			for (const mb of existingBudgets) {
-				if (goalType === null || (goalCreatedOn && mb.month.localeCompare(goalCreatedOn) < 0)) {
-					if (
-						mb.goal_target !== null ||
-						mb.goal_under_funded !== null ||
-						mb.goal_percentage_complete !== null
-					) {
-						mb.goal_target = null;
-						mb.goal_under_funded = null;
-						mb.goal_percentage_complete = null;
-						mb.goal_overall_left = null;
-						mb.goal_overall_funded = null;
-						budgetsToUpdate.push(mb);
-					}
-				} else if (goalCreatedOn && mb.month.localeCompare(goalCreatedOn) >= 0) {
-					// Clear cached native calc so optimistic UI immediately recalculates using the new target amount
+				if (
+					mb.goal_target !== null ||
+					mb.goal_under_funded !== null ||
+					mb.goal_percentage_complete !== null ||
+					mb.goal_overall_left !== null ||
+					mb.goal_overall_funded !== null
+				) {
 					mb.goal_target = null;
 					mb.goal_under_funded = null;
 					mb.goal_percentage_complete = null;
+					mb.goal_overall_left = null;
+					mb.goal_overall_funded = null;
 					budgetsToUpdate.push(mb);
 				}
 			}
@@ -496,7 +567,7 @@ class SyncManager {
 				await db.monthly_budgets.bulkPut(budgetsToUpdate);
 			}
 
-			// 2. Check for existing pending target config item for this category to collapse/overwrite
+			// 3. Check for existing pending target config item for this category to collapse/overwrite
 			const existingItem = await db.sync_queue
 				.where('[category_id+month]')
 				.equals([categoryId, 'target'])
@@ -505,7 +576,7 @@ class SyncManager {
 			if (existingItem) {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.goal_type = goalType;
-					existingItem.goal_target = goalTarget;
+					existingItem.goal_target = roundedGoalTarget;
 					existingItem.goal_target_month = goalTargetMonth;
 					existingItem.goal_needs_whole_amount = goalNeedsWholeAmount;
 					existingItem.goal_cadence = goalCadence;
@@ -513,6 +584,9 @@ class SyncManager {
 					existingItem.goal_day = goalDay;
 					if (goalCreatedOn !== undefined) {
 						existingItem.goal_created_on = goalCreatedOn;
+					}
+					if (!existingItem.budget_id && currentBudgetId) {
+						existingItem.budget_id = currentBudgetId;
 					}
 					existingItem.operation_type = 'target';
 					existingItem.timestamp = Date.now();
@@ -525,11 +599,12 @@ class SyncManager {
 				} else {
 					// Currently syncing, so create a new pending queue item
 					await db.sync_queue.add({
+						budget_id: currentBudgetId,
 						category_id: categoryId,
 						month: 'target',
 						operation_type: 'target',
 						goal_type: goalType,
-						goal_target: goalTarget,
+						goal_target: roundedGoalTarget,
 						goal_created_on: goalCreatedOn,
 						goal_target_month: goalTargetMonth,
 						goal_needs_whole_amount: goalNeedsWholeAmount,
@@ -546,11 +621,12 @@ class SyncManager {
 				}
 			} else {
 				await db.sync_queue.add({
+					budget_id: currentBudgetId,
 					category_id: categoryId,
 					month: 'target',
 					operation_type: 'target',
 					goal_type: goalType,
-					goal_target: goalTarget,
+					goal_target: roundedGoalTarget,
 					goal_created_on: goalCreatedOn,
 					goal_target_month: goalTargetMonth,
 					goal_needs_whole_amount: goalNeedsWholeAmount,
@@ -589,6 +665,7 @@ class SyncManager {
 		);
 
 		const apiMonth = month.length === 7 ? `${month}-01` : month;
+		const currentBudgetId = emberSync.activeBudgetId || undefined;
 
 		// Optimistically update in-memory budgetRepository for instant UI reactivity
 		budgetRepository.optimisticSnoozeUpdate(categoryId, apiMonth, isSnoozed);
@@ -598,10 +675,12 @@ class SyncManager {
 			const budget = await db.monthly_budgets.get([categoryId, apiMonth]);
 			if (budget) {
 				budget.goal_snoozed_at = snoozeVal;
+				if (!budget.budget_id && currentBudgetId) budget.budget_id = currentBudgetId;
 				await db.monthly_budgets.put(budget);
 			} else {
 				await db.monthly_budgets.put({
 					category_id: categoryId,
+					budget_id: currentBudgetId,
 					month: apiMonth,
 					budgeted: 0,
 					activity: 0,
@@ -621,11 +700,15 @@ class SyncManager {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.goal_snoozed_at = snoozeVal;
 					existingItem.operation_type = 'snooze';
+					if (!existingItem.budget_id && currentBudgetId) {
+						existingItem.budget_id = currentBudgetId;
+					}
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
 				} else {
 					await db.sync_queue.add({
+						budget_id: currentBudgetId,
 						category_id: categoryId,
 						month: queueMonthKey,
 						operation_type: 'snooze',
@@ -636,6 +719,7 @@ class SyncManager {
 				}
 			} else {
 				await db.sync_queue.add({
+					budget_id: currentBudgetId,
 					category_id: categoryId,
 					month: queueMonthKey,
 					operation_type: 'snooze',
@@ -660,16 +744,20 @@ class SyncManager {
 	 */
 	async updateNote(categoryId: string, note: string | null, categoryName: string): Promise<void> {
 		this.addLog(`Local write: Queueing category note update for "${categoryName}" to YNAB`, 'info');
+		const currentBudgetId = emberSync.activeBudgetId || undefined;
+
+		// 1. Instant 0ms optimistic update in memory
+		budgetRepository.optimisticUpdateCategoryNote(categoryId, note);
 
 		await db.transaction('rw', [db.sync_queue, db.categories], async () => {
-			// 1. Update local category note first
+			// 2. Update local category note in Dexie
 			const category = await db.categories.get(categoryId);
 			if (category) {
 				category.note = note;
 				await db.categories.put(category);
 			}
 
-			// 2. Check for existing pending note in sync queue
+			// 3. Check for existing pending note in sync queue
 			const existingItem = await db.sync_queue
 				.where('[category_id+month]')
 				.equals([categoryId, 'note'])
@@ -679,12 +767,16 @@ class SyncManager {
 				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
 					existingItem.note = note;
 					existingItem.operation_type = 'note';
+					if (!existingItem.budget_id && currentBudgetId) {
+						existingItem.budget_id = currentBudgetId;
+					}
 					existingItem.timestamp = Date.now();
 					existingItem.status = 'pending';
 					await db.sync_queue.put(existingItem);
 					this.addLog(`Collapsed note mutation in queue for "${categoryName}"`, 'info');
 				} else {
 					await db.sync_queue.add({
+						budget_id: currentBudgetId,
 						category_id: categoryId,
 						month: 'note',
 						operation_type: 'note',
@@ -699,6 +791,7 @@ class SyncManager {
 				}
 			} else {
 				await db.sync_queue.add({
+					budget_id: currentBudgetId,
 					category_id: categoryId,
 					month: 'note',
 					operation_type: 'note',
@@ -727,8 +820,11 @@ class SyncManager {
 		const currentBudgetId = emberSync.activeBudgetId || '';
 		const recordId = currentBudgetId ? `${currentBudgetId}_${month}` : month;
 
+		// 1. Instant 0ms optimistic update in memory
+		budgetRepository.optimisticUpdateMonthNote(month, note);
+
 		await db.transaction('rw', [db.sync_queue, db.monthly_metadata], async () => {
-			// 1. Update local monthly metadata note first
+			// 2. Update local monthly metadata note in Dexie
 			let metadata = await db.monthly_metadata.get(recordId);
 			if (!metadata) {
 				metadata = await db.monthly_metadata.where('month').equals(month).first();
@@ -748,7 +844,7 @@ class SyncManager {
 			metadata.note = note;
 			await db.monthly_metadata.put(metadata);
 
-			// 2. Check for existing pending month note in sync queue
+			// 3. Check for existing pending month note in sync queue
 			const existingItem = await db.sync_queue
 				.where('[category_id+month]')
 				.equals([month, 'month_note'])
@@ -1344,16 +1440,20 @@ class SyncManager {
 	}
 
 	/**
-	 * Refreshes the Svelte-reactive queueLength property from IndexedDB.
+	 * Refreshes the Svelte-reactive queueLength property and budgetRepository.syncQueue from IndexedDB.
 	 */
 	async updateQueueLength() {
 		const activeId = emberSync.activeBudgetId;
 		if (activeId) {
-			const activeCount = await db.sync_queue.where('budget_id').equals(activeId).count();
-			const untaggedCount = await db.sync_queue.filter((i) => !i.budget_id).count();
-			this._queueLength = activeCount + untaggedCount;
+			const items = await db.sync_queue
+				.filter((i) => !i.budget_id || i.budget_id === activeId)
+				.toArray();
+			this._queueLength = items.length;
+			budgetRepository.setSyncQueue(items);
 		} else {
-			this._queueLength = await db.sync_queue.count();
+			const items = await db.sync_queue.toArray();
+			this._queueLength = items.length;
+			budgetRepository.setSyncQueue(items);
 		}
 	}
 
@@ -1907,7 +2007,12 @@ class SyncManager {
 			return;
 		}
 
-		let updatedCount = 0;
+		const redistributionUpdates: Array<{
+			categoryId: string;
+			month: string;
+			newBudgeted: number;
+			categoryName: string;
+		}> = [];
 
 		for (const group of groups) {
 			const groupCats = categories.filter(
@@ -1954,7 +2059,6 @@ class SyncManager {
 				const mismatch = Math.abs(currentSum - targetGroupBudget) > 0.01;
 
 				if (mismatch) {
-					updatedCount++;
 					this.addLog(
 						`Redistributing mismatch in group "${group.name}" for ${month}: Budget = $${targetGroupBudget.toFixed(2)}`,
 						'info'
@@ -1971,63 +2075,25 @@ class SyncManager {
 						averageSpendings
 					);
 
-					await db.transaction('rw', [db.monthly_budgets, db.sync_queue], async () => {
-						for (let i = 0; i < groupCats.length; i++) {
-							const cat = groupCats[i];
-							const newBudgeted = expectedAssignments[i];
-							const targetBudget = currentBudgets[i];
-
-							const oldBudgeted = targetBudget.budgeted;
-							const delta = newBudgeted - oldBudgeted;
-							targetBudget.budgeted = newBudgeted;
-							targetBudget.balance = (targetBudget.balance ?? 0) + delta;
-							await db.monthly_budgets.put(targetBudget);
-
-							if (Math.abs(newBudgeted - oldBudgeted) > 0.001) {
-								const existingItem = await db.sync_queue
-									.where('[category_id+month]')
-									.equals([cat.category_id, month])
-									.first();
-
-								if (existingItem) {
-									if (existingItem.status === 'pending' || existingItem.status === 'failed') {
-										existingItem.budgeted = newBudgeted;
-										existingItem.operation_type = 'budget';
-										existingItem.timestamp = Date.now();
-										existingItem.status = 'pending';
-										await db.sync_queue.put(existingItem);
-									} else {
-										await db.sync_queue.add({
-											category_id: cat.category_id,
-											month,
-											operation_type: 'budget',
-											budgeted: newBudgeted,
-											status: 'pending',
-											timestamp: Date.now()
-										});
-									}
-								} else {
-									await db.sync_queue.add({
-										category_id: cat.category_id,
-										month,
-										operation_type: 'budget',
-										budgeted: newBudgeted,
-										status: 'pending',
-										timestamp: Date.now()
-									});
-								}
-							}
+					for (let i = 0; i < groupCats.length; i++) {
+						const cat = groupCats[i];
+						const newBudgeted = expectedAssignments[i];
+						const oldBudgeted = currentBudgets[i].budgeted;
+						if (Math.abs(newBudgeted - oldBudgeted) > 0.001) {
+							redistributionUpdates.push({
+								categoryId: cat.category_id,
+								month,
+								newBudgeted,
+								categoryName: cat.name
+							});
 						}
-					});
+					}
 				}
 			}
 		}
 
-		if (updatedCount > 0) {
-			await this.updateQueueLength();
-			if (this.isOnline) {
-				this.startSyncWorker();
-			}
+		if (redistributionUpdates.length > 0) {
+			await this.bulkUpdateBudgets(redistributionUpdates);
 		}
 		this.addLog('Sync Manager: Group-level budget verification completed.', 'success');
 	}

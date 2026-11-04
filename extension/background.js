@@ -1,4 +1,6 @@
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!sender || sender.id !== chrome.runtime.id) return;
+
     if (message.type === 'FOCUS_YNAB_TAB' && sender.tab) {
         const tabId = sender.tab.id;
         const windowId = sender.tab.windowId;

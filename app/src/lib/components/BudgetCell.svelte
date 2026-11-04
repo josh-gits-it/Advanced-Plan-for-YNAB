@@ -65,8 +65,12 @@
 
 	// Optimistic UI value tracking to prevent reverting/flickering during database write latency
 	let optimisticValue: string | null = $state(null);
-	let lastBudgeted: number = $state(0);
+	let lastBudgeted: number = $state(untrackBudgeted());
 	let isCancelling = false;
+
+	function untrackBudgeted(): number {
+		return budgeted;
+	}
 
 	// Computed cell selectors
 	let inputElement: HTMLInputElement;
@@ -85,6 +89,11 @@
 		if (budgeted !== lastBudgeted) {
 			optimisticValue = null;
 			lastBudgeted = budgeted;
+		} else if (
+			optimisticValue !== null &&
+			Math.abs((parseFloat(optimisticValue) || 0) - budgeted) < 0.005
+		) {
+			optimisticValue = null;
 		}
 	});
 </script>
@@ -154,23 +163,44 @@
 						}}
 						onblur={(e) => {
 							if (isCancelling) {
+								optimisticValue = null;
 								e.currentTarget.value = budgeted.toFixed(2);
-								activeEditingCell = null;
+								if (
+									activeEditingCell?.categoryId === categoryId &&
+									activeEditingCell?.month === month
+								) {
+									activeEditingCell = null;
+								}
 								isCancelling = false;
 								return;
 							}
-							let val = e.currentTarget.value.replace(/[^0-9.+\-*/() ]/g, '').trim();
+							const val = e.currentTarget.value.replace(/[^0-9.+\-*/() ]/g, '').trim();
+							if (val === '') {
+								const formatted = '0.00';
+								optimisticValue = Math.abs(budgeted) < 0.005 ? null : formatted;
+								e.currentTarget.value = formatted;
+								onBlur(e);
+								return;
+							}
 							const calculated = evaluateMathExpression(val);
-							if (calculated !== null && !isNaN(calculated)) {
-								const formatted = calculated.toFixed(2);
-								optimisticValue = formatted;
+							if (calculated !== null && !isNaN(calculated) && isFinite(calculated)) {
+								const rounded = Math.round((calculated + Number.EPSILON) * 100) / 100;
+								const formatted = rounded.toFixed(2);
+								optimisticValue = Math.abs(rounded - budgeted) < 0.005 ? null : formatted;
 								e.currentTarget.value = formatted;
 							} else {
-								optimisticValue = val;
+								optimisticValue = null;
+								e.currentTarget.value = budgeted.toFixed(2);
 							}
 							onBlur(e);
 						}}
-						onkeydown={onKeyDown}
+						onkeydown={(e) => {
+							if (e.key === 'Escape') {
+								isCancelling = true;
+								optimisticValue = null;
+							}
+							onKeyDown(e);
+						}}
 						class="ember-text-field ember-view h-full w-full {isEditingThis ? 'is-editing' : ''}"
 						title={disabled ? 'This category is managed at the group level.' : undefined}
 						style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important; {!isEditingThis

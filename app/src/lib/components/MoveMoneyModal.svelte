@@ -193,7 +193,7 @@
 
 			if (direction === 'to') {
 				// Moving money OUT of source category INTO target category
-				const newSourceBudgeted = currentSourceBudgeted - amountToMove;
+				const newSourceBudgeted = parseFloat((currentSourceBudgeted - amountToMove).toFixed(2));
 
 				if (selectedTargetId === 'ready_to_assign') {
 					await syncManager.bulkUpdateBudgets([
@@ -207,7 +207,7 @@
 				} else {
 					const currentTargetBudgeted =
 						budgetLookupMap.get(`${selectedTargetId}_${sourceMonth}`)?.budgeted ?? 0;
-					const newTargetBudgeted = currentTargetBudgeted + amountToMove;
+					const newTargetBudgeted = parseFloat((currentTargetBudgeted + amountToMove).toFixed(2));
 
 					await syncManager.bulkUpdateBudgets([
 						{
@@ -227,7 +227,7 @@
 				onMoved?.(sourceCategoryId, selectedTargetId, amountToMove);
 			} else {
 				// Moving money FROM target category INTO source category
-				const newSourceBudgeted = currentSourceBudgeted + amountToMove;
+				const newSourceBudgeted = parseFloat((currentSourceBudgeted + amountToMove).toFixed(2));
 
 				if (selectedTargetId === 'ready_to_assign') {
 					await syncManager.bulkUpdateBudgets([
@@ -241,7 +241,7 @@
 				} else {
 					const currentTargetBudgeted =
 						budgetLookupMap.get(`${selectedTargetId}_${sourceMonth}`)?.budgeted ?? 0;
-					const newTargetBudgeted = currentTargetBudgeted - amountToMove;
+					const newTargetBudgeted = parseFloat((currentTargetBudgeted - amountToMove).toFixed(2));
 
 					await syncManager.bulkUpdateBudgets([
 						{

@@ -21,8 +21,6 @@
 	} from '$lib/utils';
 
 	import { emberSync } from '$lib/services/emberSync.svelte';
-	import InspectorButton from '$lib/components/InspectorButton.svelte';
-	import InspectorCard from '$lib/components/InspectorCard.svelte';
 	import GoalProgressBar from '$lib/components/GoalProgressBar.svelte';
 	import BudgetCell from '$lib/components/BudgetCell.svelte';
 	import RecentMovesModal from '$lib/components/RecentMovesModal.svelte';
@@ -32,8 +30,39 @@
 	import ActivityModal from '$lib/components/ActivityModal.svelte';
 	import SettingsModal from '$lib/components/SettingsModal.svelte';
 	import ReadyToAssignBanner from '$lib/components/ReadyToAssignBanner.svelte';
-	import SpreadsheetHud from '$lib/components/SpreadsheetHud.svelte';
-	import AdvancedPlanMark from '$lib/components/branding/AdvancedPlanMark.svelte';
+	import BudgetHeaderToolbar from '$lib/components/BudgetHeaderToolbar.svelte';
+	import BudgetStatusOverlays from '$lib/components/BudgetStatusOverlays.svelte';
+	import BulkSelectionInspector from '$lib/components/BulkSelectionInspector.svelte';
+	import GroupInspectorPanel from '$lib/components/GroupInspectorPanel.svelte';
+	import CategoryInspectorPanel from '$lib/components/CategoryInspectorPanel.svelte';
+	import {
+		focusWithoutScroll,
+		autoResize,
+		setIndeterminate,
+		safeNum,
+		roundToCent,
+		cleanPayeeName,
+		getProgressPiePath,
+		adjustMonthStr,
+		normalizeDateToYMD,
+		parseTargetAmount,
+		getMonthString,
+		formatDateDisplay,
+		generateContinuousMonths,
+		generateSimulatedTransactions as generateSimulatedTransactionsEngine,
+		getOrdinal,
+		getTargetInspectorTexts as getTargetInspectorTextsEngine,
+		getAvailablePillClass,
+		getAvailableTooltipText,
+		getPreviousMonthStr,
+		getNextMonthStr,
+		getCadenceMonths,
+		getCycleStartMonth,
+		getTrailing12Months,
+		computeCellTargetStatusEngine,
+		computeInspectorTargetStatusEngine,
+		calculateAutoAssignEngine
+	} from '$lib/services/targetAndAutoAssignEngine';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { fade, slide } from 'svelte/transition';
@@ -41,29 +70,6 @@
 	import { cubicOut, cubicInOut } from 'svelte/easing';
 	import { tick, untrack } from 'svelte';
 
-	function focusWithoutScroll(node: HTMLElement) {
-		setTimeout(() => {
-			node.focus({ preventScroll: true });
-		}, 0);
-	}
-	function autoResize(node: HTMLTextAreaElement, deps: any) {
-		function resize() {
-			requestAnimationFrame(() => {
-				node.style.height = 'auto';
-				node.style.height = node.scrollHeight + 'px';
-			});
-		}
-		resize();
-		node.addEventListener('input', resize);
-		return {
-			update(newDeps: any) {
-				resize();
-			},
-			destroy() {
-				node.removeEventListener('input', resize);
-			}
-		};
-	}
 	function isAdvancedPlanActive(): boolean {
 		if (!budgetRepository.isEmberSyncMode) return true;
 		const container = document.getElementById('ynab-advanced-plan-container');
@@ -101,69 +107,6 @@
 		Zap,
 		ArrowRight
 	} from '@lucide/svelte';
-
-	function safeNum(val: any): number {
-		if (typeof val === 'number') {
-			return isNaN(val) ? 0 : val;
-		}
-		if (typeof val === 'string') {
-			const parsed = parseFloat(val);
-			return isNaN(parsed) ? 0 : parsed;
-		}
-		return 0;
-	}
-
-	function cleanPayeeName(payee: any): string {
-		if (!payee) return '';
-		if (typeof payee === 'object') {
-			return (
-				payee.userImportedPayee ||
-				payee.importedPayee ||
-				payee.payeeName ||
-				payee.name ||
-				String(payee)
-			);
-		}
-		if (typeof payee === 'string' && payee.trim().startsWith('{') && payee.trim().endsWith('}')) {
-			try {
-				const parsed = JSON.parse(payee);
-				return parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee;
-			} catch (e) {
-				return payee;
-			}
-		}
-		return String(payee);
-	}
-
-	function getProgressPiePath(percent: number): string {
-		const p = Math.max(0, Math.min(100, percent));
-		if (p <= 0) return 'M 0 0';
-		if (p >= 100) return 'M 1 0 A 1 1 0 1 1 -0.000001 -1 L 0 0';
-
-		const theta = (p / 100) * 2 * Math.PI;
-		const x = Math.cos(theta);
-		const y = Math.sin(theta);
-		const largeArcFlag = p > 50 ? 1 : 0;
-		return `M 1 0 A 1 1 0 ${largeArcFlag} 1 ${x.toFixed(6)} ${y.toFixed(6)} L 0 0`;
-	}
-
-	function adjustMonthStr(monthStr: string, delta: number): string {
-		if (!monthStr) return '';
-		const [yStr, mStr, dStr] = monthStr.split('-');
-		let y = parseInt(yStr);
-		let m = parseInt(mStr);
-		m += delta;
-		while (m < 1) {
-			m += 12;
-			y--;
-		}
-		while (m > 12) {
-			m -= 12;
-			y++;
-		}
-		const hasDay = dStr !== undefined;
-		return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
-	}
 
 	let scrollTimeout: any;
 	let lastProgrammaticScrollLeft = -1;
@@ -448,12 +391,13 @@
 				// The adjustment in this month is the starting difference minus the new scheduled transactions
 				const currentAdj = startDiff - schedSum;
 				if (currentAdj !== 0 || schedSum !== 0) {
-					const endingBalance = b.balance - currentAdj;
+					const endingBalance = roundToCent(b.balance - currentAdj);
 					map.set(key, {
 						...b,
-						activity: b.activity + schedSum,
-						balance: endingBalance
-					});
+						activity: roundToCent(b.activity + schedSum),
+						balance: endingBalance,
+						_scheduledAdjusted: true
+					} as MonthlyBudget);
 				}
 
 				prevRawBalance = b.balance;
@@ -960,18 +904,6 @@
 
 	let upcomingCount = $derived(upcomingTransactionsForCategory.length);
 
-	function normalizeDateToYMD(dStr?: string | null): string {
-		if (!dStr) return '';
-		const clean = dStr.trim();
-		if (clean.length >= 10) {
-			return clean.slice(0, 10);
-		}
-		if (clean.length === 7 && clean.includes('-')) {
-			return `${clean}-01`;
-		}
-		return clean;
-	}
-
 	function openEditTargetMode(status?: any) {
 		const targetStatus = status || selectedTargetStatus;
 		const category = targetStatus?.category || selectedCategory;
@@ -999,7 +931,8 @@
 			targetOriginalCreationMonth = rawCreatedOn ? String(rawCreatedOn).slice(0, 7) : null;
 			targetFormCreationMonth = targetOriginalCreationMonth;
 
-			const targetVal = targetStatus?.goal_target ?? category?.goal_target;
+			const targetVal =
+				targetStatus?.perPeriodTarget ?? category?.goal_target ?? targetStatus?.goal_target;
 			targetFormAmount = targetVal != null && !isNaN(targetVal) ? formatCurrency(targetVal) : '';
 
 			const cadence = targetStatus?.goal_cadence ?? category?.goal_cadence;
@@ -1007,9 +940,9 @@
 				targetStatus?.goal_cadence_frequency ?? category?.goal_cadence_frequency ?? 1;
 			const goalType = targetStatus?.goal_type ?? category?.goal_type;
 			const rawDate =
-				targetStatus?.goal_target_month ||
 				targetStatus?.raw_goal_target_month ||
-				category?.goal_target_month;
+				category?.goal_target_month ||
+				targetStatus?.goal_target_month;
 			const targetMonth = normalizeDateToYMD(rawDate);
 			const goalDay = targetStatus?.goal_day ?? category?.goal_day;
 			const needsWhole = !!(
@@ -1023,14 +956,13 @@
 					typeof goalDay === 'number' && goalDay >= 0 && goalDay <= 6 ? goalDay : 6;
 				targetFormBehavior = needsWhole ? 'set_aside' : 'refill';
 			} else if (
-				cadence === 12 ||
 				(cadence === 13 && cadenceFreq === 1) ||
 				(targetMonth &&
-					(cadence === null || cadence === undefined || cadence === 12) &&
+					(cadence === null || cadence === undefined) &&
 					goalType !== 'TB' &&
 					goalType !== 'MF')
 			) {
-				// Yearly
+				// Yearly (cadence 13 with frequency 1)
 				targetFrequency = 'yearly';
 				targetFormDate = targetMonth || '';
 				if (!targetFormDate) {
@@ -1047,8 +979,12 @@
 				} else {
 					targetFormBehavior = 'refill';
 				}
-			} else if (cadence === 0 || (cadence && cadence >= 3)) {
-				// Custom
+			} else if (
+				cadence === 0 ||
+				(cadence === 1 && (cadenceFreq > 1 || !!targetMonth)) ||
+				(cadence && cadence >= 3)
+			) {
+				// Custom (one-time cadence 0, multi-month cadence 1 with freq>1 or due date, legacy 3..12, multi-year 13/14)
 				targetFrequency = 'custom';
 				targetFormDate = targetMonth || '';
 				if (!targetFormDate) {
@@ -1073,10 +1009,19 @@
 					targetFormRepeat = true;
 					targetFormCadenceUnit = 2; // Year
 					targetFormCadenceFreq = cadenceFreq > 1 ? cadenceFreq : 1;
-				} else {
+				} else if (cadence === 14) {
+					targetFormRepeat = true;
+					targetFormCadenceUnit = 2; // Year (biennial)
+					targetFormCadenceFreq = 2;
+				} else if (cadence === 1) {
 					targetFormRepeat = true;
 					targetFormCadenceUnit = 1; // Month
-					targetFormCadenceFreq = Math.max(1, cadence - 2);
+					targetFormCadenceFreq = Math.max(1, cadenceFreq);
+				} else {
+					// Legacy fixed presets 3..12 -> (cadence - 1) months
+					targetFormRepeat = true;
+					targetFormCadenceUnit = 1; // Month
+					targetFormCadenceFreq = Math.max(1, cadence - 1);
 				}
 			} else {
 				// Monthly
@@ -1099,9 +1044,9 @@
 		if (freq === 'yearly') {
 			if (!targetFormDate) {
 				const existingDate = normalizeDateToYMD(
-					selectedTargetStatus?.goal_target_month ||
-						selectedTargetStatus?.raw_goal_target_month ||
-						selectedCategory?.goal_target_month
+					selectedTargetStatus?.raw_goal_target_month ||
+						selectedCategory?.goal_target_month ||
+						selectedTargetStatus?.goal_target_month
 				);
 				if (existingDate) {
 					targetFormDate = existingDate;
@@ -1116,9 +1061,9 @@
 		} else if (freq === 'custom') {
 			if (!targetFormDate) {
 				const existingDate = normalizeDateToYMD(
-					selectedTargetStatus?.goal_target_month ||
-						selectedTargetStatus?.raw_goal_target_month ||
-						selectedCategory?.goal_target_month
+					selectedTargetStatus?.raw_goal_target_month ||
+						selectedCategory?.goal_target_month ||
+						selectedTargetStatus?.goal_target_month
 				);
 				if (existingDate) {
 					targetFormDate = existingDate;
@@ -1142,15 +1087,6 @@
 				targetFormDayOfMonth = selectedCategory?.goal_day ?? null;
 			}
 		}
-	}
-
-	function parseTargetAmount(val: string): number {
-		if (!val) return 0;
-		const clean = val.replace(/,/g, '').trim();
-		const mathVal = evaluateMathExpression(clean);
-		if (mathVal !== null && !isNaN(mathVal)) return mathVal;
-		const num = parseFloat(clean);
-		return !isNaN(num) ? num : 0;
 	}
 
 	function handleTargetAmountInput(e: Event & { currentTarget: HTMLInputElement }) {
@@ -1180,7 +1116,7 @@
 		const category = categories.find((c) => c.category_id === categoryId);
 		if (!category) return;
 
-		const amount = parseTargetAmount(targetFormAmount);
+		const amount = roundToCent(parseTargetAmount(targetFormAmount));
 		if (isNaN(amount) || amount < 0) return;
 
 		let goalType: 'TB' | 'TBD' | 'MF' | 'NEED' | null = null;
@@ -1213,7 +1149,7 @@
 				goalNeedsWholeAmount = false;
 			}
 		} else if (targetFrequency === 'yearly') {
-			goalCadence = 12;
+			goalCadence = 13;
 			goalCadenceFrequency = 1;
 			goalTargetMonth = normalizedTargetDate;
 			if (targetFormBehavior === 'balance') {
@@ -1241,35 +1177,29 @@
 			if (targetFormRepeat) {
 				if (targetFormCadenceUnit === 2) {
 					goalCadence = 13;
-					goalCadenceFrequency = targetFormCadenceFreq;
+					goalCadenceFrequency = Math.max(1, targetFormCadenceFreq);
 				} else {
-					goalCadence = targetFormCadenceFreq + 2;
-					goalCadenceFrequency = targetFormCadenceFreq;
+					goalCadence = 1;
+					goalCadenceFrequency = Math.max(1, targetFormCadenceFreq);
 				}
 			} else {
 				goalCadence = 0;
-				goalCadenceFrequency = null;
+				goalCadenceFrequency = 1;
 			}
 		}
 
+		const normalizedCurrentMonth =
+			currentMonthStr.length === 7 ? `${currentMonthStr}-01` : `${currentMonthStr.slice(0, 7)}-01`;
 		const effectiveMonth = inspectorMonth
-			? inspectorMonth.length === 7
-				? `${inspectorMonth}-01`
-				: inspectorMonth
-			: currentMonthStr.length === 7
-				? `${currentMonthStr}-01`
-				: currentMonthStr;
+			? `${inspectorMonth.slice(0, 7)}-01`
+			: normalizedCurrentMonth;
 
 		const existingCreatedOn = category.goal_created_on || category.goal_creation_month || null;
 		const normalizedFormCreationMonth = targetFormCreationMonth
-			? targetFormCreationMonth.length === 7
-				? `${targetFormCreationMonth}-01`
-				: targetFormCreationMonth
+			? `${targetFormCreationMonth.slice(0, 7)}-01`
 			: null;
 		const normalizedOriginalCreationMonth = targetOriginalCreationMonth
-			? targetOriginalCreationMonth.length === 7
-				? `${targetOriginalCreationMonth}-01`
-				: targetOriginalCreationMonth
+			? `${targetOriginalCreationMonth.slice(0, 7)}-01`
 			: null;
 
 		let createdOn: string;
@@ -1278,10 +1208,20 @@
 			normalizedFormCreationMonth !== normalizedOriginalCreationMonth
 		) {
 			createdOn = normalizedFormCreationMonth;
-		} else if (existingCreatedOn && effectiveMonth.localeCompare(existingCreatedOn) > 0) {
+		} else if (!existingCreatedOn) {
+			createdOn = effectiveMonth;
+		} else if (
+			existingCreatedOn.slice(0, 7).localeCompare(normalizedCurrentMonth.slice(0, 7)) > 0
+		) {
+			// Preserve future-scheduled start month unless explicitly changed via toggle
+			createdOn = `${existingCreatedOn.slice(0, 7)}-01`;
+		} else if (effectiveMonth.slice(0, 7).localeCompare(normalizedCurrentMonth.slice(0, 7)) > 0) {
+			// Editing an active target while viewing a future month: do not deactivate it in currentMonth
+			createdOn = normalizedCurrentMonth;
+		} else if (effectiveMonth.slice(0, 7).localeCompare(existingCreatedOn.slice(0, 7)) > 0) {
 			createdOn = effectiveMonth;
 		} else {
-			createdOn = normalizedFormCreationMonth || existingCreatedOn || effectiveMonth;
+			createdOn = normalizedFormCreationMonth || `${existingCreatedOn.slice(0, 7)}-01`;
 		}
 
 		await syncManager.updateTarget(
@@ -1611,16 +1551,6 @@
 		});
 	});
 
-	// Action to handle indeterminate checkbox states in Svelte
-	function setIndeterminate(node: HTMLInputElement, indeterminate: boolean) {
-		node.indeterminate = indeterminate;
-		return {
-			update(val: boolean) {
-				node.indeterminate = val;
-			}
-		};
-	}
-
 	let liveCalculationResult = $derived.by(() => {
 		if (!currentExpression) return null;
 		return evaluateMathExpression(currentExpression);
@@ -1829,10 +1759,6 @@
 		}
 	}
 
-	// Helper to find the index of today's calendar month in our timeline pool
-	function getMonthString(date: Date) {
-		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-01`;
-	}
 	function jumpToCurrentMonth() {
 		if (isTransitioningView) return;
 		const todayIdx = getTodayIndex();
@@ -1904,15 +1830,6 @@
 		}
 		// Fallback to the latest database month if today isn't in the timeline pool
 		return allMonths.length - 1;
-	}
-
-	function formatDateDisplay(dateStr: string): string {
-		if (!dateStr || typeof dateStr !== 'string') return '';
-		const parts = dateStr.split('-');
-		if (parts.length === 3) {
-			return `${parts[1]}/${parts[2]}/${parts[0]}`;
-		}
-		return dateStr;
 	}
 
 	function handleManualScrollStart() {
@@ -2250,33 +2167,6 @@
 		}
 		previousMonthsLength = allMonths.length;
 	});
-
-	// Helper to generate a continuous list of calendar month strings between two dates
-	function generateContinuousMonths(startStr: string, endStr: string): string[] {
-		const monthsList: string[] = [];
-		const [startYStr, startMStr] = startStr.split('-');
-		const [endYStr, endMStr] = endStr.split('-');
-
-		let currY = parseInt(startYStr);
-		let currM = parseInt(startMStr);
-		const endY = parseInt(endYStr);
-		const endM = parseInt(endMStr);
-
-		const hasDay = startStr.split('-').length >= 3;
-
-		while (currY < endY || (currY === endY && currM <= endM)) {
-			const monthPart = String(currM).padStart(2, '0');
-			const monthStr = hasDay ? `${currY}-${monthPart}-01` : `${currY}-${monthPart}`;
-			monthsList.push(monthStr);
-
-			currM++;
-			if (currM > 12) {
-				currM = 1;
-				currY++;
-			}
-		}
-		return monthsList;
-	}
 
 	// 3. Derived Grid Data Structure (flattens category groups & rows)
 	let gridData = $derived.by(() => {
@@ -2999,7 +2889,7 @@
 		onTransactionClick(tx);
 	}
 
-	// 5.2 Derive target status details for a single selected category
+	// 5.2 Derive target status details for a single selected category via unified target engine
 	let selectedTargetStatus = $derived.by(() => {
 		if (inspectorCategoryIds.size !== 1 || !inspectorMonth) return null;
 
@@ -3007,237 +2897,8 @@
 		const category = categories.find((c) => c.category_id === selId);
 		if (!category) return null;
 
-		const {
-			goal_type,
-			goal_target,
-			goal_creation_month,
-			goal_created_on,
-			goal_target_month,
-			goal_needs_whole_amount,
-			goal_cadence,
-			goal_cadence_frequency,
-			goal_day
-		} = category;
-
-		const targetVal =
-			typeof goal_target === 'number' && !isNaN(goal_target)
-				? goal_target
-				: typeof goal_target === 'string'
-					? parseFloat(goal_target) || 0
-					: null;
-
-		// Find current month budget stats reactively
-		const budgetForMonth = budgetLookupMap.get(`${selId}_${inspectorMonth}`);
-		const assigned = budgetForMonth ? safeNum(budgetForMonth.budgeted) : 0;
-		const activity = budgetForMonth ? safeNum(budgetForMonth.activity) : 0;
-		const balance = budgetForMonth ? safeNum(budgetForMonth.balance) : 0;
-
-		// Find previous month budget stats reactively
-		const prevMonth = getPreviousMonthStr(inspectorMonth);
-		const prevBudget = budgetLookupMap.get(`${selId}_${prevMonth}`);
-		const prevBalance = prevBudget ? safeNum(prevBudget.balance) : 0;
-
-		const hasTarget = !!(goal_type && targetVal !== null && targetVal !== undefined);
-		const appliesThisMonth =
-			hasTarget &&
-			(!goal_creation_month ||
-				typeof goal_creation_month !== 'string' ||
-				inspectorMonth.localeCompare(goal_creation_month) >= 0);
-
-		let activeTargetMonthStr = goal_target_month;
-		let isDateBased = false;
-		let isFullyFunded = false;
-
-		if (
-			goal_cadence !== null &&
-			goal_cadence !== undefined &&
-			goal_cadence > 0 &&
-			goal_target_month &&
-			typeof goal_target_month === 'string'
-		) {
-			const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
-			const [selY, selM] = inspectorMonth.split('-').map(Number);
-			const [tgtY, tgtM] = goal_target_month.split('-').map(Number);
-			if (!isNaN(selY) && !isNaN(selM) && !isNaN(tgtY) && !isNaN(tgtM)) {
-				let recurY = tgtY;
-				let recurM = tgtM;
-				while ((recurY - selY) * 12 + (recurM - selM) < 0) {
-					recurM += cadenceMonths;
-					while (recurM > 12) {
-						recurM -= 12;
-						recurY += 1;
-					}
-				}
-				activeTargetMonthStr = `${recurY}-${String(recurM).padStart(2, '0')}-01`;
-			}
-		}
-
-		let required = 0;
-		if (appliesThisMonth && targetVal !== null && targetVal !== undefined) {
-			if (activeTargetMonthStr && typeof activeTargetMonthStr === 'string') {
-				const [selY, selM] = inspectorMonth.split('-').map(Number);
-				const [tgtY, tgtM] = activeTargetMonthStr.split('-').map(Number);
-				if (!isNaN(selY) && !isNaN(selM) && !isNaN(tgtY) && !isNaN(tgtM)) {
-					isDateBased = true;
-					let diffMonths = (tgtY - selY) * 12 + (tgtM - selM) + 1;
-					if (diffMonths < 1) diffMonths = 1;
-
-					if (goal_type === 'NEED') {
-						const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
-						const cycleStartMonth = getCycleStartMonth(activeTargetMonthStr, cadenceMonths);
-						let cycleStartingRollover = 0;
-						if (!goal_needs_whole_amount) {
-							if (cycleStartMonth === inspectorMonth) {
-								cycleStartingRollover = Math.max(0, balance - assigned - activity);
-							} else {
-								const prevCycleMonth = getPreviousMonthStr(cycleStartMonth);
-								const prevCycleBudget = budgetLookupMap.get(`${selId}_${prevCycleMonth}`);
-								cycleStartingRollover = prevCycleBudget ? safeNum(prevCycleBudget.balance) : 0;
-							}
-						}
-						let assignedPrior = 0;
-						let currentLoopMonth = cycleStartMonth;
-						while (currentLoopMonth.localeCompare(inspectorMonth) < 0) {
-							const loopBudget = budgetLookupMap.get(`${selId}_${currentLoopMonth}`);
-							assignedPrior += loopBudget ? safeNum(loopBudget.budgeted) : 0;
-							currentLoopMonth = getNextMonthStr(currentLoopMonth);
-						}
-						const fundedSoFar = cycleStartingRollover + assignedPrior;
-						const remainingToFund = Math.max(0, targetVal - fundedSoFar);
-						required = parseFloat((remainingToFund / diffMonths).toFixed(2));
-						isFullyFunded =
-							Math.round((fundedSoFar + assigned) * 100) >= Math.round(targetVal * 100);
-					} else {
-						const currentRollover =
-							diffMonths === 1 ? Math.max(0, balance - assigned - activity) : prevBalance;
-						const neededAmount = Math.max(0, targetVal - (currentRollover + activity));
-						required = parseFloat((neededAmount / diffMonths).toFixed(2));
-						isFullyFunded =
-							Math.round((currentRollover + activity + assigned) * 100) >=
-							Math.round(targetVal * 100);
-					}
-				}
-			}
-
-			if (!isDateBased) {
-				const currentRollover = Math.max(0, balance - assigned - activity);
-				switch (goal_type) {
-					case 'MF':
-						required = targetVal;
-						break;
-					case 'NEED':
-						if (goal_needs_whole_amount) {
-							required = targetVal;
-						} else {
-							required = Math.max(0, targetVal - currentRollover);
-						}
-						break;
-					case 'TB':
-					case 'TBD':
-						required = Math.max(0, targetVal - (currentRollover + activity));
-						break;
-				}
-				required = parseFloat(required.toFixed(2));
-				isFullyFunded = Math.round(assigned * 100) >= Math.round(required * 100);
-			}
-		}
-
-		// For balance-based goals (TB, TBD, and any date-based NEED goal), isMet means the
-		// full target balance has been reached. For monthly goals (MF, NEED-whole without
-		// date), isMet means this month's required assignment is covered.
-		// isOnTrack signals the monthly requirement is met even if the overall goal balance
-		// isn't fully accumulated yet.
-		const isRefillGoal =
-			goal_type === 'NEED' && goal_needs_whole_amount === false && goal_needs_whole_amount !== null;
-		const isDateBasedNeed = goal_type === 'NEED' && isDateBased;
-		const isBalanceGoal =
-			goal_type === 'TB' || goal_type === 'TBD' || isRefillGoal || isDateBasedNeed;
-		const isMet = appliesThisMonth
-			? isBalanceGoal
-				? Math.round(balance * 100) >= Math.round((targetVal ?? 0) * 100)
-				: Math.round(assigned * 100) >= Math.round(required * 100)
-			: false;
-		// Prefer native goal_under_funded for isOnTrack — YNAB's engine handles
-		// yearly/custom-cadence on-track calculations correctly; our manual
-		// monthly-slice math diverges (e.g. accumulated savings ahead of schedule).
-		const nativeUnderFunded = budgetForMonth?.goal_under_funded ?? null;
-		const isOnTrack = appliesThisMonth
-			? nativeUnderFunded !== null
-				? nativeUnderFunded <= 0.005 || Math.round(assigned * 100) >= Math.round(required * 100)
-				: Math.round(assigned * 100) >= Math.round(required * 100)
-			: false;
-		const needsMore = appliesThisMonth
-			? isBalanceGoal
-				? Math.max(0, parseFloat(((targetVal ?? 0) - balance).toFixed(2)))
-				: Math.max(0, parseFloat((required - assigned).toFixed(2)))
-			: 0;
-		const monthlyNeedsMore = appliesThisMonth
-			? Math.max(0, parseFloat((required - assigned).toFixed(2)))
-			: 0;
-
-		// Percent reflects how much of the goal is covered by current available funds.
-		// For balance-based goals (TB, TBD, NEED-refill), use balance vs. target so that
-		// rollover funding is counted. For whole-amount goals (MF, NEED-whole), use
-		// assigned vs. required since the full amount must be assigned fresh each cycle.
-		// Prefer the native YNAB goal_percentage_complete when available — it's the same
-		// value the cell tooltip uses, so this keeps both displays consistent.
-		// isWholeAmountGoal = the full target amount must be assigned fresh each cycle
-		// (MF, or NEED-whole-amount WITHOUT a date). Date-based NEED goals (yearly
-		// "Set Aside") accumulate savings over time, so they use balance/target.
-		const isWholeAmountGoal =
-			goal_type === 'MF' ||
-			(goal_type === 'NEED' && goal_needs_whole_amount === true && !isDateBased);
-		const percentNumerator = isWholeAmountGoal ? assigned : balance;
-		const percentDenominator =
-			(isWholeAmountGoal ? required : (targetVal ?? 0) > 0 ? targetVal : required) ?? 0;
-		const calculatedPercent =
-			appliesThisMonth && percentDenominator > 0
-				? Math.min(100, Math.round((percentNumerator / percentDenominator) * 100))
-				: isMet
-					? 100
-					: 0;
-
-		// Use native YNAB percentage if available; it matches goal_percentage_complete
-		// used by the cell tooltip. Fall back to our calculation when absent.
-		const nativePercent = budgetForMonth?.goal_percentage_complete ?? null;
-		const percent =
-			nativePercent !== null && nativePercent > 0
-				? Math.min(100, Math.round(nativePercent))
-				: isMet && (nativePercent === null || nativePercent === 0)
-					? 100
-					: calculatedPercent;
-
-		return {
-			category,
-			hasTarget,
-			appliesThisMonth,
-			goal_type,
-			goal_target: targetVal,
-			goal_creation_month,
-			goal_created_on: goal_created_on || goal_creation_month || null,
-			goal_target_month: activeTargetMonthStr,
-			raw_goal_target_month: goal_target_month,
-			goal_needs_whole_amount,
-			goal_cadence,
-			goal_cadence_frequency,
-			goal_day: goal_day ?? null,
-			assigned,
-			activity,
-			balance,
-			prevBalance,
-			required,
-			isMet,
-			isOnTrack,
-			isBalanceGoal,
-			needsMore,
-			monthlyNeedsMore,
-			percent,
-			isFullyFunded,
-			isDateBased,
-			isFutureGoal: isDateBased && inspectorMonth.localeCompare(activeTargetMonthStr || '') < 0,
-			goal_snoozed_at: budgetForMonth?.goal_snoozed_at || null
-		};
-	}); // saveTargetSettings was removed since targets are read-only to match YNAB API capabilities
+		return computeInspectorTargetStatusEngine(category, inspectorMonth, budgetLookupMap);
+	});
 
 	// 6. Action Handlers
 	function handleResetMockData() {
@@ -3568,41 +3229,51 @@
 		categoryName: string
 	) {
 		const input = event.currentTarget as HTMLInputElement;
-		activeEditingCell = null;
+		if (activeEditingCell?.categoryId === categoryId && activeEditingCell?.month === month) {
+			activeEditingCell = null;
+		}
+
+		const liveOldValue = budgetLookupMap.get(`${categoryId}_${month}`)?.budgeted ?? oldValue;
 		const valStr = input.value.replace(/[^0-9.+\-*/() ]/g, '').trim();
 
-		const calculated = evaluateMathExpression(valStr);
-		if (calculated !== null && !isNaN(calculated)) {
-			input.value = calculated.toFixed(2);
-		} else if (/[\+\-\*\/]/.test(valStr) || (calculated !== null && isNaN(calculated))) {
-			// Revert on incomplete formulas, invalid characters, or math errors like division by zero
-			input.value = oldValue.toFixed(2);
+		let resolvedValue: number;
+		if (valStr === '') {
+			resolvedValue = 0;
+			input.value = '0.00';
+		} else {
+			const calculated = evaluateMathExpression(valStr);
+			if (calculated !== null && !isNaN(calculated) && isFinite(calculated)) {
+				resolvedValue = roundToCent(calculated);
+				input.value = resolvedValue.toFixed(2);
+			} else if (/[\+\-\*\/]/.test(valStr) || (calculated !== null && isNaN(calculated))) {
+				// Revert on incomplete formulas, invalid characters, or math errors like division by zero
+				input.value = liveOldValue.toFixed(2);
+				return;
+			} else {
+				const parsed = parseFloat(valStr.replace(/,/g, ''));
+				if (isNaN(parsed) || !isFinite(parsed)) {
+					input.value = liveOldValue.toFixed(2);
+					return;
+				}
+				resolvedValue = roundToCent(parsed);
+				input.value = resolvedValue.toFixed(2);
+			}
 		}
 
-		const newValue = parseFloat(input.value.replace(/,/g, ''));
-
-		if (isNaN(newValue)) {
-			input.value = oldValue.toFixed(2);
-			activeEditingCell = null;
-			return;
-		}
-
-		activeEditingCell = null;
-
-		if (Math.abs(newValue - oldValue) > 0.001) {
+		if (Math.abs(resolvedValue - liveOldValue) > 0.001) {
 			historyManager.pushAction({
-				description: `Update "${categoryName}" budget for ${formatMonthHeader(month)}: $${oldValue.toFixed(2)} → $${newValue.toFixed(2)}`,
+				description: `Update "${categoryName}" budget for ${formatMonthHeader(month)}: $${liveOldValue.toFixed(2)} → $${resolvedValue.toFixed(2)}`,
 				updates: [
 					{
 						category_id: categoryId,
 						month: month,
-						oldBudgeted: oldValue,
-						newBudgeted: newValue,
+						oldBudgeted: liveOldValue,
+						newBudgeted: resolvedValue,
 						categoryName: categoryName
 					}
 				]
 			});
-			await syncManager.updateBudget(categoryId, month, newValue, categoryName);
+			await syncManager.updateBudget(categoryId, month, resolvedValue, categoryName);
 		}
 	}
 
@@ -4271,177 +3942,15 @@
 		activityVal: number,
 		isGroup: boolean = false
 	) {
-		const txList: Array<{ date: string; payee: string; memo: string; amount: number }> = [];
-		const absVal = Math.abs(activityVal);
-
-		if (isGroup) {
-			const groupCats = getGroupCategories(id);
-			if (groupCats.length > 0) {
-				let remainingVal = absVal;
-				const activeCats = groupCats.filter(() => Math.random() > 0.3 || groupCats.length === 1);
-				const targetCats = activeCats.length > 0 ? activeCats : [groupCats[0]];
-
-				targetCats.forEach((cat, index) => {
-					let catVal = 0;
-					if (index === targetCats.length - 1) {
-						catVal = remainingVal;
-					} else {
-						catVal = parseFloat((remainingVal * (0.2 + Math.random() * 0.5)).toFixed(2));
-						remainingVal = parseFloat((remainingVal - catVal).toFixed(2));
-					}
-
-					if (catVal > 0) {
-						const subList = generateCategorySimulatedTransactions(cat.name, monthStr, catVal);
-						subList.forEach((tx) => {
-							txList.push({
-								date: tx.date,
-								payee: `[${cat.name}] ${tx.payee}`,
-								memo: tx.memo,
-								amount: tx.amount
-							});
-						});
-					}
-				});
-			}
-		} else {
-			const subList = generateCategorySimulatedTransactions(name, monthStr, absVal);
-			subList.forEach((tx) => {
-				txList.push({
-					date: tx.date,
-					payee: tx.payee,
-					memo: tx.memo,
-					amount: tx.amount
-				});
-			});
-		}
-
-		const mockAccounts = [
-			'Citi Custom Cash',
-			'Citi CostCo Visa Card',
-			'Citi Double Cash Card',
-			'Cash',
-			'Walmart OnePlus Card'
-		];
-		const finalSign = activityVal < 0 ? -1 : 1;
-		modalTransactions = txList
-			.map((tx, idx) => ({
-				...tx,
-				id: `mock-tx-${idx}`,
-				accountId: `mock-acc-${idx % mockAccounts.length}`,
-				accountName: mockAccounts[idx % mockAccounts.length],
-				amount: Math.abs(tx.amount) * finalSign
-			}))
-			.sort((a, b) => b.date.localeCompare(a.date));
-	}
-
-	function generateCategorySimulatedTransactions(
-		categoryName: string,
-		monthStr: string,
-		absVal: number
-	) {
-		const txList: Array<{ date: string; payee: string; memo: string; amount: number }> = [];
-		const [year, month] = monthStr.split('-');
-		const dayString = (day: number) => `${year}-${month}-${String(day).padStart(2, '0')}`;
-
-		const catLower = categoryName.toLowerCase();
-		let payees = ['General Retailer', 'Online Merchant', 'Corner Store'];
-		let memos = ['Regular expense', 'Monthly charge', 'Uncategorized'];
-
-		if (catLower.includes('groceries')) {
-			payees = ['Whole Foods Market', 'Kroger Supermarket', "Trader Joe's", 'Local Farmers Market'];
-			memos = [
-				'Weekly grocery haul',
-				'Stocking pantry',
-				'Fresh produce',
-				'Snacks & organic vegetables'
-			];
-		} else if (
-			catLower.includes('electric') ||
-			catLower.includes('power') ||
-			catLower.includes('utility')
-		) {
-			payees = ['Metropolitan Electric Utility'];
-			memos = ['Grid usage & service charge'];
-		} else if (catLower.includes('water') || catLower.includes('sewer')) {
-			payees = ['Municipal Water District'];
-			memos = ['Water consumption billing'];
-		} else if (catLower.includes('rent') || catLower.includes('mortgage')) {
-			payees = ['Apex Property Holdings'];
-			memos = ['Residential lease payment'];
-		} else if (
-			catLower.includes('internet') ||
-			catLower.includes('cable') ||
-			catLower.includes('phone')
-		) {
-			payees = ['Gigabit Fiber Broadband', 'Apex Wireless'];
-			memos = ['High-speed internet bill', 'Unlimited cell plan service'];
-		} else if (catLower.includes('auto') || catLower.includes('gas') || catLower.includes('fuel')) {
-			payees = ['Shell Fueling Station', 'ExxonMobil Store', 'Chevron Gas'];
-			memos = ['Fuel fill-up', 'Premium unleaded auto fuel', 'Highway toll recharge'];
-		} else if (
-			catLower.includes('dining') ||
-			catLower.includes('restaurants') ||
-			catLower.includes('food')
-		) {
-			payees = [
-				'The Daily Grind Cafe',
-				'Bella Italia Ristorante',
-				'Tokyo Sushi Express',
-				'UberEats Delivery'
-			];
-			memos = [
-				'Morning espresso & bagel',
-				'Dinner with client',
-				'Sushi bento box lunch',
-				'Weekend delivery order'
-			];
-		} else if (
-			catLower.includes('medical') ||
-			catLower.includes('health') ||
-			catLower.includes('doctor')
-		) {
-			payees = ['Walgreens Pharmacy', 'Community Health Clinic', 'Downtown Dental Care'];
-			memos = ['Prescription refill', 'Annual physical exam co-pay', 'Routine dental cleaning'];
-		} else if (
-			catLower.includes('subs') ||
-			catLower.includes('software') ||
-			catLower.includes('netflix') ||
-			catLower.includes('spotify')
-		) {
-			payees = ['Netflix Inc.', 'Spotify Premium', 'GitHub Premium', 'Google One Cloud'];
-			memos = [
-				'4K Family streaming service',
-				'Unlimited audio music plan',
-				'Developer premium organization seat',
-				'1TB cloud storage flat rate'
-			];
-		}
-
-		const numTransactions = absVal > 150 ? Math.floor(Math.random() * 2) + 2 : 1;
-		let remaining = absVal;
-
-		for (let i = 0; i < numTransactions; i++) {
-			const date = dayString(Math.floor(Math.random() * 20) + 5);
-			const payee = payees[i % payees.length];
-			const memo = memos[Math.floor(Math.random() * memos.length)];
-
-			let amount = 0;
-			if (i === numTransactions - 1) {
-				amount = remaining;
-			} else {
-				amount = parseFloat((remaining * (0.25 + Math.random() * 0.4)).toFixed(2));
-				remaining = parseFloat((remaining - amount).toFixed(2));
-			}
-
-			txList.push({
-				date,
-				payee,
-				memo,
-				amount: amount
-			});
-		}
-
-		return txList;
+		const groupCats = isGroup ? getGroupCategories(id) : [];
+		modalTransactions = generateSimulatedTransactionsEngine(
+			id,
+			name,
+			monthStr,
+			activityVal,
+			isGroup,
+			groupCats
+		);
 	}
 
 	// 1.7.5 Row-level cell target status helper & memoization cache
@@ -4480,862 +3989,22 @@
 	}
 
 	function computeCellTargetStatus(category: Category, monthStr: string) {
-		const groupCats = categories.filter(
-			(c) => c.group_id === category.group_id && !c.hidden && !c.deleted
-		);
-		const groupSettings = getGroupCompanionSettings(groupCats);
-		if (groupSettings.groupTargetType) {
-			return null;
-		}
-
-		const {
-			goal_type,
-			goal_target,
-			goal_creation_month,
-			goal_target_month,
-			goal_needs_whole_amount,
-			goal_cadence,
-			goal_cadence_frequency,
-			goal_day,
-			category_id
-		} = category;
-		if (!goal_type || goal_target === null || goal_target === undefined) {
-			const budgetForMonth = budgetLookupMap.get(`${category_id}_${monthStr}`);
-			const assigned = budgetForMonth ? safeNum(budgetForMonth.budgeted) : 0;
-			return {
-				isGroupTarget: false,
-				goal_type: 'NONE',
-				goal_target: 0,
-				isMet: true,
-				percent: 0,
-				isFutureGoal: false,
-				isFullyFunded: true,
-				assigned,
-				required: 0,
-				needsMore: 0,
-				goal_needs_whole_amount: false
-			};
-		}
-
-		// Enforce target creation month constraint before reading monthly calculation fields
-		if (
-			goal_creation_month &&
-			typeof goal_creation_month === 'string' &&
-			monthStr.localeCompare(goal_creation_month) < 0
-		) {
-			return null;
-		}
-
-		// Query current month budget stats reactively
-		const budgetForMonth = budgetLookupMap.get(`${category_id}_${monthStr}`);
-
-		// If native YNAB calculations are available in the database, prioritize them!
-		if (
-			budgetForMonth &&
-			budgetForMonth.goal_target !== undefined &&
-			budgetForMonth.goal_target !== null
-		) {
-			const assigned = budgetForMonth ? safeNum(budgetForMonth.budgeted) : 0;
-			const rawTargetVal = budgetForMonth.goal_target;
-			const categoryTargetVal =
-				typeof goal_target === 'number' && !isNaN(goal_target) && goal_target > 0
-					? goal_target
-					: typeof goal_target === 'string'
-						? parseFloat(goal_target) || 0
-						: 0;
-			const rawUnderfunded = budgetForMonth.goal_under_funded ?? 0;
-			const required = parseFloat((assigned + rawUnderfunded).toFixed(2));
-			const underfunded = Math.max(0, parseFloat((required - assigned).toFixed(2)));
-			const isMet = underfunded <= 0.005 || rawUnderfunded <= 0.005;
-			const targetVal = rawTargetVal > 0 ? rawTargetVal : isMet ? categoryTargetVal : rawTargetVal;
-
-			// YNAB may store goal_percentage_complete=null for fully-funded MF goals.
-			// When isMet is true, treat percent as 100 so the badge shows correctly.
-			const rawPercent = budgetForMonth.goal_percentage_complete ?? 0;
-			const percent = isMet && rawPercent === 0 ? 100 : rawPercent;
-			const isDateBased = goal_target_month !== null && goal_target_month !== undefined;
-			const isRefillGoal =
-				goal_type === 'NEED' &&
-				goal_needs_whole_amount === false &&
-				goal_needs_whole_amount !== null;
-			const isDateBasedNeed = goal_type === 'NEED' && isDateBased;
-			const isBalanceGoal =
-				goal_type === 'TB' || goal_type === 'TBD' || isRefillGoal || isDateBasedNeed;
-			const isFullyFunded = isMet || percent >= 100;
-			const creationBudget = goal_creation_month
-				? budgetLookupMap.get(`${category_id}_${goal_creation_month}`)
-				: null;
-			const creationBalance = creationBudget ? safeNum(creationBudget.balance) : 0;
-
-			return {
-				isGroupTarget: false,
-				goal_type,
-				goal_target: targetVal,
-				goal_target_month,
-				goal_needs_whole_amount,
-				goal_day,
-				goal_cadence,
-				goal_cadence_frequency,
-				creationBalance,
-				assigned,
-				required,
-				isMet,
-				isOnTrack: isMet,
-				isBalanceGoal,
-				needsMore: underfunded,
-				percent,
-				isFullyFunded,
-				isDateBased,
-				isFutureGoal:
-					isDateBased && goal_target_month ? monthStr.localeCompare(goal_target_month) < 0 : false
-			};
-		}
-
-		const targetVal =
-			typeof goal_target === 'number' && !isNaN(goal_target)
-				? goal_target
-				: typeof goal_target === 'string'
-					? parseFloat(goal_target) || 0
-					: 0;
-
-		// Find current month budget stats reactively (already defined above)
-		const assigned = budgetForMonth ? safeNum(budgetForMonth.budgeted) : 0;
-		const activity = budgetForMonth ? safeNum(budgetForMonth.activity) : 0;
-		const balance = budgetForMonth ? safeNum(budgetForMonth.balance) : 0;
-
-		// Find previous month budget stats reactively
-		const prevMonth = getPreviousMonthStr(monthStr);
-		const prevBudget = budgetLookupMap.get(`${category_id}_${prevMonth}`);
-		const prevBalance = prevBudget ? safeNum(prevBudget.balance) : 0;
-
-		let activeTargetMonthStr = goal_target_month;
-		let isDateBased = false;
-		let isFullyFunded = false;
-
-		if (
-			goal_cadence !== null &&
-			goal_cadence !== undefined &&
-			goal_cadence > 0 &&
-			goal_target_month &&
-			typeof goal_target_month === 'string'
-		) {
-			const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
-			const [selY, selM] = monthStr.split('-').map(Number);
-			const [tgtY, tgtM] = goal_target_month.split('-').map(Number);
-			if (!isNaN(selY) && !isNaN(selM) && !isNaN(tgtY) && !isNaN(tgtM)) {
-				let recurY = tgtY;
-				let recurM = tgtM;
-				while ((recurY - selY) * 12 + (recurM - selM) < 0) {
-					recurM += cadenceMonths;
-					while (recurM > 12) {
-						recurM -= 12;
-						recurY += 1;
-					}
-				}
-				activeTargetMonthStr = `${recurY}-${String(recurM).padStart(2, '0')}-01`;
-			}
-		}
-
-		let required = 0;
-		if (targetVal !== null && targetVal !== undefined) {
-			if (activeTargetMonthStr && typeof activeTargetMonthStr === 'string') {
-				const [selY, selM] = monthStr.split('-').map(Number);
-				const [tgtY, tgtM] = activeTargetMonthStr.split('-').map(Number);
-				if (!isNaN(selY) && !isNaN(selM) && !isNaN(tgtY) && !isNaN(tgtM)) {
-					isDateBased = true;
-					let diffMonths = (tgtY - selY) * 12 + (tgtM - selM) + 1;
-					if (diffMonths < 1) diffMonths = 1;
-
-					if (goal_type === 'NEED') {
-						const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
-						const cycleStartMonth = getCycleStartMonth(activeTargetMonthStr, cadenceMonths);
-						let cycleStartingRollover = 0;
-						if (!goal_needs_whole_amount) {
-							if (cycleStartMonth === monthStr) {
-								cycleStartingRollover = Math.max(0, balance - assigned - activity);
-							} else {
-								const prevCycleMonth = getPreviousMonthStr(cycleStartMonth);
-								const prevCycleBudget = budgetLookupMap.get(`${category_id}_${prevCycleMonth}`);
-								cycleStartingRollover = prevCycleBudget ? safeNum(prevCycleBudget.balance) : 0;
-							}
-						}
-						let assignedPrior = 0;
-						let currentLoopMonth = cycleStartMonth;
-						while (currentLoopMonth.localeCompare(monthStr) < 0) {
-							const loopBudget = budgetLookupMap.get(`${category_id}_${currentLoopMonth}`);
-							assignedPrior += loopBudget ? safeNum(loopBudget.budgeted) : 0;
-							currentLoopMonth = getNextMonthStr(currentLoopMonth);
-						}
-						const fundedSoFar = cycleStartingRollover + assignedPrior;
-						const remainingToFund = Math.max(0, targetVal - fundedSoFar);
-						required = parseFloat((remainingToFund / diffMonths).toFixed(2));
-						isFullyFunded =
-							Math.round((fundedSoFar + assigned) * 100) >= Math.round(targetVal * 100);
-					} else {
-						const currentRollover =
-							diffMonths === 1 ? Math.max(0, balance - assigned - activity) : prevBalance;
-						const neededAmount = Math.max(0, targetVal - (currentRollover + activity));
-						required = parseFloat((neededAmount / diffMonths).toFixed(2));
-						isFullyFunded =
-							Math.round((currentRollover + activity + assigned) * 100) >=
-							Math.round(targetVal * 100);
-					}
-				}
-			}
-
-			if (!isDateBased) {
-				const currentRollover = Math.max(0, balance - assigned - activity);
-				switch (goal_type) {
-					case 'MF':
-						required = targetVal;
-						break;
-					case 'NEED':
-						if (goal_needs_whole_amount) {
-							required = targetVal;
-						} else {
-							required = Math.max(0, targetVal - currentRollover);
-						}
-						break;
-					case 'TB':
-					case 'TBD':
-						required = Math.max(0, targetVal - (currentRollover + activity));
-						break;
-				}
-				required = parseFloat(required.toFixed(2));
-				isFullyFunded = Math.round(assigned * 100) >= Math.round(required * 100);
-			}
-		}
-
-		// isMet = monthly requirement has been covered.
-		// isBalanceGoal = progress is measured by accumulated balance vs target.
-		//   Covers: TB, TBD, NEED-refill (no date), and any NEED with a target date
-		//   (yearly "Set Aside", NEED-by-date, etc.) — all accumulate savings over time.
-		//   Excludes: MF and NEED-whole-amount without a date (full amount needed fresh each cycle).
-		const hasTarget = !!(
-			goal_type &&
-			targetVal !== null &&
-			targetVal !== undefined &&
-			targetVal > 0
-		);
-		const isRefillGoal =
-			goal_type === 'NEED' && goal_needs_whole_amount === false && goal_needs_whole_amount !== null;
-		const isDateBasedNeed = goal_type === 'NEED' && isDateBased;
-		const isBalanceGoal =
-			goal_type === 'TB' || goal_type === 'TBD' || isRefillGoal || isDateBasedNeed;
-		const needsMore = Math.max(0, parseFloat((required - assigned).toFixed(2)));
-		// Prefer YNAB's own goal_under_funded for isMet/isOnTrack — it uses YNAB's engine
-		// rather than our manual monthly-slice calculation, which can diverge on yearly
-		// and custom-cadence goals.
-		const budgetForMonthCell = budgetLookupMap.get(`${category_id}_${monthStr}`);
-		const nativeUnderFunded = budgetForMonthCell?.goal_under_funded ?? null;
-		const isMet =
-			nativeUnderFunded !== null
-				? nativeUnderFunded <= 0.005 || Math.round(assigned * 100) >= Math.round(required * 100)
-				: Math.round(assigned * 100) >= Math.round(required * 100);
-		const isOnTrack = isMet;
-		// percent drives the tooltip badge AND is forwarded to GoalProgressBar.
-		// Balance-based goals: balance/target (what YNAB's own bar shows).
-		// Whole-amount goals without date (MF, NEED-whole-no-date): assigned/required.
-		const percent = isBalanceGoal
-			? targetVal && targetVal > 0
-				? Math.min(100, Math.round((balance / targetVal) * 100))
-				: 0
-			: required > 0
-				? Math.min(100, Math.round((assigned / required) * 100))
-				: 0;
-		const creationBudget = goal_creation_month
-			? budgetLookupMap.get(`${category_id}_${goal_creation_month}`)
-			: null;
-		const creationBalance = creationBudget ? safeNum(creationBudget.balance) : 0;
-
-		return {
-			hasTarget,
-			isGroupTarget: false,
-			goal_type,
-			goal_target: targetVal,
-			goal_target_month: activeTargetMonthStr,
-			goal_needs_whole_amount,
-			goal_day,
-			goal_cadence,
-			goal_cadence_frequency,
-			creationBalance,
-			assigned,
-			balance,
-			required,
-			isMet,
-			isOnTrack,
-			isBalanceGoal,
-			needsMore,
-			percent,
-			isFullyFunded,
-			isDateBased,
-			isFutureGoal: isDateBased && monthStr.localeCompare(activeTargetMonthStr || '') < 0
-		};
-	}
-
-	function getOrdinal(day: number): string {
-		const s = ['th', 'st', 'nd', 'rd'];
-		const v = day % 100;
-		return day + (s[(v - 20) % 10] || s[v] || s[0]);
+		return computeCellTargetStatusEngine(category, monthStr, categories, budgetLookupMap);
 	}
 
 	function getTargetInspectorTexts(status: any) {
-		const goalType = status.goal_type;
-		const targetVal = status.goal_target;
-		const needsWhole = !!status.goal_needs_whole_amount;
-		const targetMonth = status.goal_target_month;
-		const goalDay = status.goal_day;
-		const goalCadence = status.goal_cadence ?? 1;
-		const goalFreq = status.goal_cadence_frequency ?? 1;
-
-		const formatted = `${targetVal < 0 ? '-' : ''}$${formatCurrency(Math.abs(targetVal))}`;
-		let behavior = '';
-		let byDate = '';
-
-		const category = categories.find((c) => c.category_id === status.category_id);
-		const catType = category?.type;
-
-		if (catType === 'creditCardPayment') {
-			if (goalType === 'TBD' && targetMonth) {
-				behavior = 'Pay Off Balance';
-				byDate = `By ${formatMonthHeader(targetMonth)}`;
-			} else {
-				behavior = `Pay ${formatted} Each Month`;
-				byDate = 'Credit Card Payoff Goal';
-			}
-			return { behavior, byDate };
-		}
-
-		if (goalType === 'TB') {
-			behavior = `Have a Balance of ${formatted}`;
-			byDate = 'Target Balance';
-			return { behavior, byDate };
-		}
-		if (goalType === 'TBD') {
-			behavior = `Have a Balance of ${formatted}`;
-			byDate = targetMonth ? `By ${formatMonthHeader(targetMonth)}` : 'Target Balance';
-			return { behavior, byDate };
-		}
-
-		const action = needsWhole ? 'Set Aside Another' : 'Refill Up To';
-
-		if (goalCadence === 2) {
-			const weekdays = [
-				'Sunday',
-				'Monday',
-				'Tuesday',
-				'Wednesday',
-				'Thursday',
-				'Friday',
-				'Saturday'
-			];
-			const dayName =
-				goalDay !== null && goalDay !== undefined && goalDay >= 0 && goalDay <= 6
-					? weekdays[goalDay]
-					: '';
-			const freqText = goalFreq > 1 ? `Every ${goalFreq} Weeks` : 'Each Week';
-			behavior = `${action} ${formatted} ${freqText}`;
-			byDate = dayName ? `Every ${dayName}` : 'Weekly Goal';
-		} else if (goalCadence === 1) {
-			const freqText = goalFreq > 1 ? `Every ${goalFreq} Months` : 'Each Month';
-			behavior = `${action} ${formatted} ${freqText}`;
-			const dueDay = goalDay !== null && goalDay !== undefined && goalDay > 0 ? goalDay : 1;
-			byDate = `By the ${getOrdinal(dueDay)} of the Month`;
-		} else if (goalCadence === 12) {
-			const freqText = goalFreq > 1 ? `Every ${goalFreq} Years` : 'Each Year';
-			behavior = `${action} ${formatted} ${freqText}`;
-			byDate = targetMonth ? `By the end of ${formatMonthHeader(targetMonth)}` : 'Yearly Goal';
-		} else if (goalCadence === 13) {
-			const freqText = goalFreq > 1 ? `Every ${goalFreq} Years` : 'Every Year';
-			behavior = `${action} ${formatted} ${freqText}`;
-			byDate = 'Multi-Year Goal';
-		} else {
-			const unit = goalCadence === 1 ? 'Month' : 'Months';
-			behavior = `${action} ${formatted} Every ${goalCadence} ${unit}`;
-			byDate = targetMonth ? `By the end of ${formatMonthHeader(targetMonth)}` : 'Multi-Month Goal';
-		}
-
-		return { behavior, byDate };
-	}
-
-	function getAvailablePillClass(balance: number, tStatus: any, isSnoozed: boolean): string {
-		if (balance < -0.005) return 'negative';
-
-		const hasTarget =
-			tStatus?.hasTarget ?? !!(tStatus?.goal_type && (tStatus?.goal_target ?? 0) > 0);
-
-		if (hasTarget && !isSnoozed) {
-			const isOnTrack = tStatus.isOnTrack ?? tStatus.isMet ?? (tStatus.needsMore ?? 0) <= 0.005;
-			if (!isOnTrack) {
-				return 'cautious goal';
-			}
-		}
-
-		if (hasTarget) return 'positive goal';
-		if (balance > 0.005) return 'positive';
-		return 'zero';
-	}
-
-	function getAvailableTooltipText(
-		category: Category,
-		budget: any,
-		tStatus: any,
-		monthStr: string
-	): string {
-		const formattedBalance =
-			budget.balance < 0
-				? `-$${formatCurrency(Math.abs(budget.balance))}`
-				: `$${formatCurrency(budget.balance)}`;
-
-		if (tStatus === null) {
-			return formattedBalance;
-		}
-
-		const totalGoal = category.goal_target ?? 0;
-		const numerator =
-			tStatus.goal_type === 'MF'
-				? budget.budgeted
-				: tStatus.goal_type === 'NEED'
-					? Math.max(0, budget.balance - budget.activity)
-					: budget.balance;
-		const progressPercent = totalGoal > 0 ? (numerator / totalGoal) * 100 : 0;
-		const isCompleted = progressPercent >= 99.99;
-		const isSnoozed = !!budget?.goal_snoozed_at;
-
-		let desc = '';
-		if (isCompleted) {
-			if (tStatus.goal_type === 'MF') {
-				desc = `You've funded your $${formatCurrency(totalGoal)} target for the month!`;
-			} else if (tStatus.goal_type === 'NEED') {
-				desc = tStatus.isDateBased
-					? `You've funded your $${formatCurrency(totalGoal)} target!`
-					: `You've funded your $${formatCurrency(totalGoal)} target for the month!`;
-			} else if (tStatus.goal_type === 'TB' || tStatus.goal_type === 'TBD') {
-				desc = `You've reached your $${formatCurrency(totalGoal)} target balance!`;
-			}
-		} else if (isSnoozed) {
-			desc = `Target snoozed for the month.`;
-		} else {
-			if (tStatus.needsMore > 0) {
-				if (tStatus.goal_type === 'MF') {
-					desc = `Assign another $${formatCurrency(tStatus.needsMore)} to fund your $${formatCurrency(totalGoal)} target for the month.`;
-				} else if (tStatus.goal_type === 'NEED') {
-					desc = tStatus.isDateBased
-						? `Assign another $${formatCurrency(tStatus.needsMore)} to stay on track for your $${formatCurrency(totalGoal)} target.`
-						: `Assign another $${formatCurrency(tStatus.needsMore)} to fund your $${formatCurrency(totalGoal)} target for the month.`;
-				} else if (tStatus.goal_type === 'TB') {
-					desc = `Assign another $${formatCurrency(tStatus.needsMore)} to reach your $${formatCurrency(totalGoal)} target balance.`;
-				} else if (tStatus.goal_type === 'TBD') {
-					desc = `Assign another $${formatCurrency(tStatus.needsMore)} to stay on track for your $${formatCurrency(totalGoal)} target balance.`;
-				}
-			} else {
-				desc =
-					tStatus.isDateBased && tStatus.goal_target_month
-						? `You're on track to fund your $${formatCurrency(totalGoal)} target by ${formatMonthHeader(tStatus.goal_target_month)}.`
-						: `You're on track to fund your $${formatCurrency(totalGoal)} target.`;
-			}
-		}
-
-		return desc ? `${formattedBalance} ${desc}` : formattedBalance;
-	}
-
-	// 1.8 Auto-Assign calculation helpers and action handlers
-	function getPreviousMonthStr(monthStr: string): string {
-		const [yStr, mStr, dStr] = monthStr.split('-');
-		let y = parseInt(yStr);
-		let m = parseInt(mStr);
-		m--;
-		if (m < 1) {
-			m = 12;
-			y--;
-		}
-		const hasDay = dStr !== undefined;
-		return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
-	}
-
-	function getNextMonthStr(monthStr: string): string {
-		const [yStr, mStr, dStr] = monthStr.split('-');
-		let y = parseInt(yStr);
-		let m = parseInt(mStr);
-		m++;
-		if (m > 12) {
-			m = 1;
-			y++;
-		}
-		const hasDay = dStr !== undefined;
-		return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
-	}
-
-	function getCadenceMonths(
-		goal_cadence: number | null | undefined,
-		goal_cadence_frequency: number | null | undefined
-	): number {
-		const cadence = goal_cadence ?? 1;
-		const frequency = goal_cadence_frequency ?? 1;
-
-		// Bracket 2: Fixed-Month Cadences (Frequency Ignored)
-		if ((cadence >= 3 && cadence <= 12) || cadence === 14) {
-			return cadence;
-		}
-
-		// Bracket 1: Standard / Multiplier Cadences
-		if (cadence === 13) {
-			return 12 * frequency;
-		}
-		if (cadence === 1 || cadence === 2) {
-			return 1 * frequency;
-		}
-		if (cadence === 0) {
-			return 12 * frequency; // fallback
-		}
-
-		return (cadence || 12) * frequency;
-	}
-
-	function getCycleStartMonth(targetMonthStr: string, cadenceMonths: number): string {
-		const [yStr, mStr] = targetMonthStr.split('-');
-		let y = parseInt(yStr);
-		let m = parseInt(mStr);
-		m -= cadenceMonths - 1;
-		while (m < 1) {
-			m += 12;
-			y--;
-		}
-		return `${y}-${String(m).padStart(2, '0')}-01`;
-	}
-
-	function getTrailing12Months(monthStr: string): string[] {
-		const monthsList: string[] = [];
-		let current = monthStr;
-		for (let i = 0; i < 12; i++) {
-			current = getPreviousMonthStr(current);
-			monthsList.push(current);
-		}
-		return monthsList;
+		return getTargetInspectorTextsEngine(status, categories);
 	}
 
 	function calculateAutoAssign(catId: string, monthStr: string, option: string): number {
-		const category = categories.find((c) => c.category_id === catId);
-		if (!category) return 0;
-
-		const prevMonth = getPreviousMonthStr(monthStr);
-
-		if (option === 'reset_assigned') {
-			return 0;
-		}
-
-		if (option === 'reset_available') {
-			const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
-			const prevBalance = prevBudget ? safeNum(prevBudget.balance) : 0;
-			const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
-			const activity = currBudget ? safeNum(currBudget.activity) : 0;
-			return parseFloat((-(prevBalance + activity)).toFixed(2));
-		}
-
-		if (option === 'reduce_overfunding') {
-			const {
-				goal_type,
-				goal_target,
-				goal_creation_month,
-				goal_target_month,
-				goal_needs_whole_amount,
-				goal_cadence,
-				goal_cadence_frequency
-			} = category;
-			if (!goal_type || goal_target === null || goal_target === undefined) return 0;
-
-			const targetVal =
-				typeof goal_target === 'number' && !isNaN(goal_target)
-					? goal_target
-					: typeof goal_target === 'string'
-						? parseFloat(goal_target) || 0
-						: 0;
-
-			if (
-				goal_creation_month &&
-				typeof goal_creation_month === 'string' &&
-				monthStr.localeCompare(goal_creation_month) < 0
-			) {
-				return 0;
-			}
-
-			const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
-			const prevBalance = prevBudget ? safeNum(prevBudget.balance) : 0;
-
-			const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
-			const activity = currBudget ? safeNum(currBudget.activity) : 0;
-			const budgeted = currBudget ? safeNum(currBudget.budgeted) : 0;
-			const balance = currBudget ? safeNum(currBudget.balance) : 0;
-
-			let activeTargetMonthStr = goal_target_month;
-			if (
-				goal_cadence !== null &&
-				goal_cadence !== undefined &&
-				goal_cadence > 0 &&
-				goal_target_month &&
-				typeof goal_target_month === 'string'
-			) {
-				const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
-				const [selY, selM] = monthStr.split('-').map(Number);
-				const [tgtY, tgtM] = goal_target_month.split('-').map(Number);
-				if (!isNaN(selY) && !isNaN(selM) && !isNaN(tgtY) && !isNaN(tgtM)) {
-					let recurY = tgtY;
-					let recurM = tgtM;
-					while ((recurY - selY) * 12 + (recurM - selM) < 0) {
-						recurM += cadenceMonths;
-						while (recurM > 12) {
-							recurM -= 12;
-							recurY += 1;
-						}
-					}
-					activeTargetMonthStr = `${recurY}-${String(recurM).padStart(2, '0')}-01`;
-				}
-			}
-
-			let required = 0;
-			let isDateBased = false;
-			if (activeTargetMonthStr && typeof activeTargetMonthStr === 'string') {
-				const [selY, selM] = monthStr.split('-').map(Number);
-				const [tgtY, tgtM] = activeTargetMonthStr.split('-').map(Number);
-				if (!isNaN(selY) && !isNaN(selM) && !isNaN(tgtY) && !isNaN(tgtM)) {
-					isDateBased = true;
-					let diffMonths = (tgtY - selY) * 12 + (tgtM - selM) + 1;
-					if (diffMonths < 1) diffMonths = 1;
-
-					if (goal_type === 'NEED') {
-						const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
-						const cycleStartMonth = getCycleStartMonth(activeTargetMonthStr, cadenceMonths);
-						let cycleStartingRollover = 0;
-						if (!goal_needs_whole_amount) {
-							if (cycleStartMonth === monthStr) {
-								cycleStartingRollover = Math.max(0, balance - budgeted - activity);
-							} else {
-								const prevCycleMonth = getPreviousMonthStr(cycleStartMonth);
-								const prevCycleBudget = budgetLookupMap.get(`${catId}_${prevCycleMonth}`);
-								cycleStartingRollover = prevCycleBudget ? safeNum(prevCycleBudget.balance) : 0;
-							}
-						}
-						let assignedPrior = 0;
-						let currentLoopMonth = cycleStartMonth;
-						while (currentLoopMonth.localeCompare(monthStr) < 0) {
-							const loopBudget = budgetLookupMap.get(`${catId}_${currentLoopMonth}`);
-							assignedPrior += loopBudget ? safeNum(loopBudget.budgeted) : 0;
-							currentLoopMonth = getNextMonthStr(currentLoopMonth);
-						}
-						const fundedSoFar = cycleStartingRollover + assignedPrior;
-						const remainingToFund = Math.max(0, targetVal - fundedSoFar);
-						required = parseFloat((remainingToFund / diffMonths).toFixed(2));
-					} else {
-						const currentRollover =
-							diffMonths === 1 ? Math.max(0, balance - budgeted - activity) : prevBalance;
-						const neededAmount = Math.max(0, targetVal - (currentRollover + activity));
-						required = parseFloat((neededAmount / diffMonths).toFixed(2));
-					}
-				}
-			}
-
-			if (!isDateBased) {
-				const currentRollover = Math.max(0, balance - budgeted - activity);
-				switch (goal_type) {
-					case 'MF':
-						required = targetVal;
-						break;
-					case 'NEED':
-						if (goal_needs_whole_amount) {
-							required = targetVal;
-						} else {
-							required = Math.max(0, targetVal - currentRollover);
-						}
-						break;
-					case 'TB':
-					case 'TBD':
-						required = Math.max(0, targetVal - (currentRollover + activity));
-						break;
-					default:
-						required = 0;
-						break;
-				}
-				required = parseFloat(required.toFixed(2));
-			}
-
-			return parseFloat(Math.max(0, budgeted - required).toFixed(2));
-		}
-
-		if (option === 'underfunded') {
-			const {
-				goal_type,
-				goal_target,
-				goal_creation_month,
-				goal_target_month,
-				goal_needs_whole_amount,
-				goal_cadence,
-				goal_cadence_frequency
-			} = category;
-			if (!goal_type || goal_target === null || goal_target === undefined) return 0;
-
-			const targetVal =
-				typeof goal_target === 'number' && !isNaN(goal_target)
-					? goal_target
-					: typeof goal_target === 'string'
-						? parseFloat(goal_target) || 0
-						: 0;
-
-			// Enforce target creation month constraint
-			if (
-				goal_creation_month &&
-				typeof goal_creation_month === 'string' &&
-				monthStr.localeCompare(goal_creation_month) < 0
-			) {
-				return 0;
-			}
-
-			// Query previous month budget for rollover balance
-			const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
-			const prevBalance = prevBudget ? safeNum(prevBudget.balance) : 0;
-
-			// Query current month budget for activity and budgeted
-			const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
-			const activity = currBudget ? safeNum(currBudget.activity) : 0;
-			const budgeted = currBudget ? safeNum(currBudget.budgeted) : 0;
-			const balance = currBudget ? safeNum(currBudget.balance) : 0;
-
-			let activeTargetMonthStr = goal_target_month;
-			if (
-				goal_cadence !== null &&
-				goal_cadence !== undefined &&
-				goal_cadence > 0 &&
-				goal_target_month &&
-				typeof goal_target_month === 'string'
-			) {
-				const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
-				const [selY, selM] = monthStr.split('-').map(Number);
-				const [tgtY, tgtM] = goal_target_month.split('-').map(Number);
-				if (!isNaN(selY) && !isNaN(selM) && !isNaN(tgtY) && !isNaN(tgtM)) {
-					let recurY = tgtY;
-					let recurM = tgtM;
-					while ((recurY - selY) * 12 + (recurM - selM) < 0) {
-						recurM += cadenceMonths;
-						while (recurM > 12) {
-							recurM -= 12;
-							recurY += 1;
-						}
-					}
-					activeTargetMonthStr = `${recurY}-${String(recurM).padStart(2, '0')}-01`;
-				}
-			}
-
-			let required = 0;
-			let isDateBased = false;
-			if (activeTargetMonthStr && typeof activeTargetMonthStr === 'string') {
-				const [selY, selM] = monthStr.split('-').map(Number);
-				const [tgtY, tgtM] = activeTargetMonthStr.split('-').map(Number);
-				if (!isNaN(selY) && !isNaN(selM) && !isNaN(tgtY) && !isNaN(tgtM)) {
-					isDateBased = true;
-					let diffMonths = (tgtY - selY) * 12 + (tgtM - selM) + 1;
-					if (diffMonths < 1) diffMonths = 1;
-
-					if (goal_type === 'NEED') {
-						const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
-						const cycleStartMonth = getCycleStartMonth(activeTargetMonthStr, cadenceMonths);
-						let cycleStartingRollover = 0;
-						if (!goal_needs_whole_amount) {
-							if (cycleStartMonth === monthStr) {
-								cycleStartingRollover = Math.max(0, balance - budgeted - activity);
-							} else {
-								const prevCycleMonth = getPreviousMonthStr(cycleStartMonth);
-								const prevCycleBudget = budgetLookupMap.get(`${catId}_${prevCycleMonth}`);
-								cycleStartingRollover = prevCycleBudget ? safeNum(prevCycleBudget.balance) : 0;
-							}
-						}
-						let assignedPrior = 0;
-						let currentLoopMonth = cycleStartMonth;
-						while (currentLoopMonth.localeCompare(monthStr) < 0) {
-							const loopBudget = budgetLookupMap.get(`${catId}_${currentLoopMonth}`);
-							assignedPrior += loopBudget ? safeNum(loopBudget.budgeted) : 0;
-							currentLoopMonth = getNextMonthStr(currentLoopMonth);
-						}
-						const fundedSoFar = cycleStartingRollover + assignedPrior;
-						const remainingToFund = Math.max(0, targetVal - fundedSoFar);
-						required = parseFloat((remainingToFund / diffMonths).toFixed(2));
-					} else {
-						const currentRollover =
-							diffMonths === 1 ? Math.max(0, balance - budgeted - activity) : prevBalance;
-						const neededAmount = Math.max(0, targetVal - (currentRollover + activity));
-						required = parseFloat((neededAmount / diffMonths).toFixed(2));
-					}
-				}
-			}
-
-			if (!isDateBased) {
-				const currentRollover = Math.max(0, balance - budgeted - activity);
-				switch (goal_type) {
-					case 'MF':
-						required = targetVal;
-						break;
-					case 'NEED':
-						if (goal_needs_whole_amount) {
-							required = targetVal;
-						} else {
-							required = Math.max(0, targetVal - currentRollover);
-						}
-						break;
-					case 'TB':
-					case 'TBD':
-						required = Math.max(0, targetVal - (currentRollover + activity));
-						break;
-					default:
-						required = 0;
-						break;
-				}
-				required = parseFloat(required.toFixed(2));
-			}
-
-			return parseFloat(Math.max(0, required - budgeted).toFixed(2));
-		}
-
-		if (option === 'assigned_last') {
-			const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
-			return prevBudget ? safeNum(prevBudget.budgeted) : 0;
-		}
-
-		if (option === 'spent_last') {
-			const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
-			return prevBudget ? safeNum(Math.abs(safeNum(prevBudget.activity))) : 0;
-		}
-
-		if (option === 'avg_assigned') {
-			const trailing = getTrailing12Months(monthStr);
-			let sum = 0;
-			let count = 0;
-			for (const m of trailing) {
-				const key = `${catId}_${m}`;
-				if (rawMonthlyBudgetsMap.has(key)) {
-					const b = budgetLookupMap.get(key);
-					sum += b ? safeNum(b.budgeted) : 0;
-					count++;
-				}
-			}
-			if (count === 0) return 0;
-			return parseFloat((sum / count).toFixed(2));
-		}
-
-		if (option === 'avg_spent') {
-			const trailing = getTrailing12Months(monthStr);
-			let sum = 0;
-			let count = 0;
-			for (const m of trailing) {
-				const key = `${catId}_${m}`;
-				if (rawMonthlyBudgetsMap.has(key)) {
-					const b = budgetLookupMap.get(key);
-					sum += b ? safeNum(Math.abs(safeNum(b.activity))) : 0;
-					count++;
-				}
-			}
-			if (count === 0) return 0;
-			return parseFloat((sum / count).toFixed(2));
-		}
-
-		return 0;
+		return calculateAutoAssignEngine(
+			catId,
+			monthStr,
+			option,
+			categories,
+			budgetLookupMap,
+			rawMonthlyBudgetsMap
+		);
 	}
 
 	let autoAssignOptionTotals = $state<Record<string, number>>({
@@ -6323,7 +4992,7 @@
 	}}
 >
 	<!-- MAIN BUDGET SPREADSHEET GRID HEADER -->
-	<SpreadsheetHud
+	<BudgetHeaderToolbar
 		{anchorMonthStr}
 		{currentMonthStr}
 		{allMonths}
@@ -7004,2111 +5673,92 @@
 									>
 										{#if inspectorGroupId}
 											<!-- State C: Group Inspector -->
-											{@const groupCats = categories.filter(
-												(c) => c.group_id === inspectorGroupId && !c.hidden && !c.deleted
-											)}
-											{@const groupSettings = getGroupCompanionSettings(groupCats)}
-											{@const currentGroup = groups.find((g) => g.group_id === inspectorGroupId)}
-											<div class="flex flex-col space-y-1 border-b border-slate-800/80 pb-3">
-												<div class="flex items-center justify-between">
-													<div class="text-[10px] font-bold text-indigo-400">
-														Category Group Inspector
-													</div>
-													<button
-														type="button"
-														onclick={(e) => {
-															e.stopPropagation();
-															handleCancelSelection();
-														}}
-														class="cursor-pointer rounded-lg border border-slate-850 p-1 text-slate-400 transition hover:bg-slate-850 hover:text-slate-200"
-														title="Collapse Inspector"
-													>
-														<X class="h-3.5 w-3.5" />
-													</button>
-												</div>
-												<div class="flex items-center justify-between">
-													<div
-														class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 cursor-pointer items-center space-x-1.5"
-														role="button"
-														tabindex="0"
-														onclick={(e) => {
-															if (
-																currentGroup &&
-																currentGroup.group_id !== 'hidden_group_virtual'
-															) {
-																e.stopPropagation();
-																openEditCategoryModal(
-																	currentGroup.group_id,
-																	currentGroup.name,
-																	e.currentTarget,
-																	true,
-																	!!currentGroup.hidden
-																);
-															}
-														}}
-														onkeydown={(e) => {
-															if (e.key === 'Enter' || e.key === ' ') {
-																if (
-																	currentGroup &&
-																	currentGroup.group_id !== 'hidden_group_virtual'
-																) {
-																	e.preventDefault();
-																	e.stopPropagation();
-																	openEditCategoryModal(
-																		currentGroup.group_id,
-																		currentGroup.name,
-																		e.currentTarget,
-																		true,
-																		!!currentGroup.hidden
-																	);
-																}
-															}
-														}}
-													>
-														<div class="user-entered-text min-w-0 flex-1">
-															<h4
-																class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-slate-100"
-															>
-																{currentGroup?.name || 'Category Group'}
-															</h4>
-														</div>
-														{#if currentGroup && currentGroup.group_id !== 'hidden_group_virtual'}
-															<button
-																class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--labelSecondary,#a0a0a0)] transition hover:text-[var(--labelPrimary,#222222)]"
-																aria-label="Edit category group: {currentGroup.name}"
-																type="button"
-																onclick={(e) => {
-																	e.stopPropagation();
-																	openEditCategoryModal(
-																		currentGroup.group_id,
-																		currentGroup.name,
-																		e.currentTarget,
-																		true,
-																		!!currentGroup.hidden
-																	);
-																}}
-															>
-																<svg class="ynab-new-icon fill-secondary" width="16" height="16">
-																	<use href="#icon_sprite_pencil"></use>
-																</svg>
-															</button>
-														{/if}
-													</div>
-												</div>
-											</div>
-
-											<!-- Target Section (Mirrors single category) -->
-											<div
-												class="bg-indigo-550/[0.02] flex flex-col space-y-3 rounded-xl border border-indigo-950/20 p-3.5 font-sans"
-											>
-												<button
-													type="button"
-													onclick={() => (isTargetSectionOpen = !isTargetSectionOpen)}
-													class="flex w-full cursor-pointer items-center justify-between px-0.5 text-left transition duration-150 outline-none focus:outline-none"
-												>
-													<div
-														class="flex items-center space-x-1.5 text-xs font-bold text-[var(--labelHeading,#0f172a)]"
-													>
-														<Target class="h-3.5 w-3.5 text-[var(--labelSecondary,#a0a0a0)]" />
-														<span>Target Status</span>
-													</div>
-													{#if isTargetSectionOpen}
-														<ChevronDown class="h-3.5 w-3.5 text-slate-500" />
-													{:else}
-														<ChevronRight class="h-3.5 w-3.5 text-slate-500" />
-													{/if}
-												</button>
-
-												{#if isTargetSectionOpen}
-													<div transition:slide={{ duration: 150 }} class="flex flex-col pt-0.5">
-														{#if !groupSettings.groupTargetType && !editingGroupTarget}
-															<div
-																class="flex flex-col items-center justify-center space-y-2.5 px-2 py-3 text-center"
-															>
-																<div class="space-y-1">
-																	<h5 class="text-xs font-bold text-slate-350">No Group Target</h5>
-																	<p class="text-[11px] leading-normal font-medium text-slate-500">
-																		Set a target to manage this entire group's funding goals
-																		together.
-																	</p>
-																</div>
-																<button
-																	type="button"
-																	onclick={() => (editingGroupTarget = true)}
-																	class="bg-indigo-550/10 cursor-pointer rounded-lg border border-indigo-500/35 px-3 py-1.5 text-[10.5px] font-bold text-indigo-400 transition hover:bg-indigo-500/20"
-																>
-																	+ Set a Group Target
-																</button>
-															</div>
-														{:else if editingGroupTarget}
-															<!-- target input form -->
-															<div class="flex flex-col space-y-3 pt-2">
-																<div>
-																	<label
-																		for="groupTargetType"
-																		class="mb-1 block text-[10px] font-bold text-slate-400"
-																		>Target Type</label
-																	>
-																	<select
-																		id="groupTargetType"
-																		bind:value={groupTargetTypeInput}
-																		disabled={isSavingTarget}
-																		class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/50 disabled:opacity-60"
-																	>
-																		<option value="none">No Target</option>
-																		<option value="NEED">Needed for Spending</option>
-																		<option value="TB">Target Category Balance</option>
-																		<option value="TBD">Target Category Balance by Date</option>
-																		<option value="MF">Monthly Savings Builder</option>
-																	</select>
-																</div>
-
-																{#if groupTargetTypeInput !== 'none'}
-																	<div>
-																		<label
-																			for="groupTargetAmount"
-																			class="mb-1 block text-[10px] font-bold text-slate-400"
-																			>Amount</label
-																		>
-																		<input
-																			id="groupTargetAmount"
-																			type="number"
-																			step="0.01"
-																			bind:value={groupTargetAmountInput}
-																			disabled={isSavingTarget}
-																			onkeydown={async (e) => {
-																				if (e.key === 'Enter') {
-																					if (isSavingTarget) return;
-																					isSavingTarget = true;
-																					await saveGroupSettings(inspectorGroupId!, {
-																						targetType:
-																							groupTargetTypeInput === 'none'
-																								? null
-																								: (groupTargetTypeInput as any),
-																						targetAmount:
-																							groupTargetTypeInput === 'none'
-																								? null
-																								: parseFloat(groupTargetAmountInput) || 0
-																					});
-																					await new Promise((resolve) => setTimeout(resolve, 150));
-																					editingGroupTarget = false;
-																					isSavingTarget = false;
-																				}
-																			}}
-																			class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/50 disabled:opacity-60"
-																			placeholder="0.00"
-																		/>
-																	</div>
-																{/if}
-
-																<div class="flex items-center space-x-2 pt-2">
-																	<button
-																		type="button"
-																		onclick={async () => {
-																			isSavingTarget = true;
-																			await saveGroupSettings(inspectorGroupId!, {
-																				targetType:
-																					groupTargetTypeInput === 'none'
-																						? null
-																						: (groupTargetTypeInput as any),
-																				targetAmount:
-																					groupTargetTypeInput === 'none'
-																						? null
-																						: parseFloat(groupTargetAmountInput) || 0
-																			});
-																			await new Promise((resolve) => setTimeout(resolve, 150));
-																			editingGroupTarget = false;
-																			isSavingTarget = false;
-																		}}
-																		disabled={isSavingTarget}
-																		class="flex cursor-pointer items-center space-x-1.5 rounded-lg bg-indigo-500 px-4 py-1.5 text-[11px] font-bold tracking-wide text-white shadow-sm transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
-																	>
-																		{#if isSavingTarget}
-																			<div
-																				class="h-3 w-3 animate-spin rounded-full border border-white border-t-transparent"
-																			></div>
-																		{/if}
-																		<span>Save</span>
-																	</button>
-																	<button
-																		type="button"
-																		onclick={() => (editingGroupTarget = false)}
-																		disabled={isSavingTarget}
-																		class="cursor-pointer rounded-lg bg-slate-800 px-4 py-1.5 text-[11px] font-bold tracking-wide text-slate-300 transition hover:bg-slate-700 disabled:opacity-50"
-																	>
-																		Cancel
-																	</button>
-																</div>
-															</div>
-														{:else}
-															<div class="flex flex-col space-y-3 pt-2">
-																<!-- Simplified Target Info for now -->
-																<div
-																	class="flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-900/50 px-3 py-2"
-																>
-																	<span class="text-xs font-semibold text-slate-400"
-																		>{groupSettings.groupTargetType}</span
-																	>
-																	<span class="font-mono text-xs font-bold text-indigo-400"
-																		>${formatCurrency(groupSettings.groupTargetAmount || 0)}</span
-																	>
-																</div>
-																<button
-																	type="button"
-																	onclick={() => {
-																		groupTargetTypeInput = groupSettings.groupTargetType || 'none';
-																		groupTargetAmountInput = groupSettings.groupTargetAmount
-																			? groupSettings.groupTargetAmount.toString()
-																			: '';
-																		editingGroupTarget = true;
-																	}}
-																	class="w-full cursor-pointer rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-[10px] font-bold tracking-wide text-slate-300 transition hover:border-indigo-500/50 hover:bg-slate-700 hover:text-indigo-300"
-																>
-																	Edit Target
-																</button>
-															</div>
-														{/if}
-													</div>
-												{/if}
-											</div>
-
-											<!-- Auto-Assign Section -->
-											<div
-												class="bg-indigo-550/[0.02] flex flex-col space-y-3 rounded-xl border border-indigo-950/20 p-3.5 font-sans"
-											>
-												<button
-													type="button"
-													onclick={() => (isAutoAssignSectionOpen = !isAutoAssignSectionOpen)}
-													class="flex w-full cursor-pointer items-center justify-between px-0.5 text-left transition duration-150 outline-none focus:outline-none"
-												>
-													<div
-														class="flex items-center space-x-1.5 text-[9.5px] font-black tracking-widest text-indigo-400/90 uppercase"
-													>
-														{#if isAssigningInProgress}
-															<RefreshCw class="h-3.5 w-3.5 animate-spin text-indigo-400" />
-															<span>Assigning...</span>
-														{:else}
-															<Sparkles class="h-3.5 w-3.5 animate-pulse text-indigo-400" />
-															<span>Auto-Assign</span>
-														{/if}
-													</div>
-													{#if isAutoAssignSectionOpen}
-														<ChevronDown class="h-3.5 w-3.5 text-slate-500" />
-													{:else}
-														<ChevronRight class="h-3.5 w-3.5 text-slate-500" />
-													{/if}
-												</button>
-												{#if isAutoAssignSectionOpen}
-													<div
-														transition:slide={{ duration: 150 }}
-														class="flex flex-col space-y-3.5 pt-0.5"
-													>
-														<!-- Group 1: Underfunded -->
-														{#if !isCalculatingTotals && autoAssignOptionTotals.underfunded > 0}
-															<div class="flex flex-col">
-																<button
-																	type="button"
-																	onclick={() => runGroupAutoAssign('underfunded')}
-																	disabled={isAssigningInProgress}
-																	class="from-indigo-550 hover:to-violet-550 flex w-full cursor-pointer items-center justify-between rounded-xl border border-indigo-500/35 bg-gradient-to-r to-violet-600 px-3.5 py-2.5 text-[11px] font-black tracking-wider text-slate-100 uppercase shadow-md shadow-indigo-950/35 transition duration-150 hover:scale-[1.01] hover:from-indigo-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
-																>
-																	<span>Underfunded</span>
-																	<span
-																		class="rounded-md bg-white/10 px-2 py-0.5 font-mono text-slate-100"
-																		>${formatCurrency(autoAssignOptionTotals.underfunded)}</span
-																	>
-																</button>
-															</div>
-														{/if}
-
-														<!-- Group 2: History Logic -->
-														<div class="flex flex-col space-y-1.5">
-															{#each [{ id: 'assigned_last', label: 'Assigned Last Month' }, { id: 'spent_last', label: 'Spent Last Month' }, { id: 'avg_assigned', label: 'Average Assigned' }, { id: 'avg_spent', label: 'Average Spent' }] as opt (opt.id)}
-																<button
-																	type="button"
-																	onclick={() => runGroupAutoAssign(opt.id)}
-																	disabled={isAssigningInProgress}
-																	class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
-																>
-																	<span>{opt.label}</span>
-																	<span class="font-mono text-slate-200"
-																		>{isCalculatingTotals
-																			? '...'
-																			: `${formatCurrency(autoAssignOptionTotals[opt.id] || 0)}`}</span
-																	>
-																</button>
-															{/each}
-														</div>
-
-														<!-- Group 3: Resets -->
-														<div class="flex flex-col space-y-1.5">
-															{#if !isCalculatingTotals && autoAssignOptionTotals.reduce_overfunding > 0}
-																<button
-																	type="button"
-																	onclick={() => runGroupAutoAssign('reduce_overfunding')}
-																	disabled={isAssigningInProgress}
-																	class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-left text-[11px] font-extrabold tracking-wider text-emerald-400 uppercase shadow-sm transition duration-150 hover:border-emerald-400/50 hover:bg-emerald-500/20 hover:text-emerald-300 hover:shadow-emerald-500/5 disabled:cursor-not-allowed disabled:opacity-50"
-																>
-																	<span>Reduce Overfunding</span>
-																	<span
-																		class="rounded-md bg-emerald-500/10 px-2 py-0.5 font-mono text-emerald-300"
-																		>{isCalculatingTotals
-																			? '...'
-																			: `-$${formatCurrency(autoAssignOptionTotals.reduce_overfunding || 0)}`}</span
-																	>
-																</button>
-															{/if}
-															<button
-																type="button"
-																onclick={() => runGroupAutoAssign('reset_available')}
-																disabled={isAssigningInProgress}
-																class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
-															>
-																<span>Reset Available Amount</span>
-																<span class="font-mono text-slate-200"
-																	>{isCalculatingTotals
-																		? '...'
-																		: `${formatCurrency(autoAssignOptionTotals.reset_available || 0)}`}</span
-																>
-															</button>
-															<button
-																type="button"
-																onclick={() => runGroupAutoAssign('reset_assigned')}
-																disabled={isAssigningInProgress}
-																class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
-															>
-																<span>Reset Assigned Amount</span>
-																<span class="font-mono text-slate-200">$0.00</span>
-															</button>
-														</div>
-													</div>
-												{/if}
-											</div>
-
-											<!-- Group Notes Section -->
-											<InspectorCard title="Group Notes">
-												{#snippet icon()}
-													<FileText class="h-3.5 w-3.5" />
-												{/snippet}
-
-												<div class="relative">
-													<textarea
-														bind:value={groupNoteText}
-														onkeydown={handleGroupNoteKeyDown}
-														placeholder="Add a group note... (Press Enter to save, Shift+Enter for new line)"
-														rows="6"
-														class="w-full resize-none rounded-lg border border-slate-850 bg-slate-950/70 px-3 py-2 font-sans text-xs leading-relaxed font-medium text-slate-200 placeholder-slate-600 transition outline-none focus:border-indigo-500/50 focus:ring-2 focus:ring-indigo-500/10"
-													></textarea>
-												</div>
-
-												<div
-													class="flex items-center justify-end px-0.5 pt-1 text-[10px] font-semibold text-slate-500"
-												>
-													<button
-														type="button"
-														onclick={() =>
-															saveGroupSettings(inspectorGroupId!, { note: groupNoteText })}
-														class="cursor-pointer rounded border border-indigo-500/25 bg-indigo-500/10 px-2.5 py-1 font-bold text-indigo-400 transition select-none hover:bg-indigo-500/25 hover:text-indigo-300 active:scale-95"
-													>
-														Save Note
-													</button>
-												</div>
-											</InspectorCard>
+											<GroupInspectorPanel
+												{inspectorGroupId}
+												{categories}
+												{groups}
+												bind:isTargetSectionOpen
+												bind:editingGroupTarget
+												bind:isSavingTarget
+												bind:groupTargetTypeInput
+												bind:groupTargetAmountInput
+												bind:isAutoAssignSectionOpen
+												{isAssigningInProgress}
+												{isCalculatingTotals}
+												{autoAssignOptionTotals}
+												bind:groupNoteText
+												onCancelSelection={handleCancelSelection}
+												onOpenEditCategoryModal={openEditCategoryModal}
+												onSaveGroupSettings={saveGroupSettings}
+												onRunGroupAutoAssign={runGroupAutoAssign}
+												onGroupNoteKeyDown={handleGroupNoteKeyDown}
+											/>
 										{:else if inspectorCategoryIds.size === 1}
 											<!-- State A: Single Selection -->
-											{@const status = selectedTargetStatus}
-											{#if status}
-												<div class="budget-breakdown">
-													<div class="budget-inspector-category-header">
-														<div
-															class="budget-inspector-category flex w-full items-center justify-between"
-														>
-															<div
-																class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 cursor-pointer items-center space-x-1.5"
-																role="button"
-																tabindex="0"
-																onclick={(e) => {
-																	e.stopPropagation();
-																	openEditCategoryModal(
-																		status.category.category_id,
-																		status.category.name,
-																		e.currentTarget,
-																		false,
-																		!!status.category.hidden
-																	);
-																}}
-																onkeydown={(e) => {
-																	if (e.key === 'Enter' || e.key === ' ') {
-																		e.preventDefault();
-																		e.stopPropagation();
-																		openEditCategoryModal(
-																			status.category.category_id,
-																			status.category.name,
-																			e.currentTarget,
-																			false,
-																			!!status.category.hidden
-																		);
-																	}
-																}}
-															>
-																<div class="user-entered-text min-w-0 flex-1">
-																	<h1
-																		class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-[var(--labelHeading,#0f172a)]"
-																	>
-																		{status.category.name}
-																	</h1>
-																</div>
-																<button
-																	class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--labelSecondary,#a0a0a0)] transition hover:text-[var(--labelPrimary,#222222)]"
-																	aria-label="Edit category: {status.category.name}"
-																	type="button"
-																	onclick={(e) => {
-																		e.stopPropagation();
-																		openEditCategoryModal(
-																			status.category.category_id,
-																			status.category.name,
-																			e.currentTarget,
-																			false,
-																			!!status.category.hidden
-																		);
-																	}}
-																>
-																	<svg class="ynab-new-icon fill-secondary" width="16" height="16">
-																		<use href="#icon_sprite_pencil"></use>
-																	</svg>
-																</button>
-															</div>
-
-															<button
-																type="button"
-																onclick={(e) => {
-																	e.stopPropagation();
-																	handleCancelSelection();
-																}}
-																class="shrink-0 cursor-pointer rounded-lg border border-[var(--ynab-separator-standard,#e2e8f0)] p-1 text-[var(--labelSecondary,#a0a0a0)] transition hover:bg-[var(--backgroundSecondary,#f1f5f9)]"
-																title="Collapse Inspector"
-															>
-																<X class="h-3.5 w-3.5" />
-															</button>
-														</div>
-													</div>
-
-													<!-- Available Balance Section -->
-													<section class="card budget-breakdown-available-balance">
-														<button
-															class="card-roll-up w-full cursor-pointer text-left outline-none focus:outline-none"
-															type="button"
-															onclick={() =>
-																(isAvailableBalanceSectionOpen = !isAvailableBalanceSectionOpen)}
-															aria-expanded={isAvailableBalanceSectionOpen}
-														>
-															<h2 class="flex w-full items-center justify-between">
-																<span class="flex items-center">
-																	Available Balance
-																	<svg
-																		class="ynab-new-icon card-chevron ml-1 transition-transform {isAvailableBalanceSectionOpen
-																			? 'rotate-0'
-																			: '-rotate-90'}"
-																		width="12"
-																		height="12"
-																	>
-																		<use href="#icon_sprite_chevron_down"></use>
-																	</svg>
-																</span>
-																<!-- svelte-ignore a11y_click_events_have_key_events -->
-																<div
-																	class="ynab-new-budget-available-number js-budget-available-number user-data flex cursor-pointer items-center gap-1 {getAvailablePillClass(
-																		status.balance,
-																		status,
-																		!!status.goal_snoozed_at
-																	)}"
-																	role="button"
-																	tabindex="0"
-																	title="Click to move money"
-																	onclick={(e) => {
-																		e.stopPropagation();
-																		openMoveMoneyModal(
-																			status.category.category_id,
-																			status.category.name,
-																			inspectorMonth || currentMonthStr,
-																			status.balance,
-																			e.currentTarget
-																		);
-																	}}
-																>
-																	{#if status.goal_type && (status.goal_type as string) !== 'NONE'}
-																		{@const totalGoal = status.goal_target ?? 0}
-																		{@const activity = status.activity ?? 0}
-																		{@const numerator =
-																			status.goal_type === 'MF'
-																				? status.assigned
-																				: status.goal_type === 'NEED'
-																					? Math.max(0, status.balance - activity)
-																					: status.balance}
-																		{@const progressPercent =
-																			totalGoal > 0 ? (numerator / totalGoal) * 100 : 0}
-																		{@const isCompleted = progressPercent >= 99.99}
-																		{@const isSnoozed = !!status.goal_snoozed_at}
-																		{#if isCompleted}
-																			<!-- Completed Checkmark SVG -->
-																			<svg
-																				width="13"
-																				height="13"
-																				viewBox="-1 -1 2 2"
-																				class="icon-circle-progress complete fill-current"
-																				xmlns="http://www.w3.org/2000/svg"
-																			>
-																				<defs>
-																					<clipPath
-																						id="clip-inspect-{status.category
-																							.category_id}-{inspectorMonth}"
-																					>
-																						<path
-																							class="checkmark"
-																							transform="scale(.015) rotate(90) translate(-35, -28)"
-																							d="M62.7217 10.8417L30.1078 58.1502C29.4223 59.1438 28.4948 59.977 27.3909 60.5596C26.2858 61.1429 25.0439 61.454 23.773 61.454C22.5022 61.454 21.2603 61.1429 20.1551 60.5596C19.0513 59.977 18.1247 59.1451 17.4392 58.1515L1.27863 34.7095C0.350892 33.4061 -0.0848857 31.8439 0.0136661 30.2872C0.113302 28.7133 0.756408 27.1933 1.8757 26.0008L1.91649 25.9574L1.95863 25.9151C2.66751 25.2047 3.53559 24.6456 4.50937 24.2916C5.484 23.9373 6.53103 23.8009 7.57331 23.8971C8.61533 23.9933 9.61275 24.3184 10.4957 24.838C11.3768 25.3567 12.1179 26.0535 12.6786 26.8673L23.7732 42.9608L51.3201 3.00222C51.8809 2.18833 52.6235 1.48932 53.5048 0.970699C54.3877 0.451064 55.3851 0.126086 56.4272 0.0299405C57.4695 -0.0662309 58.5165 0.0703119 59.4911 0.424682C60.4648 0.778745 61.3328 1.33782 62.0417 2.04835L62.0837 2.09048L62.1244 2.13382C63.2435 3.32618 63.8866 4.84599 63.9863 6.41967C64.0849 7.97627 63.6493 9.53835 62.7217 10.8417Z"
-																						></path>
-																					</clipPath>
-																				</defs>
-																				<circle
-																					r=".9"
-																					cx="0"
-																					cy="0"
-																					stroke-width=".2"
-																					fill="none"
-																					class="outer"
-																				></circle>
-																				<circle
-																					r=".65"
-																					cx="0"
-																					cy="0"
-																					class="inner"
-																					clip-path="url(#clip-inspect-{status.category
-																						.category_id}-{inspectorMonth})"
-																				></circle>
-																			</svg>
-																		{:else if isSnoozed}
-																			<!-- Snoozed (Zz) SVG -->
-																			<svg
-																				width="13"
-																				height="13"
-																				class="icon-snooze fill-current"
-																				viewBox="0 0 48 47"
-																			>
-																				<path
-																					d="M22.5 14h-20c-1.5 0-2 1.5-2 2.5S1 19 2.5 19h14L.7 41l-.1.2A3 3 0 0 0 0 43v2.5c0 1 .7 1.6 2 1.5h20.5c1.5 0 2-1.5 2-2.5s-.5-2.5-2-2.5h-14s12.7-17.6 15.4-22l.1-.1c.4-.6.5-1.2.5-1.9v-2.5c0-1.1-.6-1.5-2-1.5M46 0H31c-1.1 0-1.5 1.1-1.5 1.9s.4 1.9 1.5 1.9h10.6l-12 16.7v.1c-.3.4-.5.9-.5 1.4v1.9c0 .7.6 1.2 1.5 1H46c1.2 0 1.6-1 1.6-1.8s-.4-1.9-1.6-1.9H35.4S45.1 7.9 47.1 4.5c.3-.5.5-1 .5-1.5V1.1C47.6.3 47 0 6 0"
-																				></path>
-																			</svg>
-																		{:else if progressPercent > 0.005}
-																			<!-- In-Progress Pie Progress SVG -->
-																			<svg
-																				width="13"
-																				height="13"
-																				viewBox="-1 -1 2 2"
-																				class="icon-circle-progress fill-current"
-																				xmlns="http://www.w3.org/2000/svg"
-																			>
-																				<defs>
-																					<clipPath
-																						id="clip-inspect-{status.category
-																							.category_id}-{inspectorMonth}"
-																					>
-																						<path d={getProgressPiePath(progressPercent)}></path>
-																					</clipPath>
-																				</defs>
-																				<circle
-																					r=".9"
-																					cx="0"
-																					cy="0"
-																					stroke-width=".2"
-																					fill="none"
-																					class="outer"
-																				></circle>
-																				<circle
-																					r=".65"
-																					cx="0"
-																					cy="0"
-																					class="inner"
-																					clip-path="url(#clip-inspect-{status.category
-																						.category_id}-{inspectorMonth})"
-																				></circle>
-																			</svg>
-																		{/if}
-																	{/if}
-																	<span
-																		class="user-data currency tabular-nums {status.balance > 0
-																			? 'positive'
-																			: status.balance < 0
-																				? 'negative'
-																				: 'zero'}"
-																		>{status.balance < 0 ? '-' : ''}<bdi>$</bdi>{formatCurrency(
-																			Math.abs(status.balance)
-																		)}</span
-																	>
-																</div>
-															</h2>
-														</button>
-
-														{#if isAvailableBalanceSectionOpen}
-															<div
-																transition:slide={{ duration: 150 }}
-																class="card-body"
-																id="controls-available-balance"
-															>
-																<div class="ynab-breakdown">
-																	<div>
-																		<div>Cash Left Over From Last Month</div>
-																		<div
-																			class="user-data"
-																			title="{status.prevBalance < 0 ? '-' : ''}${formatCurrency(
-																				Math.abs(status.prevBalance)
-																			)}"
-																		>
-																			<span class="user-data currency positive tabular-nums"
-																				>{status.prevBalance < 0 ? '-' : ''}<bdi>$</bdi
-																				>{formatCurrency(Math.abs(status.prevBalance))}</span
-																			>
-																		</div>
-																	</div>
-
-																	<div>
-																		<div>Assigned This Month</div>
-																		<div
-																			class="user-data"
-																			title="{status.assigned < 0 ? '-' : ''}${formatCurrency(
-																				Math.abs(status.assigned)
-																			)}"
-																		>
-																			<span class="user-data currency positive tabular-nums"
-																				>{status.assigned > 0
-																					? '+'
-																					: status.assigned < 0
-																						? '-'
-																						: ''}<bdi>$</bdi>{formatCurrency(
-																					Math.abs(status.assigned)
-																				)}</span
-																			>
-																		</div>
-																	</div>
-
-																	<div>
-																		<div>Cash Spending</div>
-																		<div title="${formatCurrency(cashSpending)}">
-																			<span
-																				class="user-data currency tabular-nums {cashSpending < 0
-																					? 'negative'
-																					: 'zero'}"
-																				>{cashSpending < 0 ? '−' : ''}<bdi>$</bdi>{formatCurrency(
-																					Math.abs(cashSpending)
-																				)}</span
-																			>
-																		</div>
-																	</div>
-
-																	<div>
-																		<div>Credit Spending</div>
-																		<div title="${formatCurrency(creditSpending)}">
-																			<span
-																				class="user-data currency tabular-nums {creditSpending < 0
-																					? 'negative'
-																					: 'zero'}"
-																				>{creditSpending < 0 ? '−' : ''}<bdi>$</bdi>{formatCurrency(
-																					Math.abs(creditSpending)
-																				)}</span
-																			>
-																		</div>
-																	</div>
-																</div>
-
-																{#if upcomingCount > 0}
-																	<div
-																		class="loan-account-inspector-record-payment-message inspector-message positive mt-2"
-																	>
-																		<div class="inspector-message-row">
-																			<a
-																				href="#record-payment"
-																				onclick={(e) => {
-																					e.preventDefault();
-																					openTransactionModal(
-																						status.category.category_id,
-																						status.category.name,
-																						inspectorMonth || '',
-																						status.activity,
-																						false,
-																						e.currentTarget,
-																						true
-																					);
-																				}}
-																				class="inspector-message-label future-transactions-link"
-																				title="Click here to show the full list of upcoming transactions for the month."
-																			>
-																				{upcomingCount} Upcoming Transaction{upcomingCount > 1
-																					? 's'
-																					: ''}
-																			</a>
-																			<div
-																				class="inspector-message-currency"
-																				title="-${formatCurrency(Math.abs(upcomingTotal))}"
-																			>
-																				<span class="user-data currency negative tabular-nums"
-																					>−<bdi>$</bdi>{formatCurrency(
-																						Math.abs(upcomingTotal)
-																					)}</span
-																				>
-																			</div>
-																		</div>
-																		{#if !settingsService.enableScheduledInActivity}
-																			<div
-																				class="inspector-message-row mt-1 border-t border-[var(--ynab-separator-standard,#e2e8f0)]/30 pt-1"
-																			>
-																				<div
-																					class="inspector-message-label"
-																					title="This is how much you can safely spend without touching money set aside for upcoming transactions."
-																				>
-																					Available After Upcoming
-																				</div>
-																				<div
-																					class="inspector-message-currency"
-																					title="{status.balance + upcomingTotal < 0
-																						? '-'
-																						: ''}${formatCurrency(
-																						Math.abs(status.balance + upcomingTotal)
-																					)}"
-																				>
-																					<span
-																						class="user-data currency tabular-nums {status.balance +
-																							upcomingTotal >
-																						0
-																							? 'positive'
-																							: status.balance + upcomingTotal < 0
-																								? 'negative'
-																								: 'zero'}"
-																						>{status.balance + upcomingTotal < 0 ? '−' : ''}<bdi
-																							>$</bdi
-																						>{formatCurrency(status.balance + upcomingTotal)}</span
-																					>
-																				</div>
-																			</div>
-																		{/if}
-																	</div>
-																{/if}
-															</div>
-														{/if}
-													</section>
-
-													<!-- Target Card -->
-													<section class="card target-inspector-card">
-														<div class="ynab-new-inspector-goals">
-															<button
-																class="card-roll-up w-full cursor-pointer text-left outline-none focus:outline-none"
-																type="button"
-																onclick={() => (isTargetSectionOpen = !isTargetSectionOpen)}
-																aria-expanded={isTargetSectionOpen}
-															>
-																<h2 class="flex w-full items-center justify-between">
-																	<span class="flex items-center">
-																		{#if status.hasTarget && status.appliesThisMonth}
-																			<svg
-																				width="16"
-																				height="16"
-																				viewBox="-1 -1 2 2"
-																				class="icon-circle-progress complete mr-1.5 inline-block fill-current align-middle {status.isMet ||
-																				status.isOnTrack
-																					? 'positive'
-																					: 'warning'}"
-																				xmlns="http://www.w3.org/2000/svg"
-																			>
-																				<circle
-																					r=".9"
-																					cx="0"
-																					cy="0"
-																					stroke-width=".2"
-																					fill="none"
-																					class="outer"
-																				></circle>
-																				<circle r=".65" cx="0" cy="0" class="inner"></circle>
-																			</svg>
-																		{:else}
-																			<!-- Fallback target icon -->
-																			<Target
-																				class="mr-1.5 inline-block h-4 w-4 align-middle text-[var(--labelSecondary,#a0a0a0)]"
-																			/>
-																		{/if}
-																		<span class="align-middle">Target</span>
-																		<svg
-																			class="ynab-new-icon card-chevron ml-1 transition-transform {isTargetSectionOpen
-																				? 'rotate-0'
-																				: '-rotate-90'}"
-																			width="12"
-																			height="12"
-																		>
-																			<use href="#icon_sprite_chevron_down"></use>
-																		</svg>
-																	</span>
-																</h2>
-															</button>
-
-															{#if isTargetSectionOpen}
-																<div
-																	transition:slide={{ duration: 150 }}
-																	class="card-body"
-																	id="controls-target"
-																>
-																	<div class="target-inspector">
-																		{#if isTargetEditMode}
-																			<!-- EDIT TARGET FORM MODE -->
-																			<div class="ynab-new-inspector-goals-edit-goal">
-																				<div class="budget-inspector-goals-edit-section">
-																					<div class="goal-body">
-																						<dl>
-																							<dd>
-																								<!-- Segmented Control Bar -->
-																								<div
-																									class="segmented-control textOnlyOption frequency-group"
-																									role="tablist"
-																									tabindex="0"
-																								>
-																									<button
-																										class="segmented-control-button frequency-group-button {targetFrequency ===
-																										'weekly'
-																											? 'selected'
-																											: ''}"
-																										aria-selected={targetFrequency === 'weekly'}
-																										role="tab"
-																										id="frequency_weekly"
-																										type="button"
-																										onclick={() => setTargetFrequency('weekly')}
-																									>
-																										Weekly
-																									</button>
-																									<button
-																										class="segmented-control-button frequency-group-button {targetFrequency ===
-																										'monthly'
-																											? 'selected'
-																											: ''}"
-																										aria-selected={targetFrequency === 'monthly'}
-																										role="tab"
-																										id="frequency_monthly"
-																										type="button"
-																										onclick={() => setTargetFrequency('monthly')}
-																									>
-																										Monthly
-																									</button>
-																									<button
-																										class="segmented-control-button frequency-group-button {targetFrequency ===
-																										'yearly'
-																											? 'selected'
-																											: ''}"
-																										aria-selected={targetFrequency === 'yearly'}
-																										role="tab"
-																										id="frequency_yearly"
-																										type="button"
-																										onclick={() => setTargetFrequency('yearly')}
-																									>
-																										Yearly
-																									</button>
-																									<button
-																										class="segmented-control-button frequency-group-button {targetFrequency ===
-																										'custom'
-																											? 'selected'
-																											: ''}"
-																										aria-selected={targetFrequency === 'custom'}
-																										role="tab"
-																										id="frequency_custom"
-																										type="button"
-																										onclick={() => setTargetFrequency('custom')}
-																									>
-																										Custom
-																									</button>
-																								</div>
-
-																								<!-- AMOUNT INPUT DL -->
-																								<dl>
-																									<dt>
-																										{targetFrequency === 'custom'
-																											? 'Amount'
-																											: 'I need'}
-																									</dt>
-																									<dd class="user-data">
-																										<div
-																											class="ynab-new-currency-input mod-left-aligned text-input"
-																										>
-																											<div class="input-wrapper">
-																												<span
-																													class="currency-symbol mr-1 font-medium text-[var(--labelSecondary,#94a3b8)] select-none"
-																													>$</span
-																												>
-																												<input
-																													class="ember-text-field ember-view"
-																													title="Target Amount"
-																													aria-label="Target Amount"
-																													type="text"
-																													inputmode="decimal"
-																													placeholder="0.00"
-																													bind:value={targetFormAmount}
-																													oninput={handleTargetAmountInput}
-																													onblur={handleTargetAmountBlur}
-																													onkeydown={handleTargetAmountKeyDown}
-																												/>
-																											</div>
-																										</div>
-																									</dd>
-																								</dl>
-
-																								{#if targetFrequency === 'weekly'}
-																									<!-- WEEKLY: DAY OF WEEK -->
-																									<dl>
-																										<dt>Every</dt>
-																										<dd
-																											class="ynab-new-inspector-goals-day-of-week goal-options-select user-data"
-																										>
-																											<div class="x-select-container">
-																												<select
-																													class="js-x-select"
-																													aria-label="Select Day of Week"
-																													bind:value={targetFormDayOfWeek}
-																												>
-																													<option value={0}>Sunday</option>
-																													<option value={1}>Monday</option>
-																													<option value={2}>Tuesday</option>
-																													<option value={3}>Wednesday</option>
-																													<option value={4}>Thursday</option>
-																													<option value={5}>Friday</option>
-																													<option value={6}>Saturday</option>
-																												</select>
-																											</div>
-																										</dd>
-																									</dl>
-																									<!-- WEEKLY: BEHAVIOR DROPDOWN -->
-																									<dl>
-																										<dt>Next month I want to</dt>
-																										<dd>
-																											<div
-																												class="type-dropdown target-behavior-dropdown"
-																											>
-																												<div
-																													class="ynab-new-dropdown js-ynab-new-dropdown"
-																												>
-																													<select
-																														class="js-x-select w-full"
-																														aria-label="Target Behavior"
-																														bind:value={targetFormBehavior}
-																													>
-																														<option value="refill"
-																															>Refill up to ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}/week</option
-																														>
-																														<option value="set_aside"
-																															>Set aside another ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}/week</option
-																														>
-																													</select>
-																												</div>
-																											</div>
-																										</dd>
-																									</dl>
-																								{:else if targetFrequency === 'monthly'}
-																									<!-- MONTHLY: DAY OF MONTH -->
-																									<dl>
-																										<dt>By</dt>
-																										<dd
-																											class="ynab-new-inspector-goals-day-of-month goal-options-select user-data"
-																										>
-																											<div class="x-select-container">
-																												<select
-																													class="js-x-select"
-																													aria-label="Select Day of Month"
-																													bind:value={targetFormDayOfMonth}
-																												>
-																													<option value={null}
-																														>Last Day of Month</option
-																													>
-																													{#each Array.from({ length: 31 }, (_, i) => 31 - i) as d (d)}
-																														<option value={d}
-																															>{d}{d === 1
-																																? 'st'
-																																: d === 2
-																																	? 'nd'
-																																	: d === 3
-																																		? 'rd'
-																																		: 'th'}</option
-																														>
-																													{/each}
-																												</select>
-																											</div>
-																										</dd>
-																									</dl>
-																									<!-- MONTHLY: BEHAVIOR DROPDOWN -->
-																									<dl>
-																										<dt>Next month I want to</dt>
-																										<dd>
-																											<div
-																												class="type-dropdown target-behavior-dropdown"
-																											>
-																												<div
-																													class="ynab-new-dropdown js-ynab-new-dropdown"
-																												>
-																													<select
-																														class="js-x-select w-full"
-																														aria-label="Target Behavior"
-																														bind:value={targetFormBehavior}
-																													>
-																														<option value="refill"
-																															>Refill up to ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}</option
-																														>
-																														<option value="set_aside"
-																															>Set aside another ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}</option
-																														>
-																														<option value="balance"
-																															>Have a balance of ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}</option
-																														>
-																													</select>
-																												</div>
-																											</div>
-																										</dd>
-																									</dl>
-																								{:else if targetFrequency === 'yearly'}
-																									<!-- YEARLY: DATE PICKER -->
-																									<dl>
-																										<dt aria-label="By">By</dt>
-																										<dd
-																											class="ynab-new-inspector-goals-calendar-select"
-																										>
-																											<div class="date-picker">
-																												<div class="date-picker-input">
-																													<input
-																														class="ember-text-field ember-view date-picker-input-field user-data"
-																														aria-haspopup="true"
-																														aria-expanded="false"
-																														title="Date"
-																														placeholder="YYYY-MM-DD"
-																														type="date"
-																														bind:value={targetFormDate}
-																													/>
-																												</div>
-																											</div>
-																										</dd>
-																									</dl>
-																									<!-- YEARLY: BEHAVIOR DROPDOWN -->
-																									<dl>
-																										<dt>Next year I want to</dt>
-																										<dd>
-																											<div
-																												class="type-dropdown target-behavior-dropdown"
-																											>
-																												<div
-																													class="ynab-new-dropdown js-ynab-new-dropdown"
-																												>
-																													<select
-																														class="js-x-select w-full"
-																														aria-label="Target Behavior"
-																														bind:value={targetFormBehavior}
-																													>
-																														<option value="refill"
-																															>Refill up to ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}</option
-																														>
-																														<option value="set_aside"
-																															>Set aside another ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}</option
-																														>
-																														<option value="balance"
-																															>Have a balance of ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}</option
-																														>
-																													</select>
-																												</div>
-																											</div>
-																										</dd>
-																									</dl>
-																								{:else if targetFrequency === 'custom'}
-																									<!-- CUSTOM: BEHAVIOR DROPDOWN -->
-																									<dl>
-																										<dt>I want to</dt>
-																										<dd>
-																											<div
-																												class="type-dropdown target-behavior-dropdown"
-																											>
-																												<div
-																													class="ynab-new-dropdown js-ynab-new-dropdown"
-																												>
-																													<select
-																														class="js-x-select w-full"
-																														aria-label="Target Behavior"
-																														bind:value={targetFormBehavior}
-																													>
-																														<option value="refill"
-																															>Fill up to ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}</option
-																														>
-																														<option value="set_aside"
-																															>Set aside another ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}</option
-																														>
-																														<option value="balance"
-																															>Have a balance of ${formatCurrency(
-																																parseTargetAmount(targetFormAmount)
-																															)}</option
-																														>
-																													</select>
-																												</div>
-																											</div>
-																										</dd>
-																									</dl>
-																									<!-- CUSTOM: DUE DATE -->
-																									<dl>
-																										<dt aria-label="Due on">Due on</dt>
-																										<dd
-																											class="ynab-new-inspector-goals-calendar-select"
-																										>
-																											<div class="date-picker">
-																												<div class="date-picker-input">
-																													<input
-																														class="ember-text-field ember-view date-picker-input-field user-data"
-																														aria-haspopup="true"
-																														aria-expanded="false"
-																														title="Date"
-																														placeholder="YYYY-MM-DD"
-																														type="date"
-																														bind:value={targetFormDate}
-																													/>
-																												</div>
-																											</div>
-																										</dd>
-																									</dl>
-																									<!-- CUSTOM: REPEAT TOGGLE -->
-																									<div class="frequency-repeat mb-2">
-																										<button
-																											class="ynab-switch {targetFormRepeat
-																												? 'on'
-																												: 'off'} cursor-pointer"
-																											role="checkbox"
-																											aria-checked={targetFormRepeat}
-																											type="button"
-																											onclick={() =>
-																												(targetFormRepeat = !targetFormRepeat)}
-																										>
-																											<svg
-																												class="switch-toggle"
-																												xmlns="http://www.w3.org/2000/svg"
-																												><rect></rect><circle></circle></svg
-																											>
-																											Repeat
-																										</button>
-																									</div>
-																									<!-- CUSTOM: REPEAT CADENCE SELECTORS -->
-																									{#if targetFormRepeat}
-																										<dl>
-																											<dt>Every</dt>
-																											<dd
-																												class="ynab-new-inspector-goals-repeats-options user-data flex items-center space-x-2"
-																											>
-																												<div class="x-select-container">
-																													<select
-																														class="js-x-select cadence-frequency-selector"
-																														aria-label="Select Interval"
-																														bind:value={targetFormCadenceFreq}
-																													>
-																														{#each Array.from({ length: 11 }, (_, i) => i + 1) as freq (freq)}
-																															<option value={freq}>{freq}</option>
-																														{/each}
-																													</select>
-																												</div>
-																												<div class="x-select-container">
-																													<select
-																														class="js-x-select cadence-selector"
-																														aria-label="Select Unit of Time"
-																														bind:value={targetFormCadenceUnit}
-																													>
-																														<option value={1}>Month</option>
-																														<option value={2}>Year</option>
-																													</select>
-																												</div>
-																											</dd>
-																										</dl>
-																									{/if}
-																								{/if}
-																							</dd>
-																						</dl>
-																						{#if targetOriginalCreationMonth && inspectorMonth && targetOriginalCreationMonth > inspectorMonth.slice(0, 7)}
-																							<div
-																								class="target-start-month-toggle mt-3 border-t border-[var(--ynab-separator-standard,rgba(255,255,255,0.08))] pt-2.5"
-																							>
-																								<button
-																									class="ynab-switch {targetFormCreationMonth ===
-																									inspectorMonth?.slice(0, 7)
-																										? 'on'
-																										: 'off'} cursor-pointer text-left"
-																									role="checkbox"
-																									aria-checked={targetFormCreationMonth ===
-																										inspectorMonth?.slice(0, 7)}
-																									type="button"
-																									onclick={() => {
-																										if (
-																											targetFormCreationMonth ===
-																											inspectorMonth?.slice(0, 7)
-																										) {
-																											targetFormCreationMonth =
-																												targetOriginalCreationMonth;
-																										} else if (inspectorMonth) {
-																											targetFormCreationMonth =
-																												inspectorMonth.slice(0, 7);
-																										}
-																									}}
-																								>
-																									<svg
-																										class="switch-toggle"
-																										xmlns="http://www.w3.org/2000/svg"
-																										><rect></rect><circle></circle></svg
-																									>
-																									<span class="text-[11.5px] leading-snug">
-																										Start target in <strong
-																											>{formatMonthHeader(inspectorMonth)}</strong
-																										>
-																										<span
-																											class="block text-[10px] text-[var(--labelSecondary,#94a3b8)]"
-																										>
-																											{targetFormCreationMonth ===
-																											inspectorMonth.slice(0, 7)
-																												? `Will activate immediately in ${formatMonthHeader(inspectorMonth)}`
-																												: `Currently scheduled for ${formatMonthHeader(targetOriginalCreationMonth)}`}
-																										</span>
-																									</span>
-																								</button>
-																							</div>
-																						{/if}
-																					</div>
-
-																					<!-- GOAL ACTIONS FOOTER -->
-																					<div class="goal-actions">
-																						<div class="actions flex items-center justify-between">
-																							<div class="actions-left">
-																								{#if status.hasTarget}
-																									<button
-																										class="ghost-button destructive type-body-large flex cursor-pointer items-center"
-																										type="button"
-																										onclick={deleteTarget}
-																									>
-																										<svg
-																											class="ynab-new-icon mr-1"
-																											width="16"
-																											height="16"
-																										>
-																											<use href="#icon_sprite_trash_can"></use>
-																										</svg>
-																										Delete
-																									</button>
-																								{/if}
-																							</div>
-																							<div
-																								class="actions-right flex items-center space-x-2"
-																							>
-																								<button
-																									class="ghost-button primary type-body-large cursor-pointer"
-																									type="button"
-																									onclick={() => (isTargetEditMode = false)}
-																								>
-																									Cancel
-																								</button>
-																								<button
-																									class="ynab-button primary cursor-pointer"
-																									type="button"
-																									onclick={saveTarget}
-																								>
-																									Save Target
-																								</button>
-																							</div>
-																						</div>
-																					</div>
-																				</div>
-																			</div>
-																		{:else}
-																			<!-- DISPLAY TARGET MODE -->
-																			{#if !status.hasTarget}
-																				<!-- NO TARGET SETUP -->
-																				<div
-																					class="flex flex-col items-center justify-center space-y-2.5 px-2 py-3 text-center"
-																				>
-																					<div class="space-y-1">
-																						<h5
-																							class="text-xs font-bold text-[var(--labelPrimary,#1e293b)]"
-																						>
-																							No Target Setup
-																						</h5>
-																						<p
-																							class="text-[11px] leading-normal font-medium text-[var(--labelSecondary,#64748b)]"
-																						>
-																							Set a target to keep your budget on track.
-																						</p>
-																					</div>
-																					<button
-																						type="button"
-																						onclick={() => openEditTargetMode(status)}
-																						class="ynab-button secondary cursor-pointer !px-3 !py-1.5 !text-[11px] !font-bold"
-																					>
-																						+ Set a Target
-																					</button>
-																				</div>
-																			{:else if !status.appliesThisMonth}
-																				<!-- FUTURE TARGET SETUP (CHOICE B) -->
-																				<div
-																					class="flex flex-col items-center justify-center space-y-2.5 px-2 py-3 text-center"
-																				>
-																					<div
-																						class="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--fillSecondary,rgba(255,255,255,0.06))] text-[var(--labelSecondary,#94a3b8)]"
-																					>
-																						<Calendar class="h-4.5 w-4.5" />
-																					</div>
-																					<div class="space-y-1">
-																						<h5
-																							class="text-xs font-bold text-[var(--labelPrimary,#1e293b)]"
-																						>
-																							Target Starts in {status.goal_creation_month
-																								? formatMonthHeader(status.goal_creation_month)
-																								: 'Future Month'}
-																						</h5>
-																						<p
-																							class="mx-auto max-w-[240px] text-[11px] leading-normal font-medium text-[var(--labelSecondary,#64748b)]"
-																						>
-																							A target begins in {status.goal_creation_month
-																								? formatMonthHeader(status.goal_creation_month)
-																								: 'a future month'}. None is active for {inspectorMonth
-																								? formatMonthHeader(inspectorMonth)
-																								: 'this month'}.
-																						</p>
-																					</div>
-																					<div class="mt-1 flex items-center justify-center gap-2">
-																						{#if status.goal_creation_month}
-																							<button
-																								type="button"
-																								onclick={() => {
-																									if (
-																										isTransitioningView ||
-																										!status.goal_creation_month
-																									)
-																										return;
-																									const rawCreation = status.goal_creation_month;
-																									const matchMonth = allMonths.find((m) =>
-																										m.startsWith(rawCreation.slice(0, 7))
-																									);
-																									if (matchMonth) {
-																										anchorMonthStr = matchMonth;
-																										selectedMonth = matchMonth;
-																										inspectorMonth = matchMonth;
-																										scrollToMonth(matchMonth, 'smooth');
-																									}
-																								}}
-																								class="ynab-button secondary inline-flex cursor-pointer items-center gap-1 !px-2.5 !py-1 !text-[11px] !font-bold"
-																							>
-																								<span
-																									>Go to {formatMonthHeader(
-																										status.goal_creation_month
-																									)}</span
-																								>
-																								<ArrowRight class="h-3 w-3" />
-																							</button>
-																						{/if}
-																						<button
-																							type="button"
-																							onclick={() => openEditTargetMode(status)}
-																							class="ghost-button primary cursor-pointer !px-2.5 !py-1 !text-[11px] !font-bold"
-																						>
-																							Edit Target
-																						</button>
-																					</div>
-																				</div>
-																			{:else}
-																				{@const texts = getTargetInspectorTexts(status)}
-																				<!-- ACTIVE NATIVE TARGET STATE -->
-																				<div class="target-inspector-header">
-																					<div class="header-bottom">
-																						<h2 class="target-behavior">
-																							{texts.behavior}
-																						</h2>
-																						<div class="target-by-date">
-																							{texts.byDate}
-																						</div>
-																					</div>
-																				</div>
-
-																				<hr />
-
-																				<div class="donut-container">
-																					<div class="donut-wrapper">
-																						{#if status.isMet}
-																							<!-- Full green ring + checkmark: balance/amount fully achieved -->
-																							<svg
-																								class="ynab-new-icon progress-complete-icon"
-																								width="16"
-																								height="16"
-																							>
-																								<use href="#icon_sprite_check_circle_fill"></use>
-																							</svg>
-																							<div
-																								class="donut"
-																								style="clip: rect(auto, auto, auto, auto);"
-																							>
-																								<div
-																									class="left half-circle positive"
-																									style="transform: rotate(360deg);"
-																								></div>
-																								<div
-																									class="right half-circle positive"
-																									style="transform: rotate(180deg);"
-																								></div>
-																							</div>
-																						{:else if status.isOnTrack}
-																							<!-- Partial green ring: on track (monthly met, full goal not yet reached) -->
-																							<span class="label">
-																								<span class="percent">{status.percent}</span><span
-																									>%</span
-																								>
-																							</span>
-																							<div
-																								class="donut"
-																								style={status.percent > 50
-																									? 'clip: rect(auto, auto, auto, auto);'
-																									: 'clip: rect(0px, 1em, 1em, 0.5em);'}
-																							>
-																								<div
-																									class="left half-circle positive"
-																									style="transform: rotate({Math.round(
-																										status.percent * 3.6
-																									)}deg);"
-																								></div>
-																								<div
-																									class="right half-circle positive"
-																									style="transform: rotate({status.percent > 50
-																										? 180
-																										: 0}deg);"
-																								></div>
-																							</div>
-																						{:else}
-																							<!-- Partial yellow ring: underfunded -->
-																							<span class="label">
-																								<span class="percent">{status.percent}</span><span
-																									>%</span
-																								>
-																							</span>
-																							<div
-																								class="donut"
-																								style={status.percent > 50
-																									? 'clip: rect(auto, auto, auto, auto);'
-																									: 'clip: rect(0px, 1em, 1em, 0.5em);'}
-																							>
-																								<div
-																									class="left half-circle warning"
-																									style="transform: rotate({Math.round(
-																										status.percent * 3.6
-																									)}deg);"
-																								></div>
-																								<div
-																									class="right half-circle warning"
-																									style="transform: rotate({status.percent > 50
-																										? 180
-																										: 0}deg);"
-																								></div>
-																							</div>
-																						{/if}
-																						<div class="shadow"></div>
-																					</div>
-																				</div>
-
-																				<div
-																					class="impact-message {status.isMet || status.isOnTrack
-																						? 'positive'
-																						: 'warning'}"
-																				>
-																					<div class="impact-message-content">
-																						{#if status.isMet}
-																							You've met your target!
-																						{:else if status.isOnTrack}
-																							You're on track to meet your target!
-																						{:else}
-																							You need ${formatCurrency(status.monthlyNeedsMore)} more
-																							this month.
-																						{/if}
-																					</div>
-																				</div>
-
-																				<div class="target-breakdown">
-																					<div class="target-breakdown-item">
-																						<div class="target-breakdown-item-label">
-																							{#if status.isBalanceGoal}
-																								Balance Needed{status.goal_target_month
-																									? ` by ${formatMonthHeader(status.goal_target_month)}`
-																									: ''}
-																							{:else}
-																								Amount to Assign This Month
-																							{/if}
-																						</div>
-																						<div class="target-breakdown-item-value">
-																							<span
-																								class="user-data currency tabular-nums {status.isMet ||
-																								status.isOnTrack
-																									? 'positive'
-																									: 'warning'}"
-																								><bdi>$</bdi>{formatCurrency(
-																									status.isBalanceGoal
-																										? (status.goal_target ?? 0)
-																										: status.required
-																								)}</span
-																							>
-																						</div>
-																					</div>
-																					<div class="target-breakdown-item">
-																						<div class="target-breakdown-item-label">
-																							{status.isBalanceGoal
-																								? 'Current Balance'
-																								: 'Assigned So Far'}
-																						</div>
-																						<div class="target-breakdown-item-value">
-																							<span class="user-data currency positive tabular-nums"
-																								><bdi>$</bdi>{formatCurrency(
-																									status.isBalanceGoal
-																										? status.balance
-																										: status.assigned
-																								)}</span
-																							>
-																						</div>
-																					</div>
-																					<hr />
-																					<div class="target-breakdown-item font-bold">
-																						<div class="target-breakdown-item-label">To Go</div>
-																						<div class="target-breakdown-item-value">
-																							<span
-																								class="user-data currency tabular-nums {status.isMet
-																									? 'zero'
-																									: status.isOnTrack
-																										? ''
-																										: 'warning'}"
-																								><bdi>$</bdi>{formatCurrency(
-																									status.needsMore
-																								)}</span
-																							>
-																						</div>
-																					</div>
-																				</div>
-
-																				<button
-																					class="ynab-button secondary w-full cursor-pointer"
-																					type="button"
-																					onclick={() => openEditTargetMode(status)}
-																				>
-																					Edit Target
-																				</button>
-
-																				{#if inspectorMonth && inspectorMonth.slice(0, 7) === currentMonthStr.slice(0, 7)}
-																					<div class="goal-snooze">
-																						<button
-																							class="ynab-switch {status.goal_snoozed_at
-																								? 'on'
-																								: 'off'} cursor-pointer"
-																							role="checkbox"
-																							aria-checked={!!status.goal_snoozed_at}
-																							type="button"
-																							onclick={toggleSnooze}
-																						>
-																							<svg
-																								class="switch-toggle"
-																								xmlns="http://www.w3.org/2000/svg"
-																								><rect></rect><circle></circle></svg
-																							>
-																							Snooze target for this month
-																						</button>
-																						<span
-																							class="info-icon-tooltip"
-																							title="Snoozing a target ignores its funding requirement in the budget cell alerts for this month."
-																						>
-																							<a
-																								href="#snooze-help"
-																								aria-label="About snoozing a target"
-																								onclick={(e) => e.preventDefault()}
-																							>
-																								<svg class="ynab-new-icon" width="16" height="16">
-																									<use href="#icon_sprite_question_mark_circle"
-																									></use>
-																								</svg>
-																							</a>
-																						</span>
-																					</div>
-																				{/if}
-																			{/if}
-																		{/if}
-																	</div>
-																</div>
-															{/if}
-														</div>
-													</section>
-
-													<!-- Auto-Assign Section -->
-													<section class="card budget-breakdown-auto-assign">
-														<button
-															class="card-roll-up w-full cursor-pointer text-left outline-none focus:outline-none"
-															type="button"
-															onclick={() => (isAutoAssignSectionOpen = !isAutoAssignSectionOpen)}
-															aria-expanded={isAutoAssignSectionOpen}
-														>
-															<h2 class="flex w-full items-center justify-between">
-																<span class="flex items-center">
-																	<svg
-																		class="ynab-new-icon mr-1.5 align-middle"
-																		width="16"
-																		height="16"
-																	>
-																		<use href="#icon_sprite_lightning"></use>
-																	</svg>
-																	<span class="align-middle">Auto-Assign</span>
-																	<svg
-																		class="ynab-new-icon card-chevron ml-1 transition-transform {isAutoAssignSectionOpen
-																			? 'rotate-0'
-																			: '-rotate-90'}"
-																		width="12"
-																		height="12"
-																	>
-																		<use href="#icon_sprite_chevron_down"></use>
-																	</svg>
-																</span>
-															</h2>
-														</button>
-
-														{#if isAutoAssignSectionOpen}
-															<div
-																transition:slide={{ duration: 150 }}
-																class="card-body"
-																id="controls-auto-assign"
-															>
-																<div class="inspector-quick-budget">
-																	{#if !isCalculatingTotals && autoAssignOptionTotals.underfunded > 0}
-																		<div class="mb-3.5">
-																			<button
-																				class="budget-inspector-button underfunded"
-																				type="button"
-																				onclick={() => runAutoAssign('underfunded')}
-																				disabled={isAssigningInProgress}
-																			>
-																				<div>Underfunded</div>
-																				<div>
-																					<strong
-																						class="user-data"
-																						title="${formatCurrency(
-																							autoAssignOptionTotals.underfunded || 0
-																						)}"
-																						><span class="user-data currency warning tabular-nums"
-																							><bdi>$</bdi>{formatCurrency(
-																								autoAssignOptionTotals.underfunded
-																							)}</span
-																						></strong
-																					>
-																				</div>
-																			</button>
-																		</div>
-																	{/if}
-
-																	<div class="option-groups">
-																		<div>
-																			<button
-																				class="budget-inspector-button assigned-last month"
-																				type="button"
-																				onclick={() => runAutoAssign('assigned_last')}
-																				disabled={isAssigningInProgress}
-																			>
-																				<div>Assigned Last Month</div>
-																				<div>
-																					<strong
-																						class="user-data"
-																						title="${formatCurrency(
-																							autoAssignOptionTotals.assigned_last || 0
-																						)}"
-																						><span class="user-data currency positive tabular-nums"
-																							><bdi>$</bdi>{isCalculatingTotals
-																								? '...'
-																								: formatCurrency(
-																										autoAssignOptionTotals.assigned_last || 0
-																									)}</span
-																						></strong
-																					>
-																				</div>
-																			</button>
-																			<button
-																				class="budget-inspector-button spent-last month"
-																				type="button"
-																				onclick={() => runAutoAssign('spent_last')}
-																				disabled={isAssigningInProgress}
-																			>
-																				<div>Spent Last Month</div>
-																				<div>
-																					<strong
-																						class="user-data"
-																						title="${formatCurrency(
-																							autoAssignOptionTotals.spent_last || 0
-																						)}"
-																						><span class="user-data currency positive tabular-nums"
-																							><bdi>$</bdi>{isCalculatingTotals
-																								? '...'
-																								: formatCurrency(
-																										autoAssignOptionTotals.spent_last || 0
-																									)}</span
-																						></strong
-																					>
-																				</div>
-																			</button>
-																			<button
-																				class="budget-inspector-button average-assigned"
-																				title="Feeling average? Fund all of your categories with your historical average assigned."
-																				type="button"
-																				onclick={() => runAutoAssign('avg_assigned')}
-																				disabled={isAssigningInProgress}
-																			>
-																				<div>Average Assigned</div>
-																				<div>
-																					<strong
-																						class="user-data"
-																						title="${formatCurrency(
-																							autoAssignOptionTotals.avg_assigned || 0
-																						)}"
-																						><span class="user-data currency positive tabular-nums"
-																							><bdi>$</bdi>{isCalculatingTotals
-																								? '...'
-																								: formatCurrency(
-																										autoAssignOptionTotals.avg_assigned || 0
-																									)}</span
-																						></strong
-																					>
-																				</div>
-																			</button>
-																			<button
-																				class="budget-inspector-button average-spent"
-																				title="Assign your historical average spent. Though you're above average in my book."
-																				type="button"
-																				onclick={() => runAutoAssign('avg_spent')}
-																				disabled={isAssigningInProgress}
-																			>
-																				<div>Average Spent</div>
-																				<div>
-																					<strong
-																						class="user-data"
-																						title="${formatCurrency(
-																							autoAssignOptionTotals.avg_spent || 0
-																						)}"
-																						><span class="user-data currency positive tabular-nums"
-																							><bdi>$</bdi>{isCalculatingTotals
-																								? '...'
-																								: formatCurrency(
-																										autoAssignOptionTotals.avg_spent || 0
-																									)}</span
-																						></strong
-																					>
-																				</div>
-																			</button>
-																		</div>
-																		<div>
-																			<button
-																				class="budget-inspector-button set-available-amount-to-zero"
-																				title="Want to start from zero?"
-																				type="button"
-																				onclick={() => runAutoAssign('reset_available')}
-																				disabled={isAssigningInProgress}
-																			>
-																				<div>Reset Available Amount</div>
-																				<div>
-																					<strong
-																						class="user-data"
-																						title="${formatCurrency(
-																							autoAssignOptionTotals.reset_available || 0
-																						)}"
-																						><span class="user-data currency zero tabular-nums"
-																							><bdi>$</bdi>{isCalculatingTotals
-																								? '...'
-																								: formatCurrency(
-																										autoAssignOptionTotals.reset_available || 0
-																									)}</span
-																						></strong
-																					>
-																				</div>
-																			</button>
-																			<button
-																				class="budget-inspector-button reset-assigned-amount"
-																				title="Reset all assigned amounts for this month, in case you want a do-over."
-																				type="button"
-																				onclick={() => runAutoAssign('reset_assigned')}
-																				disabled={isAssigningInProgress}
-																			>
-																				<div>Reset Assigned Amount</div>
-																				<div>
-																					<strong class="user-data" title="$0.00"
-																						><span class="user-data currency zero tabular-nums"
-																							><bdi>$</bdi>0.00</span
-																						></strong
-																					>
-																				</div>
-																			</button>
-																			{#if !isCalculatingTotals && autoAssignOptionTotals.reduce_overfunding > 0}
-																				<button
-																					class="budget-inspector-button reduce-overfunding"
-																					title="Reduce overassigned categories."
-																					type="button"
-																					onclick={() => runAutoAssign('reduce_overfunding')}
-																					disabled={isAssigningInProgress}
-																				>
-																					<div>Reduce Overfunding</div>
-																					<div>
-																						<strong
-																							class="user-data"
-																							title="-${formatCurrency(
-																								autoAssignOptionTotals.reduce_overfunding || 0
-																							)}"
-																							><span
-																								class="user-data currency negative tabular-nums"
-																								>−<bdi>$</bdi>{formatCurrency(
-																									autoAssignOptionTotals.reduce_overfunding || 0
-																								)}</span
-																							></strong
-																						>
-																					</div>
-																				</button>
-																			{/if}
-																		</div>
-																	</div>
-																</div>
-															</div>
-														{/if}
-													</section>
-
-													<!-- Category Notes Section -->
-													<section class="card">
-														<div
-															class="inspector-notes {isEditingNote ? 'is-editing' : ''}"
-															onmousedown={(e) => e.stopPropagation()}
-															onmouseup={(e) => e.stopPropagation()}
-															onclick={(e) => e.stopPropagation()}
-															onkeydown={(e) => e.stopPropagation()}
-															onmouseenter={() => (isMouseOverNotesCard = true)}
-															onmouseleave={() => (isMouseOverNotesCard = false)}
-														>
-															<h2>Notes</h2>
-															<p class="inspector-category-note user-data">
-																<textarea
-																	bind:value={editingNoteValue}
-																	use:autoResize={{
-																		value: editingNoteValue,
-																		isEditing: isEditingNote
-																	}}
-																	readonly={!isEditingNote}
-																	class={isEditingNote ? 'is-editing' : ''}
-																	onmousedown={(e) => {
-																		if (!isEditingNote) {
-																			editingNoteValue = parseCategoryNote(
-																				status.category.note
-																			).userNote;
-																			isEditingNote = true;
-																		} else {
-																			e.stopPropagation();
-																		}
-																	}}
-																	onmouseup={(e) => {
-																		if (isEditingNote) e.stopPropagation();
-																	}}
-																	onclick={(e) => {
-																		if (isEditingNote) e.stopPropagation();
-																	}}
-																	onkeydown={(e) => {
-																		if (e.key === 'Enter' && !e.shiftKey) {
-																			e.preventDefault();
-																			saveCategoryNote();
-																			isEditingNote = false;
-																		} else if (e.key === 'Escape') {
-																			isEditingNote = false;
-																		}
-																	}}
-																	placeholder="Click to enter a note..."
-																></textarea>
-															</p>
-														</div>
-													</section>
-												</div>
-											{/if}
+											<CategoryInspectorPanel
+												status={selectedTargetStatus}
+												{categories}
+												{inspectorMonth}
+												{currentMonthStr}
+												{allMonths}
+												{isTransitioningView}
+												{cashSpending}
+												{creditSpending}
+												{upcomingCount}
+												{upcomingTotal}
+												bind:isAvailableBalanceSectionOpen
+												bind:isTargetSectionOpen
+												bind:isTargetEditMode
+												bind:targetFrequency
+												bind:targetFormAmount
+												bind:targetFormDayOfWeek
+												bind:targetFormDayOfMonth
+												bind:targetFormDate
+												bind:targetFormBehavior
+												bind:targetFormRepeat
+												bind:targetFormCadenceFreq
+												bind:targetFormCadenceUnit
+												bind:targetFormCreationMonth
+												{targetOriginalCreationMonth}
+												bind:isAutoAssignSectionOpen
+												{isAssigningInProgress}
+												{isCalculatingTotals}
+												{autoAssignOptionTotals}
+												bind:isEditingNote
+												bind:isMouseOverNotesCard
+												bind:editingNoteValue
+												onCancelSelection={handleCancelSelection}
+												onOpenEditCategoryModal={openEditCategoryModal}
+												onOpenMoveMoneyModal={openMoveMoneyModal}
+												onOpenTransactionModal={openTransactionModal}
+												onSetTargetFrequency={setTargetFrequency}
+												onTargetAmountInput={handleTargetAmountInput}
+												onTargetAmountBlur={handleTargetAmountBlur}
+												onTargetAmountKeyDown={handleTargetAmountKeyDown}
+												onSaveTarget={saveTarget}
+												onDeleteTarget={deleteTarget}
+												onOpenEditTargetMode={openEditTargetMode}
+												onNavigateToMonth={(matchMonth) => {
+													anchorMonthStr = matchMonth;
+													selectedMonth = matchMonth;
+													inspectorMonth = matchMonth;
+													scrollToMonth(matchMonth, 'smooth');
+												}}
+												onToggleSnooze={toggleSnooze}
+												onRunAutoAssign={runAutoAssign}
+												onSaveCategoryNote={saveCategoryNote}
+											/>
 										{:else}
-											<!-- State B: Bulk Selection (Multiple Categories Selected) -->
-											<div class="flex flex-col space-y-1 border-b border-slate-800/80 pb-3">
-												<div class="flex items-center justify-between">
-													<div class="text-[10px] font-bold text-indigo-400">Bulk Inspector</div>
-													<button
-														type="button"
-														onclick={(e) => {
-															e.stopPropagation();
-															handleCancelSelection();
-														}}
-														class="cursor-pointer rounded-lg border border-slate-850 p-1 text-slate-400 transition hover:bg-slate-850 hover:text-slate-200"
-														title="Collapse Inspector"
-													>
-														<X class="h-3.5 w-3.5" />
-													</button>
-												</div>
-												<h4 class="text-sm font-black text-slate-100">
-													{inspectorCategoryIds.size} Categories Selected
-												</h4>
-											</div>
-
-											<div
-												class="bg-indigo-550/[0.02] flex flex-col space-y-3 rounded-xl border border-indigo-950/20 p-3.5 font-sans"
-											>
-												<!-- Header (clickable) -->
-												<button
-													type="button"
-													onclick={() => (isAutoAssignSectionOpen = !isAutoAssignSectionOpen)}
-													class="flex w-full cursor-pointer items-center justify-between px-0.5 text-left transition duration-150 outline-none focus:outline-none"
-												>
-													<div
-														class="flex items-center space-x-1.5 text-[9.5px] font-black tracking-widest text-indigo-400/90 uppercase"
-													>
-														{#if isAssigningInProgress}
-															<RefreshCw class="h-3.5 w-3.5 animate-spin text-indigo-400" />
-															<span>Assigning...</span>
-														{:else}
-															<Sparkles class="h-3.5 w-3.5 animate-pulse text-indigo-400" />
-															<span>Bulk Auto-Assign</span>
-														{/if}
-													</div>
-													{#if isAutoAssignSectionOpen}
-														<ChevronDown class="h-3.5 w-3.5 text-slate-500" />
-													{:else}
-														<ChevronRight class="h-3.5 w-3.5 text-slate-500" />
-													{/if}
-												</button>
-
-												{#if isAutoAssignSectionOpen}
-													<div
-														transition:slide={{ duration: 150 }}
-														class="flex flex-col space-y-3.5 pt-0.5"
-													>
-														<!-- Group 1: Underfunded -->
-														{#if !isCalculatingTotals && autoAssignOptionTotals.underfunded > 0}
-															<div class="flex flex-col">
-																<button
-																	type="button"
-																	onclick={() => runAutoAssign('underfunded')}
-																	disabled={isAssigningInProgress}
-																	class="from-indigo-550 hover:to-violet-550 flex w-full cursor-pointer items-center justify-between rounded-xl border border-indigo-500/35 bg-gradient-to-r to-violet-600 px-3.5 py-2.5 text-[11px] font-black tracking-wider text-slate-100 uppercase shadow-md shadow-indigo-950/35 transition duration-150 hover:scale-[1.01] hover:from-indigo-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
-																>
-																	<span>Underfunded</span>
-																	<span
-																		class="rounded-md bg-white/10 px-2 py-0.5 font-mono text-slate-100"
-																		>${formatCurrency(autoAssignOptionTotals.underfunded)}</span
-																	>
-																</button>
-															</div>
-														{/if}
-
-														<!-- Group 2: History Logic -->
-														<div class="flex flex-col space-y-1.5">
-															{#each [{ id: 'assigned_last', label: 'Assigned Last Month' }, { id: 'spent_last', label: 'Spent Last Month' }, { id: 'avg_assigned', label: 'Average Assigned' }, { id: 'avg_spent', label: 'Average Spent' }] as opt (opt.id)}
-																<button
-																	type="button"
-																	onclick={() => runAutoAssign(opt.id as any)}
-																	disabled={isAssigningInProgress}
-																	class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
-																>
-																	<span>{opt.label}</span>
-																	<span class="font-mono text-slate-200"
-																		>{isCalculatingTotals
-																			? '...'
-																			: `$${formatCurrency(autoAssignOptionTotals[opt.id] || 0)}`}</span
-																	>
-																</button>
-															{/each}
-														</div>
-
-														<!-- Group 3: Resets -->
-														<div class="flex flex-col space-y-1.5">
-															{#if !isCalculatingTotals && autoAssignOptionTotals.reduce_overfunding > 0}
-																<button
-																	type="button"
-																	onclick={() => runAutoAssign('reduce_overfunding')}
-																	disabled={isAssigningInProgress}
-																	class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-left text-[11px] font-extrabold tracking-wider text-emerald-400 uppercase shadow-sm transition duration-150 hover:border-emerald-400/50 hover:bg-emerald-500/20 hover:text-emerald-300 hover:shadow-emerald-500/5 disabled:cursor-not-allowed disabled:opacity-50"
-																>
-																	<span>Reduce Overfunding</span>
-																	<span
-																		class="rounded-md bg-emerald-500/10 px-2 py-0.5 font-mono text-emerald-300"
-																		>{isCalculatingTotals
-																			? '...'
-																			: `-$${formatCurrency(autoAssignOptionTotals.reduce_overfunding || 0)}`}</span
-																	>
-																</button>
-															{/if}
-															<button
-																type="button"
-																onclick={() => runAutoAssign('reset_available')}
-																disabled={isAssigningInProgress}
-																class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
-															>
-																<span>Reset Available Amount</span>
-																<span class="font-mono text-slate-200"
-																	>{isCalculatingTotals
-																		? '...'
-																		: `$${formatCurrency(autoAssignOptionTotals.reset_available || 0)}`}</span
-																>
-															</button>
-															<button
-																type="button"
-																onclick={() => runAutoAssign('reset_assigned')}
-																disabled={isAssigningInProgress}
-																class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
-															>
-																<span>Reset Assigned Amount</span>
-																<span class="font-mono text-slate-200">$0.00</span>
-															</button>
-														</div>
-
-														<button
-															onclick={handleCancelSelection}
-															disabled={isAssigningInProgress}
-															class="w-full cursor-pointer rounded-lg border border-slate-800 bg-slate-900/55 py-1.5 text-xs font-bold text-slate-400 transition hover:bg-slate-850 hover:text-slate-200"
-														>
-															Cancel Selection
-														</button>
-													</div>
-												{/if}
-											</div>
-
-											<div
-												class="space-y-2 rounded-lg border border-slate-850 bg-slate-950/20 p-3.5 text-xs leading-relaxed font-semibold text-slate-400"
-											>
-												<div
-													class="font-sans text-[9.5px] font-bold tracking-wider text-indigo-400 uppercase"
-												>
-													Bulk Operation Guide
-												</div>
-												<p
-													class="font-sans text-[11px] leading-relaxed font-medium text-slate-400/90"
-												>
-													Applying auto-assign will recalculate targets or averages for all {inspectorCategoryIds.size}
-													selected categories in {formatMonthHeader(inspectorMonth || '')} at once.
-												</p>
-												<div class="h-[1px] bg-slate-850"></div>
-												<p class="text-[10px] leading-normal font-medium text-slate-500">
-													• <strong>Underfunded</strong> refuels active targets to match goals.<br
-													/>
-													• <strong>Assigned Last</strong> replicates the exact values from last
-													month.<br />
-													• <strong>Spent Last</strong> offsets average spending to mirror last month's
-													actual activity.
-												</p>
-											</div>
+											<BulkSelectionInspector
+												selectedCount={inspectorCategoryIds.size}
+												{inspectorMonth}
+												bind:isAutoAssignSectionOpen
+												{isAssigningInProgress}
+												{isCalculatingTotals}
+												{autoAssignOptionTotals}
+												onRunAutoAssign={(opt) => runAutoAssign(opt)}
+												onCancelSelection={handleCancelSelection}
+											/>
 										{/if}
 									</aside>
 								</th>
@@ -9876,18 +6526,11 @@
 																);
 															}}
 														>
-															{#if tStatus !== null}
-																{@const totalGoal = row.category.goal_target ?? 0}
-																{@const numerator =
-																	tStatus.goal_type === 'MF'
-																		? budget.budgeted
-																		: tStatus.goal_type === 'NEED'
-																			? Math.max(0, budget.balance - budget.activity)
-																			: budget.balance}
-																{@const progressPercent =
-																	totalGoal > 0 ? (numerator / totalGoal) * 100 : 0}
-																{@const isCompleted = progressPercent >= 99.99}
+															{#if tStatus !== null && tStatus.hasTarget && tStatus.goal_type !== 'NONE'}
+																{@const progressPercent = tStatus.percent ?? 0}
 																{@const isSnoozed = !!budget?.goal_snoozed_at}
+																{@const isCompleted =
+																	!isSnoozed && (tStatus.isMet || progressPercent >= 100)}
 																{#if isCompleted}
 																	<!-- Completed Checkmark SVG -->
 																	<svg
@@ -9999,120 +6642,18 @@
 	</div>
 </div>
 
-{#if isInitialLoading}
-	<div
-		transition:fade={{ duration: 300 }}
-		class="fixed inset-0 z-[9999] flex flex-col items-center justify-center transition-colors duration-300 select-none
-			{targetThemeColor === 'light' ? 'bg-[#f4f5f7]' : 'bg-[#0c0d14]'}"
-	>
-		{#if budgetRepository.isEmberSyncMode && emberSyncStatus === 'error'}
-			<!-- Friendly error state when the YNAB Ember store can't be reached -->
-			<div
-				class="relative flex max-w-md flex-col items-center gap-6 rounded-3xl border p-8 text-center backdrop-blur-xl transition-colors duration-300
-				{targetThemeColor === 'light'
-					? 'border-slate-200/80 bg-white shadow-lg'
-					: 'border-rose-500/20 bg-[#111827] shadow-2xl'}"
-			>
-				<div
-					class="flex h-16 w-16 items-center justify-center rounded-2xl border border-rose-500/20 bg-rose-500/10"
-				>
-					<AlertTriangle class="h-8 w-8 text-rose-400" />
-				</div>
-				<div class="space-y-2">
-					<h1
-						class="font-sans text-lg font-extrabold tracking-tight transition-colors duration-300
-						{targetThemeColor === 'light' ? 'text-slate-900' : 'text-white'}"
-					>
-						Budget Data Unavailable
-					</h1>
-					<p
-						class="font-sans text-sm leading-relaxed transition-colors duration-300
-						{targetThemeColor === 'light' ? 'text-slate-600' : 'text-slate-400'}"
-					>
-						{emberSyncError || emberSync.errorMessage}
-					</p>
-				</div>
-				<button
-					onclick={() => {
-						emberSync.requestBudget();
-						isInitialLoading = true;
-					}}
-					class="cursor-pointer rounded-xl bg-cyan-600 px-5 py-2.5 text-sm font-bold text-white transition hover:bg-cyan-500"
-				>
-					Try Again
-				</button>
-			</div>
-		{:else}
-			<!-- Mockup-accurate circular loading overlay (light/dark themed) -->
-			<div
-				class="relative flex h-80 w-80 flex-col items-center justify-center rounded-full p-6 text-center transition-all duration-300
-				{targetThemeColor === 'light'
-					? 'bg-white shadow-[0_20px_50px_-15px_rgba(49,89,123,0.16),0_0_1px_rgba(49,89,123,0.2)]'
-					: 'bg-[#1e293b] shadow-[0_20px_50px_-15px_rgba(0,0,0,0.6),0_0_2px_rgba(64,181,196,0.3)]'}"
-			>
-				<!-- Spinner ring container -->
-				<div class="relative mb-3 flex h-36 w-36 items-center justify-center">
-					<!-- Outer Segmented / Dashed Track -->
-					<svg class="absolute inset-0 h-full w-full" viewBox="0 0 100 100">
-						<circle
-							cx="50"
-							cy="50"
-							r="44"
-							stroke={targetThemeColor === 'light' ? '#9ee4ea' : '#2dd4bf'}
-							stroke-width="2.2"
-							stroke-dasharray="6 6"
-							fill="none"
-							class="transition-all duration-300"
-							opacity={targetThemeColor === 'light' ? '0.85' : '0.4'}
-						/>
-					</svg>
-
-					<!-- Spinning Accent Arc -->
-					<svg
-						class="absolute inset-0 h-full w-full animate-[spin_1.3s_cubic-bezier(0.4,0,0.2,1)_infinite]"
-						viewBox="0 0 100 100"
-					>
-						<path
-							d="M 50 6 A 44 44 0 0 1 94 50"
-							stroke={targetThemeColor === 'light' ? '#36a3b2' : '#40b5c4'}
-							stroke-width="3.2"
-							stroke-linecap="round"
-							fill="none"
-						/>
-					</svg>
-
-					<!-- Central Full-Color Advanced Plan Logo Mark -->
-					<div class="relative z-10 transition-transform duration-300 hover:scale-105">
-						<AdvancedPlanMark height={44} variant="full-color" />
-					</div>
-				</div>
-
-				<div class="space-y-1 px-4 text-center">
-					<h1
-						class="font-sans text-base font-bold tracking-tight transition-colors duration-300
-						{targetThemeColor === 'light' ? 'text-slate-800' : 'text-slate-100'}"
-					>
-						Initializing Advanced Plan...
-					</h1>
-					<p
-						class="font-sans text-xs font-medium transition-colors duration-300
-						{targetThemeColor === 'light' ? 'text-slate-500' : 'text-slate-400'}"
-					>
-						{#if budgetRepository.isEmberSyncMode}
-							{#if emberSyncStatus === 'loading'}
-								Connecting to YNAB and preparing active budget...
-							{:else}
-								Synchronizing budget history and transaction calculations...
-							{/if}
-						{:else}
-							Reading local Dexie IndexedDB cache...
-						{/if}
-					</p>
-				</div>
-			</div>
-		{/if}
-	</div>
-{/if}
+<BudgetStatusOverlays
+	{isInitialLoading}
+	isEmberSyncMode={budgetRepository.isEmberSyncMode}
+	syncStatus={emberSyncStatus}
+	errorMessage={emberSyncError || emberSync.errorMessage}
+	{targetThemeColor}
+	{isChangingTheme}
+	onRetry={() => {
+		emberSync.requestBudget();
+		isInitialLoading = true;
+	}}
+/>
 
 {#if showTxModal}
 	<ActivityModal
@@ -10125,31 +6666,6 @@
 		onClose={() => (showTxModal = false)}
 		onTransactionClick={(tx) => onTransactionClick(tx)}
 	/>
-{/if}
-
-{#if isChangingTheme}
-	<div
-		class="pointer-events-auto fixed inset-0 z-[9999] flex flex-col items-center justify-center"
-		style="background-color: {targetThemeColor === 'dark' ? '#080b12' : '#ffffff'};"
-		transition:fade={{ duration: 150 }}
-	>
-		<!-- Beautiful glowing spinner -->
-		<div class="relative mb-4 h-14 w-14">
-			<div
-				class="absolute inset-0 rounded-full border-4"
-				style="border-color: {targetThemeColor === 'dark'
-					? 'rgba(255, 255, 255, 0.08)'
-					: 'rgba(0, 0, 0, 0.08)'};"
-			></div>
-			<div class="absolute inset-0 animate-spin rounded-full border-4 border-t-indigo-500"></div>
-		</div>
-		<div
-			class="animate-pulse font-sans text-xs font-bold tracking-wider uppercase select-none"
-			style="color: {targetThemeColor === 'dark' ? '#e2e8f0' : '#1e293b'};"
-		>
-			Applying Theme
-		</div>
-	</div>
 {/if}
 
 {#if showSettingsModal}

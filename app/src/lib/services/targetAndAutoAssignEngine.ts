@@ -1,0 +1,1239 @@
+import type { Category, MonthlyBudget } from '$lib/db';
+import {
+	formatCurrency,
+	formatMonthHeader,
+	getGroupCompanionSettings,
+	evaluateMathExpression
+} from '$lib/utils';
+
+export function focusWithoutScroll(node: HTMLElement) {
+	setTimeout(() => {
+		node.focus({ preventScroll: true });
+	}, 0);
+}
+
+export function autoResize(node: HTMLTextAreaElement, _deps: any) {
+	function resize() {
+		requestAnimationFrame(() => {
+			node.style.height = 'auto';
+			node.style.height = node.scrollHeight + 'px';
+		});
+	}
+	resize();
+	node.addEventListener('input', resize);
+	return {
+		update(_newDeps: any) {
+			resize();
+		},
+		destroy() {
+			node.removeEventListener('input', resize);
+		}
+	};
+}
+
+export function setIndeterminate(node: HTMLInputElement, indeterminate: boolean) {
+	node.indeterminate = indeterminate;
+	return {
+		update(val: boolean) {
+			node.indeterminate = val;
+		}
+	};
+}
+
+export function safeNum(val: any): number {
+	if (typeof val === 'number') {
+		return isNaN(val) ? 0 : val;
+	}
+	if (typeof val === 'string') {
+		const parsed = parseFloat(val);
+		return isNaN(parsed) ? 0 : parsed;
+	}
+	return 0;
+}
+
+/**
+ * Rounds a currency value to the nearest cent (2 decimal places), eliminating IEEE-754 float drift.
+ */
+export function roundToCent(val: number): number {
+	if (!isFinite(val) || isNaN(val)) return 0;
+	const rounded = Math.round((val + Number.EPSILON) * 100) / 100;
+	return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+/**
+ * Divides a currency dollar amount across `divisor` months and rounds UP fractional cents,
+ * matching YNAB's native target engine (e.g. $100.00 / 3 months = $33.34/month, while $0.87 / 3 = $0.29).
+ */
+export function ceilToCentFromDivision(amount: number, divisor: number): number {
+	if (!isFinite(amount) || isNaN(amount) || amount <= 0) return 0;
+	const safeDivisor = Math.max(1, Math.floor(divisor));
+	const totalCents = Math.round((amount + Number.EPSILON) * 100);
+	if (totalCents <= 0) return 0;
+	return Math.ceil(totalCents / safeDivisor) / 100;
+}
+
+/**
+ * Counts how many times a given weekday (`0` = Sunday .. `6` = Saturday) occurs in `monthStr`,
+ * supporting both standard weekly (`frequency === 1`) and every-N-weeks (`frequency > 1`) cadences.
+ */
+export function countWeekdayOccurrencesInMonth(
+	monthStr: string,
+	goalDay: number | null | undefined,
+	frequency: number | null | undefined = 1,
+	anchorDateStr?: string | null
+): number {
+	if (!monthStr) return 4;
+	const [yStr, mStr] = monthStr.split('-');
+	const year = parseInt(yStr, 10);
+	const month = parseInt(mStr, 10);
+	if (isNaN(year) || isNaN(month) || month < 1 || month > 12) return 4;
+
+	const weekday =
+		goalDay !== null && goalDay !== undefined && goalDay >= 0 && goalDay <= 6 ? goalDay : 6;
+	const freq = frequency && frequency > 1 ? Math.floor(frequency) : 1;
+	const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+
+	if (freq === 1) {
+		let count = 4;
+		const firstDow = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+		const extraDays = daysInMonth - 28;
+		for (let i = 0; i < extraDays; i++) {
+			if ((firstDow + i) % 7 === weekday) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	// Multi-week interval (every N weeks): anchor to the first matching weekday on/after anchorDateStr
+	let anchorUtcMs: number | null = null;
+	if (anchorDateStr) {
+		const parts = anchorDateStr.slice(0, 10).split('-').map(Number);
+		if (parts.length >= 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+			const aYear = parts[0];
+			const aMonth = parts[1];
+			const aDay = parts.length >= 3 && !isNaN(parts[2]) ? parts[2] : 1;
+			const baseMs = Date.UTC(aYear, aMonth - 1, aDay);
+			const baseDow = new Date(baseMs).getUTCDay();
+			const offsetDays = (weekday - baseDow + 7) % 7;
+			anchorUtcMs = baseMs + offsetDays * 86_400_000;
+		}
+	}
+
+	let count = 0;
+	for (let d = 1; d <= daysInMonth; d++) {
+		const dayMs = Date.UTC(year, month - 1, d);
+		if (new Date(dayMs).getUTCDay() !== weekday) continue;
+		if (anchorUtcMs === null) {
+			anchorUtcMs = dayMs;
+		}
+		const diffWeeks = Math.round((dayMs - anchorUtcMs) / (7 * 86_400_000));
+		if (((diffWeeks % freq) + freq) % freq === 0) {
+			count++;
+		}
+	}
+	return count;
+}
+
+export function cleanPayeeName(payee: any): string {
+	if (!payee) return '';
+	if (typeof payee === 'object') {
+		return (
+			payee.userImportedPayee ||
+			payee.importedPayee ||
+			payee.payeeName ||
+			payee.name ||
+			String(payee)
+		);
+	}
+	if (typeof payee === 'string' && payee.trim().startsWith('{') && payee.trim().endsWith('}')) {
+		try {
+			const parsed = JSON.parse(payee);
+			return parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee;
+		} catch {
+			return payee;
+		}
+	}
+	return String(payee);
+}
+
+export function getProgressPiePath(percent: number): string {
+	const p = Math.max(0, Math.min(100, percent));
+	if (p <= 0) return 'M 0 0';
+	if (p >= 100) return 'M 1 0 A 1 1 0 1 1 -0.000001 -1 L 0 0';
+
+	const theta = (p / 100) * 2 * Math.PI;
+	const x = Math.cos(theta);
+	const y = Math.sin(theta);
+	const largeArcFlag = p > 50 ? 1 : 0;
+	return `M 1 0 A 1 1 0 ${largeArcFlag} 1 ${x.toFixed(6)} ${y.toFixed(6)} L 0 0`;
+}
+
+export function adjustMonthStr(monthStr: string, delta: number): string {
+	if (!monthStr) return '';
+	const [yStr, mStr, dStr] = monthStr.split('-');
+	let y = parseInt(yStr);
+	let m = parseInt(mStr);
+	m += delta;
+	while (m < 1) {
+		m += 12;
+		y--;
+	}
+	while (m > 12) {
+		m -= 12;
+		y++;
+	}
+	const hasDay = dStr !== undefined;
+	return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
+}
+
+export function normalizeDateToYMD(dStr?: string | null): string {
+	if (!dStr) return '';
+	const clean = dStr.trim();
+	if (clean.length >= 10) {
+		return clean.slice(0, 10);
+	}
+	if (clean.length === 7 && clean.includes('-')) {
+		return `${clean}-01`;
+	}
+	return clean;
+}
+
+export function parseTargetAmount(val: string): number {
+	if (!val) return 0;
+	const clean = val.replace(/,/g, '').trim();
+	const mathVal = evaluateMathExpression(clean);
+	if (mathVal !== null && !isNaN(mathVal)) return mathVal;
+	const num = parseFloat(clean);
+	return !isNaN(num) ? num : 0;
+}
+
+export function getMonthString(date: Date): string {
+	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-01`;
+}
+
+export function formatDateDisplay(dateStr: string): string {
+	if (!dateStr || typeof dateStr !== 'string') return '';
+	const parts = dateStr.split('-');
+	if (parts.length === 3) {
+		return `${parts[1]}/${parts[2]}/${parts[0]}`;
+	}
+	return dateStr;
+}
+
+export function generateContinuousMonths(startStr: string, endStr: string): string[] {
+	const monthsList: string[] = [];
+	const [startYStr, startMStr] = startStr.split('-');
+	const [endYStr, endMStr] = endStr.split('-');
+
+	let currY = parseInt(startYStr);
+	let currM = parseInt(startMStr);
+	const endY = parseInt(endYStr);
+	const endM = parseInt(endMStr);
+
+	const hasDay = startStr.split('-').length >= 3;
+
+	while (currY < endY || (currY === endY && currM <= endM)) {
+		const monthPart = String(currM).padStart(2, '0');
+		const monthStr = hasDay ? `${currY}-${monthPart}-01` : `${currY}-${monthPart}`;
+		monthsList.push(monthStr);
+
+		currM++;
+		if (currM > 12) {
+			currM = 1;
+			currY++;
+		}
+	}
+	return monthsList;
+}
+
+export function generateCategorySimulatedTransactions(
+	categoryName: string,
+	monthStr: string,
+	absVal: number
+) {
+	const txList: Array<{ date: string; payee: string; memo: string; amount: number }> = [];
+	const [year, month] = monthStr.split('-');
+	const dayString = (day: number) => `${year}-${month}-${String(day).padStart(2, '0')}`;
+
+	const catLower = categoryName.toLowerCase();
+	let payees = ['General Retailer', 'Online Merchant', 'Corner Store'];
+	let memos = ['Regular expense', 'Monthly charge', 'Uncategorized'];
+
+	if (catLower.includes('groceries')) {
+		payees = ['Whole Foods Market', 'Kroger Supermarket', "Trader Joe's", 'Local Farmers Market'];
+		memos = [
+			'Weekly grocery haul',
+			'Stocking pantry',
+			'Fresh produce',
+			'Snacks & organic vegetables'
+		];
+	} else if (
+		catLower.includes('electric') ||
+		catLower.includes('power') ||
+		catLower.includes('utility')
+	) {
+		payees = ['Metropolitan Electric Utility'];
+		memos = ['Grid usage & service charge'];
+	} else if (catLower.includes('water') || catLower.includes('sewer')) {
+		payees = ['Municipal Water District'];
+		memos = ['Water consumption billing'];
+	} else if (catLower.includes('rent') || catLower.includes('mortgage')) {
+		payees = ['Apex Property Holdings'];
+		memos = ['Residential lease payment'];
+	} else if (
+		catLower.includes('internet') ||
+		catLower.includes('cable') ||
+		catLower.includes('phone')
+	) {
+		payees = ['Gigabit Fiber Broadband', 'Apex Wireless'];
+		memos = ['High-speed internet bill', 'Unlimited cell plan service'];
+	} else if (catLower.includes('auto') || catLower.includes('gas') || catLower.includes('fuel')) {
+		payees = ['Shell Fueling Station', 'ExxonMobil Store', 'Chevron Gas'];
+		memos = ['Fuel fill-up', 'Premium unleaded auto fuel', 'Highway toll recharge'];
+	} else if (
+		catLower.includes('dining') ||
+		catLower.includes('restaurants') ||
+		catLower.includes('food')
+	) {
+		payees = [
+			'The Daily Grind Cafe',
+			'Bella Italia Ristorante',
+			'Tokyo Sushi Express',
+			'UberEats Delivery'
+		];
+		memos = [
+			'Morning espresso & bagel',
+			'Dinner with client',
+			'Sushi bento box lunch',
+			'Weekend delivery order'
+		];
+	} else if (
+		catLower.includes('medical') ||
+		catLower.includes('health') ||
+		catLower.includes('doctor')
+	) {
+		payees = ['Walgreens Pharmacy', 'Community Health Clinic', 'Downtown Dental Care'];
+		memos = ['Prescription refill', 'Annual physical exam co-pay', 'Routine dental cleaning'];
+	} else if (
+		catLower.includes('subs') ||
+		catLower.includes('software') ||
+		catLower.includes('netflix') ||
+		catLower.includes('spotify')
+	) {
+		payees = ['Netflix Inc.', 'Spotify Premium', 'GitHub Premium', 'Google One Cloud'];
+		memos = [
+			'4K Family streaming service',
+			'Unlimited audio music plan',
+			'Developer premium organization seat',
+			'1TB cloud storage flat rate'
+		];
+	}
+
+	const numTransactions = absVal > 150 ? Math.floor(Math.random() * 2) + 2 : 1;
+	let remaining = absVal;
+
+	for (let i = 0; i < numTransactions; i++) {
+		const date = dayString(Math.floor(Math.random() * 20) + 5);
+		const payee = payees[i % payees.length];
+		const memo = memos[Math.floor(Math.random() * memos.length)];
+
+		let amount = 0;
+		if (i === numTransactions - 1) {
+			amount = remaining;
+		} else {
+			amount = parseFloat((remaining * (0.25 + Math.random() * 0.4)).toFixed(2));
+			remaining = parseFloat((remaining - amount).toFixed(2));
+		}
+
+		txList.push({
+			date,
+			payee,
+			memo,
+			amount
+		});
+	}
+
+	return txList;
+}
+
+export function generateSimulatedTransactions(
+	_id: string,
+	name: string,
+	monthStr: string,
+	activityVal: number,
+	isGroup: boolean = false,
+	groupCats: Category[] = []
+) {
+	const txList: Array<{ date: string; payee: string; memo: string; amount: number }> = [];
+	const absVal = Math.abs(activityVal);
+
+	if (isGroup) {
+		if (groupCats.length > 0) {
+			let remainingVal = absVal;
+			const activeCats = groupCats.filter(() => Math.random() > 0.3 || groupCats.length === 1);
+			const targetCats = activeCats.length > 0 ? activeCats : [groupCats[0]];
+
+			targetCats.forEach((cat, index) => {
+				let catVal = 0;
+				if (index === targetCats.length - 1) {
+					catVal = remainingVal;
+				} else {
+					catVal = parseFloat((remainingVal * (0.2 + Math.random() * 0.5)).toFixed(2));
+					remainingVal = parseFloat((remainingVal - catVal).toFixed(2));
+				}
+
+				if (catVal > 0) {
+					const subList = generateCategorySimulatedTransactions(cat.name, monthStr, catVal);
+					subList.forEach((tx) => {
+						txList.push({
+							date: tx.date,
+							payee: `[${cat.name}] ${tx.payee}`,
+							memo: tx.memo,
+							amount: tx.amount
+						});
+					});
+				}
+			});
+		}
+	} else {
+		const subList = generateCategorySimulatedTransactions(name, monthStr, absVal);
+		subList.forEach((tx) => {
+			txList.push({
+				date: tx.date,
+				payee: tx.payee,
+				memo: tx.memo,
+				amount: tx.amount
+			});
+		});
+	}
+
+	const mockAccounts = [
+		'Citi Custom Cash',
+		'Citi CostCo Visa Card',
+		'Citi Double Cash Card',
+		'Cash',
+		'Walmart OnePlus Card'
+	];
+	const finalSign = activityVal < 0 ? -1 : 1;
+	return txList
+		.map((tx, idx) => ({
+			...tx,
+			id: `mock-tx-${idx}`,
+			accountId: `mock-acc-${idx % mockAccounts.length}`,
+			accountName: mockAccounts[idx % mockAccounts.length],
+			amount: Math.abs(tx.amount) * finalSign
+		}))
+		.sort((a, b) => b.date.localeCompare(a.date));
+}
+
+export function getOrdinal(day: number): string {
+	const s = ['th', 'st', 'nd', 'rd'];
+	const v = day % 100;
+	return day + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+
+export function getTargetInspectorTexts(status: any, categories: Category[] = []) {
+	const goalType = status.goal_type;
+	const targetVal = status.perPeriodTarget ?? status.goal_target ?? 0;
+	const needsWhole = !!status.goal_needs_whole_amount;
+	const targetMonth = status.goal_target_month || status.raw_goal_target_month;
+	const goalDay = status.goal_day;
+	const goalCadence = status.goal_cadence ?? 1;
+	const goalFreq = status.goal_cadence_frequency ?? 1;
+
+	const formatted = `${targetVal < 0 ? '-' : ''}$${formatCurrency(Math.abs(targetVal))}`;
+	let behavior = '';
+	let byDate = '';
+
+	const category = status.category || categories.find((c) => c.category_id === status.category_id);
+	const catType = category?.type;
+
+	if (catType === 'creditCardPayment') {
+		if (goalType === 'TBD' && targetMonth) {
+			behavior = 'Pay Off Balance';
+			byDate = `By ${formatMonthHeader(targetMonth)}`;
+		} else {
+			behavior = `Pay ${formatted} Each Month`;
+			byDate = 'Credit Card Payoff Goal';
+		}
+		return { behavior, byDate };
+	}
+
+	if (goalType === 'TB') {
+		behavior = `Have a Balance of ${formatted}`;
+		byDate = 'Target Balance';
+		return { behavior, byDate };
+	}
+	if (goalType === 'TBD') {
+		behavior = `Have a Balance of ${formatted}`;
+		byDate = targetMonth ? `By ${formatMonthHeader(targetMonth)}` : 'Target Balance';
+		return { behavior, byDate };
+	}
+
+	const action = needsWhole ? 'Set Aside Another' : 'Refill Up To';
+
+	if (goalCadence === 0) {
+		const oneTimeAction = needsWhole ? 'Set Aside' : 'Fill Up To';
+		behavior = `${oneTimeAction} ${formatted}`;
+		byDate = targetMonth ? `By ${formatMonthHeader(targetMonth)}` : 'Custom Target';
+	} else if (goalCadence === 2) {
+		const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+		const dayName =
+			goalDay !== null && goalDay !== undefined && goalDay >= 0 && goalDay <= 6
+				? weekdays[goalDay]
+				: '';
+		const freqText = goalFreq > 1 ? `Every ${goalFreq} Weeks` : 'Each Week';
+		behavior = `${action} ${formatted} ${freqText}`;
+		byDate = dayName ? `Every ${dayName}` : 'Weekly Goal';
+	} else if (goalCadence === 1) {
+		if (goalFreq > 1 || targetMonth) {
+			const freqText = goalFreq > 1 ? `Every ${goalFreq} Months` : 'Each Month';
+			behavior = `${action} ${formatted} ${freqText}`;
+			byDate = targetMonth ? `By ${formatMonthHeader(targetMonth)}` : 'Monthly Goal';
+		} else {
+			behavior = `${action} ${formatted} Each Month`;
+			byDate =
+				goalDay !== null && goalDay !== undefined && goalDay > 0
+					? `By the ${getOrdinal(goalDay)} of the Month`
+					: 'By the Last Day of the Month';
+		}
+	} else if (goalCadence === 13) {
+		const freqText = goalFreq > 1 ? `Every ${goalFreq} Years` : 'Each Year';
+		behavior = `${action} ${formatted} ${freqText}`;
+		byDate = targetMonth
+			? `By ${formatMonthHeader(targetMonth)}`
+			: goalFreq > 1
+				? 'Multi-Year Goal'
+				: 'Yearly Goal';
+	} else if (goalCadence === 14) {
+		behavior = `${action} ${formatted} Every 2 Years`;
+		byDate = targetMonth ? `By ${formatMonthHeader(targetMonth)}` : 'Multi-Year Goal';
+	} else if (goalCadence >= 3 && goalCadence <= 12) {
+		const monthsInterval = goalCadence - 1;
+		const unit = monthsInterval === 1 ? 'Month' : 'Months';
+		behavior = `${action} ${formatted} Every ${monthsInterval} ${unit}`;
+		byDate = targetMonth ? `By ${formatMonthHeader(targetMonth)}` : 'Multi-Month Goal';
+	} else {
+		const monthsInterval = getCadenceMonths(goalCadence, goalFreq);
+		const unit = monthsInterval === 1 ? 'Month' : 'Months';
+		behavior = `${action} ${formatted} Every ${monthsInterval} ${unit}`;
+		byDate = targetMonth ? `By ${formatMonthHeader(targetMonth)}` : 'Multi-Month Goal';
+	}
+
+	return { behavior, byDate };
+}
+
+export function getAvailablePillClass(balance: number, tStatus: any, isSnoozed: boolean): string {
+	if (balance < -0.005) return 'negative';
+
+	const applies = tStatus?.appliesThisMonth ?? true;
+	const hasTarget =
+		applies &&
+		(tStatus?.hasTarget ??
+			!!(tStatus?.goal_type && tStatus.goal_type !== 'NONE' && (tStatus?.goal_target ?? 0) > 0));
+
+	if (hasTarget && !isSnoozed) {
+		const isOnTrack =
+			tStatus.isOnTrack ??
+			tStatus.isMet ??
+			(tStatus.monthlyNeedsMore ?? tStatus.needsMore ?? 0) <= 0.005;
+		if (!isOnTrack) {
+			return 'cautious goal';
+		}
+	}
+
+	if (hasTarget) return 'positive goal';
+	if (balance > 0.005) return 'positive';
+	return 'zero';
+}
+
+export function getAvailableTooltipText(
+	category: Category,
+	budget: any,
+	tStatus: any,
+	_monthStr: string
+): string {
+	const formattedBalance =
+		budget.balance < 0
+			? `-$${formatCurrency(Math.abs(budget.balance))}`
+			: `$${formatCurrency(budget.balance)}`;
+
+	if (
+		tStatus === null ||
+		!tStatus.goal_type ||
+		tStatus.goal_type === 'NONE' ||
+		tStatus.hasTarget === false
+	) {
+		return formattedBalance;
+	}
+
+	const totalGoal = tStatus.goal_target ?? category.goal_target ?? 0;
+	const monthlyShortfall = tStatus.monthlyNeedsMore ?? tStatus.needsMore ?? 0;
+	const isCompleted = !!(tStatus.isMet || tStatus.isFullyFunded || (tStatus.percent ?? 0) >= 100);
+	const isSnoozed = !!budget?.goal_snoozed_at;
+
+	let desc = '';
+	if (isCompleted) {
+		if (tStatus.goal_type === 'MF') {
+			desc = `You've funded your $${formatCurrency(totalGoal)} target for the month!`;
+		} else if (tStatus.goal_type === 'NEED') {
+			desc = tStatus.isDateBased
+				? `You've funded your $${formatCurrency(totalGoal)} target!`
+				: `You've funded your $${formatCurrency(totalGoal)} target for the month!`;
+		} else if (tStatus.goal_type === 'TB' || tStatus.goal_type === 'TBD') {
+			desc = `You've reached your $${formatCurrency(totalGoal)} target balance!`;
+		}
+	} else if (isSnoozed) {
+		desc = `Target snoozed for the month.`;
+	} else if (monthlyShortfall > 0.005) {
+		if (tStatus.goal_type === 'MF') {
+			desc = `Assign another $${formatCurrency(monthlyShortfall)} to fund your $${formatCurrency(totalGoal)} target for the month.`;
+		} else if (tStatus.goal_type === 'NEED') {
+			desc = tStatus.isDateBased
+				? `Assign another $${formatCurrency(monthlyShortfall)} to stay on track for your $${formatCurrency(totalGoal)} target.`
+				: `Assign another $${formatCurrency(monthlyShortfall)} to fund your $${formatCurrency(totalGoal)} target for the month.`;
+		} else if (tStatus.goal_type === 'TB') {
+			desc = `Assign another $${formatCurrency(monthlyShortfall)} to reach your $${formatCurrency(totalGoal)} target balance.`;
+		} else if (tStatus.goal_type === 'TBD') {
+			desc = `Assign another $${formatCurrency(monthlyShortfall)} to stay on track for your $${formatCurrency(totalGoal)} target balance.`;
+		}
+	} else {
+		desc =
+			tStatus.isDateBased && tStatus.goal_target_month
+				? `You're on track to fund your $${formatCurrency(totalGoal)} target by ${formatMonthHeader(tStatus.goal_target_month)}.`
+				: `You're on track to fund your $${formatCurrency(totalGoal)} target.`;
+	}
+
+	return desc ? `${formattedBalance} ${desc}` : formattedBalance;
+}
+
+export function getPreviousMonthStr(monthStr: string): string {
+	const [yStr, mStr, dStr] = monthStr.split('-');
+	let y = parseInt(yStr, 10);
+	let m = parseInt(mStr, 10);
+	m--;
+	if (m < 1) {
+		m = 12;
+		y--;
+	}
+	const hasDay = dStr !== undefined;
+	return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
+}
+
+export function getNextMonthStr(monthStr: string): string {
+	const [yStr, mStr, dStr] = monthStr.split('-');
+	let y = parseInt(yStr, 10);
+	let m = parseInt(mStr, 10);
+	m++;
+	if (m > 12) {
+		m = 1;
+		y++;
+	}
+	const hasDay = dStr !== undefined;
+	return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
+}
+
+/**
+ * Converts YNAB's `goal_cadence` (0..14) and `goal_cadence_frequency` into a month interval:
+ *   0  -> 0 (one-time / non-repeating target)
+ *   1  -> 1 * frequency (monthly or custom every N months)
+ *   2  -> 1 (weekly cadence evaluated per calendar month)
+ *   3..12 -> cadence - 1 months (legacy fixed presets: 3 = Every 2 Months .. 12 = Every 11 Months)
+ *   13 -> 12 * frequency (yearly or custom every N years)
+ *   14 -> 24 (legacy biennial preset: Every 2 Years)
+ */
+export function getCadenceMonths(
+	goal_cadence: number | null | undefined,
+	goal_cadence_frequency: number | null | undefined
+): number {
+	const cadence = goal_cadence ?? 1;
+	const frequency = Math.max(1, goal_cadence_frequency ?? 1);
+
+	if (cadence === 0) {
+		return 0;
+	}
+	if (cadence === 1) {
+		return frequency;
+	}
+	if (cadence === 2) {
+		return 1;
+	}
+	if (cadence >= 3 && cadence <= 12) {
+		return cadence - 1;
+	}
+	if (cadence === 13) {
+		return 12 * frequency;
+	}
+	if (cadence === 14) {
+		return 24;
+	}
+
+	return 12 * frequency;
+}
+
+export function getCycleStartMonth(targetMonthStr: string, cadenceMonths: number): string {
+	const safeCadence = Math.max(1, cadenceMonths);
+	const [yStr, mStr] = targetMonthStr.split('-');
+	let y = parseInt(yStr, 10);
+	let m = parseInt(mStr, 10);
+	m -= safeCadence - 1;
+	while (m < 1) {
+		m += 12;
+		y--;
+	}
+	return `${y}-${String(m).padStart(2, '0')}-01`;
+}
+
+export function getTrailing12Months(monthStr: string): string[] {
+	const monthsList: string[] = [];
+	let current = monthStr;
+	for (let i = 0; i < 12; i++) {
+		current = getPreviousMonthStr(current);
+		monthsList.push(current);
+	}
+	return monthsList;
+}
+
+function normalizeMonthStart(dateOrMonth?: string | null): string | null {
+	if (!dateOrMonth || typeof dateOrMonth !== 'string') return null;
+	const trimmed = dateOrMonth.trim();
+	if (trimmed.length < 7) return null;
+	const ym = trimmed.slice(0, 7);
+	if (!/^\d{4}-\d{2}$/.test(ym)) return null;
+	return `${ym}-01`;
+}
+
+/**
+ * Unified, single-source-of-truth target calculation engine shared across:
+ *   1. Budget grid cells & progress bars (`computeCellTargetStatusEngine`)
+ *   2. Category Inspector panel (`computeInspectorTargetStatusEngine`)
+ *   3. Auto-Assign ("Underfunded" & "Reduce Overfunding") (`calculateAutoAssignEngine`)
+ */
+export function computeUnifiedTargetStatus(
+	category: Category,
+	monthStr: string,
+	budgetLookupMap: Map<string, MonthlyBudget>
+) {
+	const {
+		goal_type,
+		goal_target,
+		goal_creation_month,
+		goal_created_on,
+		goal_target_month,
+		goal_needs_whole_amount,
+		goal_cadence,
+		goal_cadence_frequency,
+		goal_day,
+		category_id
+	} = category;
+
+	const normalizedViewMonth = normalizeMonthStart(monthStr) || monthStr;
+	const viewYm = normalizedViewMonth.slice(0, 7);
+
+	const budgetForMonth =
+		budgetLookupMap.get(`${category_id}_${monthStr}`) ||
+		budgetLookupMap.get(`${category_id}_${normalizedViewMonth}`);
+	const assigned = budgetForMonth ? safeNum(budgetForMonth.budgeted) : 0;
+	const activity = budgetForMonth ? safeNum(budgetForMonth.activity) : 0;
+	const balance = budgetForMonth ? safeNum(budgetForMonth.balance) : 0;
+
+	const prevMonth = getPreviousMonthStr(normalizedViewMonth);
+	const prevBudget = budgetLookupMap.get(`${category_id}_${prevMonth}`);
+	const prevBalance = prevBudget ? safeNum(prevBudget.balance) : 0;
+
+	const rawCategoryTarget =
+		goal_target !== null && goal_target !== undefined
+			? typeof goal_target === 'number' && !isNaN(goal_target)
+				? goal_target
+				: typeof goal_target === 'string'
+					? parseFloat(goal_target) || 0
+					: null
+			: null;
+
+	const mcbcTarget =
+		budgetForMonth &&
+		budgetForMonth.goal_target !== null &&
+		budgetForMonth.goal_target !== undefined
+			? safeNum(budgetForMonth.goal_target)
+			: null;
+
+	const hasTarget = !!(
+		goal_type &&
+		((rawCategoryTarget !== null && rawCategoryTarget > 0) ||
+			(mcbcTarget !== null && mcbcTarget > 0) ||
+			(category.type === 'creditCardPayment' && rawCategoryTarget !== null))
+	);
+
+	const rawCreationStr = goal_creation_month || goal_created_on || null;
+	const normalizedCreationMonth = normalizeMonthStart(rawCreationStr);
+	const appliesThisMonth =
+		hasTarget &&
+		(!normalizedCreationMonth || viewYm.localeCompare(normalizedCreationMonth.slice(0, 7)) >= 0);
+
+	// Per-period target entered by user (e.g. $50/week on Weekly, $1,200/year on Yearly)
+	const perPeriodTarget = rawCategoryTarget ?? mcbcTarget ?? 0;
+
+	// Effective target for the viewed month/cycle (e.g. $200 or $250 on Weekly; mcbc.goal_target when authoritative)
+	let effectiveTarget = perPeriodTarget;
+	if (hasTarget) {
+		if (goal_cadence === 2) {
+			const occurrences = countWeekdayOccurrencesInMonth(
+				normalizedViewMonth,
+				goal_day,
+				goal_cadence_frequency,
+				goal_created_on || goal_creation_month
+			);
+			const computedWeeklyMonthly = roundToCent(perPeriodTarget * occurrences);
+			effectiveTarget =
+				mcbcTarget !== null && mcbcTarget > 0 ? roundToCent(mcbcTarget) : computedWeeklyMonthly;
+		} else if (mcbcTarget !== null && mcbcTarget > 0) {
+			effectiveTarget = roundToCent(mcbcTarget);
+		}
+	}
+
+	// Resolve active cycle due month for date-based targets
+	const normalizedRawTargetMonth = normalizeMonthStart(goal_target_month);
+	let activeTargetMonthStr: string | null = normalizedRawTargetMonth;
+	let isDateBased = false;
+
+	if (normalizedRawTargetMonth && goal_cadence !== 2) {
+		const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
+		const [selY, selM] = normalizedViewMonth.split('-').map(Number);
+		const [tgtY, tgtM] = normalizedRawTargetMonth.split('-').map(Number);
+		if (!isNaN(selY) && !isNaN(selM) && !isNaN(tgtY) && !isNaN(tgtM)) {
+			isDateBased = true;
+			if (cadenceMonths > 0) {
+				let recurY = tgtY;
+				let recurM = tgtM;
+				while ((recurY - selY) * 12 + (recurM - selM) < 0) {
+					recurM += cadenceMonths;
+					while (recurM > 12) {
+						recurM -= 12;
+						recurY += 1;
+					}
+				}
+				activeTargetMonthStr = `${recurY}-${String(recurM).padStart(2, '0')}-01`;
+			} else {
+				// cadence === 0: one-time target does not advance past its due month
+				activeTargetMonthStr = normalizedRawTargetMonth;
+			}
+		}
+	}
+
+	// Cash rolled over into the viewed month (negative overspending never rolls forward in YNAB)
+	const currentRollover = Math.max(0, roundToCent(balance - assigned - activity));
+
+	let manualRequired = 0;
+	let overallFunded = 0;
+	let overallLeft = 0;
+	let creationBalance = 0;
+
+	if (appliesThisMonth && effectiveTarget > 0) {
+		if (isDateBased && activeTargetMonthStr) {
+			const [selY, selM] = normalizedViewMonth.split('-').map(Number);
+			const [tgtY, tgtM] = activeTargetMonthStr.split('-').map(Number);
+			const monthsDiffSigned = (tgtY - selY) * 12 + (tgtM - selM);
+
+			if (goal_type === 'NEED') {
+				if (monthsDiffSigned < 0) {
+					// Viewing a month strictly after a non-repeating (cadence === 0) NEED target
+					manualRequired = 0;
+					overallFunded = effectiveTarget;
+					overallLeft = 0;
+				} else {
+					const diffMonths = monthsDiffSigned + 1;
+					const cadenceMonths = getCadenceMonths(goal_cadence, goal_cadence_frequency);
+					const rawCycleStart =
+						cadenceMonths > 0
+							? getCycleStartMonth(activeTargetMonthStr, cadenceMonths)
+							: normalizedCreationMonth || normalizedViewMonth;
+
+					// Clamp cycle start to goal_creation_month so pre-creation assignments are never counted
+					const effectiveCycleStart =
+						normalizedCreationMonth &&
+						rawCycleStart.slice(0, 7).localeCompare(normalizedCreationMonth.slice(0, 7)) < 0
+							? normalizedCreationMonth
+							: rawCycleStart;
+
+					let preCycleBalance: number;
+					if (effectiveCycleStart.slice(0, 7) === viewYm) {
+						preCycleBalance = currentRollover;
+					} else {
+						const prevCycleMonth = getPreviousMonthStr(effectiveCycleStart);
+						const prevCycleBudget = budgetLookupMap.get(`${category_id}_${prevCycleMonth}`);
+						preCycleBalance = Math.max(0, prevCycleBudget ? safeNum(prevCycleBudget.balance) : 0);
+					}
+
+					let cycleStartingRollover = 0;
+					if (!goal_needs_whole_amount) {
+						cycleStartingRollover = preCycleBalance;
+					} else {
+						creationBalance = preCycleBalance;
+					}
+
+					let assignedPrior = 0;
+					let loopMonth = effectiveCycleStart;
+					let safety = 0;
+					while (loopMonth.slice(0, 7).localeCompare(viewYm) < 0 && safety < 240) {
+						const loopBudget = budgetLookupMap.get(`${category_id}_${loopMonth}`);
+						assignedPrior += loopBudget ? safeNum(loopBudget.budgeted) : 0;
+						loopMonth = getNextMonthStr(loopMonth);
+						safety++;
+					}
+
+					const fundedPrior = roundToCent(cycleStartingRollover + assignedPrior);
+					const remainingToFund = Math.max(0, roundToCent(effectiveTarget - fundedPrior));
+					manualRequired = ceilToCentFromDivision(remainingToFund, diffMonths);
+					overallFunded = Math.max(0, roundToCent(fundedPrior + assigned));
+					overallLeft = Math.max(0, roundToCent(effectiveTarget - overallFunded));
+				}
+			} else {
+				// TBD (or TB with date): balance target spread across remaining months using cent ceiling
+				const diffMonths = Math.max(1, monthsDiffSigned + 1);
+				const neededAmount = Math.max(
+					0,
+					roundToCent(effectiveTarget - (currentRollover + activity))
+				);
+				manualRequired = ceilToCentFromDivision(neededAmount, diffMonths);
+				overallFunded = Math.max(0, roundToCent(balance));
+				overallLeft = Math.max(0, roundToCent(effectiveTarget - overallFunded));
+			}
+		} else {
+			switch (goal_type) {
+				case 'MF':
+					manualRequired = roundToCent(effectiveTarget);
+					overallFunded = Math.max(0, roundToCent(assigned));
+					overallLeft = Math.max(0, roundToCent(effectiveTarget - overallFunded));
+					break;
+				case 'NEED':
+					if (goal_needs_whole_amount) {
+						manualRequired = roundToCent(effectiveTarget);
+						overallFunded = Math.max(0, roundToCent(assigned));
+						overallLeft = Math.max(0, roundToCent(effectiveTarget - overallFunded));
+					} else {
+						manualRequired = Math.max(0, roundToCent(effectiveTarget - currentRollover));
+						overallFunded = Math.max(0, roundToCent(currentRollover + assigned));
+						overallLeft = Math.max(0, roundToCent(effectiveTarget - overallFunded));
+					}
+					break;
+				case 'TB':
+				case 'TBD':
+					manualRequired = Math.max(0, roundToCent(effectiveTarget - (currentRollover + activity)));
+					overallFunded = Math.max(0, roundToCent(balance));
+					overallLeft = Math.max(0, roundToCent(effectiveTarget - overallFunded));
+					break;
+				default:
+					manualRequired = 0;
+					overallFunded = 0;
+					overallLeft = 0;
+					break;
+			}
+		}
+	}
+
+	const isSnoozed = !!budgetForMonth?.goal_snoozed_at;
+	const hasAuthoritativeMcbc =
+		appliesThisMonth &&
+		!!budgetForMonth &&
+		budgetForMonth.goal_under_funded !== null &&
+		budgetForMonth.goal_under_funded !== undefined &&
+		!(budgetForMonth as any)._scheduledAdjusted;
+
+	let required = manualRequired;
+	let monthlyNeedsMore = appliesThisMonth ? Math.max(0, roundToCent(manualRequired - assigned)) : 0;
+	let isOnTrack = appliesThisMonth ? monthlyNeedsMore <= 0.005 : false;
+
+	if (hasAuthoritativeMcbc && !isSnoozed) {
+		const rawUnderFunded = roundToCent(safeNum(budgetForMonth!.goal_under_funded));
+		if (rawUnderFunded > 0.005) {
+			required = roundToCent(assigned + rawUnderFunded);
+			monthlyNeedsMore = rawUnderFunded;
+			isOnTrack = false;
+		} else {
+			required = manualRequired > 0 ? Math.min(manualRequired, Math.max(0, assigned)) : 0;
+			monthlyNeedsMore = 0;
+			isOnTrack = true;
+		}
+		if (
+			budgetForMonth!.goal_overall_funded !== null &&
+			budgetForMonth!.goal_overall_funded !== undefined
+		) {
+			overallFunded = Math.max(0, roundToCent(safeNum(budgetForMonth!.goal_overall_funded)));
+		}
+		if (
+			budgetForMonth!.goal_overall_left !== null &&
+			budgetForMonth!.goal_overall_left !== undefined
+		) {
+			overallLeft = Math.max(0, roundToCent(safeNum(budgetForMonth!.goal_overall_left)));
+		}
+	}
+
+	const isTrueBalanceGoal = goal_type === 'TB' || goal_type === 'TBD';
+	const isDateBasedNeed = goal_type === 'NEED' && isDateBased;
+	const isRefillGoal = goal_type === 'NEED' && goal_needs_whole_amount === false && !isDateBased;
+	// Goals whose Inspector breakdown tracks cumulative target (TB, TBD, and multi-month/date NEED)
+	const isBalanceGoal = isTrueBalanceGoal || isDateBasedNeed;
+
+	const overallNeedsMore = appliesThisMonth
+		? isTrueBalanceGoal
+			? Math.max(0, roundToCent(effectiveTarget - Math.max(0, balance)))
+			: isDateBasedNeed
+				? overallLeft
+				: monthlyNeedsMore
+		: 0;
+
+	const isMet = appliesThisMonth
+		? isTrueBalanceGoal
+			? Math.round(balance * 100) >= Math.round(effectiveTarget * 100)
+			: isDateBasedNeed
+				? overallNeedsMore <= 0.005
+				: isOnTrack
+		: false;
+
+	const isFullyFunded = isMet;
+
+	// Floor percentage so 99.6% never masquerades as 100% while still underfunded
+	let calculatedPercent = 0;
+	if (appliesThisMonth) {
+		if (isTrueBalanceGoal) {
+			calculatedPercent =
+				effectiveTarget > 0
+					? Math.max(
+							0,
+							Math.min(100, Math.floor((Math.max(0, balance) / effectiveTarget) * 100 + 1e-6))
+						)
+					: isMet
+						? 100
+						: 0;
+		} else if (goal_type === 'NEED') {
+			calculatedPercent =
+				effectiveTarget > 0
+					? Math.max(0, Math.min(100, Math.floor((overallFunded / effectiveTarget) * 100 + 1e-6)))
+					: isMet
+						? 100
+						: 0;
+		} else {
+			calculatedPercent =
+				required > 0
+					? Math.max(0, Math.min(100, Math.floor((Math.max(0, assigned) / required) * 100 + 1e-6)))
+					: isMet
+						? 100
+						: 0;
+		}
+	}
+
+	let percent = calculatedPercent;
+	if (
+		hasAuthoritativeMcbc &&
+		!isSnoozed &&
+		budgetForMonth!.goal_percentage_complete !== null &&
+		budgetForMonth!.goal_percentage_complete !== undefined
+	) {
+		const rawPct = safeNum(budgetForMonth!.goal_percentage_complete);
+		percent =
+			rawPct > 0
+				? Math.max(0, Math.min(100, Math.floor(rawPct + 1e-6)))
+				: isMet
+					? 100
+					: calculatedPercent;
+	} else if (isMet && percent < 100) {
+		percent = 100;
+	}
+
+	const isFutureGoal = !!(
+		isDateBased &&
+		activeTargetMonthStr &&
+		viewYm.localeCompare(activeTargetMonthStr.slice(0, 7)) < 0
+	);
+
+	return {
+		category,
+		category_id,
+		hasTarget,
+		appliesThisMonth,
+		isGroupTarget: false,
+		goal_type: hasTarget ? goal_type : 'NONE',
+		raw_goal_type: goal_type ?? null,
+		goal_target: effectiveTarget,
+		perPeriodTarget,
+		goal_creation_month: goal_creation_month ?? null,
+		goal_created_on: goal_created_on || goal_creation_month || null,
+		goal_target_month: activeTargetMonthStr,
+		raw_goal_target_month: goal_target_month ?? null,
+		goal_needs_whole_amount: goal_needs_whole_amount ?? false,
+		goal_cadence: goal_cadence ?? null,
+		goal_cadence_frequency: goal_cadence_frequency ?? null,
+		goal_day: goal_day ?? null,
+		creationBalance,
+		assigned,
+		activity,
+		balance,
+		prevBalance,
+		overallFunded,
+		overallLeft,
+		required,
+		isMet,
+		isOnTrack,
+		isTrueBalanceGoal,
+		isDateBasedNeed,
+		isRefillGoal,
+		isBalanceGoal,
+		needsMore: isBalanceGoal ? overallNeedsMore : monthlyNeedsMore,
+		monthlyNeedsMore,
+		overallNeedsMore,
+		percent,
+		isFullyFunded,
+		isDateBased,
+		isFutureGoal,
+		goal_snoozed_at: budgetForMonth?.goal_snoozed_at || null
+	};
+}
+
+export function computeCellTargetStatusEngine(
+	category: Category,
+	monthStr: string,
+	categories: Category[],
+	budgetLookupMap: Map<string, MonthlyBudget>
+) {
+	const groupCats = categories.filter(
+		(c) => c.group_id === category.group_id && !c.hidden && !c.deleted
+	);
+	const groupSettings = getGroupCompanionSettings(groupCats);
+	if (groupSettings.groupTargetType) {
+		return null;
+	}
+
+	const unified = computeUnifiedTargetStatus(category, monthStr, budgetLookupMap);
+
+	if (!unified.hasTarget) {
+		return {
+			hasTarget: false,
+			isGroupTarget: false,
+			goal_type: 'NONE',
+			goal_target: 0,
+			perPeriodTarget: 0,
+			isMet: true,
+			isOnTrack: true,
+			percent: 0,
+			isFutureGoal: false,
+			isFullyFunded: true,
+			assigned: unified.assigned,
+			balance: unified.balance,
+			required: 0,
+			needsMore: 0,
+			monthlyNeedsMore: 0,
+			goal_needs_whole_amount: false
+		};
+	}
+
+	// Before target creation month, cell renders as having no active target
+	if (!unified.appliesThisMonth) {
+		return null;
+	}
+
+	return {
+		...unified,
+		// Cell progress bar and cell tooltip always display this month's funding shortfall
+		needsMore: unified.monthlyNeedsMore
+	};
+}
+
+export function computeInspectorTargetStatusEngine(
+	category: Category,
+	monthStr: string,
+	budgetLookupMap: Map<string, MonthlyBudget>
+) {
+	const unified = computeUnifiedTargetStatus(category, monthStr, budgetLookupMap);
+	return {
+		...unified,
+		goal_type: unified.raw_goal_type
+	};
+}
+
+export function calculateAutoAssignEngine(
+	catId: string,
+	monthStr: string,
+	option: string,
+	categories: Category[],
+	budgetLookupMap: Map<string, MonthlyBudget>,
+	rawMonthlyBudgetsMap: Map<string, MonthlyBudget>
+): number {
+	const category = categories.find((c) => c.category_id === catId);
+	if (!category) return 0;
+
+	const prevMonth = getPreviousMonthStr(monthStr);
+
+	if (option === 'reset_assigned') {
+		return 0;
+	}
+
+	if (option === 'reset_available') {
+		const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
+		const prevBalance = prevBudget ? safeNum(prevBudget.balance) : 0;
+		const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
+		const activity = currBudget ? safeNum(currBudget.activity) : 0;
+		return roundToCent(-(prevBalance + activity));
+	}
+
+	if (option === 'reduce_overfunding' || option === 'underfunded') {
+		const unified = computeUnifiedTargetStatus(category, monthStr, budgetLookupMap);
+		if (!unified.hasTarget || !unified.appliesThisMonth) {
+			return 0;
+		}
+
+		if (option === 'underfunded') {
+			if (unified.goal_snoozed_at) {
+				return 0;
+			}
+			return unified.monthlyNeedsMore;
+		}
+
+		// reduce_overfunding: reduce current month's budgeted down to required
+		return Math.max(0, roundToCent(unified.assigned - unified.required));
+	}
+
+	if (option === 'assigned_last') {
+		const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
+		return prevBudget ? roundToCent(safeNum(prevBudget.budgeted)) : 0;
+	}
+
+	if (option === 'spent_last') {
+		const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
+		return prevBudget ? roundToCent(Math.abs(safeNum(prevBudget.activity))) : 0;
+	}
+
+	if (option === 'avg_assigned') {
+		const trailing = getTrailing12Months(monthStr);
+		let sum = 0;
+		let count = 0;
+		for (const m of trailing) {
+			const key = `${catId}_${m}`;
+			if (rawMonthlyBudgetsMap.has(key)) {
+				const b = budgetLookupMap.get(key);
+				sum += b ? safeNum(b.budgeted) : 0;
+				count++;
+			}
+		}
+		if (count === 0) return 0;
+		return roundToCent(sum / count);
+	}
+
+	if (option === 'avg_spent') {
+		const trailing = getTrailing12Months(monthStr);
+		let sum = 0;
+		let count = 0;
+		for (const m of trailing) {
+			const key = `${catId}_${m}`;
+			if (rawMonthlyBudgetsMap.has(key)) {
+				const b = budgetLookupMap.get(key);
+				sum += b ? Math.abs(safeNum(b.activity)) : 0;
+				count++;
+			}
+		}
+		if (count === 0) return 0;
+		return roundToCent(sum / count);
+	}
+
+	return 0;
+}

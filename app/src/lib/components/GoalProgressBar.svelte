@@ -1,21 +1,30 @@
 <script lang="ts">
-	import { formatCurrency, formatMonthHeader, formatCurrencyWithSymbol } from '$lib/utils';
+	import { formatMonthHeader, formatCurrencyWithSymbol } from '$lib/utils';
 
 	interface TargetStatus {
 		goal_type: 'MF' | 'NEED' | 'TB' | 'TBD' | string;
 		isMet: boolean;
 		isOnTrack?: boolean;
+		isTrueBalanceGoal?: boolean;
+		isDateBasedNeed?: boolean;
+		isRefillGoal?: boolean;
 		isBalanceGoal?: boolean;
+		isDateBased?: boolean;
 		percent: number;
 		isFutureGoal: boolean;
 		isFullyFunded: boolean;
 		assigned: number;
 		balance?: number;
+		overallFunded?: number;
 		required: number;
 		needsMore: number;
+		monthlyNeedsMore?: number;
 		goal_target: number;
+		perPeriodTarget?: number;
 		goal_target_month?: string | null;
 		goal_day?: number | null;
+		goal_cadence?: number | null;
+		goal_cadence_frequency?: number | null;
 		goal_needs_whole_amount?: boolean | null;
 		creationBalance?: number;
 	}
@@ -41,49 +50,79 @@
 		effectiveGoalType !== 'NONE' || Math.abs(budget.activity) > 0.005
 	);
 
-	function getGoalDescriptionTexts(): { behavior: string; byDate: string } {
+	interface GoalDescriptionParts {
+		prefix: string;
+		boldAmount?: string;
+		suffix?: string;
+		byDate: string;
+	}
+
+	interface GoalStatusParts {
+		highlight?: string;
+		highlightTabular?: boolean;
+		prefix?: string;
+		boldAmount?: string;
+		middle?: string;
+		boldSecondAmount?: string;
+		suffix?: string;
+	}
+
+	function getGoalDescriptionParts(): GoalDescriptionParts {
 		const goalType = category?.goal_type ?? tStatus.goal_type;
-		const targetVal = category?.goal_target ?? tStatus.goal_target;
+		const targetVal = tStatus.perPeriodTarget ?? category?.goal_target ?? tStatus.goal_target;
 		const needsWhole =
 			category?.goal_needs_whole_amount ?? tStatus.goal_needs_whole_amount ?? false;
-		const cadence = category?.goal_cadence ?? 1;
-		const frequency = category?.goal_cadence_frequency ?? 1;
-		const targetMonth = category?.goal_target_month ?? tStatus.goal_target_month;
+		const cadence = category?.goal_cadence ?? tStatus.goal_cadence ?? 1;
+		const frequency = category?.goal_cadence_frequency ?? tStatus.goal_cadence_frequency ?? 1;
+		const targetMonth = tStatus.goal_target_month ?? category?.goal_target_month;
 		const dayOfWeek = category?.goal_day ?? tStatus.goal_day;
 		const catType = category?.type;
 
-		const formattedAmount = `<span class="font-bold text-slate-200">${formatCurrencyWithSymbol(targetVal)}</span>`;
-		let behavior = '';
-		let byDate = '';
+		const formattedAmount = formatCurrencyWithSymbol(targetVal);
 
 		// 1. Credit Card Payoff
 		if (catType === 'creditCardPayment') {
 			if (goalType === 'TBD' && targetMonth) {
-				behavior = 'Pay off balance';
-				byDate = `by ${formatMonthHeader(targetMonth)}`;
+				return {
+					prefix: 'Pay off balance',
+					byDate: `by ${formatMonthHeader(targetMonth)}`
+				};
 			} else {
-				behavior = `Pay ${formattedAmount} monthly`;
-				byDate = 'Credit Card Payoff';
+				return {
+					prefix: 'Pay ',
+					boldAmount: formattedAmount,
+					suffix: ' monthly',
+					byDate: 'Credit Card Payoff'
+				};
 			}
-			return { behavior, byDate };
 		}
 
 		// 2. Target Balance
 		if (goalType === 'TB') {
-			behavior = `Have a balance of ${formattedAmount}`;
-			byDate = 'Target Balance';
-			return { behavior, byDate };
+			return {
+				prefix: 'Have a balance of ',
+				boldAmount: formattedAmount,
+				byDate: 'Target Balance'
+			};
 		}
 		if (goalType === 'TBD') {
-			behavior = `Have a balance of ${formattedAmount}`;
-			byDate = targetMonth ? `by ${formatMonthHeader(targetMonth)}` : 'Target Balance';
-			return { behavior, byDate };
+			return {
+				prefix: 'Have a balance of ',
+				boldAmount: formattedAmount,
+				byDate: targetMonth ? `by ${formatMonthHeader(targetMonth)}` : 'Target Balance'
+			};
 		}
 
 		// 3. Set aside another vs Refill up to
-		const action = needsWhole ? 'Set aside another' : 'Refill up to';
+		const action = needsWhole ? 'Set aside another ' : 'Refill up to ';
 
-		if (cadence === 2) {
+		if (cadence === 0) {
+			return {
+				prefix: needsWhole ? 'Set aside ' : 'Fill up to ',
+				boldAmount: formattedAmount,
+				byDate: targetMonth ? `by ${formatMonthHeader(targetMonth)}` : ''
+			};
+		} else if (cadence === 2) {
 			// Weekly
 			const weekdays = [
 				'Sunday',
@@ -99,32 +138,64 @@
 					? weekdays[dayOfWeek]
 					: '';
 			const freqText = frequency > 1 ? `every ${frequency} weeks` : 'weekly';
-			behavior = `${action} ${formattedAmount} ${freqText}`;
-			byDate = dayName ? `every ${dayName}s` : '';
+			return {
+				prefix: action,
+				boldAmount: formattedAmount,
+				suffix: ` ${freqText}`,
+				byDate: dayName ? `every ${dayName}` : ''
+			};
 		} else if (cadence === 1) {
-			// Monthly
-			const freqText = frequency > 1 ? `every ${frequency} months` : 'each month';
-			behavior = `${action} ${formattedAmount} ${freqText}`;
-			const dueDay = dayOfWeek !== null && dayOfWeek !== undefined && dayOfWeek > 0 ? dayOfWeek : 1;
-			byDate = `by the ${getOrdinal(dueDay)} of the month`;
-		} else if (cadence === 12) {
-			// Yearly
-			const freqText = frequency > 1 ? `every ${frequency} years` : 'yearly';
-			behavior = `${action} ${formattedAmount} ${freqText}`;
-			byDate = targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : '';
+			if (frequency > 1 || targetMonth) {
+				const freqText = frequency > 1 ? `every ${frequency} months` : 'each month';
+				return {
+					prefix: action,
+					boldAmount: formattedAmount,
+					suffix: ` ${freqText}`,
+					byDate: targetMonth ? `by ${formatMonthHeader(targetMonth)}` : ''
+				};
+			}
+			return {
+				prefix: action,
+				boldAmount: formattedAmount,
+				suffix: ' each month',
+				byDate:
+					dayOfWeek !== null && dayOfWeek !== undefined && dayOfWeek > 0
+						? `by the ${getOrdinal(dayOfWeek)} of the month`
+						: 'by the last day of the month'
+			};
 		} else if (cadence === 13) {
-			// Custom in years
-			const freqText = frequency > 1 ? `every ${frequency} years` : 'every year';
-			behavior = `${action} ${formattedAmount} ${freqText}`;
-			byDate = '';
+			const freqText = frequency > 1 ? `every ${frequency} years` : 'yearly';
+			return {
+				prefix: action,
+				boldAmount: formattedAmount,
+				suffix: ` ${freqText}`,
+				byDate: targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : ''
+			};
+		} else if (cadence === 14) {
+			return {
+				prefix: action,
+				boldAmount: formattedAmount,
+				suffix: ' every 2 years',
+				byDate: targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : ''
+			};
+		} else if (cadence >= 3 && cadence <= 12) {
+			const monthsInterval = cadence - 1;
+			const unit = monthsInterval === 1 ? 'month' : 'months';
+			return {
+				prefix: action,
+				boldAmount: formattedAmount,
+				suffix: ` every ${monthsInterval} ${unit}`,
+				byDate: targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : ''
+			};
 		} else {
-			// Multi-month period
-			const unit = cadence === 1 ? 'month' : 'months';
-			behavior = `${action} ${formattedAmount} every ${cadence} ${unit}`;
-			byDate = targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : '';
+			const monthsInterval = Math.max(1, frequency * 12);
+			return {
+				prefix: action,
+				boldAmount: formattedAmount,
+				suffix: ` every ${monthsInterval} months`,
+				byDate: targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : ''
+			};
 		}
-
-		return { behavior, byDate };
 	}
 
 	interface Segment {
@@ -156,9 +227,10 @@
 		return day + (s[(v - 20) % 10] || s[v] || s[0]);
 	}
 
-	function getGoalStatusHTML(): string {
+	function getGoalStatusParts(): GoalStatusParts | null {
 		const { goal_target, isMet, needsMore } = tStatus;
-		const { budgeted, activity, balance } = budget;
+		const isOnTrackOrMet = !!(tStatus.isOnTrack ?? isMet);
+		const { activity, balance } = budget;
 		const spending = Math.max(0, -activity);
 		const target = goal_target;
 
@@ -168,69 +240,94 @@
 		if (effectiveGoalType === 'NONE') {
 			if (isOverspent) {
 				const fundedAmount = Math.max(0, balance + spending);
-				return `<span class="highlighted-message-part">Overspent</span>. ${formatCurrencyWithSymbol(spending)} of ${formatCurrencyWithSymbol(fundedAmount)}`;
+				return {
+					highlight: 'Overspent',
+					prefix: '. ',
+					boldAmount: formatCurrencyWithSymbol(spending),
+					middle: ' of ',
+					boldSecondAmount: formatCurrencyWithSymbol(fundedAmount)
+				};
 			}
 			if (isFullySpent) {
-				return `<span class="highlighted-message-part">Fully Spent</span>`;
+				return { highlight: 'Fully Spent' };
 			}
 			if (spending > 0.005) {
-				return `Spent ${formatCurrencyWithSymbol(spending)} of ${formatCurrencyWithSymbol(balance + spending)}`;
+				return {
+					prefix: 'Spent ',
+					boldAmount: formatCurrencyWithSymbol(spending),
+					middle: ' of ',
+					boldSecondAmount: formatCurrencyWithSymbol(balance + spending)
+				};
 			}
-			return '';
+			return null;
 		}
 
 		if (isOverspent) {
 			const fundedAmount = Math.max(0, balance + spending);
-			return `<span class="highlighted-message-part">Overspent</span>. ${formatCurrencyWithSymbol(spending)} of ${formatCurrencyWithSymbol(fundedAmount)}`;
+			return {
+				highlight: 'Overspent',
+				prefix: '. ',
+				boldAmount: formatCurrencyWithSymbol(spending),
+				middle: ' of ',
+				boldSecondAmount: formatCurrencyWithSymbol(fundedAmount)
+			};
 		}
 
 		if (isFullySpent) {
-			return `<span class="highlighted-message-part">Fully Spent</span>`;
+			return { highlight: 'Fully Spent' };
 		}
 
-		if (isMet || needsMore <= 0.005) {
+		if (isOnTrackOrMet || needsMore <= 0.005) {
+			const label = !isMet && tStatus.isOnTrack ? 'On Track' : 'Funded';
 			if (spending > 0.005) {
-				const label = tStatus.isFutureGoal ? 'On Track' : 'Funded';
-				return `<span class="highlighted-message-part">${label}</span>. Spent ${formatCurrencyWithSymbol(spending)} of ${formatCurrencyWithSymbol(balance + spending)}`;
+				return {
+					highlight: label,
+					prefix: '. Spent ',
+					boldAmount: formatCurrencyWithSymbol(spending),
+					middle: ' of ',
+					boldSecondAmount: formatCurrencyWithSymbol(balance + spending)
+				};
 			} else {
-				const label = tStatus.isFutureGoal ? 'On Track' : 'Funded';
-				return `<span class="highlighted-message-part">${label}</span>`;
+				return { highlight: label };
 			}
 		}
 
 		// Underfunded (needsMore > 0.005)
 		if (spending > 0.005) {
-			if (effectiveGoalType === 'NEED') {
-				return `Spent ${formatCurrencyWithSymbol(spending)} of ${formatCurrencyWithSymbol(target)}`;
-			} else {
-				return `Spent ${formatCurrencyWithSymbol(spending)} of ${formatCurrencyWithSymbol(balance + spending)}`;
-			}
+			const denominator = effectiveGoalType === 'NEED' ? target : balance + spending;
+			return {
+				prefix: 'Spent ',
+				boldAmount: formatCurrencyWithSymbol(spending),
+				middle: ' of ',
+				boldSecondAmount: formatCurrencyWithSymbol(denominator)
+			};
 		}
 
 		// No spending, underfunded
-		let dueDateText = 'this month';
-		if (tStatus.goal_target_month) {
-			dueDateText = `by ${formatMonthHeader(tStatus.goal_target_month)}`;
-		} else if (tStatus.goal_day) {
-			dueDateText = `by the ${getOrdinal(tStatus.goal_day)}`;
-		}
-
-		return `<span class="highlighted-message-part">${formatCurrencyWithSymbol(needsMore)}</span> more needed ${dueDateText}`;
+		return getNeededSubParts();
 	}
 
-	function getNeededSubHTML(): string {
+	function getNeededSubParts(): GoalStatusParts {
 		const { needsMore } = tStatus;
+		const cadence = category?.goal_cadence ?? tStatus.goal_cadence ?? 1;
 		let dueDateText = 'this month';
-		if (tStatus.goal_target_month) {
-			dueDateText = `by ${formatMonthHeader(tStatus.goal_target_month)}`;
-		} else if (tStatus.goal_day) {
+		if (cadence === 2) {
+			dueDateText = 'this month';
+		} else if (!tStatus.goal_target_month && tStatus.goal_day && tStatus.goal_day > 0) {
 			dueDateText = `by the ${getOrdinal(tStatus.goal_day)}`;
+		} else if (tStatus.goal_target_month && !tStatus.isFutureGoal) {
+			dueDateText = `by ${formatMonthHeader(tStatus.goal_target_month)}`;
 		}
-		return `<span class="highlighted-message-part">${formatCurrencyWithSymbol(needsMore)}</span> more needed ${dueDateText}`;
+		return {
+			highlight: formatCurrencyWithSymbol(needsMore),
+			highlightTabular: true,
+			suffix: ` more needed ${dueDateText}`
+		};
 	}
 
 	function computeSections(): Section[] {
 		const { goal_type, goal_target, isMet, goal_needs_whole_amount } = tStatus;
+		const isFundedThisMonth = !!(tStatus.isOnTrack ?? isMet);
 		const { budgeted, activity, balance } = budget;
 
 		// No target → empty bar (unless goal_type === 'NONE')
@@ -247,8 +344,10 @@
 		const spending = Math.max(0, -activity); // positive dollars spent
 		const isOverspent = balance < -0.005;
 
-		const color = isMet ? 'is-fully-funded' : 'is-partially-funded';
-		const spentColor = isMet ? 'is-fully-funded-spending' : 'is-partially-funded-spending';
+		const color = isFundedThisMonth ? 'is-fully-funded' : 'is-partially-funded';
+		const spentColor = isFundedThisMonth
+			? 'is-fully-funded-spending'
+			: 'is-partially-funded-spending';
 
 		// ── CASE 0: NO TARGET CATEGORY ──────────────────────────────────────────
 		if (goal_type === 'NONE') {
@@ -358,33 +457,59 @@
 		const prev = Math.max(0, balance - budgeted - activity); // = balance - budgeted + spending
 		const creationBal = tStatus.creationBalance ?? 0;
 
-		// Classify target type using pre-computed target status metadata
-		const isBalanceGoal = tStatus.isBalanceGoal ?? (goal_type === 'TB' || goal_type === 'TBD');
+		const isTrueBalance = tStatus.isTrueBalanceGoal ?? (goal_type === 'TB' || goal_type === 'TBD');
+		const isDateNeed = tStatus.isDateBasedNeed ?? (goal_type === 'NEED' && !!tStatus.isDateBased);
+		const isMonthlyOrWeeklyRefill =
+			tStatus.isRefillGoal ??
+			(goal_type === 'NEED' && !goal_needs_whole_amount && !tStatus.isDateBased);
 
-		// --- BALANCE GOALS (TB, TBD, refill NEED, yearly date NEED) ---
-		if (isBalanceGoal) {
-			if (creationBal > 0.005) {
+		// --- 2A: TRUE BALANCE GOALS (TB, TBD) ---
+		if (isTrueBalance) {
+			return [
+				{
+					flex: 100,
+					segments: tStatus.percent > 0.005 ? [{ cls: color, width: tStatus.percent }] : []
+				}
+			];
+		}
+
+		// --- 2B: DATE-BASED NEED GOALS (Multi-Month / Yearly Set Aside or Refill) ---
+		if (isDateNeed) {
+			if (goal_needs_whole_amount && creationBal > 0.005) {
 				const pool = creationBal + target;
 				const flex1 = (creationBal / pool) * 100;
 				const flex2 = (target / pool) * 100;
-				const savedAboveCreation = Math.max(0, balance - creationBal);
-				const fill2 = Math.min(100, (savedAboveCreation / target) * 100);
+				const fundedCycle = tStatus.overallFunded ?? Math.max(0, balance - creationBal);
+				const fill2 = Math.min(100, (fundedCycle / target) * 100);
 
 				return [
 					{ flex: flex1, segments: [{ cls: color, width: 100 }] },
 					{ flex: flex2, segments: fill2 > 0.005 ? [{ cls: color, width: fill2 }] : [] }
 				];
-			} else {
-				return [
-					{
-						flex: 100,
-						segments: tStatus.percent > 0.005 ? [{ cls: color, width: tStatus.percent }] : []
-					}
-				];
 			}
+			return [
+				{
+					flex: 100,
+					segments: tStatus.percent > 0.005 ? [{ cls: color, width: tStatus.percent }] : []
+				}
+			];
 		}
 
-		// --- WHOLE-AMOUNT (MF / NEED with whole_amount) ---
+		// --- 2C: MONTHLY / WEEKLY REFILL GOALS (rollover counts toward target) ---
+		if (isMonthlyOrWeeklyRefill) {
+			const totalAvailableBeforeSpending = Math.max(0, balance + spending);
+			const pool = Math.max(target, totalAvailableBeforeSpending);
+			const segs: Segment[] = [];
+			if (spending > 0.005 && pool > 0) {
+				segs.push({ cls: spentColor, width: Math.min(100, (spending / pool) * 100) });
+			}
+			if (balance > 0.005 && pool > 0) {
+				segs.push({ cls: color, width: Math.min(100, (balance / pool) * 100) });
+			}
+			return [{ flex: 100, segments: segs }];
+		}
+
+		// --- 2D: WHOLE-AMOUNT MONTHLY / WEEKLY GOALS (MF, Set Aside Another) ---
 		const hasPrev = prev > 0.005;
 
 		if (hasPrev) {
@@ -412,7 +537,7 @@
 					width: (spendFromCurrent / target) * 100
 				});
 			}
-			const remainCurrent = isMet
+			const remainCurrent = isFundedThisMonth
 				? Math.max(0, target - spendFromCurrent)
 				: Math.max(0, budgeted - spendFromCurrent);
 			if (remainCurrent > 0.005) {
@@ -431,7 +556,9 @@
 					width: (spending / target) * 100
 				});
 			}
-			const remaining = isMet ? Math.max(0, target - spending) : Math.max(0, budgeted - spending);
+			const remaining = isFundedThisMonth
+				? Math.max(0, target - spending)
+				: Math.max(0, budgeted - spending);
 			if (remaining > 0.005) {
 				segs.push({ cls: color, width: (remaining / target) * 100 });
 			} else if (segs.length === 0 && budgeted > 0.005) {
@@ -487,40 +614,66 @@
 
 	<!-- Tooltip popup expanding on hover -->
 	{#if shouldShowTooltip}
+		{@const statusParts = getGoalStatusParts()}
 		<div
-			class="pointer-events-none absolute left-1/2 z-[500] w-60 -translate-x-1/2 scale-95 rounded-2xl border border-slate-800/80 bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-0 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none group-hover/tbar:scale-100 group-hover/tbar:opacity-100 {opensDown
+			class="goal-tooltip-popover pointer-events-none absolute left-1/2 z-[500] w-60 -translate-x-1/2 scale-95 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-0 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none group-hover/tbar:scale-100 group-hover/tbar:opacity-100 {opensDown
 				? 'top-full mt-2.5'
 				: 'bottom-full mb-2.5'}"
 		>
 			<div
-				class="flex items-center justify-between text-[9px] font-extrabold tracking-widest text-slate-400 uppercase"
+				class="flex items-center justify-between text-[9px] font-extrabold tracking-widest text-[var(--ynab-color-text-secondary)] uppercase"
 			>
 				<span>Category Status</span>
 				{#if effectiveGoalType !== 'NONE'}
 					<span
 						class="{(tStatus.isOnTrack ?? tStatus.isMet)
-							? 'bg-emerald-500/10 text-emerald-400'
-							: 'bg-amber-500/10 text-amber-400'} rounded px-1.5 py-0.5 font-extrabold"
+							? 'bg-emerald-500/10 text-[var(--ynab-color-positive)]'
+							: 'bg-amber-500/10 text-[var(--ynab-color-warning)]'} rounded px-1.5 py-0.5 font-extrabold tabular-nums"
 						>{tStatus.percent}%</span
 					>
 				{/if}
 			</div>
-			<div class="mt-1.5 text-[12px] text-slate-200">
-				{@html getGoalStatusHTML()}
-			</div>
+			{#if statusParts}
+				<div class="mt-1.5 text-[12px] text-[var(--ynab-color-text-primary)]">
+					{#if statusParts.highlight}<strong
+							class="highlighted-message-part font-bold text-[var(--ynab-color-text-primary)] {statusParts.highlightTabular
+								? 'tabular-nums'
+								: ''}">{statusParts.highlight}</strong
+						>{/if}{#if statusParts.prefix}<span>{statusParts.prefix}</span
+						>{/if}{#if statusParts.boldAmount}<strong
+							class="font-bold text-[var(--ynab-color-text-primary)] tabular-nums"
+							>{statusParts.boldAmount}</strong
+						>{/if}{#if statusParts.middle}<span>{statusParts.middle}</span
+						>{/if}{#if statusParts.boldSecondAmount}<strong
+							class="font-bold text-[var(--ynab-color-text-primary)] tabular-nums"
+							>{statusParts.boldSecondAmount}</strong
+						>{/if}{#if statusParts.suffix}<span>{statusParts.suffix}</span>{/if}
+				</div>
+			{/if}
 			{#if Math.max(0, -budget.activity) > 0.005 && tStatus.needsMore > 0.005}
-				<div class="mt-1 text-[11px] text-slate-400">
-					{@html getNeededSubHTML()}
+				{@const neededSub = getNeededSubParts()}
+				<div class="mt-1 text-[11px] text-[var(--ynab-color-text-secondary)]">
+					{#if neededSub.highlight}<strong
+							class="highlighted-message-part font-bold text-[var(--ynab-color-text-primary)] tabular-nums"
+							>{neededSub.highlight}</strong
+						>{/if}{#if neededSub.suffix}<span>{neededSub.suffix}</span>{/if}
 				</div>
 			{/if}
 			{#if effectiveGoalType !== 'NONE'}
-				{@const desc = getGoalDescriptionTexts()}
+				{@const desc = getGoalDescriptionParts()}
 				<div
-					class="mt-1.5 border-t border-slate-800/80 pt-1.5 text-[10px] leading-normal font-semibold text-slate-400"
+					class="mt-1.5 border-t border-[var(--ynab-border-default)] pt-1.5 text-[10px] leading-normal font-semibold text-[var(--ynab-color-text-secondary)]"
 				>
-					<div>{@html desc.behavior}</div>
+					<div>
+						<span>{desc.prefix}</span>{#if desc.boldAmount}<strong
+								class="font-bold text-[var(--ynab-color-text-primary)] tabular-nums"
+								>{desc.boldAmount}</strong
+							>{/if}{#if desc.suffix}<span>{desc.suffix}</span>{/if}
+					</div>
 					{#if desc.byDate}
-						<div class="mt-0.5 text-[9px] text-slate-500">{desc.byDate}</div>
+						<div class="mt-0.5 text-[9px] text-[var(--ynab-color-text-secondary)] opacity-80">
+							{desc.byDate}
+						</div>
 					{/if}
 				</div>
 			{/if}
@@ -531,7 +684,7 @@
 					class="absolute bottom-full left-1/2 -translate-x-1/2 border-4 border-transparent border-b-ynab-bg-popover/95"
 				></div>
 				<div
-					class="absolute bottom-full left-1/2 -z-10 mb-[1px] -translate-x-1/2 border-4 border-transparent border-b-slate-800/80"
+					class="absolute bottom-full left-1/2 -z-10 mb-[1px] -translate-x-1/2 border-4 border-transparent border-b-[var(--ynab-border-default)]"
 				></div>
 			{:else}
 				<!-- Centered Caret pointing down towards progress bar -->
@@ -539,9 +692,19 @@
 					class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-ynab-bg-popover/95"
 				></div>
 				<div
-					class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent border-t-slate-800/80"
+					class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent border-t-[var(--ynab-border-default)]"
 				></div>
 			{/if}
 		</div>
 	{/if}
 </div>
+
+<style>
+	.goal-tooltip-popover {
+		--ynab-border-default: var(--separatorStandard, var(--border-card));
+		--ynab-color-text-primary: var(--labelPrimary, var(--ynab-label-primary));
+		--ynab-color-text-secondary: var(--labelSecondary);
+		--ynab-color-positive: var(--currencyPositive, var(--color-emerald-400));
+		--ynab-color-warning: var(--currencyCaution, var(--color-amber-400));
+	}
+</style>
