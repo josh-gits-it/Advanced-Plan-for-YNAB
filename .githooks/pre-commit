@@ -1,0 +1,48 @@
+#!/usr/bin/env sh
+# Pre-commit guard: blocks non-GitHub identities, sensitive files, emails, tokens, and local user paths.
+
+AUTHOR_NAME=$(git config user.name)
+AUTHOR_EMAIL=$(git config user.email)
+
+if [ "$AUTHOR_NAME" != "josh-gits-it" ]; then
+	echo "[PII Guard] Blocked commit: git user.name is '$AUTHOR_NAME' (expected 'josh-gits-it')."
+	echo "Run: git config user.name \"josh-gits-it\""
+	exit 1
+fi
+
+case "$AUTHOR_EMAIL" in
+	*josh-gits-it@users.noreply.github.com) ;;
+	*)
+		echo "[PII Guard] Blocked commit: git user.email is '$AUTHOR_EMAIL' (expected '*josh-gits-it@users.noreply.github.com')."
+		echo "Run: git config user.email \"385306+josh-gits-it@users.noreply.github.com\""
+		exit 1
+		;;
+esac
+
+# 1. Block sensitive file paths
+STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACMR)
+for FILE in $STAGED_FILES; do
+	case "$FILE" in
+		reference_data/*|scratch/*|.env|.env.*|*.har|*.pem|*.key|*.p12|*.pfx|*snapshot*.html|*dump*.json)
+			echo "[PII Guard] Blocked commit: sensitive file staged: $FILE"
+			exit 1
+			;;
+	esac
+done
+
+# 2. Scan added lines (excluding lockfiles and this hook) for tokens, local user paths, or non-noreply emails
+ADDED_LINES=$(git diff --cached -U0 -- . ':!**/package-lock.json' ':!.githooks/pre-commit' | grep -E '^\+[^+]')
+if [ -n "$ADDED_LINES" ]; then
+	if printf "%s\n" "$ADDED_LINES" | grep -qiE '[A-Za-z]:\\\\Users\\\\|[A-Za-z]:/Users/|session-token"\s*content=|csrf-token"\s*content=|BEGIN [A-Z ]*PRIVATE KEY'; then
+		echo "[PII Guard] Blocked commit: staged changes contain local user paths, session/CSRF tokens, or private keys."
+		exit 1
+	fi
+
+	EMAIL_HITS=$(printf "%s\n" "$ADDED_LINES" | grep -oE '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}' | grep -vE 'users\.noreply\.github\.com$' || true)
+	if [ -n "$EMAIL_HITS" ]; then
+		echo "[PII Guard] Blocked commit: staged changes contain email address(es): $EMAIL_HITS"
+		exit 1
+	fi
+fi
+
+exit 0

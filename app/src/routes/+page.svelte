@@ -4915,6 +4915,9 @@
 			if (showSettingsModal) {
 				e.preventDefault();
 				showSettingsModal = false;
+			} else if (showRecentMovesModal) {
+				e.preventDefault();
+				showRecentMovesModal = false;
 			} else if (showTxModal) {
 				e.preventDefault();
 				showTxModal = false;

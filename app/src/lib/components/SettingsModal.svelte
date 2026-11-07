@@ -169,7 +169,7 @@
 		<!-- Help Section -->
 		<div class="flex items-center justify-between pt-2 select-none">
 			<a
-				href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB"
+				href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB#user-guide--documentation"
 				target="_blank"
 				rel="noreferrer"
 				class="flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--ynab-color-accent)] transition hover:opacity-80"

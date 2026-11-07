@@ -6,6 +6,17 @@ The format follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), k
 
 ---
 
+## [1.0.4] - 2026-11-07
+
+### Fixed
+- **Sidebar Navigation Keyboard & Screen Reader Accessibility**: Added `href="#advanced"`, `aria-label="Advanced Plan"`, and dynamic `aria-current="page"` state management to the injected YNAB sidebar navigation link in `content.ts`, enabling standard `Tab` focus and `Enter` keyboard activation.
+- **Recent Moves Modal `Escape` Key Handling**: Added `showRecentMovesModal` to the global `Escape` key handler in `+page.svelte` so pressing `Escape` closes the Recent Moves modal rather than clearing the underlying category selection.
+
+### Changed
+- **Documentation & Settings Modal**: Expanded `README.md` with a comprehensive User Guide & Documentation section, updated the Settings modal Help & Documentation link to jump directly to the user guide, removed the external tip link from `SettingsModal.svelte`, removed unused `fallbackReloadTimeout` state in `content.ts`, and added a pre-commit PII/secret guard (`.githooks/pre-commit`).
+
+---
+
 ## [1.0.3] - 2026-11-04
 
 ### Fixed

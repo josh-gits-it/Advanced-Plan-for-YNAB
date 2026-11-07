@@ -10,3 +10,20 @@ app/build/
 .DS_Store
 Thumbs.db
 reference_data/
+scratch/
+
+# Secrets, credentials, and environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Browser captures, network dumps, and local debug snapshots
+*.har
+*snapshot*.html
+*dump*.json
+*.sqlite
+*.sqlite3

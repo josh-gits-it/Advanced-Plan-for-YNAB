@@ -18245,7 +18245,7 @@ function ActivityModal($$anchor, $$props) {
 delegate(["click", "keydown"]);
 //#endregion
 //#region src/lib/components/SettingsModal.svelte
-var root$7 = /* @__PURE__ */ from_html(`<div class="settings-modal-overlay"><div class="settings-modal-card flex w-full max-w-[420px] flex-col gap-5 rounded-2xl p-6 svelte-1wk5kq2"><div class="flex items-center justify-between border-b border-[var(--ynab-border-default)] pb-3"><span class="flex items-center gap-2 font-sans text-sm font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase"><!> <span>Advanced Plan Settings</span></span> <button type="button" class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]" style="min-width: unset; padding: 4px;"><!></button></div> <div class="flex flex-col gap-2"><span class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Ready to Assign Display</span> <div class="flex flex-col gap-2 select-none"><label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="both" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Both</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Ready to Assign & Rollover RTA cards</span></div></label> <label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="rta-only" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Only Ready to Assign</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Hides Rollover RTA card and popup details</span></div></label> <label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="rollover-only" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Only Rollover RTA</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Hides Ready to Assign card and popup details</span></div></label></div></div> <div class="flex flex-col gap-2"><span class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Activity List Options</span> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Scheduled Transactions</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Include scheduled transactions in Activity</span></div> <label class="toggle-switch"><input type="checkbox"/> <span class="toggle-slider"></span></label></div> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Projection Horizon</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">How far to project future scheduled occurrences</span></div> <select class="rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-xs text-[var(--ynab-color-text-primary)] focus:border-[var(--ynab-color-accent)] focus:outline-none"><option>1 Month (Current Only)</option><option>2 Months</option><option>3 Months (Recommended)</option><option>6 Months</option><option>12 Months (1 Year)</option><option>Max Available</option></select></div></div> <div class="flex items-center justify-between pt-2 select-none"><a href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB" target="_blank" rel="noreferrer" class="flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--ynab-color-accent)] transition hover:opacity-80"><!> <span>Help & Documentation</span></a> <span class="text-[11px] font-medium text-[var(--ynab-color-text-secondary)] tabular-nums"></span></div></div></div>`);
+var root$7 = /* @__PURE__ */ from_html(`<div class="settings-modal-overlay"><div class="settings-modal-card flex w-full max-w-[420px] flex-col gap-5 rounded-2xl p-6 svelte-1wk5kq2"><div class="flex items-center justify-between border-b border-[var(--ynab-border-default)] pb-3"><span class="flex items-center gap-2 font-sans text-sm font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase"><!> <span>Advanced Plan Settings</span></span> <button type="button" class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]" style="min-width: unset; padding: 4px;"><!></button></div> <div class="flex flex-col gap-2"><span class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Ready to Assign Display</span> <div class="flex flex-col gap-2 select-none"><label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="both" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Both</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Ready to Assign & Rollover RTA cards</span></div></label> <label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="rta-only" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Only Ready to Assign</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Hides Rollover RTA card and popup details</span></div></label> <label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="rollover-only" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Only Rollover RTA</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Hides Ready to Assign card and popup details</span></div></label></div></div> <div class="flex flex-col gap-2"><span class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Activity List Options</span> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Scheduled Transactions</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Include scheduled transactions in Activity</span></div> <label class="toggle-switch"><input type="checkbox"/> <span class="toggle-slider"></span></label></div> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Projection Horizon</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">How far to project future scheduled occurrences</span></div> <select class="rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-xs text-[var(--ynab-color-text-primary)] focus:border-[var(--ynab-color-accent)] focus:outline-none"><option>1 Month (Current Only)</option><option>2 Months</option><option>3 Months (Recommended)</option><option>6 Months</option><option>12 Months (1 Year)</option><option>Max Available</option></select></div></div> <div class="flex items-center justify-between pt-2 select-none"><a href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB#user-guide--documentation" target="_blank" rel="noreferrer" class="flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--ynab-color-accent)] transition hover:opacity-80"><!> <span>Help & Documentation</span></a> <span class="text-[11px] font-medium text-[var(--ynab-color-text-secondary)] tabular-nums"></span></div></div></div>`);
 function SettingsModal($$anchor, $$props) {
 	push($$props, true);
 	var div = root$7();
@@ -18311,9 +18311,8 @@ function SettingsModal($$anchor, $$props) {
 	next(2);
 	reset(a);
 	var span_1 = sibling(a, 2);
-	span_1.textContent = `v1.0.3`;
+	span_1.textContent = `v1.0.4`;
 	reset(div_8);
-	next(2);
 	reset(div_1);
 	reset(div);
 	template_effect(() => {
@@ -24069,6 +24068,9 @@ function _page($$anchor, $$props) {
 			if (get(showSettingsModal)) {
 				e.preventDefault();
 				set(showSettingsModal, false);
+			} else if (get(showRecentMovesModal)) {
+				e.preventDefault();
+				set(showRecentMovesModal, false);
 			} else if (get(showTxModal)) {
 				e.preventDefault();
 				set(showTxModal, false);
@@ -25865,7 +25867,6 @@ var NAVLINK_CLASS = "navlink-advanced-plan";
 var OTHER_NAVLINK_SELECTOR = `.navlink:not(#${NAV_ID})`;
 var YNAB_CONTENT_SELECTOR = ".ynab-u.content";
 var hasEditsInSession = false;
-var fallbackReloadTimeout = null;
 var originalUrlPath = "";
 var savedNativeDocumentTitle = "";
 var initialUrlHadHash = window.location.hash.includes("advanced");
@@ -25932,7 +25933,12 @@ function injectNavLink() {
 		<div class="navlink-label">Advanced Plan</div>
 	`;
 	li.appendChild(a);
-	li.addEventListener("click", activateMultiMonth);
+	a.href = "#advanced";
+	a.setAttribute("aria-label", "Advanced Plan");
+	a.addEventListener("click", (e) => {
+		e.preventDefault();
+		activateMultiMonth();
+	});
 	if (budgetLink.nextSibling) budgetLink.parentNode?.insertBefore(li, budgetLink.nextSibling);
 	else budgetLink.parentNode?.appendChild(li);
 	console.log(`[${getTimestamp()}] [Advanced Plan] Nav link injected.`);
@@ -26017,6 +26023,7 @@ function activateMultiMonth() {
 	const navLink = document.getElementById(NAV_ID);
 	navLink?.classList.add("active");
 	navLink?.querySelector("a")?.classList.add("active");
+	navLink?.querySelector("a")?.setAttribute("aria-current", "page");
 	document.querySelectorAll(".nav-account-row.is-selected").forEach((el) => {
 		el.classList.remove("is-selected");
 	});
@@ -26067,6 +26074,7 @@ function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningT
 	const navLink = document.getElementById(NAV_ID);
 	navLink?.classList.remove("active");
 	navLink?.querySelector("a")?.classList.remove("active");
+	navLink?.querySelector("a")?.removeAttribute("aria-current");
 	if (shouldTransitionToBudget && window.location.pathname.includes("/budget")) {
 		const el = document.querySelector(".navlink-budget");
 		el?.classList.add("active");
@@ -26205,12 +26213,6 @@ window.addEventListener("message", (event) => {
 	const { type } = event.data;
 	if (typeof type !== "string" || !ALLOWED_BRIDGE_MESSAGE_TYPES.has(type)) return;
 	if (type === "SYNC_DELTA_SUCCESS") hasEditsInSession = true;
-	else if (type === "TRIGGER_NATIVE_REFRESH_RESULT") {
-		if (fallbackReloadTimeout) {
-			clearTimeout(fallbackReloadTimeout);
-			fallbackReloadTimeout = null;
-		}
-	}
 	const customEvent = new CustomEvent("YNAB_EXT_MESSAGE", { detail: event.data });
 	window.dispatchEvent(customEvent);
 });

@@ -1,6 +1,128 @@
 # Advanced Plan for YNAB
 
-**Advanced Plan for YNAB** is a Manifest V3 Chrome extension that injects a multi-month Svelte 5 + TypeScript budgeting companion directly into the official YNAB web application (`https://app.ynab.com/*`).
+**Advanced Plan for YNAB** is a Manifest V3 Chrome extension that injects a multi-month budgeting companion interface directly into the official YNAB web application (`https://app.ynab.com/*`). It allows you to view, compare, and edit multiple budget months side by side with real-time rollover calculations, native YNAB target accuracy, and scheduled transaction projections.
+
+---
+
+## Table of Contents
+
+- [Key Features](#key-features)
+- [Installation](#installation)
+- [User Guide & Documentation](#user-guide--documentation)
+  - [Opening & Navigating Advanced Plan](#opening--navigating-advanced-plan)
+  - [Multi-Month Spreadsheet Grid & Inline Math](#multi-month-spreadsheet-grid--inline-math)
+  - [Ready to Assign (RTA) & Rollover RTA](#ready-to-assign-rta--rollover-rta)
+  - [Targets, Progress Bars & Auto-Assign](#targets-progress-bars--auto-assign)
+  - [Scheduled Transaction Projections](#scheduled-transaction-projections)
+  - [Category & Group Inspector](#category--group-inspector)
+  - [Recent Moves & Activity Modals](#recent-moves--activity-modals)
+  - [Settings Reference](#settings-reference)
+  - [Keyboard Shortcuts](#keyboard-shortcuts)
+  - [Privacy & Security](#privacy--security)
+- [Architecture Overview](#architecture-overview)
+- [Key Directory Structure](#key-directory-structure)
+- [Development & Build Commands](#development--build-commands)
+
+---
+
+## Key Features
+
+- **Side-by-Side Multi-Month Planning:** View and edit multiple budget months simultaneously in a unified, high-density spreadsheet layout without constantly switching pages.
+- **Instant `0ms` Rollovers:** Editing an assigned amount in any month immediately recalculates future category balances, overspending clamping, Underfunded totals, and Ready to Assign across all visible months.
+- **Exact Native YNAB Target Math:** Full parity with YNAB's target types (`Set Aside Another`, `Refill Up To`, `Have a Balance of`, Weekly, Monthly, Yearly, and Custom cadences), including ceiling-cent division, snoozed targets, and 1-click Auto-Assign.
+- **Scheduled Transaction Projections:** Optionally include upcoming and recurring scheduled transactions in category Activity columns and future-month target calculations across a configurable projection horizon (1 to 12+ months).
+- **Native YNAB Sync & Undo/Redo:** All edits write directly through YNAB's in-page `EntityManager` change sets, supporting native Undo/Redo and multi-budget switching.
+- **Theme Parity & Toolkit Coexistence:** Automatically adapts to YNAB's Default, Dark, and Classic themes and coexists cleanly alongside **Toolkit for YNAB**.
+
+---
+
+## Installation
+
+### Loading Unpacked in Chrome / Chromium Browsers
+
+1. Clone or download this repository.
+2. *(Optional, if building from source)* Run `npm install` and `npm run build:ext` from the repository root.
+3. Open Chrome and navigate to `chrome://extensions/`.
+4. Enable **Developer mode** in the top-right corner.
+5. Click **Load unpacked** and select the [`extension/`](extension/) folder inside this repository.
+6. Open or refresh [app.ynab.com](https://app.ynab.com) — you will see **Advanced Plan** in the left navigation sidebar right below **Plan**.
+
+---
+
+## User Guide & Documentation
+
+### Opening & Navigating Advanced Plan
+
+- Click **Advanced Plan** in the left YNAB sidebar (or focus it with `Tab` and press `Enter`) to open the multi-month view.
+- Use the **month navigation controls** and **month-count selector** in the top toolbar to adjust your starting month and how many months are displayed side by side.
+- Use the **filter pills** (`All`, `Overspent`, `Underfunded`, `Overfunded`, `Money Available`, `Snoozed`) or the search box in the toolbar to filter categories across all visible months.
+- Click the **extension toolbar icon** in Chrome at any time to toggle the companion view on or off.
+
+### Multi-Month Spreadsheet Grid & Inline Math
+
+- **Assigned Cells:** Click any `Assigned` cell to type a new amount or enter an inline math expression (`+`, `-`, `*`, `/`, and parentheses `()`, e.g. `150 + 45.50`). A live calculation HUD previews the result before you press `Enter` or `Tab`.
+- **Category Groups:** Expand or collapse category groups, or view group-level `Assigned`, `Activity`, and `Available` totals for every month.
+- **Available Badges:** Click a category's `Available` pill to open the **Move Money** dialog and transfer funds between categories or back to Ready to Assign.
+
+### Ready to Assign (RTA) & Rollover RTA
+
+Each month header can display two RTA perspectives (configurable in Settings):
+- **Ready to Assign:** Mirrors YNAB's global Ready to Assign banner, showing the breakdown of cash left over from the prior month, inflow in the current month, assigned amounts, and cash overspending.
+- **Rollover RTA:** Shows how much Ready to Assign flows sequentially from month to month as you assign funds across future months.
+
+### Targets, Progress Bars & Auto-Assign
+
+- **Visual Goal Progress Bars:** Each category cell displays a segmented or continuous progress bar indicating whether the category is Funded (green), Underfunded (amber), or Overspent (red/amber).
+- **1-Click Auto-Assign:** Use the **Assign** dropdown in any month's header or the **Auto-Assign** section in the right-hand Inspector panel to fund categories using:
+  - **Underfunded**
+  - **Assigned Last Month**
+  - **Spent Last Month**
+  - **Average Assigned** / **Average Spent**
+  - **Reset Assigned Amounts** / **Reset Available Amounts**
+
+### Scheduled Transaction Projections
+
+When **Scheduled Transactions** are enabled in Settings:
+- Upcoming and recurring scheduled transactions (`Daily`, `Weekly`, `Every Other Week`, `Twice a Month`, `Every 4 Weeks`, `Monthly`, `Yearly`, etc.) are projected across future months up to your chosen **Projection Horizon**.
+- Projected outflows and inflows appear in the **Activity Modal** (marked as scheduled) and factor into future months' target funding calculations.
+
+### Category & Group Inspector
+
+Selecting one or more categories (or a category group) opens the right-hand **Inspector Panel**, where you can:
+- View a detailed breakdown of the selected month's **Available Balance** (`Cash Left Over From Last Month`, `Assigned This Month`, `Cash Spending`, `Credit Spending`, and upcoming scheduled transactions).
+- Create, edit, or snooze a category's **Target** for the selected month.
+- Edit **Category Notes** or **Month Notes**.
+- Perform bulk Auto-Assign actions when multiple categories are selected.
+
+### Recent Moves & Activity Modals
+
+- **Activity Modal:** Click any non-zero `Activity` cell to inspect all cleared, uncleared, and projected scheduled transactions for that category and month. Click any transaction row to jump directly to it in YNAB's account register.
+- **Recent Moves Modal:** Click **Recent Moves** in the top toolbar to audit budget assignment changes and money movements across your session or history, filtered by `All` or category.
+
+### Settings Reference
+
+Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
+
+| Setting | Options | Description |
+| --- | --- | --- |
+| **Ready to Assign Display** | `Display Both`, `Display Only Ready to Assign`, `Display Only Rollover RTA` | Choose which RTA summary cards appear at the top of each month column. |
+| **Scheduled Transactions** | `On` / `Off` | Include upcoming and projected recurring scheduled transactions in category Activity. |
+| **Projection Horizon** | `1 Month`, `2 Months`, `3 Months (Recommended)`, `6 Months`, `12 Months`, `Max Available` | Control how many future months recurring scheduled transactions are projected forward. |
+
+### Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Enter` | Commit the current `Assigned` cell edit (evaluating any inline math expression). |
+| `Tab` / `Shift + Tab` | Commit the current cell edit and move focus to the next / previous visible category in the same month. |
+| `Escape` | Close the active modal/popover, or cancel the current cell edit and clear category selection. |
+| `Ctrl/Cmd + Z` | Undo the last budget action. |
+| `Ctrl/Cmd + Shift + Z` / `Ctrl/Cmd + Y` | Redo the last undone budget action. |
+
+### Privacy & Security
+
+- **100% Local Execution:** Advanced Plan for YNAB runs entirely inside your browser on `https://app.ynab.com/*`.
+- **Zero External Servers or Telemetry:** Your budget data never leaves your device. Local state is cached in your browser's own `IndexedDB` (`Dexie.js`) and synchronized directly with YNAB's in-page Ember data store.
 
 ---
 
@@ -22,7 +144,7 @@
         └── app/src/lib/db.ts                                 (Dexie.js / IndexedDB persistence)
 ```
 
-### CoreSubsystems
+### Core Subsystems
 
 1. **Real DOM Mounting & CSS Scoping**
    - Mounted directly into YNAB's `.ynab-u.content` container without Shadow DOM isolation so native YNAB design tokens (`var(--ynab-*)`) cascade naturally, while Svelte scoped styles prevent outbound style leakage.

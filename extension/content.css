@@ -89,7 +89,6 @@
     --color-amber-300: oklch(87.9% .169 91.605);
     --color-amber-400: oklch(82.8% .189 84.429);
     --color-amber-500: oklch(76.9% .188 70.08);
-    --color-amber-900: oklch(41.4% .112 45.904);
     --color-emerald-300: oklch(84.5% .143 164.978);
     --color-emerald-400: oklch(76.5% .177 163.223);
     --color-emerald-500: oklch(69.6% .17 162.48);
@@ -1490,10 +1489,6 @@
     background-color: var(--ynab-color-surface);
   }
 
-  #ynab-advanced-plan-container .bg-amber-400 {
-    background-color: var(--color-amber-400);
-  }
-
   #ynab-advanced-plan-container .bg-amber-500\/10 {
     background-color: #f99c001a;
   }
@@ -1926,10 +1921,6 @@
     padding-top: calc(var(--spacing) * 3);
   }
 
-  #ynab-advanced-plan-container .pt-4 {
-    padding-top: calc(var(--spacing) * 4);
-  }
-
   #ynab-advanced-plan-container .pr-1 {
     padding-right: calc(var(--spacing) * 1);
   }
@@ -2228,10 +2219,6 @@
     color: var(--color-amber-400);
   }
 
-  #ynab-advanced-plan-container .text-amber-900 {
-    color: var(--color-amber-900);
-  }
-
   #ynab-advanced-plan-container .text-emerald-300 {
     color: var(--color-emerald-300);
   }
@@ -2417,16 +2404,6 @@
   #ynab-advanced-plan-container .ring {
     --tw-ring-shadow: var(--tw-ring-inset, ) 0 0 0 calc(1px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor);
     box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
-  }
-
-  #ynab-advanced-plan-container .shadow-amber-500\/10 {
-    --tw-shadow-color: #f99c001a;
-  }
-
-  @supports (color: color-mix(in lab, red, red)) {
-    #ynab-advanced-plan-container .shadow-amber-500\/10 {
-      --tw-shadow-color: color-mix(in oklab, color-mix(in oklab, var(--color-amber-500) 10%, transparent) var(--tw-shadow-alpha), transparent);
-    }
   }
 
   #ynab-advanced-plan-container .shadow-indigo-500\/10 {
@@ -2704,10 +2681,6 @@
 
     #ynab-advanced-plan-container .hover\:bg-\[var\(--ynab-color-surface\)\]:hover {
       background-color: var(--ynab-color-surface);
-    }
-
-    #ynab-advanced-plan-container .hover\:bg-amber-300:hover {
-      background-color: var(--color-amber-300);
     }
 
     #ynab-advanced-plan-container .hover\:bg-cyan-500:hover {

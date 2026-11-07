@@ -11,7 +11,6 @@ const OTHER_NAVLINK_SELECTOR = `.navlink:not(#${NAV_ID})`;
 const YNAB_CONTENT_SELECTOR = '.ynab-u.content';
 
 let hasEditsInSession = false;
-let fallbackReloadTimeout: any = null;
 let originalUrlPath = '';
 let savedNativeDocumentTitle = '';
 let initialUrlHadHash = window.location.hash.includes('advanced');
@@ -112,7 +111,14 @@ function injectNavLink() {
 	`;
 
 	li.appendChild(a);
-	li.addEventListener('click', activateMultiMonth);
+	// A real href makes the link keyboard-focusable and exposes link semantics to assistive tech.
+	// Enter on a focused link fires 'click', so keyboard activation needs no extra handler.
+	a.href = '#advanced';
+	a.setAttribute('aria-label', 'Advanced Plan');
+	a.addEventListener('click', (e) => {
+		e.preventDefault(); // Hash/URL state is managed by activateMultiMonth() -> updateHash()
+		activateMultiMonth();
+	});
 
 	// Insert immediately after .navlink-budget (before Reflect/Reports)
 	if (budgetLink.nextSibling) {
@@ -263,6 +269,7 @@ function activateMultiMonth() {
 	const navLink = document.getElementById(NAV_ID);
 	navLink?.classList.add('active');
 	navLink?.querySelector('a')?.classList.add('active');
+	navLink?.querySelector('a')?.setAttribute('aria-current', 'page');
 
 	// Ember only clears is-selected on account rows during a real route transition.
 	// Since we overlay Advanced Plan without a transition (just replaceState),
@@ -350,6 +357,7 @@ function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningT
 	const navLink = document.getElementById(NAV_ID);
 	navLink?.classList.remove('active');
 	navLink?.querySelector('a')?.classList.remove('active');
+	navLink?.querySelector('a')?.removeAttribute('aria-current');
 
 	// Add active state back to native Plan link only when explicitly returning to the Budget view
 	if (shouldTransitionToBudget && window.location.pathname.includes('/budget')) {
@@ -605,11 +613,6 @@ window.addEventListener('message', (event) => {
 	}
 	if (type === 'SYNC_DELTA_SUCCESS') {
 		hasEditsInSession = true;
-	} else if (type === 'TRIGGER_NATIVE_REFRESH_RESULT') {
-		if (fallbackReloadTimeout) {
-			clearTimeout(fallbackReloadTimeout);
-			fallbackReloadTimeout = null;
-		}
 	}
 	const customEvent = new CustomEvent('YNAB_EXT_MESSAGE', { detail: event.data });
 	window.dispatchEvent(customEvent);
