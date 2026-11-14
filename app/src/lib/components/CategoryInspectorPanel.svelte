@@ -8,12 +8,55 @@
 		getAvailablePillClass,
 		getProgressPiePath,
 		getTargetInspectorTexts as getTargetInspectorTextsEngine,
-		parseTargetAmount
+		parseTargetAmount,
+		type TargetStatusLike
 	} from '$lib/services/targetAndAutoAssignEngine';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 
+	interface InspectorTargetStatus extends TargetStatusLike {
+		category: Category;
+		category_id: string;
+		hasTarget: boolean;
+		appliesThisMonth: boolean;
+		isGroupTarget: boolean;
+		goal_type: 'TB' | 'TBD' | 'MF' | 'NEED' | string | null;
+		raw_goal_type: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+		goal_target: number;
+		perPeriodTarget: number;
+		goal_creation_month: string | null;
+		goal_created_on: string | null;
+		goal_target_month: string | null;
+		raw_goal_target_month: string | null;
+		goal_needs_whole_amount: boolean;
+		goal_cadence: number | null;
+		goal_cadence_frequency: number | null;
+		goal_day: number | null;
+		creationBalance: number;
+		assigned: number;
+		activity: number;
+		balance: number;
+		prevBalance: number;
+		overallFunded: number;
+		overallLeft: number;
+		required: number;
+		isMet: boolean;
+		isOnTrack: boolean;
+		isTrueBalanceGoal: boolean;
+		isDateBasedNeed: boolean;
+		isRefillGoal: boolean;
+		isBalanceGoal: boolean;
+		needsMore: number;
+		monthlyNeedsMore: number;
+		overallNeedsMore: number;
+		percent: number;
+		isFullyFunded: boolean;
+		isDateBased: boolean;
+		isFutureGoal: boolean;
+		goal_snoozed_at: string | null;
+	}
+
 	interface Props {
-		status: any;
+		status: InspectorTargetStatus | null;
 		categories: Category[];
 		inspectorMonth: string | null;
 		currentMonthStr: string;
@@ -74,7 +117,7 @@
 		onTargetAmountKeyDown: (e: KeyboardEvent) => void;
 		onSaveTarget: () => void;
 		onDeleteTarget: () => void;
-		onOpenEditTargetMode: (status?: any) => void;
+		onOpenEditTargetMode: (status?: InspectorTargetStatus | null) => void;
 		onNavigateToMonth: (matchMonth: string) => void;
 		onToggleSnooze: (e?: Event) => void;
 		onRunAutoAssign: (
@@ -140,7 +183,7 @@
 		onSaveCategoryNote
 	}: Props = $props();
 
-	function getTargetInspectorTexts(s: any) {
+	function getTargetInspectorTexts(s: InspectorTargetStatus) {
 		return getTargetInspectorTextsEngine(s, categories);
 	}
 </script>
@@ -869,7 +912,7 @@
 													{/if}
 												</dd>
 											</dl>
-											{#if targetOriginalCreationMonth && inspectorMonth && targetOriginalCreationMonth > inspectorMonth.slice(0, 7)}
+											{#if targetOriginalCreationMonth && inspectorMonth && targetOriginalCreationMonth !== inspectorMonth.slice(0, 7)}
 												<div
 													class="target-start-month-toggle mt-3 border-t border-[var(--ynab-separator-standard,rgba(255,255,255,0.08))] pt-2.5"
 												>
@@ -895,9 +938,15 @@
 														<span class="text-[11.5px] leading-snug">
 															Start target in <strong>{formatMonthHeader(inspectorMonth)}</strong>
 															<span class="block text-[10px] text-[var(--labelSecondary,#94a3b8)]">
-																{targetFormCreationMonth === inspectorMonth.slice(0, 7)
-																	? `Will activate immediately in ${formatMonthHeader(inspectorMonth)}`
-																	: `Currently scheduled for ${formatMonthHeader(targetOriginalCreationMonth)}`}
+																{#if targetOriginalCreationMonth > inspectorMonth.slice(0, 7)}
+																	{targetFormCreationMonth === inspectorMonth.slice(0, 7)
+																		? `Will activate immediately in ${formatMonthHeader(inspectorMonth)}`
+																		: `Currently scheduled for ${formatMonthHeader(targetOriginalCreationMonth)}`}
+																{:else}
+																	{targetFormCreationMonth === inspectorMonth.slice(0, 7)
+																		? `Will reset cycle and start fresh in ${formatMonthHeader(inspectorMonth)}`
+																		: `Currently counting funding since ${formatMonthHeader(targetOriginalCreationMonth)}`}
+																{/if}
 															</span>
 														</span>
 													</button>
@@ -1432,7 +1481,7 @@
 		<!-- Category Notes Section -->
 		<section class="card">
 			<div
-				class="inspector-notes {isEditingNote ? 'is-editing' : ''}"
+				class="inspector-notes {isEditingNote || isMouseOverNotesCard ? 'is-editing' : ''}"
 				role="presentation"
 				onmousedown={(e) => e.stopPropagation()}
 				onmouseup={(e) => e.stopPropagation()}

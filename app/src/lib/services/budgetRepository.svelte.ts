@@ -5,7 +5,8 @@ import {
 	type CategoryGroup,
 	type MonthlyBudget,
 	type MonthlyMetadata,
-	type SyncQueueItem
+	type SyncQueueItem,
+	type Transaction
 } from '../db';
 import { browser } from '$app/environment';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -13,10 +14,37 @@ import { emberSync } from './emberSync.svelte';
 import { settingsService } from './settingsService.svelte';
 import { roundToCent } from './targetAndAutoAssignEngine';
 
+export interface ScheduledTransactionEntry {
+	id: string;
+	occurrence_id?: string;
+	transaction_id?: string;
+	category_id: string;
+	date: string;
+	amount: number;
+	payee: string;
+	memo: string;
+	account_id?: string | null;
+	deleted?: boolean;
+	isSubtransaction?: boolean;
+	frequency?: string | null;
+	upcoming_instances?: string[];
+}
+
+export interface UncategorizedTransactionEntry {
+	id: string;
+	date: string;
+	amount: number;
+	payee: string;
+	memo: string;
+	parentDeleted?: boolean;
+	parentPending?: boolean;
+	accountId?: string | null;
+}
+
 export function setEmberSyncMode(enabled: boolean) {
 	budgetRepository.isEmberSyncMode = enabled;
 	if (enabled && browser) {
-		(window as any).isEmberSyncMode = true;
+		(window as unknown as { isEmberSyncMode?: boolean }).isEmberSyncMode = true;
 		// initialize() registers the YNAB_EXT_MESSAGE listener.
 		// FETCH_BUDGET is sent only after page_script.js signals PAGE_SCRIPT_READY,
 		// ensuring the XHR interceptor is installed before we request data.
@@ -309,7 +337,8 @@ function applyBudgetDeltaToCollections(
 class BudgetRepository {
 	isEmberSyncMode = $state(
 		typeof window !== 'undefined' &&
-			(window.location.hostname.includes('ynab.com') || (window as any).isEmberSyncMode)
+			(window.location.hostname.includes('ynab.com') ||
+				Boolean((window as unknown as { isEmberSyncMode?: boolean }).isEmberSyncMode))
 	);
 	_categories = $state<Category[]>([]);
 	_groups = $state<CategoryGroup[]>([]);
@@ -319,8 +348,8 @@ class BudgetRepository {
 	_allMonths = $state<string[]>([]);
 	_monthlyBudgetedTotals = $state<Record<string, number>>({});
 	_monthlyOverspendingTotals = $state<Record<string, number>>({});
-	_scheduledTransactions = $state<any[]>([]);
-	_uncategorizedTransactions = $state<any[]>([]);
+	_scheduledTransactions = $state<ScheduledTransactionEntry[]>([]);
+	_uncategorizedTransactions = $state<UncategorizedTransactionEntry[]>([]);
 	_loading = $state(true);
 	_dbVersion = $state(0);
 	_activityHasTransactions = $state(new Set<string>());
@@ -352,8 +381,8 @@ class BudgetRepository {
 
 	// Array to track subscription hooks for clean disposal
 	_subs: Array<{ unsubscribe: () => void }> = [];
-	private _refreshTimeout: any = null;
-	private _hydrationTimer: any = null;
+	private _refreshTimeout: ReturnType<typeof setTimeout> | null = null;
+	private _hydrationTimer: ReturnType<typeof setTimeout> | null = null;
 	private _isRefreshing = false;
 	private _pendingRefreshAgain = false;
 
@@ -361,7 +390,7 @@ class BudgetRepository {
 		console.warn(`[${getTimestamp()}] [Advanced Plan] BudgetRepository constructor entered!`);
 		if (browser) {
 			if (import.meta.env.DEV) {
-				(window as any).db = db;
+				(window as unknown as { db?: typeof db }).db = db;
 			}
 			this.initialize();
 
@@ -723,7 +752,7 @@ class BudgetRepository {
 
 			// 1.5 Extract uncategorized candidates and map categories with transactions in active window
 			const hasTxsKeys = new Set<string>();
-			const uncatCandidates: any[] = [];
+			const uncatCandidates: Transaction[] = [];
 			for (const t of activeWindowTxs) {
 				if (t.deleted || t.is_pending) continue;
 				if (!t.category_id && !t.transfer_account_id) {
@@ -736,7 +765,7 @@ class BudgetRepository {
 			}
 
 			// 2. Resolve Uncategorized Transactions using targeted indexed reads
-			let computedUncategorizedTransactions: any[] = [];
+			let computedUncategorizedTransactions: UncategorizedTransactionEntry[] = [];
 			if (uncatCandidates.length > 0 || uncatSubtxs.length > 0) {
 				const parentIds = [...new Set(uncatSubtxs.map((st) => st.transaction_id))];
 				const matchedIds = uncatCandidates
@@ -746,8 +775,8 @@ class BudgetRepository {
 
 				const fetchedTxsRaw =
 					idsToFetch.length > 0 ? await db.transactions.bulkGet(idsToFetch) : [];
-				const txsMap = new Map<string, any>(
-					fetchedTxsRaw.filter(Boolean).map((t: any) => [t.id, t])
+				const txsMap = new Map<string, Transaction>(
+					fetchedTxsRaw.filter((t): t is Transaction => Boolean(t)).map((t) => [t.id, t])
 				);
 
 				const splitParentIds = new Set<string>(parentIds);

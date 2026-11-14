@@ -104,9 +104,9 @@ class SettingsService {
 		}
 	}
 
-	private saveFallback(key: string, value: any) {
+	private saveFallback(key: string, value: RtaDisplayMode | boolean | number) {
 		if (key === 'rtaDisplay') {
-			localStorage.setItem('ynab_settings_rta_display', value);
+			localStorage.setItem('ynab_settings_rta_display', String(value));
 		} else if (key === 'enableScheduledInActivity') {
 			localStorage.setItem('ynab_settings_scheduled_activity', String(value));
 		} else if (key === 'scheduledProjectionMonths') {

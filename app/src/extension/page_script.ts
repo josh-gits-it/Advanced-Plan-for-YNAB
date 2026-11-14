@@ -32,7 +32,7 @@ import {
 
 console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Page script injected and listening.`);
 
-const extDeviceId = generateUUID();
+const _extDeviceId = generateUUID();
 
 // ─── Captured state ───────────────────────────────────────────────────────────
 
@@ -1460,7 +1460,7 @@ function scrapeEmberMemory(em: any, includeTransactions = true): any {
 let socReconcileTimer: any = null;
 let socRetryCount = 0;
 let lastSocReconciledBudget = '';
-let lastSocReconciledCount = 0;
+let lastSocReconciledFingerprint = '';
 let lastSocReconciledTimestamp = 0;
 
 function scheduleSocReconciliation(delay = 100, reason = 'backfill_xhr_completion') {
@@ -1497,61 +1497,36 @@ function scrapeServerObjectCollections(em: any): any {
 			return merged;
 		};
 
-		const mergedMcbDict: Record<string, any> = {
-			...(mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj || {})
-		};
-		const liveMcbItems = convertObjectKeysToSnakeCase(
-			serializeEntities(Object.values(mcbColl?.collectionByEntityId?.dictionaryObj || {}))
-		);
-		for (const item of liveMcbItems) {
-			const key = item?.id || item?.entity_id;
-			if (key && typeof item === 'object') {
-				mergedMcbDict[key] = mergeDefinedFields(mergedMcbDict[key], item);
+		const mergeSocAndLiveCollection = (coll: any, convertSnake = true) => {
+			const mergedDict: Record<string, any> = {
+				...(coll?.serverObjectCollection?.collectionById?.dictionaryObj || {})
+			};
+			const rawLive = Object.values(coll?.collectionByEntityId?.dictionaryObj || {});
+			const liveItems = convertSnake
+				? convertObjectKeysToSnakeCase(serializeEntities(rawLive))
+				: rawLive.map((item: any) => (item?.toServerObject ? item.toServerObject() : item));
+			for (const item of liveItems) {
+				const key = item?.id || item?.entity_id || item?.entityId;
+				if (key && typeof item === 'object') {
+					mergedDict[key] = mergeDefinedFields(mergedDict[key], item);
+				}
 			}
-		}
-
-		const mergedMcbcDict: Record<string, any> = {
-			...(mcbcColl?.serverObjectCollection?.collectionById?.dictionaryObj || {})
+			return Object.values(mergedDict);
 		};
-		const liveMcbcItems = convertObjectKeysToSnakeCase(
-			serializeEntities(Object.values(mcbcColl?.collectionByEntityId?.dictionaryObj || {}))
-		);
-		for (const item of liveMcbcItems) {
-			const key = item?.id || item?.entity_id;
-			if (key && typeof item === 'object') {
-				mergedMcbcDict[key] = mergeDefinedFields(mergedMcbcDict[key], item);
-			}
-		}
 
-		const mcbs = Object.values(mergedMcbDict);
-		const mcbcs = Object.values(mergedMcbcDict);
+		const mcbs = mergeSocAndLiveCollection(mcbColl, true);
+		const mcbcs = mergeSocAndLiveCollection(mcbcColl, true);
 
 		cacheBudgetedValues(mcbs);
 
-		const monthlyBudgets = convertObjectKeysToSnakeCase(
-			serializeEntities(Object.values(mbColl?.collectionByEntityId?.dictionaryObj || {}))
-		);
-		const monthlyBudgetCalculations = convertObjectKeysToSnakeCase(
-			serializeEntities(Object.values(mbcColl?.collectionByEntityId?.dictionaryObj || {}))
-		);
-		const masterCategories = convertObjectKeysToSnakeCase(
-			serializeEntities(Object.values(groupColl?.collectionByEntityId?.dictionaryObj || {}))
-		);
-		const subcategories = convertObjectKeysToSnakeCase(
-			serializeEntities(Object.values(catColl?.collectionByEntityId?.dictionaryObj || {}))
-		);
-		const transactions = Object.values(txColl?.collectionByEntityId?.dictionaryObj || {}).map(
-			(t: any) => (t.toServerObject ? t.toServerObject() : t)
-		);
-		const subtransactions = Object.values(subTxColl?.collectionByEntityId?.dictionaryObj || {}).map(
-			(st: any) => (st.toServerObject ? st.toServerObject() : st)
-		);
-		const payees = Object.values(payeeColl?.collectionByEntityId?.dictionaryObj || {}).map(
-			(p: any) => (p.toServerObject ? p.toServerObject() : p)
-		);
-		const accounts = Object.values(accColl?.collectionByEntityId?.dictionaryObj || {}).map(
-			(a: any) => (a.toServerObject ? a.toServerObject() : a)
-		);
+		const monthlyBudgets = mergeSocAndLiveCollection(mbColl, true);
+		const monthlyBudgetCalculations = mergeSocAndLiveCollection(mbcColl, true);
+		const masterCategories = mergeSocAndLiveCollection(groupColl, true);
+		const subcategories = mergeSocAndLiveCollection(catColl, true);
+		const transactions = mergeSocAndLiveCollection(txColl, false);
+		const subtransactions = mergeSocAndLiveCollection(subTxColl, false);
+		const payees = mergeSocAndLiveCollection(payeeColl, false);
+		const accounts = mergeSocAndLiveCollection(accColl, false);
 		const liveSched = getScheduledEntitiesFromEmber(em);
 		const scheduledTransactions =
 			liveSched?.scheduledTransactions ||
@@ -1643,12 +1618,19 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			}
 		}
 
+		const txColl = em.budgetSourceCollections?.map?.['transactionsCollection'];
+		const txSocCount = Object.keys(
+			txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}
+		).length;
+		const txLiveCount = Object.keys(txColl?.collectionByEntityId?.dictionaryObj || {}).length;
+		const socFingerprint = `${socCount}:${txSocCount}:${txLiveCount}`;
+
 		socRetryCount = 0;
 		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
 
 		if (
 			lastSocReconciledBudget === currentBudget &&
-			lastSocReconciledCount === socCount &&
+			lastSocReconciledFingerprint === socFingerprint &&
 			Date.now() - lastSocReconciledTimestamp < 5000
 		) {
 			return;
@@ -1658,7 +1640,7 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 		if (!payload) return;
 
 		lastSocReconciledBudget = currentBudget;
-		lastSocReconciledCount = socCount;
+		lastSocReconciledFingerprint = socFingerprint;
 		lastSocReconciledTimestamp = Date.now();
 
 		console.log(
@@ -1980,12 +1962,12 @@ function hookUndoRedoManager(urm: any) {
 	const wrap = (methodName: string) => {
 		const orig = proto[methodName];
 		if (typeof orig === 'function') {
-			proto[methodName] = function () {
+			proto[methodName] = function (...args: unknown[]) {
 				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} called`);
 				if (methodName === 'undo') {
 					markNativeUndoStart();
 				}
-				const res = orig.apply(this, arguments);
+				const res = orig.apply(this, args);
 				if (res && typeof res.then === 'function') {
 					res.then(
 						() => {
@@ -2997,7 +2979,7 @@ function handleApplyNativeWrite(payload: any) {
 	handleApplyNativeBatchWrite([payload]);
 }
 
-function syncYnabDeviceKnowledge(result: any, syncType = 'delta') {
+function syncYnabDeviceKnowledge(_result: any, _syncType = 'delta') {
 	// No-op: Native YNAB handles device knowledge sync natively when using Option A.
 }
 
@@ -3175,7 +3157,7 @@ function restoreYnabDeviceKnowledge() {
 	// No-op: Native YNAB handles device knowledge restore natively.
 }
 
-function pushToEmberStore(result: any, isOptimistic = false): boolean {
+function _pushToEmberStore(result: any, _isOptimistic = false): boolean {
 	tryHookUndoRedo();
 	if (notifyUndoRedoState) {
 		setTimeout(() => notifyUndoRedoState!('pushToEmberStore'), 0);
@@ -3270,6 +3252,15 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	'NAVIGATE_TO_TRANSACTION',
 	'NAVIGATE_TO_URL'
 ]);
+
+// YNAB entity IDs are usually UUIDs, but materialized scheduled transactions carry
+// suffixes (e.g. `<uuid>_<uuid>_t_2025-06-08`, `<uuid>_2025-04-02`). Allow only
+// URL-path-safe characters so IDs can never inject `/`, `.` or other route segments.
+const SAFE_ENTITY_ID_RE = /^[0-9a-z_-]{1,128}$/i;
+
+function isSafeEntityId(value: unknown): value is string {
+	return typeof value === 'string' && SAFE_ENTITY_ID_RE.test(value);
+}
 
 window.addEventListener('message', (event) => {
 	if (event.source !== window || event.origin !== window.location.origin) return;
@@ -3423,8 +3414,15 @@ window.addEventListener('message', (event) => {
 			success: transitionSuccess || syncResult || routeResult
 		});
 	} else if (type === 'NAVIGATE_TO_TRANSACTION') {
-		const { accountId, transactionId } = payload;
-		navigateToTransaction(accountId, transactionId);
+		const { accountId, transactionId } = payload || {};
+		// accountId may legitimately be null (sender falls back when unknown)
+		if (!isSafeEntityId(transactionId) || (accountId != null && !isSafeEntityId(accountId))) {
+			console.warn(
+				`[${getTimestamp()}] [Advanced Plan Bridge] NAVIGATE_TO_TRANSACTION rejected: invalid payload`
+			);
+			return;
+		}
+		navigateToTransaction(accountId ?? '', transactionId);
 	} else if (type === 'NAVIGATE_TO_URL') {
 		// Posted by content.ts when the user clicks an account row from within Advanced Plan.
 		// Ember's internal router state still believes it is on that account route (we only used

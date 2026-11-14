@@ -36,36 +36,22 @@
 	import GroupInspectorPanel from '$lib/components/GroupInspectorPanel.svelte';
 	import CategoryInspectorPanel from '$lib/components/CategoryInspectorPanel.svelte';
 	import {
-		focusWithoutScroll,
-		autoResize,
-		setIndeterminate,
-		safeNum,
 		roundToCent,
-		cleanPayeeName,
 		getProgressPiePath,
-		adjustMonthStr,
 		normalizeDateToYMD,
 		parseTargetAmount,
-		getMonthString,
-		formatDateDisplay,
-		generateContinuousMonths,
 		generateSimulatedTransactions as generateSimulatedTransactionsEngine,
-		getOrdinal,
-		getTargetInspectorTexts as getTargetInspectorTextsEngine,
 		getAvailablePillClass,
 		getAvailableTooltipText,
 		getPreviousMonthStr,
-		getNextMonthStr,
-		getCadenceMonths,
-		getCycleStartMonth,
-		getTrailing12Months,
 		computeCellTargetStatusEngine,
 		computeInspectorTargetStatusEngine,
-		calculateAutoAssignEngine
+		calculateAutoAssignEngine,
+		type TargetStatusLike
 	} from '$lib/services/targetAndAutoAssignEngine';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
-	import { fade, slide } from 'svelte/transition';
+	import { fade } from 'svelte/transition';
 	import { tweened } from 'svelte/motion';
 	import { cubicOut, cubicInOut } from 'svelte/easing';
 	import { tick, untrack } from 'svelte';
@@ -88,27 +74,16 @@
 	import {
 		ChevronDown,
 		ChevronRight,
-		AlertTriangle,
-		Calendar,
-		Info,
-		Settings,
 		RefreshCw,
 		Search,
-		Sparkles,
-		Activity,
-		Check,
 		X,
-		Target,
-		Undo,
-		Redo,
 		FileText,
 		Link,
 		Unlink,
-		Zap,
-		ArrowRight
+		Zap
 	} from '@lucide/svelte';
 
-	let scrollTimeout: any;
+	let scrollTimeout: ReturnType<typeof setTimeout> | null = null;
 	let lastProgrammaticScrollLeft = -1;
 	let scrollAnimationId: number | null = null;
 
@@ -334,7 +309,7 @@
 			return sums;
 		}
 		for (const tx of budgetRepository.scheduledTransactions) {
-			if (!tx.category_id || !tx.date || tx.deleted || (tx as any).is_deleted) continue;
+			if (!tx.category_id || !tx.date || tx.deleted) continue;
 			// Convert YYYY-MM-DD date to YYYY-MM-01 month string
 			const month = tx.date.slice(0, 7) + '-01';
 			const key = `${tx.category_id}_${month}`;
@@ -436,7 +411,7 @@
 	let collapsedGroups = $state<Record<string, boolean>>({});
 	let isHiddenGroupLoading = $state(false);
 	let isHiddenGroupLoaded = $state(false);
-	let hiddenGroupTimeout: any = null;
+	let hiddenGroupTimeout: ReturnType<typeof setTimeout> | null = null;
 
 	function isGroupCollapsed(groupId: string): boolean {
 		if (collapsedGroups[groupId] !== undefined) {
@@ -473,7 +448,7 @@
 	let isAssigningInProgress = $state(false);
 
 	// Target Settings & Editor states (Read-only status HUD active)
-	let showInspectorDetails = $state(false);
+	let _showInspectorDetails = $state(false);
 	let isTargetSectionOpen = $state(true);
 	let isAutoAssignSectionOpen = $state(true);
 	let currentTheme = $state<'light' | 'dark' | 'system'>('system');
@@ -486,7 +461,7 @@
 	let showSettingsModal = $state(false);
 	let showRecentMovesModal = $state(false);
 
-	function changeTheme(theme: 'light' | 'dark' | 'system') {
+	function _changeTheme(theme: 'light' | 'dark' | 'system') {
 		if (typeof window !== 'undefined') {
 			let resolved: 'light' | 'dark';
 			if (theme === 'system') {
@@ -511,8 +486,9 @@
 
 	$effect(() => {
 		if (import.meta.env.DEV && typeof window !== 'undefined') {
-			(window as any).budgetRepository = budgetRepository;
-			(window as any).syncManager = syncManager;
+			const debugWin = window as unknown as Record<string, unknown>;
+			debugWin.budgetRepository = budgetRepository;
+			debugWin.syncManager = syncManager;
 		}
 		const savedTheme = localStorage.getItem('ynab-companion-theme') as
 			| 'light'
@@ -561,7 +537,7 @@
 		}
 	});
 
-	let isFullscreenGrid = $state(false);
+	let _isFullscreenGrid = $state(false);
 	let tableWrapperHeight = $state(0);
 	let tableWrapperWidth = $state(0);
 	let tableScrollContainer = $state<HTMLDivElement | null>(null);
@@ -572,9 +548,22 @@
 	let deferredIncomeId = $state('');
 	let incomeCategoryIds = $derived([immediateIncomeId, deferredIncomeId].filter(Boolean));
 
+	function syncIncomeCategoryIdsFromStorage(budgetId?: string) {
+		const bid = budgetId || emberSync.activeBudgetId;
+		immediateIncomeId =
+			(bid ? localStorage.getItem(`ynab_immediate_income_category_id_${bid}`) : null) ||
+			localStorage.getItem('ynab_immediate_income_category_id') ||
+			'';
+		deferredIncomeId =
+			(bid ? localStorage.getItem(`ynab_deferred_income_category_id_${bid}`) : null) ||
+			localStorage.getItem('ynab_deferred_income_category_id') ||
+			'';
+	}
+
 	$effect(() => {
-		immediateIncomeId = localStorage.getItem('ynab_immediate_income_category_id') || '';
-		deferredIncomeId = localStorage.getItem('ynab_deferred_income_category_id') || '';
+		const activeId = emberSync.activeBudgetId;
+		void budgetRepository.dbVersion;
+		syncIncomeCategoryIdsFromStorage(activeId);
 	});
 
 	// 1.5 Viewport Window & Pagination States (for 15-Year / 180 Months Scale)
@@ -593,8 +582,6 @@
 		}
 		return null;
 	}
-
-	const todayMonthStr = currentMonthStr;
 
 	let allMonths = $derived(budgetRepository.allMonths);
 	let isInitialLoading = $state(true);
@@ -724,12 +711,12 @@
 		}
 	});
 
-	let isResizingCategoryCol = $state(false);
+	let _isResizingCategoryCol = $state(false);
 
 	function handleCategoryResizeStart(e: MouseEvent) {
 		e.preventDefault();
 		e.stopPropagation();
-		isResizingCategoryCol = true;
+		_isResizingCategoryCol = true;
 
 		const startX = e.clientX;
 		const startWidth = categoryColumnWidth;
@@ -743,7 +730,7 @@
 		}
 
 		function onMouseUp() {
-			isResizingCategoryCol = false;
+			_isResizingCategoryCol = false;
 			window.removeEventListener('mousemove', onMouseMove);
 			window.removeEventListener('mouseup', onMouseUp);
 		}
@@ -756,7 +743,7 @@
 		if (e.touches.length !== 1) return;
 		e.preventDefault();
 		e.stopPropagation();
-		isResizingCategoryCol = true;
+		_isResizingCategoryCol = true;
 
 		const startX = e.touches[0].clientX;
 		const startWidth = categoryColumnWidth;
@@ -771,7 +758,7 @@
 		}
 
 		function onTouchEnd() {
-			isResizingCategoryCol = false;
+			_isResizingCategoryCol = false;
 			window.removeEventListener('touchmove', onTouchMove);
 			window.removeEventListener('touchend', onTouchEnd);
 		}
@@ -789,7 +776,7 @@
 	let anchorMonthStr = $state(getInitialMonthFromUrl() || currentMonthStr);
 	let isTransitioningView = $state(false);
 	let isLayoutReflowing = $state(false);
-	let isInspectorLoading = $state(false);
+	let _isInspectorLoading = $state(false);
 	let hasAutoAligned = $state(false);
 	let sliderValue = $derived(allMonths.indexOf(anchorMonthStr));
 
@@ -816,7 +803,6 @@
 	let isAvailableBalanceSectionOpen = $state(true);
 	let isEditingNote = $state(false);
 	let isMouseOverNotesCard = $state(false);
-	let lastEditStartTime = 0;
 
 	// Category Notes editor states
 	let editingNoteValue = $state('');
@@ -889,12 +875,7 @@
 		const selId = Array.from(inspectorCategoryIds)[0];
 		const monthPrefix = inspectorMonth.slice(0, 7);
 		return budgetRepository.scheduledTransactions.filter(
-			(tx) =>
-				!tx.deleted &&
-				!(tx as any).is_deleted &&
-				tx.category_id === selId &&
-				tx.date &&
-				tx.date.startsWith(monthPrefix)
+			(tx) => !tx.deleted && tx.category_id === selId && tx.date && tx.date.startsWith(monthPrefix)
 		);
 	});
 
@@ -904,7 +885,7 @@
 
 	let upcomingCount = $derived(upcomingTransactionsForCategory.length);
 
-	function openEditTargetMode(status?: any) {
+	function openEditTargetMode(status?: TargetStatusLike | null) {
 		const targetStatus = status || selectedTargetStatus;
 		const category = targetStatus?.category || selectedCategory;
 
@@ -1203,6 +1184,7 @@
 			: null;
 
 		let createdOn: string;
+		const existingTargetMonth = normalizeDateToYMD(category.goal_target_month);
 		if (
 			normalizedFormCreationMonth &&
 			normalizedFormCreationMonth !== normalizedOriginalCreationMonth
@@ -1211,14 +1193,12 @@
 		} else if (!existingCreatedOn) {
 			createdOn = effectiveMonth;
 		} else if (
-			existingCreatedOn.slice(0, 7).localeCompare(normalizedCurrentMonth.slice(0, 7)) > 0
+			goalCadence === 0 &&
+			goalTargetMonth &&
+			goalTargetMonth !== existingTargetMonth &&
+			effectiveMonth.slice(0, 7).localeCompare(existingCreatedOn.slice(0, 7)) > 0
 		) {
-			// Preserve future-scheduled start month unless explicitly changed via toggle
-			createdOn = `${existingCreatedOn.slice(0, 7)}-01`;
-		} else if (effectiveMonth.slice(0, 7).localeCompare(normalizedCurrentMonth.slice(0, 7)) > 0) {
-			// Editing an active target while viewing a future month: do not deactivate it in currentMonth
-			createdOn = normalizedCurrentMonth;
-		} else if (effectiveMonth.slice(0, 7).localeCompare(existingCreatedOn.slice(0, 7)) > 0) {
+			// Advancing a non-repeating target's due date while viewing a later month starts the new target cycle in that month
 			createdOn = effectiveMonth;
 		} else {
 			createdOn = normalizedFormCreationMonth || `${existingCreatedOn.slice(0, 7)}-01`;
@@ -1277,13 +1257,6 @@
 		const currentlySnoozed = !!budgetForMonth?.goal_snoozed_at;
 
 		await syncManager.snoozeTarget(categoryId, inspectorMonth, !currentlySnoozed, category.name);
-	}
-
-	function handleNoteKeyDown(e: KeyboardEvent) {
-		if (e.key === 'Enter' && !e.shiftKey) {
-			e.preventDefault();
-			saveCategoryNote();
-		}
 	}
 
 	function handleGroupNoteKeyDown(e: KeyboardEvent) {
@@ -1374,9 +1347,9 @@
 	});
 
 	let debouncedAnchorMonthStr = $state(untrack(() => anchorMonthStr));
-	let scrollDebounceTimeout: any = null;
+	let scrollDebounceTimeout: ReturnType<typeof setTimeout> | null = null;
 	let isUserScrolling = $state(false);
-	let snapTimeout: any = null;
+	let snapTimeout: ReturnType<typeof setTimeout> | null = null;
 
 	$effect(() => {
 		const currentAnchor = anchorMonthStr;
@@ -1453,7 +1426,7 @@
 
 	$effect(() => {
 		// Run this effect ONLY when the animated column width changes (resizing columns)
-		const wMonth = $animatedMonthWidth;
+		void $animatedMonthWidth;
 
 		untrack(() => {
 			const activeMonth = anchorMonthStr;
@@ -1504,20 +1477,20 @@
 				if (isMobileMode) {
 					// Instantly set width on mobile synchronously to avoid layout thrashing and flashing
 					animatedInspectorWidth.set(maxInspectorWidth, { duration: 0 });
-					isInspectorLoading = false;
+					_isInspectorLoading = false;
 				} else {
 					// Defer start of open width tween to allow Svelte DOM updates and browser layout to settle
 					setTimeout(() => {
 						if ((selectedCategoryIds.size > 0 || selectedGroupId !== null) && selectedMonth) {
 							animatedInspectorWidth.set(maxInspectorWidth, { duration }).then(() => {
-								isInspectorLoading = false;
+								_isInspectorLoading = false;
 							});
 						}
 					}, 50);
 				}
 				isSlidingClosed = false;
 			} else {
-				isInspectorLoading = false;
+				_isInspectorLoading = false;
 				const duration = isMobileMode ? 0 : 1000;
 				isTransitioningView = true;
 				isSlidingClosed = false;
@@ -1558,7 +1531,7 @@
 
 	let liveCalculationError = $derived.by(() => {
 		if (!currentExpression) return false;
-		if (/[\+\-\*\/]/.test(currentExpression)) {
+		if (/[+\-*/]/.test(currentExpression)) {
 			const res = evaluateMathExpression(currentExpression);
 			return res === null || isNaN(res);
 		}
@@ -1571,7 +1544,7 @@
 		if (/^-?\d*\.?\d*$/.test(currentExpression.trim())) {
 			return false;
 		}
-		return /[\+\-\*\/]/.test(currentExpression);
+		return /[+\-*/]/.test(currentExpression);
 	});
 
 	// Moved 1.5 Viewport Window & Pagination States block up to resolve block scope variable issues.
@@ -1839,45 +1812,6 @@
 		if (snapTimeout) clearTimeout(snapTimeout);
 	}
 
-	function handleModalTableWheel(e: WheelEvent) {
-		// Stop event from bubbling up to tableScrollContainer's onwheel listener
-		e.stopPropagation();
-
-		// If horizontal wheel/trackpad swipe is dominant, prevent default to avoid shifting month columns
-		if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-			e.preventDefault();
-			return;
-		}
-
-		const target = e.target as HTMLElement | null;
-		const scrollContainer = target?.closest('.ynab-table-wrapper') as HTMLElement | null;
-
-		if (!scrollContainer) {
-			// Cursor is over a non-scrollable part of the popup (header, breakdown panel, buttons, empty area)
-			e.preventDefault();
-			return;
-		}
-
-		const { scrollTop, scrollHeight, clientHeight } = scrollContainer;
-		const isScrollable = scrollHeight > clientHeight;
-
-		if (!isScrollable) {
-			// Content fits completely without scrollbar; prevent wheel from scrolling background budget table
-			e.preventDefault();
-			return;
-		}
-
-		const isScrollingDown = e.deltaY > 0;
-		const isScrollingUp = e.deltaY < 0;
-		const isAtTop = scrollTop <= 0.5;
-		const isAtBottom = Math.ceil(scrollTop + clientHeight) >= scrollHeight - 1;
-
-		if ((isScrollingDown && isAtBottom) || (isScrollingUp && isAtTop)) {
-			// Prevent overscroll chaining to background budget table
-			e.preventDefault();
-		}
-	}
-
 	function handleNotePopupWheel(e: WheelEvent) {
 		e.stopPropagation();
 
@@ -2030,7 +1964,7 @@
 			}
 
 			if (isSlidingClosed) {
-				let targetWidth = maxInspectorWidth;
+				let targetWidth: number;
 				if (scrollDirection === 'right') {
 					const incrementalDelta = currentScroll - startScrollLeft;
 					accumulatedDeltaX = Math.max(
@@ -2144,7 +2078,6 @@
 	// When new columns are prepended, the browser's native scrollLeft points to the wrong month.
 	// This watcher synchronously shifts scrollLeft and snaps the container back to the user's anchor month.
 	let previousFirstMonth = $state<string | null>(null);
-	let previousMonthsLength = $state(0);
 	$effect(() => {
 		if (allMonths.length > 0 && previousFirstMonth && allMonths[0] !== previousFirstMonth) {
 			const prependedCount = allMonths.indexOf(previousFirstMonth);
@@ -2165,7 +2098,6 @@
 		if (allMonths.length > 0) {
 			previousFirstMonth = allMonths[0];
 		}
-		previousMonthsLength = allMonths.length;
 	});
 
 	// 3. Derived Grid Data Structure (flattens category groups & rows)
@@ -2298,7 +2230,7 @@
 		const schedMonthSums = new Map<string, number>();
 		if (settingsService.enableScheduledInActivity) {
 			for (const tx of budgetRepository.scheduledTransactions) {
-				if (!tx.category_id || !tx.date || tx.deleted || (tx as any).is_deleted) continue;
+				if (!tx.category_id || !tx.date || tx.deleted) continue;
 				const month = tx.date.slice(0, 7) + '-01';
 				schedMonthSums.set(month, (schedMonthSums.get(month) || 0) + tx.amount);
 			}
@@ -2367,8 +2299,6 @@
 			}
 		> = {};
 
-		const currentMonthIdx = allMonths.indexOf(currentMonthStr);
-
 		// Pre-compute scheduled inflow per month in a single O(k) pass, where k = scheduled
 		// transactions. Previously getScheduledInflowForMonth() was called once per month in
 		// each of the two loops below, running the full .filter().reduce() every time.
@@ -2376,7 +2306,7 @@
 		const scheduledInflowByMonth = new Map<string, number>();
 		if (settingsService.enableScheduledInActivity && incomeCategoryIds.length > 0) {
 			for (const tx of budgetRepository.scheduledTransactions) {
-				if (!tx.category_id || !tx.date || tx.deleted || (tx as any).is_deleted) continue;
+				if (!tx.category_id || !tx.date || tx.deleted) continue;
 				if (!incomeCategoryIds.includes(tx.category_id)) continue;
 				const yearMonth = tx.date.slice(0, 7);
 				// YNAB only populates upcoming_instances for the near term (~30 days), so only
@@ -2564,9 +2494,10 @@
 
 	$effect(() => {
 		if (import.meta.env.DEV && typeof window !== 'undefined') {
-			(window as any).rtaBreakdowns = rtaBreakdowns;
-			(window as any).currentMonthStr = currentMonthStr;
-			(window as any).db = db;
+			const debugWin = window as unknown as Record<string, unknown>;
+			debugWin.rtaBreakdowns = rtaBreakdowns;
+			debugWin.currentMonthStr = currentMonthStr;
+			debugWin.db = db;
 		}
 	});
 
@@ -2690,6 +2621,10 @@
 		const yearMonth = monthStr.slice(0, 7);
 
 		if (incomeCategoryIds.length === 0) {
+			syncIncomeCategoryIdsFromStorage();
+		}
+
+		if (incomeCategoryIds.length === 0) {
 			rtaPopupTransactions = [];
 			rtaPopupLoading = false;
 			return;
@@ -2700,9 +2635,7 @@
 				budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean)
 			);
 			const scheduledParentTxIds = new Set(
-				budgetRepository.scheduledTransactions
-					.map((tx) => tx.transaction_id || (tx as any).parentTransactionId)
-					.filter(Boolean)
+				budgetRepository.scheduledTransactions.map((tx) => tx.transaction_id).filter(Boolean)
 			);
 
 			// Query regular transactions
@@ -2842,7 +2775,7 @@
 						: 'Unknown Account';
 					return {
 						id: t.id,
-						rowKey: (t as any).occurrence_id || `${t.id}_${t.date}`,
+						rowKey: t.occurrence_id || `${t.id}_${t.date}`,
 						accountId: t.account_id,
 						accountName,
 						date: t.date,
@@ -2875,16 +2808,7 @@
 		}
 	}
 
-	function handleRtaTransactionClick(tx: {
-		id?: string;
-		accountId?: string | null;
-		accountName?: string;
-		date: string;
-		payee: string;
-		memo: string;
-		amount: number;
-		isScheduled?: boolean;
-	}) {
+	function handleRtaTransactionClick(tx: { id?: string; accountId?: string | null }) {
 		activeRtaPopupMonth = null;
 		onTransactionClick(tx);
 	}
@@ -3122,7 +3046,7 @@
 		const calculated = evaluateMathExpression(valStr);
 		if (calculated !== null && !isNaN(calculated)) {
 			input.value = calculated.toFixed(2);
-		} else if (/[\+\-\*\/]/.test(valStr) || (calculated !== null && isNaN(calculated))) {
+		} else if (/[+\-*/]/.test(valStr) || (calculated !== null && isNaN(calculated))) {
 			input.value = oldValue.toFixed(2);
 		}
 
@@ -3178,7 +3102,7 @@
 		groupId: string,
 		month: string,
 		oldValue: number,
-		groupName: string
+		_groupName: string
 	) {
 		const input = event.currentTarget as HTMLInputElement;
 
@@ -3194,7 +3118,7 @@
 	}
 
 	function handleCellFocus(e: FocusEvent, categoryId: string, month: string) {
-		isInspectorLoading = true;
+		_isInspectorLoading = true;
 		activeEditingCell = { categoryId, month };
 		const targetInput = e.currentTarget as HTMLInputElement;
 		const rawVal = targetInput.value.replace(/[^0-9.+\-*/() ]/g, '');
@@ -3245,7 +3169,7 @@
 			if (calculated !== null && !isNaN(calculated) && isFinite(calculated)) {
 				resolvedValue = roundToCent(calculated);
 				input.value = resolvedValue.toFixed(2);
-			} else if (/[\+\-\*\/]/.test(valStr) || (calculated !== null && isNaN(calculated))) {
+			} else if (/[+\-*/]/.test(valStr) || (calculated !== null && isNaN(calculated))) {
 				// Revert on incomplete formulas, invalid characters, or math errors like division by zero
 				input.value = liveOldValue.toFixed(2);
 				return;
@@ -3282,7 +3206,7 @@
 		categoryId: string,
 		month: string,
 		oldValue: number,
-		categoryName: string
+		_categoryName: string
 	) {
 		const input = event.currentTarget as HTMLInputElement;
 
@@ -3325,11 +3249,11 @@
 			const currentVal = input.value;
 
 			// Case A: Trailing operator exists - replace it to switch operator easily
-			if (/[\+\-\*\/]\s*$/.test(currentVal)) {
-				input.value = currentVal.replace(/[\+\-\*\/]\s*$/, opKey + ' ');
+			if (/[+\-*/]\s*$/.test(currentVal)) {
+				input.value = currentVal.replace(/[+\-*/]\s*$/, opKey + ' ');
 			}
 			// Case B: An active math expression exists - evaluate instantly and setup for next operation
-			else if (/[\d\)]\s*[\+\-\*\/]\s*[\d\(]/.test(currentVal)) {
+			else if (/[\d)]\s*[+\-*/]\s*[\d(]/.test(currentVal)) {
 				const calculated = evaluateMathExpression(currentVal);
 				if (calculated !== null && !isNaN(calculated)) {
 					input.value = calculated.toFixed(2) + ' ' + opKey + ' ';
@@ -3349,27 +3273,6 @@
 
 	function getCellQueueStatus(categoryId: string, month: string) {
 		return syncQueueLookupMap.get(`${categoryId}_${month}`) || null;
-	}
-
-	function getGroupNoteSyncStatus(groupId: string): 'pending' | 'syncing' | 'failed' | null {
-		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
-		if (groupCats.length === 0) return null;
-
-		let hasSyncing = false;
-		let hasPending = false;
-		let hasFailed = false;
-
-		for (const cat of groupCats) {
-			const status = syncQueueLookupMap.get(`${cat.category_id}_note`);
-			if (status === 'syncing') hasSyncing = true;
-			else if (status === 'pending') hasPending = true;
-			else if (status === 'failed') hasFailed = true;
-		}
-
-		if (hasSyncing) return 'syncing';
-		if (hasPending) return 'pending';
-		if (hasFailed) return 'failed';
-		return null;
 	}
 
 	function toggleGroupCollapse(groupId: string) {
@@ -3398,19 +3301,6 @@
 			}
 		} else {
 			collapsedGroups[groupId] = !wasCollapsed;
-		}
-	}
-
-	function getSyncStatusStyles(status: string | null) {
-		switch (status) {
-			case 'pending':
-				return 'border-amber-500/30 hover:border-amber-500/60 focus:border-amber-500 focus:ring-2 focus:ring-amber-500/15 bg-slate-950 hover:bg-slate-950 group-hover:bg-slate-950 focus:bg-slate-950 text-slate-200';
-			case 'syncing':
-				return 'border-sky-500/30 hover:border-sky-500/60 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/15 bg-slate-950 hover:bg-slate-950 group-hover:bg-slate-950 focus:bg-slate-950 text-slate-200';
-			case 'failed':
-				return 'border-rose-500/30 hover:border-rose-500/60 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/15 bg-slate-950 hover:bg-slate-950 group-hover:bg-slate-950 focus:bg-slate-950 text-rose-350';
-			default:
-				return 'border-slate-800 hover:border-slate-600 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 bg-slate-950 hover:bg-slate-950 group-hover:bg-slate-950 focus:bg-slate-950 text-slate-200 group-hover:border-slate-700';
 		}
 	}
 
@@ -3493,10 +3383,11 @@
 	let showTxModal = $state(false);
 	let selectedCategoryName = $state('');
 	let selectedTxMonth = $state('');
-	let selectedActivityVal = $state(0);
+	let _selectedActivityVal = $state(0);
 	let modalTransactions = $state<
 		Array<{
 			id?: string;
+			rowKey?: string;
 			accountId?: string | null;
 			accountName?: string;
 			date: string;
@@ -3504,6 +3395,7 @@
 			memo: string;
 			amount: number;
 			isScheduled?: boolean;
+			parentTransactionId?: string | null;
 		}>
 	>([]);
 	let isLoadingTransactions = $state(false);
@@ -3535,8 +3427,8 @@
 		const spaceBelow = viewportHeight - targetRect.bottom;
 		const placeBelow = spaceBelow > 340 || spaceBelow > targetRect.top;
 
-		let top = 0;
-		let arrowPosition: 'top' | 'bottom' = 'top';
+		let top: number;
+		let arrowPosition: 'top' | 'bottom';
 
 		if (placeBelow) {
 			top = targetRect.bottom + spacing;
@@ -3566,10 +3458,8 @@
 		activeTargetElement = targetElement || null;
 		selectedCategoryName = name;
 		selectedTxMonth = monthStr;
-		selectedActivityVal = activityVal;
+		_selectedActivityVal = activityVal;
 		showTxModal = true;
-
-		const absVal = Math.abs(activityVal);
 
 		isLoadingTransactions = true;
 		modalTransactions = [];
@@ -3602,8 +3492,8 @@
 					.filter((id): id is string => Boolean(id));
 				const fetchedMatched =
 					matchedIdsToFetch.length > 0 ? await db.transactions.bulkGet(matchedIdsToFetch) : [];
-				const matchedTxsMap = new Map<string, any>(
-					fetchedMatched.filter(Boolean).map((t: any) => [t.id, t])
+				const matchedTxsMap = new Map<string, Transaction>(
+					fetchedMatched.filter((t): t is Transaction => t !== undefined).map((t) => [t.id, t])
 				);
 
 				const txs = txsInMonth.filter((t) => {
@@ -3641,7 +3531,7 @@
 				const uncatSubtxs = subtxs.filter((st) => !st.deleted && !st.category_id);
 				const parentIds = [...new Set(uncatSubtxs.map((st) => st.transaction_id))];
 				const parentsRaw = await db.transactions.bulkGet(parentIds);
-				const parents = parentsRaw.filter((p): p is any => p !== undefined);
+				const parents = parentsRaw.filter((p): p is Transaction => p !== undefined);
 				const parentMap = new Map(parents.map((p) => [p.id, p]));
 
 				const matchedSubTxs = uncatSubtxs
@@ -3676,7 +3566,7 @@
 							isScheduled: false
 						};
 					})
-					.filter((item): item is any => item !== null);
+					.filter((item): item is NonNullable<typeof item> => item !== null);
 
 				const mappedRegularTxs = txs.map((t) => {
 					const accountName =
@@ -3713,7 +3603,7 @@
 			return;
 		}
 
-		let targetCategories: Category[] = [];
+		let targetCategories: Category[];
 		if (isGroup) {
 			targetCategories = getGroupCategories(id);
 		} else {
@@ -3726,9 +3616,7 @@
 				budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean)
 			);
 			const scheduledParentTxIds = new Set(
-				budgetRepository.scheduledTransactions
-					.map((tx) => tx.transaction_id || (tx as any).parentTransactionId)
-					.filter(Boolean)
+				budgetRepository.scheduledTransactions.map((tx) => tx.transaction_id).filter(Boolean)
 			);
 
 			// A. Query regular transactions from Dexie
@@ -3767,6 +3655,7 @@
 
 			let matchedSubTxs: Array<{
 				id: string;
+				rowKey?: string;
 				accountId: string | null | undefined;
 				accountName: string;
 				date: string;
@@ -3778,7 +3667,7 @@
 			if (subTxs.length > 0) {
 				const parentIds = [...new Set(subTxs.map((st) => st.transaction_id))];
 				const parentsRaw = await db.transactions.bulkGet(parentIds);
-				const parents = parentsRaw.filter((p): p is any => p !== undefined);
+				const parents = parentsRaw.filter((p): p is Transaction => p !== undefined);
 				const parentMap = new Map(parents.map((p) => [p.id, p]));
 
 				matchedSubTxs = subTxs
@@ -3820,7 +3709,7 @@
 							isScheduled: false
 						};
 					})
-					.filter((item): item is any => item !== null);
+					.filter((item): item is NonNullable<typeof item> => item !== null);
 			}
 
 			const mappedRegularTxs = dedupedRegularTxs.map((t) => {
@@ -3849,8 +3738,8 @@
 			});
 
 			// C. Query scheduled transactions from pre-calculated memory array if enabled
-			let mappedSchedTxs: any[] = [];
-			let matchedSchedSubTxs: any[] = [];
+			let mappedSchedTxs: typeof modalTransactions = [];
+			let matchedSchedSubTxs: typeof modalTransactions = [];
 
 			if (settingsService.enableScheduledInActivity || includeScheduled) {
 				const matches = budgetRepository.scheduledTransactions.filter(
@@ -3871,7 +3760,7 @@
 						: 'Unknown Account';
 					return {
 						id: t.id,
-						rowKey: (t as any).occurrence_id || `${t.id}_${t.date}`,
+						rowKey: t.occurrence_id || `${t.id}_${t.date}`,
 						accountId: t.account_id,
 						accountName,
 						date: t.date,
@@ -3886,7 +3775,7 @@
 
 			// D. Combine, deduplicate by rowKey/ID, and sort
 			const seenTxIds = new Set<string>();
-			const results: any[] = [];
+			const results: typeof modalTransactions = [];
 			for (const tx of [
 				...mappedSchedTxs,
 				...mappedRegularTxs,
@@ -3913,7 +3802,7 @@
 		isLoadingTransactions = false;
 	}
 
-	function onTransactionClick(tx: any) {
+	function onTransactionClick(tx: { id?: string; accountId?: string | null }) {
 		if (!tx.id) return;
 
 		showTxModal = false;
@@ -3956,7 +3845,7 @@
 	// 1.7.5 Row-level cell target status helper & memoization cache
 	interface CachedTargetStatus {
 		sig: string;
-		value: any;
+		value: ReturnType<typeof computeCellTargetStatusEngine>;
 	}
 	const targetStatusCache = new Map<string, CachedTargetStatus>();
 
@@ -3990,10 +3879,6 @@
 
 	function computeCellTargetStatus(category: Category, monthStr: string) {
 		return computeCellTargetStatusEngine(category, monthStr, categories, budgetLookupMap);
-	}
-
-	function getTargetInspectorTexts(status: any) {
-		return getTargetInspectorTextsEngine(status, categories);
 	}
 
 	function calculateAutoAssign(catId: string, monthStr: string, option: string): number {
@@ -4135,7 +4020,7 @@
 	});
 
 	function handleSelectCellRowClick(catId: string, monthStr: string) {
-		isInspectorLoading = true;
+		_isInspectorLoading = true;
 		if (selectedMonth !== monthStr) {
 			isTransitioningView = true;
 		}
@@ -4153,7 +4038,7 @@
 
 	function handleSelectCell(catId: string, monthStr: string, checked: boolean) {
 		if (checked) {
-			isInspectorLoading = true;
+			_isInspectorLoading = true;
 			if (selectedMonth !== monthStr) {
 				isTransitioningView = true;
 				selectedMonth = monthStr;
@@ -4186,7 +4071,7 @@
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
 
-		isInspectorLoading = true;
+		_isInspectorLoading = true;
 		const isDifferentMonth = selectedMonth !== monthStr;
 		if (isDifferentMonth) {
 			isTransitioningView = true;
@@ -4232,7 +4117,7 @@
 
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length > 0) {
-			isInspectorLoading = true;
+			_isInspectorLoading = true;
 			selectedMonth = monthStr;
 			selectedGroupId = null; // Clear group inspector selection
 			selectedCategoryIds = new Set(groupCats.map((c) => c.category_id));
@@ -4244,7 +4129,7 @@
 	function handleSelectAllMonth(monthStr: string, checked: boolean) {
 		const visibleCats = getVisibleCategories();
 		if (checked) {
-			isInspectorLoading = true;
+			_isInspectorLoading = true;
 			if (selectedMonth !== monthStr) {
 				isTransitioningView = true;
 			}
@@ -4267,7 +4152,6 @@
 	}
 
 	// Group Inspector state
-	let editingGroupNote = $state(false);
 	let groupNoteText = $state('');
 	let activeDraftGroupId = $state('');
 
@@ -4290,8 +4174,6 @@
 	let isSavingTarget = $state(false);
 	let groupTargetTypeInput = $state<'TB' | 'TBD' | 'MF' | 'NEED' | 'none'>('none');
 	let groupTargetAmountInput = $state<string>('');
-	let groupTargetMonthInput = $state<string>('');
-	let groupTargetNeedsWholeInput = $state<boolean>(false);
 
 	// Sync logic for group settings
 	async function saveGroupSettings(
@@ -4371,7 +4253,7 @@
 	}
 
 	function handleSelectGroupInspector(groupId: string, monthStr: string) {
-		isInspectorLoading = true;
+		_isInspectorLoading = true;
 		if (selectedMonth !== monthStr) {
 			isTransitioningView = true;
 		}
@@ -4414,14 +4296,6 @@
 		const visibleCats = getVisibleCategories();
 		if (visibleCats.length === 0) return false;
 		return visibleCats.every((c) => selectedCategoryIds.has(c.category_id));
-	}
-
-	// 1.9 Check if month column selection is partially ticked
-	function isMonthIndeterminate(monthStr: string): boolean {
-		if (selectedMonth !== monthStr) return false;
-		const visibleCats = getVisibleCategories();
-		const count = visibleCats.filter((c) => selectedCategoryIds.has(c.category_id)).length;
-		return count > 0 && count < visibleCats.length;
 	}
 
 	async function runGroupAutoAssign(option: string) {
@@ -4546,11 +4420,16 @@
 		}
 
 		// Otherwise, iterate through all sub-categories and apply standard auto-assign
-		const historyUpdates: any[] = [];
-		const updatesToApply: any[] = [];
+		const historyUpdates: HistorySubUpdate[] = [];
+		const updatesToApply: Array<{
+			categoryId: string;
+			month: string;
+			newBudgeted: number;
+			categoryName: string;
+		}> = [];
 		for (const cat of groupCats) {
 			const catId = cat.category_id;
-			const assignedValue = calculateAutoAssign(catId, monthStr, option as any);
+			const assignedValue = calculateAutoAssign(catId, monthStr, option);
 			let finalValue = assignedValue;
 
 			if (option === 'underfunded') {
@@ -4637,7 +4516,12 @@
 			newBudgeted: number;
 			categoryName: string;
 		}[] = [];
-		const updatesToApply: any[] = [];
+		const updatesToApply: Array<{
+			categoryId: string;
+			month: string;
+			newBudgeted: number;
+			categoryName: string;
+		}> = [];
 
 		try {
 			syncManager.addLog(
@@ -4702,8 +4586,9 @@
 				`Bulk Auto-Assign completed for ${catsToProcess.length} categories in ${formatMonthHeader(monthStr)}!`,
 				'success'
 			);
-		} catch (err: any) {
-			syncManager.addLog(`Auto-Assign error: ${err.message}`, 'error');
+		} catch (err: unknown) {
+			const message = err instanceof Error ? err.message : String(err);
+			syncManager.addLog(`Auto-Assign error: ${message}`, 'error');
 		} finally {
 			isAssigningInProgress = false;
 		}
@@ -4734,7 +4619,12 @@
 			newBudgeted: number;
 			categoryName: string;
 		}[] = [];
-		const updatesToApply: any[] = [];
+		const updatesToApply: Array<{
+			categoryId: string;
+			month: string;
+			newBudgeted: number;
+			categoryName: string;
+		}> = [];
 
 		try {
 			syncManager.addLog(
@@ -4795,8 +4685,9 @@
 				`Header Auto-Assign completed for ${catsToProcess.length} categories in ${formatMonthHeader(monthStr)}!`,
 				'success'
 			);
-		} catch (err: any) {
-			syncManager.addLog(`Header Auto-Assign error: ${err.message}`, 'error');
+		} catch (err: unknown) {
+			const message = err instanceof Error ? err.message : String(err);
+			syncManager.addLog(`Header Auto-Assign error: ${message}`, 'error');
 		} finally {
 			isAssigningInProgress = false;
 		}
@@ -6368,7 +6259,7 @@
 													bind:currentExpression
 													bind:isMathModeActive
 													bind:liveCalculationResult
-													bind:liveCalculationError
+													{liveCalculationError}
 													onSelectCellRowClick={(e) => {
 														if (isGroupBudgeted(row.category.group_id, mStr)) {
 															handleSelectCellRowClick(row.category.category_id, mStr);

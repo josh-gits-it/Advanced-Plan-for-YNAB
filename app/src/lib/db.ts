@@ -211,49 +211,49 @@ export class AdvancedPlanDB extends Dexie {
 						tx
 							.table('category_groups')
 							.toCollection()
-							.modify((g: any) => {
+							.modify((g: CategoryGroup) => {
 								if (!g.budget_id) g.budget_id = fallbackBudgetId;
 							}),
 						tx
 							.table('categories')
 							.toCollection()
-							.modify((c: any) => {
+							.modify((c: Category) => {
 								if (!c.budget_id) c.budget_id = fallbackBudgetId;
 							}),
 						tx
 							.table('monthly_budgets')
 							.toCollection()
-							.modify((b: any) => {
+							.modify((b: MonthlyBudget) => {
 								if (!b.budget_id) b.budget_id = fallbackBudgetId;
 							}),
 						tx
 							.table('transactions')
 							.toCollection()
-							.modify((t: any) => {
+							.modify((t: Transaction) => {
 								if (!t.budget_id) t.budget_id = fallbackBudgetId;
 							}),
 						tx
 							.table('subtransactions')
 							.toCollection()
-							.modify((st: any) => {
+							.modify((st: Subtransaction) => {
 								if (!st.budget_id) st.budget_id = fallbackBudgetId;
 							}),
 						tx
 							.table('scheduled_transactions')
 							.toCollection()
-							.modify((st: any) => {
+							.modify((st: Transaction) => {
 								if (!st.budget_id) st.budget_id = fallbackBudgetId;
 							}),
 						tx
 							.table('scheduled_subtransactions')
 							.toCollection()
-							.modify((sst: any) => {
+							.modify((sst: Subtransaction) => {
 								if (!sst.budget_id) sst.budget_id = fallbackBudgetId;
 							}),
 						tx
 							.table('sync_queue')
 							.toCollection()
-							.modify((sq: any) => {
+							.modify((sq: SyncQueueItem) => {
 								if (!sq.budget_id) sq.budget_id = fallbackBudgetId;
 							})
 					]);
@@ -269,7 +269,9 @@ if (typeof localStorage !== 'undefined' && !localStorage.getItem('ynab_cleaned_c
 	Dexie.delete('YNABCompanionDB').finally(() => {
 		try {
 			localStorage.setItem('ynab_cleaned_companion_db', 'true');
-		} catch {}
+		} catch {
+			// Ignore storage errors
+		}
 	});
 }
 

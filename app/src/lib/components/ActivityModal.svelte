@@ -2,21 +2,23 @@
 	import { formatCurrency, formatMonthHeader, cleanPayeeName, formatDateDisplay } from '$lib/utils';
 	import { RefreshCw, CheckCircle } from '@lucide/svelte';
 
+	interface ModalTransaction {
+		id?: string;
+		rowKey?: string;
+		accountId?: string | null;
+		accountName?: string;
+		date: string;
+		payee: unknown;
+		memo?: string;
+		amount: number;
+		isScheduled?: boolean;
+	}
+
 	interface Props {
 		selectedCategoryName: string;
 		selectedTxMonth: string;
 		isLoadingTransactions: boolean;
-		modalTransactions: Array<{
-			id?: string;
-			rowKey?: string;
-			accountId?: string | null;
-			accountName?: string;
-			date: string;
-			payee: any;
-			memo?: string;
-			amount: number;
-			isScheduled?: boolean;
-		}>;
+		modalTransactions: ModalTransaction[];
 		position: {
 			top: number;
 			left: number;
@@ -25,7 +27,7 @@
 		};
 		modalHeight?: number;
 		onClose: () => void;
-		onTransactionClick: (tx: any) => void;
+		onTransactionClick: (tx: ModalTransaction) => void;
 	}
 
 	let {

@@ -4,6 +4,18 @@
 	import { X, ArrowLeft, RefreshCw } from '@lucide/svelte';
 	import { fade } from 'svelte/transition';
 
+	interface BannerTransaction {
+		id?: string;
+		rowKey?: string;
+		accountId?: string | null;
+		accountName?: string;
+		date: string;
+		payee: string;
+		memo?: string;
+		amount: number;
+		isScheduled?: boolean;
+	}
+
 	interface Props {
 		mDate: string;
 		breakdown: {
@@ -22,22 +34,12 @@
 		isOpen: boolean;
 		showTransactions: boolean;
 		isLoadingTransactions: boolean;
-		transactions: Array<{
-			id?: string;
-			rowKey?: string;
-			accountId?: string | null;
-			accountName?: string;
-			date: string;
-			payee: any;
-			memo?: string;
-			amount: number;
-			isScheduled?: boolean;
-		}>;
+		transactions: BannerTransaction[];
 		onToggle: (e: MouseEvent | KeyboardEvent) => void;
 		onClose: () => void;
 		onBackToBreakdown: () => void;
 		onLoadInflowTransactions: () => void;
-		onTransactionClick: (tx: any) => void;
+		onTransactionClick: (tx: BannerTransaction) => void;
 	}
 
 	let {

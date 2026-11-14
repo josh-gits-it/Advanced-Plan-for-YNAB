@@ -4,9 +4,12 @@ import {
 	type Category,
 	type MonthlyBudget,
 	type MonthlyMetadata,
+	type Transaction,
+	type Subtransaction,
 	type SyncQueueItem,
 	isBudgetAssignmentItem
 } from '../db';
+import { type Table } from 'dexie';
 import { historyManager } from './history.svelte';
 import { budgetRepository, getNextOccurrence } from './budgetRepository.svelte';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -15,21 +18,19 @@ const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 
 export type EmberSyncStatus = 'idle' | 'loading' | 'ready' | 'error';
 
-export function cleanPayeeName(payee: any): string {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type RawBridgeEntity = Record<string, any>;
+
+export function cleanPayeeName(payee: unknown): string {
 	if (!payee) return '';
 	if (typeof payee === 'object') {
-		return (
-			payee.userImportedPayee ||
-			payee.importedPayee ||
-			payee.payeeName ||
-			payee.name ||
-			String(payee)
-		);
+		const obj = payee as Record<string, unknown>;
+		return String(obj.userImportedPayee || obj.importedPayee || obj.payeeName || obj.name || payee);
 	}
 	if (typeof payee === 'string' && payee.trim().startsWith('{') && payee.trim().endsWith('}')) {
 		try {
-			const parsed = JSON.parse(payee);
-			return parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee;
+			const parsed = JSON.parse(payee) as Record<string, unknown>;
+			return String(parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee);
 		} catch (e) {
 			return payee;
 		}
@@ -58,10 +59,10 @@ function getTimestamp(): string {
 export class EmberSyncManager {
 	private isInitialized = false;
 	private hasIngestedRealData = false;
-	private backfillTimeout: any = null;
+	private backfillTimeout: ReturnType<typeof setTimeout> | null = null;
 	private clearPromise: Promise<void> | null = null;
 	initPromise: Promise<void> | null = null;
-	private recentMovesResolver: ((value: any) => void) | null = null;
+	private recentMovesResolver: ((value: RawBridgeEntity) => void) | null = null;
 
 	// Reactive state for the UI
 	status: EmberSyncStatus = 'idle';
@@ -175,7 +176,7 @@ export class EmberSyncManager {
 	accounts = $state<Record<string, string>>({});
 	accountMeta = $state<Record<string, { onBudget: boolean; closed: boolean; type?: string }>>({});
 	payees = $state<Record<string, string>>({});
-	scheduledTransactions: any[] = [];
+	scheduledTransactions: RawBridgeEntity[] = [];
 
 	isInitialBackfillComplete = $state(false);
 
@@ -238,24 +239,19 @@ export class EmberSyncManager {
 				: 'ynab_has_ingested_real_data';
 
 			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-				const data = await new Promise<any>((resolve) => {
-					chrome.storage.local.get(
-						[
-							accountsKey,
-							accountMetaKey,
-							payeesKey,
-							backfillKey,
-							ingestedKey,
-							'ynab_accounts',
-							'ynab_account_meta',
-							'ynab_payees',
-							'ynab_has_ingested_real_data',
-							'ynab_initial_backfill_complete',
-							'ynab_last_visited_budget_id'
-						],
-						resolve
-					);
-				});
+				const data: RawBridgeEntity = await chrome.storage.local.get([
+					accountsKey,
+					accountMetaKey,
+					payeesKey,
+					backfillKey,
+					ingestedKey,
+					'ynab_accounts',
+					'ynab_account_meta',
+					'ynab_payees',
+					'ynab_has_ingested_real_data',
+					'ynab_initial_backfill_complete',
+					'ynab_last_visited_budget_id'
+				]);
 
 				if (!this.activeBudgetId && data.ynab_last_visited_budget_id) {
 					this.activeBudgetId = data.ynab_last_visited_budget_id;
@@ -344,14 +340,16 @@ export class EmberSyncManager {
 
 	// ─── Outbound writes ──────────────────────────────────────────────────────
 
-	async applyNativeWrite(payload: any) {
+	async applyNativeWrite(payload: RawBridgeEntity) {
 		window.postMessage(
 			{ namespace: NAMESPACE, type: 'APPLY_NATIVE_WRITE', payload },
 			window.location.origin
 		);
 	}
 
-	async applyNativeBatchWrite(payload: any[] | { batchId?: string; items: any[] }) {
+	async applyNativeBatchWrite(
+		payload: RawBridgeEntity[] | { batchId?: string; items: RawBridgeEntity[] }
+	) {
 		window.postMessage(
 			{ namespace: NAMESPACE, type: 'APPLY_NATIVE_BATCH_WRITE', payload },
 			window.location.origin
@@ -365,7 +363,7 @@ export class EmberSyncManager {
 		);
 	}
 
-	fetchRecentMoves(): Promise<any> {
+	fetchRecentMoves(): Promise<RawBridgeEntity> {
 		return new Promise((resolve) => {
 			this.recentMovesResolver = resolve;
 			window.postMessage(
@@ -496,7 +494,7 @@ export class EmberSyncManager {
 
 	// ─── Data ingestion from intercepted /api/v1/catalog responses ────────────
 
-	private async ingestCatalogData(payload: any) {
+	private async ingestCatalogData(payload: RawBridgeEntity) {
 		if (payload?.source === 'xhr_request_intercept') {
 			console.warn(
 				`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring outgoing XHR request intercept payload to prevent transient display revert.`
@@ -684,8 +682,8 @@ export class EmberSyncManager {
 
 		// Dynamically construct transaction tables to lock only what is being modified.
 		// This avoids write-locking large tables (like transactions/subtransactions) unnecessarily.
-		const transactionTables: any[] = [];
-		const addTable = (t: any) => {
+		const transactionTables: Table<unknown, unknown>[] = [];
+		const addTable = (t: Table<unknown, unknown>) => {
 			if (!transactionTables.includes(t)) transactionTables.push(t);
 		};
 		if (mcbs.length > 0 || mcbcs.length > 0) {
@@ -732,10 +730,10 @@ export class EmberSyncManager {
 			// Pre-load existing data for delta merging only when not doing a cold clear
 			const existingBudgetsMap = new Map<string, MonthlyBudget>();
 			const existingMetadataMap = new Map<string, MonthlyMetadata>();
-			const existingTxsMap = new Map<string, any>();
-			const existingSubTxsMap = new Map<string, any>();
-			const existingSchedTxsMap = new Map<string, any>();
-			const existingSchedSubTxsMap = new Map<string, any>();
+			const existingTxsMap = new Map<string, Transaction>();
+			const existingSubTxsMap = new Map<string, Subtransaction>();
+			const existingSchedTxsMap = new Map<string, Transaction>();
+			const existingSchedSubTxsMap = new Map<string, Subtransaction>();
 
 			// Optimize: Load only the specific budgets referenced in the payload's update collections
 			// using Dexie's compound primary index to avoid scanning/loading the entire monthly_budgets table.
@@ -790,9 +788,14 @@ export class EmberSyncManager {
 				existingMetadataMap.set(em.month, em);
 			}
 
-			// Pre-load existing transactions for delta merging (skip during full backfill for speed)
-			const incomingTxIds = transactions.map((t: any) => t.id).filter(Boolean);
-			if (incomingTxIds.length > 0 && syncType !== 'backfill') {
+			// Pre-load existing transactions for merging and change detection
+			const incomingTxIds = transactions.map((t: RawBridgeEntity) => t.id).filter(Boolean);
+			if (incomingTxIds.length > 500) {
+				const existingTxs = await db.transactions.where('budget_id').equals(incomingId).toArray();
+				for (const et of existingTxs) {
+					existingTxsMap.set(et.id, et);
+				}
+			} else if (incomingTxIds.length > 0) {
 				for (let i = 0; i < incomingTxIds.length; i += 500) {
 					const chunk = incomingTxIds.slice(i, i + 500);
 					const existingTxs = await db.transactions.where('id').anyOf(chunk).toArray();
@@ -802,9 +805,17 @@ export class EmberSyncManager {
 				}
 			}
 
-			// Pre-load existing subtransactions for delta merging (skip during full backfill for speed)
-			const incomingSubTxIds = subtransactions.map((st: any) => st.id).filter(Boolean);
-			if (incomingSubTxIds.length > 0 && syncType !== 'backfill') {
+			// Pre-load existing subtransactions for merging and change detection
+			const incomingSubTxIds = subtransactions.map((st: RawBridgeEntity) => st.id).filter(Boolean);
+			if (incomingSubTxIds.length > 500) {
+				const existingSubTxs = await db.subtransactions
+					.where('budget_id')
+					.equals(incomingId)
+					.toArray();
+				for (const est of existingSubTxs) {
+					existingSubTxsMap.set(est.id, est);
+				}
+			} else if (incomingSubTxIds.length > 0) {
 				for (let i = 0; i < incomingSubTxIds.length; i += 500) {
 					const chunk = incomingSubTxIds.slice(i, i + 500);
 					const existingSubTxs = await db.subtransactions.where('id').anyOf(chunk).toArray();
@@ -816,7 +827,7 @@ export class EmberSyncManager {
 
 			// Pre-load existing scheduled transactions for merging
 			const incomingSchedIdsForLookup = scheduledTransactions
-				.map((t: any) => t?.id)
+				.map((t: RawBridgeEntity) => t?.id)
 				.filter(Boolean);
 			if (incomingSchedIdsForLookup.length > 0) {
 				const existingSchedTxs = await db.scheduled_transactions
@@ -829,7 +840,7 @@ export class EmberSyncManager {
 			}
 
 			const incomingSchedSubIdsForLookup = scheduledSubtransactions
-				.map((st: any) => st?.id)
+				.map((st: RawBridgeEntity) => st?.id)
 				.filter(Boolean);
 			if (incomingSchedSubIdsForLookup.length > 0) {
 				const existingSchedSubTxs = await db.scheduled_subtransactions
@@ -1127,7 +1138,7 @@ export class EmberSyncManager {
 					catId: string;
 					month: string;
 					budgeted?: number;
-					calc?: any;
+					calc?: RawBridgeEntity;
 					goal_snoozed_at?: string | null;
 				}
 			>();
@@ -1388,7 +1399,7 @@ export class EmberSyncManager {
 			const metadataToPut: MonthlyMetadata[] = [];
 
 			// Map monthly budget calculations by month string
-			const mbcalMap = new Map<string, any>();
+			const mbcalMap = new Map<string, RawBridgeEntity>();
 			for (const cal of monthlyBudgetCalculations) {
 				const id = cal?.id || cal?.entity_id || cal?.entityId;
 				if (!id || cal.is_tombstone) continue;
@@ -1396,7 +1407,7 @@ export class EmberSyncManager {
 				if (month) mbcalMap.set(month, cal);
 			}
 
-			const mbMap = new Map<string, any>();
+			const mbMap = new Map<string, RawBridgeEntity>();
 			for (const mb of monthlyBudgets) {
 				if (!mb || mb.is_tombstone) continue;
 				let month = '';
@@ -1628,9 +1639,9 @@ export class EmberSyncManager {
 					date = existing.date;
 				}
 
-				let amount = t.amount !== undefined ? t.amount / 1000 : existing ? existing.amount : 0;
+				const amount = t.amount !== undefined ? t.amount / 1000 : existing ? existing.amount : 0;
 
-				let payee_id =
+				const payee_id =
 					t.entities_payee_id !== undefined
 						? t.entities_payee_id
 						: existing
@@ -1656,59 +1667,63 @@ export class EmberSyncManager {
 				}
 				payeeName = cleanPayeeName(payeeName);
 
-				let memo = t.memo !== undefined ? t.memo : existing ? existing.memo : '';
-				let transfer_account_id =
+				const memo = t.memo !== undefined ? t.memo : existing ? existing.memo : '';
+				const transfer_account_id =
 					t.transfer_account_id !== undefined
 						? t.transfer_account_id
 						: existing
 							? existing.transfer_account_id
 							: null;
-				let account_id =
+				const account_id =
 					t.entities_account_id !== undefined
 						? t.entities_account_id
 						: existing
 							? existing.account_id
 							: null;
-				let matched_transaction_id =
+				const matched_transaction_id =
 					t.matched_transaction_id !== undefined
 						? t.matched_transaction_id
 						: existing
 							? existing.matched_transaction_id
 							: null;
-				let source = t.source !== undefined ? t.source : existing ? existing.source : null;
-				let ynab_id = t.ynab_id !== undefined ? t.ynab_id : existing ? existing.ynab_id : null;
+				const source = t.source !== undefined ? t.source : existing ? existing.source : null;
+				const ynab_id = t.ynab_id !== undefined ? t.ynab_id : existing ? existing.ynab_id : null;
 
-				txsToPut.push({
-					id: t.id,
-					budget_id: incomingId,
-					category_id,
-					date,
-					amount,
-					payee: payeeName,
-					payee_id,
-					memo,
-					transfer_account_id,
-					deleted: false,
-					account_id,
-					is_pending: isPending,
-					matched_transaction_id,
-					source,
-					ynab_id
-				});
-			}
+				const isTxDifferent =
+					!existing ||
+					existing.budget_id !== incomingId ||
+					existing.category_id !== category_id ||
+					existing.date !== date ||
+					existing.amount !== amount ||
+					existing.payee !== payeeName ||
+					existing.payee_id !== payee_id ||
+					existing.memo !== memo ||
+					existing.transfer_account_id !== transfer_account_id ||
+					existing.deleted !== false ||
+					existing.account_id !== account_id ||
+					existing.is_pending !== isPending ||
+					existing.matched_transaction_id !== matched_transaction_id ||
+					existing.source !== source ||
+					existing.ynab_id !== ynab_id;
 
-			if (!isDelta && transactions.length > 0) {
-				const incomingTxIdSet = new Set(
-					transactions.filter((t: any) => t?.id && !t.is_tombstone).map((t: any) => t.id)
-				);
-				const dbTxKeys = (await db.transactions
-					.where('budget_id')
-					.equals(incomingId)
-					.primaryKeys()) as string[];
-				for (const id of dbTxKeys) {
-					if (!incomingTxIdSet.has(id) && !txsToDelete.includes(id)) {
-						txsToDelete.push(id);
-					}
+				if (isTxDifferent) {
+					txsToPut.push({
+						id: t.id,
+						budget_id: incomingId,
+						category_id,
+						date,
+						amount,
+						payee: payeeName,
+						payee_id,
+						memo,
+						transfer_account_id,
+						deleted: false,
+						account_id,
+						is_pending: isPending,
+						matched_transaction_id,
+						source,
+						ynab_id
+					});
 				}
 			}
 
@@ -1719,15 +1734,8 @@ export class EmberSyncManager {
 				]);
 				hasDBChanges = true;
 			}
-			let skipTxWrites = false;
-			if (syncType === 'backfill' && transactions.length > 0) {
-				const existingTxCount = await db.transactions.where('budget_id').equals(incomingId).count();
-				if (existingTxCount === transactions.length) {
-					skipTxWrites = true;
-				}
-			}
 
-			if (txsToPut.length > 0 && !skipTxWrites) {
+			if (txsToPut.length > 0) {
 				for (let i = 0; i < txsToPut.length; i += 1000) {
 					await db.transactions.bulkPut(txsToPut.slice(i, i + 1000));
 				}
@@ -1761,30 +1769,29 @@ export class EmberSyncManager {
 							: existing
 								? existing.category_id
 								: null;
+				const subAmount =
+					st.amount !== undefined ? st.amount / 1000 : existing ? existing.amount : 0;
+				const subMemo = st.memo !== undefined ? st.memo : existing ? existing.memo : '';
 
-				subTxsToPut.push({
-					id: st.id,
-					budget_id: incomingId,
-					transaction_id: txId,
-					category_id: catId,
-					amount: st.amount !== undefined ? st.amount / 1000 : existing ? existing.amount : 0,
-					memo: st.memo !== undefined ? st.memo : existing ? existing.memo : '',
-					deleted: false
-				});
-			}
+				const isSubTxDifferent =
+					!existing ||
+					existing.budget_id !== incomingId ||
+					existing.transaction_id !== txId ||
+					existing.category_id !== catId ||
+					existing.amount !== subAmount ||
+					existing.memo !== subMemo ||
+					existing.deleted !== false;
 
-			if (!isDelta && subtransactions.length > 0) {
-				const incomingSubTxIdSet = new Set(
-					subtransactions.filter((st: any) => st?.id && !st.is_tombstone).map((st: any) => st.id)
-				);
-				const dbSubTxKeys = (await db.subtransactions
-					.where('budget_id')
-					.equals(incomingId)
-					.primaryKeys()) as string[];
-				for (const id of dbSubTxKeys) {
-					if (!incomingSubTxIdSet.has(id) && !subTxsToDelete.includes(id)) {
-						subTxsToDelete.push(id);
-					}
+				if (isSubTxDifferent) {
+					subTxsToPut.push({
+						id: st.id,
+						budget_id: incomingId,
+						transaction_id: txId,
+						category_id: catId,
+						amount: subAmount,
+						memo: subMemo,
+						deleted: false
+					});
 				}
 			}
 
@@ -1793,28 +1800,19 @@ export class EmberSyncManager {
 				hasDBChanges = true;
 			}
 
-			let skipSubTxWrites = false;
-			if (syncType === 'backfill' && subtransactions.length > 0) {
-				const existingSubCount = await db.subtransactions
-					.where('budget_id')
-					.equals(incomingId)
-					.count();
-				if (existingSubCount === subtransactions.length) {
-					skipSubTxWrites = true;
+			if (subTxsToPut.length > 0) {
+				for (let i = 0; i < subTxsToPut.length; i += 1000) {
+					await db.subtransactions.bulkPut(subTxsToPut.slice(i, i + 1000));
 				}
-			}
-
-			if (subTxsToPut.length > 0 && !skipSubTxWrites) {
-				await db.subtransactions.bulkPut(subTxsToPut);
 				hasDBChanges = true;
 			}
 
 			// ── 7. Scheduled Transactions (be_scheduled_transactions) ────────────
 			const mappedSchedTxs = [];
-			const schedTxMap = new Map<string, any>();
+			const schedTxMap = new Map<string, Transaction>();
 			const now = new Date();
 			const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-			const normalizeDateStr = (val: any): string | undefined => {
+			const normalizeDateStr = (val: unknown): string | undefined => {
 				if (typeof val === 'string') {
 					const trimmed = val.trim();
 					return /^\d{4}-\d{2}-\d{2}/.test(trimmed) ? trimmed.slice(0, 10) : undefined;
@@ -1840,7 +1838,7 @@ export class EmberSyncManager {
 				let parsedUpcoming: string[] = [];
 				if (Array.isArray(t.upcoming_instances)) {
 					parsedUpcoming = t.upcoming_instances
-						.map((d: any) => normalizeDateStr(d))
+						.map((d: unknown) => normalizeDateStr(d))
 						.filter(Boolean) as string[];
 				} else if (typeof t.upcoming_instances === 'string') {
 					const cleaned = t.upcoming_instances.replace(/^{|}$/g, '');
@@ -1920,11 +1918,11 @@ export class EmberSyncManager {
 				const rawAccountId =
 					t.entities_account_id !== undefined ? t.entities_account_id : t.account_id;
 
-				const item = {
+				const item: Transaction = {
 					id: t.id,
 					budget_id: incomingId,
 					category_id: categoryId,
-					date,
+					date: date || '',
 					amount,
 					payee: payeeName,
 					memo: t.memo !== undefined ? t.memo || '' : existing ? existing.memo : '',
@@ -2093,13 +2091,6 @@ export class EmberSyncManager {
 		this.saveSessionState(incomingId);
 
 		// status is managed in handleExtensionMessage based on syncType
-
-		const groupCount = masterCategories.filter(
-			(g: any) => !g.is_tombstone && !g.internal_name
-		).length;
-		const catCount = subcategories.filter((c: any) => !c.is_tombstone).length;
-		const mcbCount = mcbs.filter((m: any) => !m.is_tombstone).length;
-		// console.log(`[Advanced Plan] Ingested: ${groupCount} groups, ${catCount} categories, ${mcbCount} mcbs. server_knowledge=${serverKnowledge}`);
 	}
 }
 

@@ -8,6 +8,11 @@ import {
 	safeGet
 } from './emberOwnerAndStore';
 
+// Transaction jump highlight. Applied to native YNAB register rows, where our scoped
+// --ynab-color-* tokens may be undefined, so fall back to YNAB's theme-aware caution token.
+const TRANSACTION_HIGHLIGHT_BG =
+	'color-mix(in srgb, var(--ynab-color-warning, var(--currencyCaution)) 40%, transparent)';
+
 export function triggerNativeSync(): boolean {
 	try {
 		window.dispatchEvent(new Event('focus'));
@@ -263,7 +268,7 @@ export function applySelectionAndScroll(owner: any, transactionId: string) {
 			// Highlight effect
 			const originalBg = el.style.backgroundColor;
 			el.style.transition = 'background-color 0.5s ease';
-			el.style.backgroundColor = 'rgba(255, 235, 59, 0.4)'; // bright soft yellow
+			el.style.backgroundColor = TRANSACTION_HIGHLIGHT_BG;
 			setTimeout(() => {
 				el.style.backgroundColor = originalBg;
 			}, 1500);
@@ -356,7 +361,7 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 							(el as any).__highlighted = true;
 							const originalBg = el.style.backgroundColor;
 							el.style.transition = 'background-color 0.5s ease';
-							el.style.backgroundColor = 'rgba(255, 235, 59, 0.4)';
+							el.style.backgroundColor = TRANSACTION_HIGHLIGHT_BG;
 							setTimeout(() => {
 								el.style.backgroundColor = originalBg;
 								delete (el as any).__highlighted;

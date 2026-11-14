@@ -37,8 +37,25 @@ export default defineConfig(
 		}
 	},
 	{
-		// Override or add rule settings here, such as:
-		// 'svelte/button-has-type': 'error'
-		rules: {}
+		// Project-wide tuned rules for high-signal linting
+		rules: {
+			'no-empty': ['error', { allowEmptyCatch: true }],
+			'svelte/prefer-svelte-reactivity': 'off',
+			'@typescript-eslint/no-unused-vars': [
+				'error',
+				{
+					argsIgnorePattern: '^_',
+					varsIgnorePattern: '^_',
+					caughtErrors: 'none'
+				}
+			]
+		}
+	},
+	{
+		// Extension bridge scripts inspect untyped private YNAB Ember internals
+		files: ['src/extension/**/*.ts'],
+		rules: {
+			'@typescript-eslint/no-explicit-any': 'off'
+		}
 	}
 );

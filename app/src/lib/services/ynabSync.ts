@@ -3,8 +3,7 @@ import {
 	type CategoryGroup,
 	type Category,
 	type MonthlyBudget,
-	type MonthlyMetadata,
-	type CustomSortOrder
+	type MonthlyMetadata
 } from '../db';
 
 export interface YnabCategory {
@@ -20,7 +19,11 @@ export interface YnabCategory {
 	goal_target?: number | null; // milliunits
 	goal_creation_month?: string | null; // Format: YYYY-MM-DD
 	goal_target_month?: string | null; // Format: YYYY-MM-DD
+	goal_target_date?: string | null;
 	goal_needs_whole_amount?: boolean | null;
+	goal_cadence?: number | null;
+	goal_cadence_frequency?: number | null;
+	goal_snoozed_at?: string | null;
 	note?: string | null;
 }
 
@@ -55,6 +58,7 @@ export interface YnabBudgetDetail {
 	id: string;
 	name: string;
 	category_groups: YnabCategoryGroup[];
+	categories?: YnabCategory[];
 	months: YnabMonth[];
 }
 
@@ -70,7 +74,9 @@ export interface YnabBudgetResponse {
  * Ingests a YNAB GET /plans/{plan_id} payload into IndexedDB (Dexie).
  * Flattens the hierarchical groups and months arrays.
  */
-export async function ingestYnabBudget(payload: any): Promise<void> {
+export async function ingestYnabBudget(
+	payload: YnabBudgetResponse | null | undefined
+): Promise<void> {
 	const planData = payload?.data?.plan || payload?.data?.budget;
 	if (!payload || !payload.data || !planData) {
 		throw new Error('Invalid YNAB plan details payload');
@@ -493,7 +499,17 @@ export function generateMockYnabResponse(): YnabBudgetResponse {
 			hidden: group.hidden,
 			deleted: group.deleted,
 			categories: group.categories.map((cat) => {
-				const anyCat = cat as any;
+				const anyCat = cat as {
+					id: string;
+					name: string;
+					baseBudget: number;
+					baseActivity: number;
+					goal_type?: string | null;
+					goal_target?: number | null;
+					goal_creation_month?: string | null;
+					goal_target_month?: string | null;
+					goal_needs_whole_amount?: boolean | null;
+				};
 				const finalBalance = categoryBalances[anyCat.id] || 0;
 				return {
 					id: anyCat.id,

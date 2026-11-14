@@ -11,7 +11,7 @@
 		onCreated?: (newCategory: Category) => void;
 	}
 
-	let { groupId, groupName, targetRect, onClose, onCreated }: Props = $props();
+	let { groupId, groupName: _groupName, targetRect, onClose, onCreated }: Props = $props();
 
 	let nameInput = $state('New Category');
 	let isSubmitting = $state(false);

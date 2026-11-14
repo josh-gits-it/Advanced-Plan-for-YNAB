@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { formatCurrency, evaluateMathExpression } from '$lib/utils';
-	import { RefreshCw, AlertTriangle, Lock } from '@lucide/svelte';
+	import { Lock } from '@lucide/svelte';
 
 	interface Props {
 		// Data
@@ -40,7 +40,7 @@
 		categoryId,
 		month,
 		budgeted,
-		qStatus,
+		qStatus: _qStatus,
 		disabled = false,
 		bgClass,
 		hoverClass,
@@ -52,7 +52,7 @@
 		currentExpression = $bindable(),
 		isMathModeActive = $bindable(),
 		liveCalculationResult = $bindable(),
-		liveCalculationError = $bindable(),
+		liveCalculationError: _liveCalculationError,
 
 		onSelectCellRowClick,
 		onSelectCell,

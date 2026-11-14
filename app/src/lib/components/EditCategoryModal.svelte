@@ -28,14 +28,10 @@
 		onDeleted
 	}: Props = $props();
 
-	let nameInput = $state('');
+	let nameInput = $derived(categoryName);
 	let isSubmitting = $state(false);
 	let modalHeight = $state(0);
 	let inputRef = $state<HTMLInputElement | null>(null);
-
-	$effect(() => {
-		nameInput = categoryName;
-	});
 
 	let isValid = $derived(nameInput.trim().length > 0);
 

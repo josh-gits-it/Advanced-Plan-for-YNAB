@@ -15,7 +15,9 @@ export function getCurrencyFormat(): YnabCurrencyFormat {
 		if (saved) {
 			try {
 				return JSON.parse(saved);
-			} catch {}
+			} catch {
+				// Ignore invalid JSON in localStorage
+			}
 		}
 	}
 	return {
@@ -120,7 +122,7 @@ export function evaluateMathExpression(expr: string): number | null {
 		return null;
 	}
 	// Strip trailing operators so that expressions like "100.00 +" evaluate correctly as "100.00"
-	cleanExpr = cleanExpr.replace(/[\+\-\*\/]+$/, '');
+	cleanExpr = cleanExpr.replace(/[+\-*/]+$/, '');
 	if (cleanExpr === '') {
 		return null;
 	}
@@ -132,15 +134,19 @@ export function evaluateMathExpression(expr: string): number | null {
 			}
 			return result;
 		}
-	} catch (e: any) {
-		if (e?.message === 'Division by zero') {
+	} catch (e: unknown) {
+		if (e instanceof Error && e.message === 'Division by zero') {
 			return NaN;
 		}
 	}
 	return null;
 }
 
-export function formatCurrency(val: any, minDec?: number, maxDec?: number): string {
+export function formatCurrency(
+	val: number | string | null | undefined,
+	minDec?: number,
+	maxDec?: number
+): string {
 	if (val === null || val === undefined) {
 		val = 0;
 	} else if (typeof val === 'string' && isNaN(Number(val))) {
@@ -161,8 +167,8 @@ export function formatCurrency(val: any, minDec?: number, maxDec?: number): stri
 	const fmt = getCurrencyFormat();
 	const decimalDigits = maxDec !== undefined ? maxDec : (fmt.decimal_digits ?? 2);
 
-	let parts = num.toFixed(decimalDigits).split('.');
-	let integerPart = parts[0];
+	const parts = num.toFixed(decimalDigits).split('.');
+	const integerPart = parts[0];
 	const decimalPart = parts[1] || '';
 
 	const absInt = Math.abs(Number(integerPart)).toString();
@@ -186,7 +192,7 @@ export function formatCurrency(val: any, minDec?: number, maxDec?: number): stri
 	return result;
 }
 
-export function formatCurrencyWithSymbol(val: any): string {
+export function formatCurrencyWithSymbol(val: number | string | null | undefined): string {
 	if (val === null || val === undefined || isNaN(Number(val))) {
 		val = 0;
 	}
@@ -200,7 +206,7 @@ export function formatCurrencyWithSymbol(val: any): string {
 		return isNegative ? '-' + formattedNum : formattedNum;
 	}
 
-	let result = '';
+	let result: string;
 	if (fmt.symbol_first) {
 		result = `${fmt.currency_symbol}${formattedNum}`;
 	} else {
@@ -285,9 +291,7 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 
 		const lines = settingsBlock.split(/\r?\n/);
 		lines.forEach((line) => {
-			const activeMatch = line.match(
-				/^\s*Group Budget Active\s+(\d{4}-\d{2})\s*:\s*([\d\.]+)\s*$/i
-			);
+			const activeMatch = line.match(/^\s*Group Budget Active\s+(\d{4}-\d{2})\s*:\s*([\d.]+)\s*$/i);
 			if (activeMatch) {
 				const month = activeMatch[1];
 				const amount = parseFloat(activeMatch[2]);
@@ -312,11 +316,16 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 
 			const groupTargetTypeMatch = line.match(/^\s*Group Target Type\s*:\s*(.*)\s*$/i);
 			if (groupTargetTypeMatch) {
-				settings.groupTargetType = groupTargetTypeMatch[1].trim() as any;
+				settings.groupTargetType = groupTargetTypeMatch[1].trim() as
+					| 'TB'
+					| 'TBD'
+					| 'MF'
+					| 'NEED'
+					| null;
 				return;
 			}
 
-			const groupTargetAmountMatch = line.match(/^\s*Group Target Amount\s*:\s*([\d\.]+)\s*$/i);
+			const groupTargetAmountMatch = line.match(/^\s*Group Target Amount\s*:\s*([\d.]+)\s*$/i);
 			if (groupTargetAmountMatch) {
 				settings.groupTargetAmount = parseFloat(groupTargetAmountMatch[1]);
 				return;
@@ -424,7 +433,9 @@ export interface GroupCompanionSettings {
 	groupTargetNeedsWholeAmount: boolean | null;
 }
 
-export function getGroupCompanionSettings(groupCategories: any[]): GroupCompanionSettings {
+export function getGroupCompanionSettings(
+	groupCategories: Array<{ note?: string | null }>
+): GroupCompanionSettings {
 	let groupNote = '';
 	let groupTargetType: 'TB' | 'TBD' | 'MF' | 'NEED' | null = null;
 	let groupTargetAmount: number | null = null;
@@ -465,22 +476,17 @@ export function getGroupCompanionSettings(groupCategories: any[]): GroupCompanio
 	};
 }
 
-export function cleanPayeeName(payee: any): string {
+export function cleanPayeeName(payee: unknown): string {
 	if (!payee) return '';
 	if (typeof payee === 'object') {
-		return (
-			payee.userImportedPayee ||
-			payee.importedPayee ||
-			payee.payeeName ||
-			payee.name ||
-			String(payee)
-		);
+		const p = payee as Record<string, unknown>;
+		return String(p.userImportedPayee || p.importedPayee || p.payeeName || p.name || payee);
 	}
 	if (typeof payee === 'string' && payee.trim().startsWith('{') && payee.trim().endsWith('}')) {
 		try {
-			const parsed = JSON.parse(payee);
-			return parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee;
-		} catch (e) {
+			const parsed = JSON.parse(payee) as Record<string, unknown>;
+			return String(parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee);
+		} catch {
 			return payee;
 		}
 	}

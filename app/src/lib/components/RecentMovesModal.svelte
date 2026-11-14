@@ -12,11 +12,24 @@
 
 	let { sessionStartTime, onClose, onSelectCategory }: Props = $props();
 
+	interface RawMovement {
+		id?: string;
+		entityId?: string;
+		amount?: number;
+		source?: string;
+		type?: string;
+		moveStartedAt?: string;
+		moveAcceptedAt?: string;
+		performedByUserId?: string;
+		toMonthlySubcategoryBudgetId?: string | null;
+		fromMonthlySubcategoryBudgetId?: string | null;
+	}
+
 	// Component State
 	let loading = $state(true);
 	let error = $state('');
-	let rawMovements = $state<any[]>([]);
-	let rawGroups = $state<any[]>([]);
+	let rawMovements = $state<RawMovement[]>([]);
+	let _rawGroups = $state<unknown[]>([]);
 	let membersMap = $state<Record<string, { name: string; initial: string }>>({});
 
 	let categoryNameMap = $state<Record<string, string>>({});
@@ -63,7 +76,7 @@
 				maps[c.category_id] = c.name;
 			});
 			categoryNameMap = maps;
-		} catch (e: any) {
+		} catch (e: unknown) {
 			console.error('[RecentMovesModal] Error loading category names:', e);
 		}
 	}
@@ -83,13 +96,13 @@
 				if (payload.error) {
 					error = payload.error;
 				} else {
-					rawMovements = payload.movements || [];
-					rawGroups = payload.groups || [];
+					rawMovements = (payload.movements as RawMovement[]) || [];
+					_rawGroups = payload.groups || [];
 					membersMap = payload.members || {};
 					activeUserId = payload.activeUserId || '';
 				}
-			} catch (e: any) {
-				error = e.message || 'Failed to fetch movements';
+			} catch (e: unknown) {
+				error = e instanceof Error ? e.message : 'Failed to fetch movements';
 			} finally {
 				loading = false;
 				setTimeout(calculatePosition, 50);
@@ -158,8 +171,8 @@
 	// Main Reactive Processing
 	let processedMovements = $derived.by(() => {
 		const list = rawMovements.map((m) => {
-			const toDetails = parseMcb(m.toMonthlySubcategoryBudgetId);
-			const fromDetails = parseMcb(m.fromMonthlySubcategoryBudgetId);
+			const toDetails = parseMcb(m.toMonthlySubcategoryBudgetId ?? null);
+			const fromDetails = parseMcb(m.fromMonthlySubcategoryBudgetId ?? null);
 
 			const dateVal = m.moveStartedAt || m.moveAcceptedAt || '2026-07-12';
 			let dateStr = dateVal.slice(0, 10);
@@ -171,7 +184,7 @@
 				dateStr = `${year}-${month}-${day}`;
 			}
 
-			const member = membersMap[m.performedByUserId];
+			const member = m.performedByUserId ? membersMap[m.performedByUserId] : undefined;
 			const userName = member ? member.name : 'Everyone';
 			const userInitial = member ? member.initial : userName.trim().charAt(0).toUpperCase();
 
@@ -245,11 +258,13 @@
 		onClose();
 	}
 
-	function isRevertible(row: any): boolean {
+	type ProcessedMovement = (typeof processedMovements)[number];
+
+	function isRevertible(row: ProcessedMovement): boolean {
 		return row.performedByUserId === activeUserId && row.timestamp >= sessionStartTime;
 	}
 
-	async function handleRevertClick(row: any) {
+	async function handleRevertClick(row: ProcessedMovement) {
 		try {
 			if (row.fromCategoryId === null) {
 				// Revert Assignment
@@ -298,7 +313,7 @@
 					},
 					{
 						categoryId: row.fromCategoryId,
-						month: row.fromMonth,
+						month: row.fromMonth || row.toMonth,
 						newBudgeted: targetFromBudgeted,
 						categoryName: row.fromCategoryName || 'Category'
 					}
@@ -306,15 +321,13 @@
 			}
 
 			onClose();
-		} catch (e: any) {
+		} catch (e: unknown) {
 			console.error('[RecentMovesModal] Error reverting money movement:', e);
 		}
 	}
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="custom-modal-overlay" role="presentation" onclick={onClose}>
 	<div
 		class="custom-modal"
@@ -337,7 +350,7 @@
 								class="recent-moves-member-filter ghost-button primary"
 							>
 								<option value="">Everyone</option>
-								{#each Object.entries(membersMap) as [id, member]}
+								{#each Object.entries(membersMap) as [id, member] (id)}
 									<option value={id}>{member.name}</option>
 								{/each}
 							</select>
@@ -403,7 +416,7 @@
 							No recent money movements found matching filters.
 						</div>
 					{:else}
-						{#each groupedDays as day}
+						{#each groupedDays as day (day.dateStr)}
 							<div class="recent-moves-day-section-refreshed">
 								<!-- Day Header -->
 								<div class="recent-moves-date-wrapper">

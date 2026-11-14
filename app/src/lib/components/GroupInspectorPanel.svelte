@@ -233,8 +233,7 @@
 										if (isSavingTarget) return;
 										isSavingTarget = true;
 										await onSaveGroupSettings(inspectorGroupId, {
-											targetType:
-												groupTargetTypeInput === 'none' ? null : (groupTargetTypeInput as any),
+											targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
 											targetAmount:
 												groupTargetTypeInput === 'none'
 													? null
@@ -257,8 +256,7 @@
 							onclick={async () => {
 								isSavingTarget = true;
 								await onSaveGroupSettings(inspectorGroupId, {
-									targetType:
-										groupTargetTypeInput === 'none' ? null : (groupTargetTypeInput as any),
+									targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
 									targetAmount:
 										groupTargetTypeInput === 'none' ? null : parseFloat(groupTargetAmountInput) || 0
 								});

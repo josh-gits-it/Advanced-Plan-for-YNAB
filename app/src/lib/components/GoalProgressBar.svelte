@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { formatMonthHeader, formatCurrencyWithSymbol } from '$lib/utils';
+	import type { Category } from '$lib/db';
 
 	interface TargetStatus {
 		goal_type: 'MF' | 'NEED' | 'TB' | 'TBD' | string;
@@ -40,7 +41,7 @@
 		budget: Budget;
 		isSnoozed: boolean;
 		width: number;
-		category?: any;
+		category?: Category | null;
 	}
 
 	let { tStatus, budget, isSnoozed, width, category }: Props = $props();

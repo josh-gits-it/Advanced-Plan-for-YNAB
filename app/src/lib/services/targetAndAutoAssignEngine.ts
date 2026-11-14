@@ -12,7 +12,7 @@ export function focusWithoutScroll(node: HTMLElement) {
 	}, 0);
 }
 
-export function autoResize(node: HTMLTextAreaElement, _deps: any) {
+export function autoResize(node: HTMLTextAreaElement, _deps?: unknown) {
 	function resize() {
 		requestAnimationFrame(() => {
 			node.style.height = 'auto';
@@ -22,7 +22,7 @@ export function autoResize(node: HTMLTextAreaElement, _deps: any) {
 	resize();
 	node.addEventListener('input', resize);
 	return {
-		update(_newDeps: any) {
+		update(_newDeps?: unknown) {
 			resize();
 		},
 		destroy() {
@@ -40,7 +40,7 @@ export function setIndeterminate(node: HTMLInputElement, indeterminate: boolean)
 	};
 }
 
-export function safeNum(val: any): number {
+export function safeNum(val: unknown): number {
 	if (typeof val === 'number') {
 		return isNaN(val) ? 0 : val;
 	}
@@ -135,21 +135,16 @@ export function countWeekdayOccurrencesInMonth(
 	return count;
 }
 
-export function cleanPayeeName(payee: any): string {
+export function cleanPayeeName(payee: unknown): string {
 	if (!payee) return '';
 	if (typeof payee === 'object') {
-		return (
-			payee.userImportedPayee ||
-			payee.importedPayee ||
-			payee.payeeName ||
-			payee.name ||
-			String(payee)
-		);
+		const p = payee as Record<string, unknown>;
+		return String(p.userImportedPayee || p.importedPayee || p.payeeName || p.name || payee);
 	}
 	if (typeof payee === 'string' && payee.trim().startsWith('{') && payee.trim().endsWith('}')) {
 		try {
-			const parsed = JSON.parse(payee);
-			return parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee;
+			const parsed = JSON.parse(payee) as Record<string, unknown>;
+			return String(parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee);
 		} catch {
 			return payee;
 		}
@@ -338,7 +333,7 @@ export function generateCategorySimulatedTransactions(
 		const payee = payees[i % payees.length];
 		const memo = memos[Math.floor(Math.random() * memos.length)];
 
-		let amount = 0;
+		let amount: number;
 		if (i === numTransactions - 1) {
 			amount = remaining;
 		} else {
@@ -375,7 +370,7 @@ export function generateSimulatedTransactions(
 			const targetCats = activeCats.length > 0 ? activeCats : [groupCats[0]];
 
 			targetCats.forEach((cat, index) => {
-				let catVal = 0;
+				let catVal: number;
 				if (index === targetCats.length - 1) {
 					catVal = remainingVal;
 				} else {
@@ -433,7 +428,49 @@ export function getOrdinal(day: number): string {
 	return day + (s[(v - 20) % 10] || s[v] || s[0]);
 }
 
-export function getTargetInspectorTexts(status: any, categories: Category[] = []) {
+export interface TargetStatusLike {
+	category?: Category;
+	category_id?: string;
+	hasTarget?: boolean;
+	appliesThisMonth?: boolean;
+	isGroupTarget?: boolean;
+	goal_type?: string | null;
+	raw_goal_type?: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+	goal_target?: number;
+	perPeriodTarget?: number;
+	goal_creation_month?: string | null;
+	goal_created_on?: string | null;
+	goal_target_month?: string | null;
+	raw_goal_target_month?: string | null;
+	goal_needs_whole_amount?: boolean | null;
+	goal_cadence?: number | null;
+	goal_cadence_frequency?: number | null;
+	goal_day?: number | null;
+	creationBalance?: number;
+	assigned?: number;
+	activity?: number;
+	balance?: number;
+	prevBalance?: number;
+	overallFunded?: number;
+	overallLeft?: number;
+	required?: number;
+	isMet?: boolean;
+	isOnTrack?: boolean;
+	isTrueBalanceGoal?: boolean;
+	isDateBasedNeed?: boolean;
+	isRefillGoal?: boolean;
+	isBalanceGoal?: boolean;
+	needsMore?: number;
+	monthlyNeedsMore?: number;
+	overallNeedsMore?: number;
+	percent?: number;
+	isFullyFunded?: boolean;
+	isDateBased?: boolean;
+	isFutureGoal?: boolean;
+	goal_snoozed_at?: string | null;
+}
+
+export function getTargetInspectorTexts(status: TargetStatusLike, categories: Category[] = []) {
 	const goalType = status.goal_type;
 	const targetVal = status.perPeriodTarget ?? status.goal_target ?? 0;
 	const needsWhole = !!status.goal_needs_whole_amount;
@@ -443,8 +480,8 @@ export function getTargetInspectorTexts(status: any, categories: Category[] = []
 	const goalFreq = status.goal_cadence_frequency ?? 1;
 
 	const formatted = `${targetVal < 0 ? '-' : ''}$${formatCurrency(Math.abs(targetVal))}`;
-	let behavior = '';
-	let byDate = '';
+	let behavior: string;
+	let byDate: string;
 
 	const category = status.category || categories.find((c) => c.category_id === status.category_id);
 	const catType = category?.type;
@@ -524,7 +561,11 @@ export function getTargetInspectorTexts(status: any, categories: Category[] = []
 	return { behavior, byDate };
 }
 
-export function getAvailablePillClass(balance: number, tStatus: any, isSnoozed: boolean): string {
+export function getAvailablePillClass(
+	balance: number,
+	tStatus: TargetStatusLike | null | undefined,
+	isSnoozed: boolean
+): string {
 	if (balance < -0.005) return 'negative';
 
 	const applies = tStatus?.appliesThisMonth ?? true;
@@ -533,7 +574,7 @@ export function getAvailablePillClass(balance: number, tStatus: any, isSnoozed: 
 		(tStatus?.hasTarget ??
 			!!(tStatus?.goal_type && tStatus.goal_type !== 'NONE' && (tStatus?.goal_target ?? 0) > 0));
 
-	if (hasTarget && !isSnoozed) {
+	if (hasTarget && !isSnoozed && tStatus) {
 		const isOnTrack =
 			tStatus.isOnTrack ??
 			tStatus.isMet ??
@@ -550,8 +591,8 @@ export function getAvailablePillClass(balance: number, tStatus: any, isSnoozed: 
 
 export function getAvailableTooltipText(
 	category: Category,
-	budget: any,
-	tStatus: any,
+	budget: { balance: number; goal_snoozed_at?: string | null },
+	tStatus: TargetStatusLike | null | undefined,
 	_monthStr: string
 ): string {
 	const formattedBalance =
@@ -560,7 +601,7 @@ export function getAvailableTooltipText(
 			: `$${formatCurrency(budget.balance)}`;
 
 	if (
-		tStatus === null ||
+		!tStatus ||
 		!tStatus.goal_type ||
 		tStatus.goal_type === 'NONE' ||
 		tStatus.hasTarget === false
@@ -774,22 +815,17 @@ export function computeUnifiedTargetStatus(
 	// Per-period target entered by user (e.g. $50/week on Weekly, $1,200/year on Yearly)
 	const perPeriodTarget = rawCategoryTarget ?? mcbcTarget ?? 0;
 
-	// Effective target for the viewed month/cycle (e.g. $200 or $250 on Weekly; mcbc.goal_target when authoritative)
-	let effectiveTarget = perPeriodTarget;
-	if (hasTarget) {
-		if (goal_cadence === 2) {
-			const occurrences = countWeekdayOccurrencesInMonth(
-				normalizedViewMonth,
-				goal_day,
-				goal_cadence_frequency,
-				goal_created_on || goal_creation_month
-			);
-			const computedWeeklyMonthly = roundToCent(perPeriodTarget * occurrences);
-			effectiveTarget =
-				mcbcTarget !== null && mcbcTarget > 0 ? roundToCent(mcbcTarget) : computedWeeklyMonthly;
-		} else if (mcbcTarget !== null && mcbcTarget > 0) {
-			effectiveTarget = roundToCent(mcbcTarget);
-		}
+	// Effective target ceiling for the viewed month/cycle (e.g. $200 or $250 on Weekly; overall target ceiling otherwise).
+	// Never overwrite with mcbc.goal_target, which is YNAB's 1-month required assignment rather than the overall target ceiling.
+	let effectiveTarget = roundToCent(perPeriodTarget);
+	if (hasTarget && goal_cadence === 2) {
+		const occurrences = countWeekdayOccurrencesInMonth(
+			normalizedViewMonth,
+			goal_day,
+			goal_cadence_frequency,
+			goal_created_on || goal_creation_month
+		);
+		effectiveTarget = roundToCent(perPeriodTarget * occurrences);
 	}
 
 	// Resolve active cycle due month for date-based targets
@@ -828,6 +864,7 @@ export function computeUnifiedTargetStatus(
 	let overallFunded = 0;
 	let overallLeft = 0;
 	let creationBalance = 0;
+	let hasFullCycleHistory = true;
 
 	if (appliesThisMonth && effectiveTarget > 0) {
 		if (isDateBased && activeTargetMonthStr) {
@@ -862,6 +899,9 @@ export function computeUnifiedTargetStatus(
 					} else {
 						const prevCycleMonth = getPreviousMonthStr(effectiveCycleStart);
 						const prevCycleBudget = budgetLookupMap.get(`${category_id}_${prevCycleMonth}`);
+						if (!prevCycleBudget && !budgetLookupMap.has(`${category_id}_${effectiveCycleStart}`)) {
+							hasFullCycleHistory = false;
+						}
 						preCycleBalance = Math.max(0, prevCycleBudget ? safeNum(prevCycleBudget.balance) : 0);
 					}
 
@@ -877,6 +917,9 @@ export function computeUnifiedTargetStatus(
 					let safety = 0;
 					while (loopMonth.slice(0, 7).localeCompare(viewYm) < 0 && safety < 240) {
 						const loopBudget = budgetLookupMap.get(`${category_id}_${loopMonth}`);
+						if (!loopBudget) {
+							hasFullCycleHistory = false;
+						}
 						assignedPrior += loopBudget ? safeNum(loopBudget.budgeted) : 0;
 						loopMonth = getNextMonthStr(loopMonth);
 						safety++;
@@ -933,12 +976,15 @@ export function computeUnifiedTargetStatus(
 	}
 
 	const isSnoozed = !!budgetForMonth?.goal_snoozed_at;
+	// Only fall back to YNAB's mcbc fields when a multi-month cycle started before our loaded budget horizon.
+	// When full cycle history is present in memory, manualRequired reflects live rollover and target updates immediately.
 	const hasAuthoritativeMcbc =
+		!hasFullCycleHistory &&
 		appliesThisMonth &&
 		!!budgetForMonth &&
 		budgetForMonth.goal_under_funded !== null &&
 		budgetForMonth.goal_under_funded !== undefined &&
-		!(budgetForMonth as any)._scheduledAdjusted;
+		!(budgetForMonth as MonthlyBudget & { _scheduledAdjusted?: boolean })._scheduledAdjusted;
 
 	let required = manualRequired;
 	let monthlyNeedsMore = appliesThisMonth ? Math.max(0, roundToCent(manualRequired - assigned)) : 0;

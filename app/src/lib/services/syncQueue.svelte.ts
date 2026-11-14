@@ -1149,7 +1149,7 @@ class SyncManager {
 				await db.categories.put(newCategory);
 
 				// Seed monthly budget records for existing months with 0s to prevent undefined lookup issues
-				let distinctMonths: string[] = [];
+				let distinctMonths: string[];
 				if (currentBudgetId) {
 					const records = await db.monthly_metadata
 						.where('budget_id')
@@ -1480,7 +1480,8 @@ class SyncManager {
 		while (this._isOnline) {
 			const isEmberSync =
 				budgetRepository.isEmberSyncMode ||
-				(typeof window !== 'undefined' && (window as any).isEmberSyncMode === true);
+				(typeof window !== 'undefined' &&
+					(window as unknown as { isEmberSyncMode?: boolean }).isEmberSyncMode === true);
 
 			if (isEmberSync) {
 				const allPending = await db.sync_queue.where('status').anyOf('pending', 'failed').toArray();
@@ -1799,16 +1800,17 @@ class SyncManager {
 						this._status = 'error';
 						break;
 					}
-				} catch (err: any) {
+				} catch (err: unknown) {
+					const errMsg = err instanceof Error ? err.message : String(err);
 					this.inFlightBatchResolvers.delete(batchId);
 					await db.transaction('rw', [db.sync_queue], async () => {
 						for (const item of pendingItems) {
 							item.status = 'failed';
-							item.errorMessage = err.message;
+							item.errorMessage = errMsg;
 							await db.sync_queue.put(item);
 						}
 					});
-					this.addLog(`Sync batch patch failed: ${err.message}`, 'error');
+					this.addLog(`Sync batch patch failed: ${errMsg}`, 'error');
 					this._status = 'error';
 					break;
 				}
@@ -1872,10 +1874,11 @@ class SyncManager {
 						`API Accepted patch! Synced "${categoryName}" for ${nextItem.month}.`,
 						'success'
 					);
-				} catch (err: any) {
+				} catch (err: unknown) {
+					const errMsg = err instanceof Error ? err.message : String(err);
 					nextItem.status = 'failed';
 					await db.sync_queue.put(nextItem);
-					this.addLog(`Sync patch failed for "${categoryName}": ${err.message}`, 'error');
+					this.addLog(`Sync patch failed for "${categoryName}": ${errMsg}`, 'error');
 					this._status = 'error';
 					break;
 				}
@@ -1888,7 +1891,7 @@ class SyncManager {
 	/**
 	 * Wipes the database and loads the programmatic mock YNAB response.
 	 */
-	async resetToMockData(payload: any) {
+	async resetToMockData(payload: Parameters<typeof ingestYnabBudget>[0]) {
 		this.addLog('Resetting IndexedDB and applying standard YNAB mock response...', 'warn');
 
 		await db.transaction(

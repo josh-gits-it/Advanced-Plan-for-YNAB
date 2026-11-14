@@ -497,6 +497,7 @@ function getStoreService(owner) {
 }
 //#endregion
 //#region src/extension/bridge/navigationAndDiagnostics.ts
+var TRANSACTION_HIGHLIGHT_BG = "color-mix(in srgb, var(--ynab-color-warning, var(--currencyCaution)) 40%, transparent)";
 function triggerNativeSync() {
 	try {
 		window.dispatchEvent(new Event("focus"));
@@ -662,7 +663,7 @@ function applySelectionAndScroll(owner, transactionId) {
 			});
 			const originalBg = el.style.backgroundColor;
 			el.style.transition = "background-color 0.5s ease";
-			el.style.backgroundColor = "rgba(255, 235, 59, 0.4)";
+			el.style.backgroundColor = TRANSACTION_HIGHLIGHT_BG;
 			setTimeout(() => {
 				el.style.backgroundColor = originalBg;
 			}, 1500);
@@ -720,7 +721,7 @@ function navigateToTransaction(accountId, transactionId) {
 							el.__highlighted = true;
 							const originalBg = el.style.backgroundColor;
 							el.style.transition = "background-color 0.5s ease";
-							el.style.backgroundColor = "rgba(255, 235, 59, 0.4)";
+							el.style.backgroundColor = TRANSACTION_HIGHLIGHT_BG;
 							setTimeout(() => {
 								el.style.backgroundColor = originalBg;
 								delete el.__highlighted;
@@ -1732,7 +1733,7 @@ function scrapeEmberMemory(em, includeTransactions = true) {
 var socReconcileTimer = null;
 var socRetryCount = 0;
 var lastSocReconciledBudget = "";
-var lastSocReconciledCount = 0;
+var lastSocReconciledFingerprint = "";
 var lastSocReconciledTimestamp = 0;
 function scheduleSocReconciliation(delay = 100, reason = "backfill_xhr_completion") {
 	if (socReconcileTimer) clearTimeout(socReconcileTimer);
@@ -1760,29 +1761,27 @@ function scrapeServerObjectCollections(em) {
 			for (const [k, v] of Object.entries(overlay || {})) if (v !== void 0) merged[k] = v;
 			return merged;
 		};
-		const mergedMcbDict = { ...mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj || {} };
-		const liveMcbItems = convertObjectKeysToSnakeCase(serializeEntities(Object.values(mcbColl?.collectionByEntityId?.dictionaryObj || {})));
-		for (const item of liveMcbItems) {
-			const key = item?.id || item?.entity_id;
-			if (key && typeof item === "object") mergedMcbDict[key] = mergeDefinedFields(mergedMcbDict[key], item);
-		}
-		const mergedMcbcDict = { ...mcbcColl?.serverObjectCollection?.collectionById?.dictionaryObj || {} };
-		const liveMcbcItems = convertObjectKeysToSnakeCase(serializeEntities(Object.values(mcbcColl?.collectionByEntityId?.dictionaryObj || {})));
-		for (const item of liveMcbcItems) {
-			const key = item?.id || item?.entity_id;
-			if (key && typeof item === "object") mergedMcbcDict[key] = mergeDefinedFields(mergedMcbcDict[key], item);
-		}
-		const mcbs = Object.values(mergedMcbDict);
-		const mcbcs = Object.values(mergedMcbcDict);
+		const mergeSocAndLiveCollection = (coll, convertSnake = true) => {
+			const mergedDict = { ...coll?.serverObjectCollection?.collectionById?.dictionaryObj || {} };
+			const rawLive = Object.values(coll?.collectionByEntityId?.dictionaryObj || {});
+			const liveItems = convertSnake ? convertObjectKeysToSnakeCase(serializeEntities(rawLive)) : rawLive.map((item) => item?.toServerObject ? item.toServerObject() : item);
+			for (const item of liveItems) {
+				const key = item?.id || item?.entity_id || item?.entityId;
+				if (key && typeof item === "object") mergedDict[key] = mergeDefinedFields(mergedDict[key], item);
+			}
+			return Object.values(mergedDict);
+		};
+		const mcbs = mergeSocAndLiveCollection(mcbColl, true);
+		const mcbcs = mergeSocAndLiveCollection(mcbcColl, true);
 		cacheBudgetedValues(mcbs);
-		const monthlyBudgets = convertObjectKeysToSnakeCase(serializeEntities(Object.values(mbColl?.collectionByEntityId?.dictionaryObj || {})));
-		const monthlyBudgetCalculations = convertObjectKeysToSnakeCase(serializeEntities(Object.values(mbcColl?.collectionByEntityId?.dictionaryObj || {})));
-		const masterCategories = convertObjectKeysToSnakeCase(serializeEntities(Object.values(groupColl?.collectionByEntityId?.dictionaryObj || {})));
-		const subcategories = convertObjectKeysToSnakeCase(serializeEntities(Object.values(catColl?.collectionByEntityId?.dictionaryObj || {})));
-		const transactions = Object.values(txColl?.collectionByEntityId?.dictionaryObj || {}).map((t) => t.toServerObject ? t.toServerObject() : t);
-		const subtransactions = Object.values(subTxColl?.collectionByEntityId?.dictionaryObj || {}).map((st) => st.toServerObject ? st.toServerObject() : st);
-		const payees = Object.values(payeeColl?.collectionByEntityId?.dictionaryObj || {}).map((p) => p.toServerObject ? p.toServerObject() : p);
-		const accounts = Object.values(accColl?.collectionByEntityId?.dictionaryObj || {}).map((a) => a.toServerObject ? a.toServerObject() : a);
+		const monthlyBudgets = mergeSocAndLiveCollection(mbColl, true);
+		const monthlyBudgetCalculations = mergeSocAndLiveCollection(mbcColl, true);
+		const masterCategories = mergeSocAndLiveCollection(groupColl, true);
+		const subcategories = mergeSocAndLiveCollection(catColl, true);
+		const transactions = mergeSocAndLiveCollection(txColl, false);
+		const subtransactions = mergeSocAndLiveCollection(subTxColl, false);
+		const payees = mergeSocAndLiveCollection(payeeColl, false);
+		const accounts = mergeSocAndLiveCollection(accColl, false);
 		const liveSched = getScheduledEntitiesFromEmber(em);
 		const scheduledTransactions = liveSched?.scheduledTransactions || convertObjectKeysToSnakeCase(Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {}).map((st) => st.toServerObject ? st.toServerObject() : st));
 		const scheduledSubtransactions = liveSched?.scheduledSubtransactions || convertObjectKeysToSnakeCase(Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {}).map((sst) => sst.toServerObject ? sst.toServerObject() : sst));
@@ -1844,13 +1843,15 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 				return;
 			}
 		}
+		const txColl = em.budgetSourceCollections?.map?.["transactionsCollection"];
+		const socFingerprint = `${socCount}:${Object.keys(txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length}:${Object.keys(txColl?.collectionByEntityId?.dictionaryObj || {}).length}`;
 		socRetryCount = 0;
 		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
-		if (lastSocReconciledBudget === currentBudget && lastSocReconciledCount === socCount && Date.now() - lastSocReconciledTimestamp < 5e3) return;
+		if (lastSocReconciledBudget === currentBudget && lastSocReconciledFingerprint === socFingerprint && Date.now() - lastSocReconciledTimestamp < 5e3) return;
 		const payload = scrapeServerObjectCollections(em);
 		if (!payload) return;
 		lastSocReconciledBudget = currentBudget;
-		lastSocReconciledCount = socCount;
+		lastSocReconciledFingerprint = socFingerprint;
 		lastSocReconciledTimestamp = Date.now();
 		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Dispatched SOC reconciliation (${payload.mcbs.length} mcbs, ${payload.mcbcs.length} mcbcs, ${payload.monthlyBudgets.length} monthlyBudgets, ${payload.transactions.length} txs). Reason: ${reason}`);
 		bridgePostMessage({
@@ -2040,10 +2041,10 @@ function hookUndoRedoManager(urm) {
 	notifyUndoRedoState = (source) => notify(source, urm);
 	const wrap = (methodName) => {
 		const orig = proto[methodName];
-		if (typeof orig === "function") proto[methodName] = function() {
+		if (typeof orig === "function") proto[methodName] = function(...args) {
 			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} called`);
 			if (methodName === "undo") markNativeUndoStart();
-			const res = orig.apply(this, arguments);
+			const res = orig.apply(this, args);
 			if (res && typeof res.then === "function") res.then(() => {
 				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} resolved successfully`);
 				notify(methodName, this);
@@ -2799,6 +2800,10 @@ var ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	"NAVIGATE_TO_TRANSACTION",
 	"NAVIGATE_TO_URL"
 ]);
+var SAFE_ENTITY_ID_RE = /^[0-9a-z_-]{1,128}$/i;
+function isSafeEntityId(value) {
+	return typeof value === "string" && SAFE_ENTITY_ID_RE.test(value);
+}
 window.addEventListener("message", (event) => {
 	if (event.source !== window || event.origin !== window.location.origin) return;
 	if (!event.data || typeof event.data !== "object" || event.data.namespace !== "YNAB_EXT_DELTA_SYNC") return;
@@ -2907,8 +2912,12 @@ window.addEventListener("message", (event) => {
 			success: transitionSuccess || syncResult || routeResult
 		});
 	} else if (type === "NAVIGATE_TO_TRANSACTION") {
-		const { accountId, transactionId } = payload;
-		navigateToTransaction(accountId, transactionId);
+		const { accountId, transactionId } = payload || {};
+		if (!isSafeEntityId(transactionId) || accountId != null && !isSafeEntityId(accountId)) {
+			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] NAVIGATE_TO_TRANSACTION rejected: invalid payload`);
+			return;
+		}
+		navigateToTransaction(accountId ?? "", transactionId);
 	} else if (type === "NAVIGATE_TO_URL") {
 		const { url } = payload || {};
 		if (typeof url === "string" && url.startsWith("/") && !url.startsWith("//")) {

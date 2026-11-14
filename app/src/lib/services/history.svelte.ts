@@ -1,5 +1,3 @@
-import { syncManager } from './syncQueue.svelte';
-
 export interface HistorySubUpdate {
 	category_id: string;
 	month: string; // 'note' for settings note updates, or 'YYYY-MM-DD' for budget updates
@@ -36,7 +34,8 @@ class HistoryManager {
 		this._canRedo = canRedo;
 	}
 
-	pushAction(action: HistoryAction) {
+	pushAction(_action: HistoryAction) {
+		void _action;
 		// No-op: Undo/Redo is tracked natively by YNAB when we execute native writes
 	}
 
