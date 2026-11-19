@@ -10,7 +10,7 @@
 		X
 	} from '@lucide/svelte';
 	import { type Category, type CategoryGroup } from '$lib/db';
-	import { formatCurrency, getGroupCompanionSettings } from '$lib/utils';
+	import { formatCurrency, formatCurrencyWithSymbol, getGroupCompanionSettings } from '$lib/utils';
 	import InspectorCard from '$lib/components/InspectorCard.svelte';
 
 	interface Props {
@@ -373,7 +373,7 @@
 						<span class="font-mono text-slate-200 tabular-nums"
 							>{isCalculatingTotals
 								? '...'
-								: `${formatCurrency(autoAssignOptionTotals[opt.id] || 0)}`}</span
+								: formatCurrencyWithSymbol(autoAssignOptionTotals[opt.id] || 0)}</span
 						>
 					</button>
 				{/each}
@@ -407,7 +407,7 @@
 					<span class="font-mono text-slate-200 tabular-nums"
 						>{isCalculatingTotals
 							? '...'
-							: `${formatCurrency(autoAssignOptionTotals.reset_available || 0)}`}</span
+							: formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}</span
 					>
 				</button>
 				<button

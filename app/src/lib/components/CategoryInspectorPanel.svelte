@@ -2,7 +2,12 @@
 	import { slide } from 'svelte/transition';
 	import { ArrowRight, Calendar, Target, X } from '@lucide/svelte';
 	import { type Category } from '$lib/db';
-	import { formatCurrency, formatMonthHeader, parseCategoryNote } from '$lib/utils';
+	import {
+		formatCurrency,
+		formatCurrencyWithSymbol,
+		formatMonthHeader,
+		parseCategoryNote
+	} from '$lib/utils';
 	import {
 		autoResize,
 		getAvailablePillClass,
@@ -416,7 +421,7 @@
 
 						<div>
 							<div>Cash Spending</div>
-							<div title="${formatCurrency(cashSpending)}">
+							<div title={formatCurrencyWithSymbol(cashSpending)}>
 								<span
 									class="user-data currency tabular-nums {cashSpending < 0 ? 'negative' : 'zero'}"
 									>{cashSpending < 0 ? '−' : ''}<bdi>$</bdi>{formatCurrency(
@@ -428,7 +433,7 @@
 
 						<div>
 							<div>Credit Spending</div>
-							<div title="${formatCurrency(creditSpending)}">
+							<div title={formatCurrencyWithSymbol(creditSpending)}>
 								<span
 									class="user-data currency tabular-nums {creditSpending < 0 ? 'negative' : 'zero'}"
 									>{creditSpending < 0 ? '−' : ''}<bdi>$</bdi>{formatCurrency(
@@ -495,7 +500,7 @@
 													? 'negative'
 													: 'zero'}"
 											>{status.balance + upcomingTotal < 0 ? '−' : ''}<bdi>$</bdi>{formatCurrency(
-												status.balance + upcomingTotal
+												Math.abs(status.balance + upcomingTotal)
 											)}</span
 										>
 									</div>
@@ -1344,11 +1349,14 @@
 									<div>
 										<strong
 											class="user-data"
-											title="${formatCurrency(autoAssignOptionTotals.assigned_last || 0)}"
+											title={formatCurrencyWithSymbol(autoAssignOptionTotals.assigned_last || 0)}
 											><span class="user-data currency positive tabular-nums"
-												><bdi>$</bdi>{isCalculatingTotals
-													? '...'
-													: formatCurrency(autoAssignOptionTotals.assigned_last || 0)}</span
+												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.assigned_last ||
+														0) < 0
+														? '-'
+														: ''}<bdi>$</bdi>{formatCurrency(
+														Math.abs(autoAssignOptionTotals.assigned_last || 0)
+													)}{/if}</span
 											></strong
 										>
 									</div>
@@ -1363,11 +1371,14 @@
 									<div>
 										<strong
 											class="user-data"
-											title="${formatCurrency(autoAssignOptionTotals.spent_last || 0)}"
+											title={formatCurrencyWithSymbol(autoAssignOptionTotals.spent_last || 0)}
 											><span class="user-data currency positive tabular-nums"
-												><bdi>$</bdi>{isCalculatingTotals
-													? '...'
-													: formatCurrency(autoAssignOptionTotals.spent_last || 0)}</span
+												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.spent_last ||
+														0) < 0
+														? '-'
+														: ''}<bdi>$</bdi>{formatCurrency(
+														Math.abs(autoAssignOptionTotals.spent_last || 0)
+													)}{/if}</span
 											></strong
 										>
 									</div>
@@ -1383,11 +1394,14 @@
 									<div>
 										<strong
 											class="user-data"
-											title="${formatCurrency(autoAssignOptionTotals.avg_assigned || 0)}"
+											title={formatCurrencyWithSymbol(autoAssignOptionTotals.avg_assigned || 0)}
 											><span class="user-data currency positive tabular-nums"
-												><bdi>$</bdi>{isCalculatingTotals
-													? '...'
-													: formatCurrency(autoAssignOptionTotals.avg_assigned || 0)}</span
+												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.avg_assigned ||
+														0) < 0
+														? '-'
+														: ''}<bdi>$</bdi>{formatCurrency(
+														Math.abs(autoAssignOptionTotals.avg_assigned || 0)
+													)}{/if}</span
 											></strong
 										>
 									</div>
@@ -1403,11 +1417,14 @@
 									<div>
 										<strong
 											class="user-data"
-											title="${formatCurrency(autoAssignOptionTotals.avg_spent || 0)}"
+											title={formatCurrencyWithSymbol(autoAssignOptionTotals.avg_spent || 0)}
 											><span class="user-data currency positive tabular-nums"
-												><bdi>$</bdi>{isCalculatingTotals
-													? '...'
-													: formatCurrency(autoAssignOptionTotals.avg_spent || 0)}</span
+												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.avg_spent ||
+														0) < 0
+														? '-'
+														: ''}<bdi>$</bdi>{formatCurrency(
+														Math.abs(autoAssignOptionTotals.avg_spent || 0)
+													)}{/if}</span
 											></strong
 										>
 									</div>
@@ -1425,11 +1442,14 @@
 									<div>
 										<strong
 											class="user-data"
-											title="${formatCurrency(autoAssignOptionTotals.reset_available || 0)}"
+											title={formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}
 											><span class="user-data currency zero tabular-nums"
-												><bdi>$</bdi>{isCalculatingTotals
-													? '...'
-													: formatCurrency(autoAssignOptionTotals.reset_available || 0)}</span
+												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.reset_available ||
+														0) < 0
+														? '-'
+														: ''}<bdi>$</bdi>{formatCurrency(
+														Math.abs(autoAssignOptionTotals.reset_available || 0)
+													)}{/if}</span
 											></strong
 										>
 									</div>
@@ -1530,16 +1550,3 @@
 		</section>
 	</div>
 {/if}
-
-<style>
-	/* Force category name inside the inspector header to wrap onto multiple lines and not hide overflow */
-	:global(.budget-inspector-category-header .inspector-category-name),
-	:global(.budget-inspector-category-header .user-entered-text),
-	:global(.budget-inspector-category-header .user-entered-text h1) {
-		white-space: normal !important;
-		word-break: break-word !important;
-		overflow: visible !important;
-		text-overflow: clip !important;
-		max-width: none !important;
-	}
-</style>

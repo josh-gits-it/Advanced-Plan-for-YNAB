@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
-	import { formatCurrency, evaluateMathExpression } from '$lib/utils';
+	import { formatCurrency, formatCurrencyWithSymbol, evaluateMathExpression } from '$lib/utils';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
 	import type { Category, CategoryGroup, MonthlyBudget } from '$lib/db';
 
@@ -505,10 +505,7 @@
 												<div class="category-name truncate" title="Ready to Assign">
 													Ready to Assign
 												</div>
-												<div
-													class="category-available"
-													title="${formatCurrency(Math.abs(rtaAmount))}"
-												>
+												<div class="category-available" title={formatCurrencyWithSymbol(rtaAmount)}>
 													<span
 														class="user-data currency tabular-nums {rtaAmount > 0
 															? 'positive'
@@ -516,7 +513,9 @@
 																? 'negative'
 																: 'zero'}"
 													>
-														<bdi>$</bdi>{formatCurrency(Math.abs(rtaAmount))}
+														{#if rtaAmount < 0}-<bdi>$</bdi>{formatCurrency(
+																Math.abs(rtaAmount)
+															)}{:else}<bdi>$</bdi>{formatCurrency(rtaAmount)}{/if}
 													</span>
 												</div>
 											</div>
@@ -545,7 +544,7 @@
 											>
 												<div class="category-item-container">
 													<div class="category-name truncate" title={cat.name}>{cat.name}</div>
-													<div class="category-available" title="${formatCurrency(Math.abs(bal))}">
+													<div class="category-available" title={formatCurrencyWithSymbol(bal)}>
 														<span
 															class="user-data currency tabular-nums {bal > 0
 																? 'positive'

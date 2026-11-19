@@ -227,24 +227,26 @@ const OriginalXHR = window.XMLHttpRequest;
 			// Forward catalog response data regardless
 			if (isCatalogRequest) {
 				try {
-					try {
-						const owner = getEmberOwner();
-						const store = owner?.lookup('service:budget')?.budgetViewModel?.getEntityManager()
-							?._sharedLibInstance?.store;
-						if (store && store._budgetKnowledge) {
-							const bk = store._budgetKnowledge;
-							console.log(
-								`[${getTimestamp()}] [Advanced Plan Bridge] XHR Load - _budgetKnowledge keys:`,
-								Object.keys(bk),
-								'JSON:',
-								JSON.stringify(bk)
+					if (import.meta.env.DEV) {
+						try {
+							const owner = getEmberOwner();
+							const store = owner?.lookup('service:budget')?.budgetViewModel?.getEntityManager()
+								?._sharedLibInstance?.store;
+							if (store && store._budgetKnowledge) {
+								const bk = store._budgetKnowledge;
+								console.log(
+									`[${getTimestamp()}] [Advanced Plan Bridge] XHR Load - _budgetKnowledge keys:`,
+									Object.keys(bk),
+									'JSON:',
+									JSON.stringify(bk)
+								);
+							}
+						} catch (bkErr: any) {
+							console.warn(
+								`[${getTimestamp()}] [Advanced Plan Bridge] Failed to log _budgetKnowledge on XHR load:`,
+								bkErr.message
 							);
 						}
-					} catch (bkErr: any) {
-						console.warn(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Failed to log _budgetKnowledge on XHR load:`,
-							bkErr.message
-						);
 					}
 
 					if (isBackfillRequest || (requestBody && requestBody.includes('backfill'))) {
@@ -259,15 +261,17 @@ const OriginalXHR = window.XMLHttpRequest;
 					if (data && data.changed_entities) {
 						cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
 					}
-					if (xhr.responseText.length > 5000) {
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response (length: ${xhr.responseText.length} bytes)`
-						);
-					} else {
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response responseText:`,
-							xhr.responseText
-						);
+					if (import.meta.env.DEV) {
+						if (xhr.responseText.length > 5000) {
+							console.log(
+								`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response (length: ${xhr.responseText.length} bytes)`
+							);
+						} else {
+							console.log(
+								`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response responseText:`,
+								xhr.responseText
+							);
+						}
 					}
 					const isInitialUserData =
 						requestUrl.includes('operation_name=getInitialUserData') ||
@@ -1461,6 +1465,7 @@ let socReconcileTimer: any = null;
 let socRetryCount = 0;
 let lastSocReconciledBudget = '';
 let lastSocReconciledFingerprint = '';
+let lastSocTxFingerprint = '';
 let lastSocReconciledTimestamp = 0;
 
 function scheduleSocReconciliation(delay = 100, reason = 'backfill_xhr_completion') {
@@ -1470,7 +1475,7 @@ function scheduleSocReconciliation(delay = 100, reason = 'backfill_xhr_completio
 	}, delay);
 }
 
-function scrapeServerObjectCollections(em: any): any {
+function scrapeServerObjectCollections(em: any, includeTransactions = true): any {
 	try {
 		const mcbColl = em.budgetSourceCollections?.map?.['monthlySubCategoryBudgetsCollection'];
 		const mcbcColl =
@@ -1523,8 +1528,8 @@ function scrapeServerObjectCollections(em: any): any {
 		const monthlyBudgetCalculations = mergeSocAndLiveCollection(mbcColl, true);
 		const masterCategories = mergeSocAndLiveCollection(groupColl, true);
 		const subcategories = mergeSocAndLiveCollection(catColl, true);
-		const transactions = mergeSocAndLiveCollection(txColl, false);
-		const subtransactions = mergeSocAndLiveCollection(subTxColl, false);
+		const transactions = includeTransactions ? mergeSocAndLiveCollection(txColl, false) : [];
+		const subtransactions = includeTransactions ? mergeSocAndLiveCollection(subTxColl, false) : [];
 		const payees = mergeSocAndLiveCollection(payeeColl, false);
 		const accounts = mergeSocAndLiveCollection(accColl, false);
 		const liveSched = getScheduledEntitiesFromEmber(em);
@@ -1608,8 +1613,12 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 		const mcbColl = em.budgetSourceCollections?.map?.['monthlySubCategoryBudgetsCollection'];
 		const socDict = mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj;
 		const socCount = socDict ? Object.keys(socDict).length : 0;
+		const catColl = em.budgetSourceCollections?.map?.['subCategoriesCollection'];
+		const catCount =
+			Object.keys(catColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length +
+			Object.keys(catColl?.collectionByEntityId?.dictionaryObj || {}).length;
 
-		if (socCount < 1000) {
+		if (socCount === 0 || catCount === 0 || (socCount < 1000 && activeBackfillBudgetId !== '')) {
 			if (socRetryCount < 25) {
 				socRetryCount++;
 				// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] SOC count (${socCount}) not fully populated yet. Retrying in 250ms (attempt ${socRetryCount}/25)...`);
@@ -1623,24 +1632,36 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}
 		).length;
 		const txLiveCount = Object.keys(txColl?.collectionByEntityId?.dictionaryObj || {}).length;
-		const socFingerprint = `${socCount}:${txSocCount}:${txLiveCount}`;
+		const subTxColl = em.budgetSourceCollections?.map?.['subTransactionsCollection'];
+		const subTxSocCount = Object.keys(
+			subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}
+		).length;
+		const subTxLiveCount = Object.keys(subTxColl?.collectionByEntityId?.dictionaryObj || {}).length;
+		const serverKnowledge =
+			em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
+		const deviceKnowledge =
+			em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
+		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
+		const txFingerprint = `${currentBudget}:${txSocCount}:${txLiveCount}:${subTxSocCount}:${subTxLiveCount}:${serverKnowledge}:${deviceKnowledge}`;
+		const socFingerprint = `${socCount}:${catCount}:${txFingerprint}`;
 
 		socRetryCount = 0;
-		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
 
 		if (
 			lastSocReconciledBudget === currentBudget &&
 			lastSocReconciledFingerprint === socFingerprint &&
-			Date.now() - lastSocReconciledTimestamp < 5000
+			(reason === 'periodic_watchdog' || Date.now() - lastSocReconciledTimestamp < 5000)
 		) {
 			return;
 		}
 
-		const payload = scrapeServerObjectCollections(em);
+		const includeTransactions = txFingerprint !== lastSocTxFingerprint;
+		const payload = scrapeServerObjectCollections(em, includeTransactions);
 		if (!payload) return;
 
 		lastSocReconciledBudget = currentBudget;
 		lastSocReconciledFingerprint = socFingerprint;
+		lastSocTxFingerprint = txFingerprint;
 		lastSocReconciledTimestamp = Date.now();
 
 		console.log(
@@ -1717,7 +1738,7 @@ function handleFetchBudget(requestedBudgetId?: string) {
 						const socDict = mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj;
 						const socCount = socDict ? Object.keys(socDict).length : 0;
 
-						if (socCount > 1000) {
+						if (socCount > 1000 || (socCount > 0 && activeBackfillBudgetId === '')) {
 							console.log(
 								`[${getTimestamp()}] [Advanced Plan Bridge] SOC already populated (${socCount} records). Triggering instant SOC reconciliation.`
 							);
@@ -2284,10 +2305,12 @@ function handleApplyNativeBatchWrite(payload: any) {
 
 		let appliedCount = 0;
 		const itemErrors: string[] = [];
+		const failedItems: Array<{ index: number; error: string }> = [];
 
 		// Wrap all operations inside a single transactional changeset
 		em.performAsSingleChangeSet(() => {
-			for (const payload of items) {
+			for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+				const payload = items[itemIndex];
 				try {
 					const {
 						type,
@@ -2800,7 +2823,9 @@ function handleApplyNativeBatchWrite(payload: any) {
 						}
 					}
 				} catch (itemErr: any) {
-					itemErrors.push(itemErr?.message || String(itemErr));
+					const errMsg = itemErr?.message || String(itemErr);
+					itemErrors.push(errMsg);
+					failedItems.push({ index: itemIndex, error: errMsg });
 					console.warn(
 						`[${getTimestamp()}] [Advanced Plan Bridge] Item write error in batch (${payload?.type}):`,
 						itemErr?.message || itemErr
@@ -2828,7 +2853,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 			bridgePostMessage({
 				namespace: NAMESPACE,
 				type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
-				payload: { batchId, count: appliedCount, createdCategories }
+				payload: { batchId, count: appliedCount, createdCategories, failedItems }
 			});
 		}
 

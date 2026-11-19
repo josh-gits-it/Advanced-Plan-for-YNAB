@@ -505,3 +505,77 @@ export function formatDateDisplay(dateStr: string): string {
 export function getMonthString(date: Date): string {
 	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-01`;
 }
+
+export function getTimestamp(): string {
+	const d = new Date();
+	return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
+}
+
+export function generateUUID(): string {
+	if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+		return crypto.randomUUID();
+	}
+	return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+		const r = (Math.random() * 16) | 0;
+		const v = c === 'x' ? r : (r & 0x3) | 0x8;
+		return v.toString(16);
+	});
+}
+
+export function adjustMonthStr(monthStr: string, delta: number): string {
+	if (!monthStr) return '';
+	const [yStr, mStr, dStr] = monthStr.split('-');
+	let y = parseInt(yStr, 10);
+	let m = parseInt(mStr, 10);
+	m += delta;
+	while (m < 1) {
+		m += 12;
+		y--;
+	}
+	while (m > 12) {
+		m -= 12;
+		y++;
+	}
+	const hasDay = dStr !== undefined;
+	return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
+}
+
+export function generateContinuousMonths(startStr: string, endStr: string): string[] {
+	const monthsList: string[] = [];
+	const [startYStr, startMStr] = startStr.split('-');
+	const [endYStr, endMStr] = endStr.split('-');
+
+	let currY = parseInt(startYStr, 10);
+	let currM = parseInt(startMStr, 10);
+	const endY = parseInt(endYStr, 10);
+	const endM = parseInt(endMStr, 10);
+
+	const hasDay = startStr.split('-').length >= 3;
+
+	while (currY < endY || (currY === endY && currM <= endM)) {
+		const monthPart = String(currM).padStart(2, '0');
+		const monthStr = hasDay ? `${currY}-${monthPart}-01` : `${currY}-${monthPart}`;
+		monthsList.push(monthStr);
+
+		currM++;
+		if (currM > 12) {
+			currM = 1;
+			currY++;
+		}
+	}
+	return monthsList;
+}
+
+export function getPreviousMonthStr(monthStr: string): string {
+	return adjustMonthStr(monthStr, -1);
+}
+
+export function getTrailing12Months(monthStr: string): string[] {
+	const monthsList: string[] = [];
+	let current = monthStr;
+	for (let i = 0; i < 12; i++) {
+		current = getPreviousMonthStr(current);
+		monthsList.push(current);
+	}
+	return monthsList;
+}

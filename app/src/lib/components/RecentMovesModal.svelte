@@ -1,8 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { db } from '$lib/db';
+	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { emberSync } from '$lib/services/emberSync.svelte';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
+	import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
+	import { formatCurrencyWithSymbol, getTodayDateStr } from '$lib/utils';
 
 	interface Props {
 		sessionStartTime: number;
@@ -70,7 +73,13 @@
 	// Clean up categories and groups on load
 	async function loadCategoryNames() {
 		try {
-			const cats = await db.categories.toArray();
+			const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl();
+			const cats =
+				budgetRepository.categories.length > 0
+					? budgetRepository.categories
+					: activeBudgetId
+						? await db.categories.where('budget_id').equals(activeBudgetId).toArray()
+						: [];
 			const maps: Record<string, string> = {};
 			cats.forEach((c) => {
 				maps[c.category_id] = c.name;
@@ -114,13 +123,6 @@
 			window.removeEventListener('scroll', handleResize);
 		};
 	});
-
-	// Helper to format currency
-	function formatCurrency(amountMilliunits: number): string {
-		const val = amountMilliunits / 1000;
-		const sign = val < 0 ? '-' : '';
-		return `${sign}$${Math.abs(val).toFixed(2)}`;
-	}
 
 	// Helper to extract month and category ID from Ember MCB string
 	function parseMcb(mcbId: string | null) {
@@ -174,7 +176,7 @@
 			const toDetails = parseMcb(m.toMonthlySubcategoryBudgetId ?? null);
 			const fromDetails = parseMcb(m.fromMonthlySubcategoryBudgetId ?? null);
 
-			const dateVal = m.moveStartedAt || m.moveAcceptedAt || '2026-07-12';
+			const dateVal = m.moveStartedAt || m.moveAcceptedAt || getTodayDateStr();
 			let dateStr = dateVal.slice(0, 10);
 			if (dateVal.includes('T')) {
 				const d = new Date(dateVal);
@@ -266,16 +268,13 @@
 
 	async function handleRevertClick(row: ProcessedMovement) {
 		try {
+			if (!row.toCategoryId || !row.toMonth) return;
+
 			if (row.fromCategoryId === null) {
 				// Revert Assignment
-				const budgetRecord = await db.monthly_budgets
-					.where({
-						category_id: row.toCategoryId,
-						month: row.toMonth
-					})
-					.first();
+				const budgetRecord = await db.monthly_budgets.get([row.toCategoryId, row.toMonth]);
 				const currentBudgeted = budgetRecord?.budgeted || 0;
-				const targetBudgeted = currentBudgeted - row.amount / 1000;
+				const targetBudgeted = roundToCent(currentBudgeted - row.amount / 1000);
 
 				await syncManager.updateBudget(
 					row.toCategoryId,
@@ -285,24 +284,17 @@
 				);
 			} else {
 				// Revert Move/Transfer
-				const toBudgetRecord = await db.monthly_budgets
-					.where({
-						category_id: row.toCategoryId,
-						month: row.toMonth
-					})
-					.first();
-				const fromBudgetRecord = await db.monthly_budgets
-					.where({
-						category_id: row.fromCategoryId,
-						month: row.fromMonth
-					})
-					.first();
+				const fromMonth = row.fromMonth || row.toMonth;
+				const [toBudgetRecord, fromBudgetRecord] = await Promise.all([
+					db.monthly_budgets.get([row.toCategoryId, row.toMonth]),
+					db.monthly_budgets.get([row.fromCategoryId, fromMonth])
+				]);
 
 				const currentToBudgeted = toBudgetRecord?.budgeted || 0;
 				const currentFromBudgeted = fromBudgetRecord?.budgeted || 0;
 
-				const targetToBudgeted = currentToBudgeted - row.amount / 1000;
-				const targetFromBudgeted = currentFromBudgeted + row.amount / 1000;
+				const targetToBudgeted = roundToCent(currentToBudgeted - row.amount / 1000);
+				const targetFromBudgeted = roundToCent(currentFromBudgeted + row.amount / 1000);
 
 				await syncManager.bulkUpdateBudgets([
 					{
@@ -313,7 +305,7 @@
 					},
 					{
 						categoryId: row.fromCategoryId,
-						month: row.fromMonth || row.toMonth,
+						month: fromMonth,
 						newBudgeted: targetFromBudgeted,
 						categoryName: row.fromCategoryName || 'Category'
 					}
@@ -442,7 +434,7 @@
 												{#if row.fromCategoryId === null}
 													<!-- Assigned -->
 													{row.userName} assigned
-													<strong>{formatCurrency(row.amount)}</strong>
+													<strong>{formatCurrencyWithSymbol(row.amount / 1000)}</strong>
 													<br />
 													<span class="money-movement-direction-label">to</span>
 													<button
@@ -456,7 +448,7 @@
 												{:else}
 													<!-- Moved -->
 													{row.userName} moved
-													<strong>{formatCurrency(row.amount)}</strong>
+													<strong>{formatCurrencyWithSymbol(row.amount / 1000)}</strong>
 													<br />
 													<span class="money-movement-direction-label">from</span>
 													<button

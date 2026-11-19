@@ -1,9 +1,22 @@
 import type { Category, MonthlyBudget } from '$lib/db';
 import {
+	evaluateMathExpression,
 	formatCurrency,
 	formatMonthHeader,
 	getGroupCompanionSettings,
-	evaluateMathExpression
+	getPreviousMonthStr,
+	getTrailing12Months,
+	type GroupCompanionSettings
+} from '$lib/utils';
+
+export {
+	adjustMonthStr,
+	cleanPayeeName,
+	formatDateDisplay,
+	generateContinuousMonths,
+	getMonthString,
+	getPreviousMonthStr,
+	getTrailing12Months
 } from '$lib/utils';
 
 export function focusWithoutScroll(node: HTMLElement) {
@@ -135,23 +148,6 @@ export function countWeekdayOccurrencesInMonth(
 	return count;
 }
 
-export function cleanPayeeName(payee: unknown): string {
-	if (!payee) return '';
-	if (typeof payee === 'object') {
-		const p = payee as Record<string, unknown>;
-		return String(p.userImportedPayee || p.importedPayee || p.payeeName || p.name || payee);
-	}
-	if (typeof payee === 'string' && payee.trim().startsWith('{') && payee.trim().endsWith('}')) {
-		try {
-			const parsed = JSON.parse(payee) as Record<string, unknown>;
-			return String(parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee);
-		} catch {
-			return payee;
-		}
-	}
-	return String(payee);
-}
-
 export function getProgressPiePath(percent: number): string {
 	const p = Math.max(0, Math.min(100, percent));
 	if (p <= 0) return 'M 0 0';
@@ -162,24 +158,6 @@ export function getProgressPiePath(percent: number): string {
 	const y = Math.sin(theta);
 	const largeArcFlag = p > 50 ? 1 : 0;
 	return `M 1 0 A 1 1 0 ${largeArcFlag} 1 ${x.toFixed(6)} ${y.toFixed(6)} L 0 0`;
-}
-
-export function adjustMonthStr(monthStr: string, delta: number): string {
-	if (!monthStr) return '';
-	const [yStr, mStr, dStr] = monthStr.split('-');
-	let y = parseInt(yStr);
-	let m = parseInt(mStr);
-	m += delta;
-	while (m < 1) {
-		m += 12;
-		y--;
-	}
-	while (m > 12) {
-		m -= 12;
-		y++;
-	}
-	const hasDay = dStr !== undefined;
-	return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
 }
 
 export function normalizeDateToYMD(dStr?: string | null): string {
@@ -201,45 +179,6 @@ export function parseTargetAmount(val: string): number {
 	if (mathVal !== null && !isNaN(mathVal)) return mathVal;
 	const num = parseFloat(clean);
 	return !isNaN(num) ? num : 0;
-}
-
-export function getMonthString(date: Date): string {
-	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-01`;
-}
-
-export function formatDateDisplay(dateStr: string): string {
-	if (!dateStr || typeof dateStr !== 'string') return '';
-	const parts = dateStr.split('-');
-	if (parts.length === 3) {
-		return `${parts[1]}/${parts[2]}/${parts[0]}`;
-	}
-	return dateStr;
-}
-
-export function generateContinuousMonths(startStr: string, endStr: string): string[] {
-	const monthsList: string[] = [];
-	const [startYStr, startMStr] = startStr.split('-');
-	const [endYStr, endMStr] = endStr.split('-');
-
-	let currY = parseInt(startYStr);
-	let currM = parseInt(startMStr);
-	const endY = parseInt(endYStr);
-	const endM = parseInt(endMStr);
-
-	const hasDay = startStr.split('-').length >= 3;
-
-	while (currY < endY || (currY === endY && currM <= endM)) {
-		const monthPart = String(currM).padStart(2, '0');
-		const monthStr = hasDay ? `${currY}-${monthPart}-01` : `${currY}-${monthPart}`;
-		monthsList.push(monthStr);
-
-		currM++;
-		if (currM > 12) {
-			currM = 1;
-			currY++;
-		}
-	}
-	return monthsList;
 }
 
 export function generateCategorySimulatedTransactions(
@@ -649,19 +588,6 @@ export function getAvailableTooltipText(
 	return desc ? `${formattedBalance} ${desc}` : formattedBalance;
 }
 
-export function getPreviousMonthStr(monthStr: string): string {
-	const [yStr, mStr, dStr] = monthStr.split('-');
-	let y = parseInt(yStr, 10);
-	let m = parseInt(mStr, 10);
-	m--;
-	if (m < 1) {
-		m = 12;
-		y--;
-	}
-	const hasDay = dStr !== undefined;
-	return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
-}
-
 export function getNextMonthStr(monthStr: string): string {
 	const [yStr, mStr, dStr] = monthStr.split('-');
 	let y = parseInt(yStr, 10);
@@ -724,16 +650,6 @@ export function getCycleStartMonth(targetMonthStr: string, cadenceMonths: number
 		y--;
 	}
 	return `${y}-${String(m).padStart(2, '0')}-01`;
-}
-
-export function getTrailing12Months(monthStr: string): string[] {
-	const monthsList: string[] = [];
-	let current = monthStr;
-	for (let i = 0; i < 12; i++) {
-		current = getPreviousMonthStr(current);
-		monthsList.push(current);
-	}
-	return monthsList;
 }
 
 function normalizeMonthStart(dateOrMonth?: string | null): string | null {
@@ -1140,12 +1056,16 @@ export function computeCellTargetStatusEngine(
 	category: Category,
 	monthStr: string,
 	categories: Category[],
-	budgetLookupMap: Map<string, MonthlyBudget>
+	budgetLookupMap: Map<string, MonthlyBudget>,
+	groupSettingsMap?: Map<string, GroupCompanionSettings>
 ) {
-	const groupCats = categories.filter(
-		(c) => c.group_id === category.group_id && !c.hidden && !c.deleted
-	);
-	const groupSettings = getGroupCompanionSettings(groupCats);
+	let groupSettings = groupSettingsMap?.get(category.group_id);
+	if (!groupSettings) {
+		const groupCats = categories.filter(
+			(c) => c.group_id === category.group_id && !c.hidden && !c.deleted
+		);
+		groupSettings = getGroupCompanionSettings(groupCats);
+	}
 	if (groupSettings.groupTargetType) {
 		return null;
 	}
@@ -1215,24 +1135,28 @@ export function calculateAutoAssignEngine(
 	}
 
 	if (option === 'reset_available') {
-		const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
-		const prevBalance = prevBudget ? safeNum(prevBudget.balance) : 0;
 		const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
-		const activity = currBudget ? safeNum(currBudget.activity) : 0;
-		return roundToCent(-(prevBalance + activity));
+		if (currBudget) {
+			return roundToCent(safeNum(currBudget.budgeted) - safeNum(currBudget.balance));
+		}
+		const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
+		const prevBalance = prevBudget ? Math.max(0, safeNum(prevBudget.balance)) : 0;
+		return roundToCent(-prevBalance);
 	}
 
 	if (option === 'reduce_overfunding' || option === 'underfunded') {
 		const unified = computeUnifiedTargetStatus(category, monthStr, budgetLookupMap);
-		if (!unified.hasTarget || !unified.appliesThisMonth) {
-			return 0;
-		}
 
 		if (option === 'underfunded') {
-			if (unified.goal_snoozed_at) {
-				return 0;
+			const overspending = unified.balance < -0.005 ? roundToCent(-unified.balance) : 0;
+			if (!unified.hasTarget || !unified.appliesThisMonth || unified.goal_snoozed_at) {
+				return overspending;
 			}
-			return unified.monthlyNeedsMore;
+			return Math.max(unified.monthlyNeedsMore, overspending);
+		}
+
+		if (!unified.hasTarget || !unified.appliesThisMonth) {
+			return 0;
 		}
 
 		// reduce_overfunding: reduce current month's budgeted down to required

@@ -148,7 +148,9 @@
 {#if isChangingTheme}
 	<div
 		class="pointer-events-auto fixed inset-0 z-[9999] flex flex-col items-center justify-center"
-		style="background-color: {targetThemeColor === 'dark' ? '#080b12' : '#ffffff'};"
+		style="background-color: var(--backgroundPrimary, {targetThemeColor === 'dark'
+			? '#080b12'
+			: '#ffffff'});"
 		transition:fade={{ duration: 150 }}
 	>
 		<div class="relative mb-4 h-14 w-14">
@@ -162,7 +164,7 @@
 		</div>
 		<div
 			class="animate-pulse font-sans text-xs font-bold tracking-wider uppercase select-none"
-			style="color: {targetThemeColor === 'dark' ? '#e2e8f0' : '#1e293b'};"
+			style="color: var(--labelPrimary, {targetThemeColor === 'dark' ? '#e2e8f0' : '#1e293b'});"
 		>
 			Applying Theme
 		</div>

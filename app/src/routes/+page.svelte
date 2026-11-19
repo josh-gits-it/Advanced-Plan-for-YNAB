@@ -11,11 +11,14 @@
 	import { generateMockYnabResponse } from '$lib/services/ynabSync';
 	import {
 		formatCurrency,
+		formatCurrencyWithSymbol,
 		formatMonthHeader,
 		parseCategoryNote,
 		formatCategoryNote,
 		getGroupBudgetStatus,
 		getGroupCompanionSettings,
+		type CompanionSettings,
+		type GroupCompanionSettings,
 		evaluateMathExpression,
 		getTodayDateStr
 	} from '$lib/utils';
@@ -431,7 +434,12 @@
 	}
 
 	function getVisibleCategories(): Category[] {
-		return categories.filter((c) => !c.deleted);
+		const hiddenGroupIds = new Set(
+			groups.filter((g) => g.hidden || g.deleted).map((g) => g.group_id)
+		);
+		return categories.filter(
+			(c) => !c.deleted && !c.hidden && c.group_id !== 'internal' && !hiddenGroupIds.has(c.group_id)
+		);
 	}
 
 	// Quick search filter for category names
@@ -1678,6 +1686,23 @@
 		const handleKeyDownCapture = (e: KeyboardEvent) => {
 			if (!isAdvancedPlanActive()) return;
 			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !e.altKey) {
+				if (
+					showSettingsModal ||
+					showRecentMovesModal ||
+					showMoveMoneyModal ||
+					showEditCategoryModal ||
+					showAddCategoryModal ||
+					showTxModal
+				) {
+					return;
+				}
+				const targetEl = e.target instanceof HTMLElement ? e.target : null;
+				if (
+					targetEl &&
+					(targetEl.isContentEditable || targetEl.closest('[role="dialog"], .modal-overlay'))
+				) {
+					return;
+				}
 				const isInputFocused =
 					document.activeElement instanceof HTMLInputElement ||
 					document.activeElement instanceof HTMLTextAreaElement;
@@ -2832,29 +2857,33 @@
 	}
 
 	// Group Budgeting Helpers & Event Handlers
-	function isGroupBudgeted(groupId: string, month: string): boolean {
-		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
-		if (groupCats.length === 0) return false;
+	function resolveGroupBudgetStatus(
+		groupId: string,
+		month: string
+	): { active: boolean; amount: number | null } {
+		const cached = groupBudgetStatusMap.get(`${groupId}_${month}`);
+		if (cached !== undefined) {
+			return cached;
+		}
+		const settingsList = groupParsedSettingsMap.get(groupId);
+		if (!settingsList || settingsList.length === 0) {
+			return { active: false, amount: null };
+		}
+		for (const settings of settingsList) {
+			const status = getGroupBudgetStatus(settings, month);
+			if (status.active) {
+				return status;
+			}
+		}
+		return { active: false, amount: null };
+	}
 
-		return groupCats.some((cat) => {
-			const parsed = parseCategoryNote(cat.note);
-			const status = getGroupBudgetStatus(parsed.settings, month);
-			return status.active;
-		});
+	function isGroupBudgeted(groupId: string, month: string): boolean {
+		return resolveGroupBudgetStatus(groupId, month).active;
 	}
 
 	function getGroupBudgetAmount(groupId: string, month: string): number | null {
-		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
-		if (groupCats.length === 0) return null;
-
-		for (const cat of groupCats) {
-			const parsed = parseCategoryNote(cat.note);
-			const status = getGroupBudgetStatus(parsed.settings, month);
-			if (status.active) {
-				return status.amount;
-			}
-		}
-		return null;
+		return resolveGroupBudgetStatus(groupId, month).amount;
 	}
 
 	async function enableGroupBudget(
@@ -3843,6 +3872,60 @@
 	}
 
 	// 1.7.5 Row-level cell target status helper & memoization cache
+	const groupParsedSettingsMap = $derived.by(() => {
+		const map = new Map<string, CompanionSettings[]>();
+		for (const c of categories) {
+			if (c.hidden || c.deleted) continue;
+			const parsed = parseCategoryNote(c.note).settings;
+			let list = map.get(c.group_id);
+			if (!list) {
+				list = [];
+				map.set(c.group_id, list);
+			}
+			list.push(parsed);
+		}
+		return map;
+	});
+
+	const groupBudgetStatusMap = $derived.by(() => {
+		const statusMap = new Map<string, { active: boolean; amount: number | null }>();
+		for (const [groupId, settingsList] of groupParsedSettingsMap) {
+			for (const mStr of visibleMonths) {
+				let resolved: { active: boolean; amount: number | null } = {
+					active: false,
+					amount: null
+				};
+				for (const settings of settingsList) {
+					const st = getGroupBudgetStatus(settings, mStr);
+					if (st.active) {
+						resolved = st;
+						break;
+					}
+				}
+				statusMap.set(`${groupId}_${mStr}`, resolved);
+			}
+		}
+		return statusMap;
+	});
+
+	const groupCompanionSettingsMap = $derived.by(() => {
+		const byGroup = new Map<string, Category[]>();
+		for (const c of categories) {
+			if (c.hidden || c.deleted) continue;
+			let list = byGroup.get(c.group_id);
+			if (!list) {
+				list = [];
+				byGroup.set(c.group_id, list);
+			}
+			list.push(c);
+		}
+		const settingsMap = new Map<string, GroupCompanionSettings>();
+		for (const [groupId, groupCats] of byGroup) {
+			settingsMap.set(groupId, getGroupCompanionSettings(groupCats));
+		}
+		return settingsMap;
+	});
+
 	interface CachedTargetStatus {
 		sig: string;
 		value: ReturnType<typeof computeCellTargetStatusEngine>;
@@ -3860,16 +3943,20 @@
 		const creationB = category.goal_creation_month
 			? budgetLookupMap.get(`${catId}_${category.goal_creation_month}`)
 			: null;
+		const groupTargetType = groupCompanionSettingsMap.get(category.group_id)?.groupTargetType ?? '';
 
-		const sig = `${category.goal_type}|${category.goal_target}|${category.goal_target_month}|${category.goal_creation_month}|${category.goal_cadence}|${category.goal_cadence_frequency}|${category.goal_day}|${category.goal_needs_whole_amount}|${category.group_id}|${b?.budgeted ?? 0}|${b?.activity ?? 0}|${b?.balance ?? 0}|${b?.goal_target ?? ''}|${b?.goal_under_funded ?? ''}|${b?.goal_percentage_complete ?? ''}|${b?.goal_snoozed_at ?? ''}|${prevB?.balance ?? 0}|${creationB?.balance ?? 0}`;
+		const sig = `${category.goal_type}|${category.goal_target}|${category.goal_target_month}|${category.goal_creation_month}|${category.goal_cadence}|${category.goal_cadence_frequency}|${category.goal_day}|${category.goal_needs_whole_amount}|${category.group_id}|${groupTargetType}|${b?.budgeted ?? 0}|${b?.activity ?? 0}|${b?.balance ?? 0}|${b?.goal_target ?? ''}|${b?.goal_under_funded ?? ''}|${b?.goal_percentage_complete ?? ''}|${b?.goal_snoozed_at ?? ''}|${prevB?.balance ?? 0}|${creationB?.balance ?? 0}`;
 
 		const cached = targetStatusCache.get(cacheKey);
 		if (cached && cached.sig === sig) {
 			return cached.value;
 		}
 
-		if (targetStatusCache.size > 2000) {
-			targetStatusCache.clear();
+		if (targetStatusCache.size >= 10000) {
+			const oldestKey = targetStatusCache.keys().next().value;
+			if (oldestKey !== undefined) {
+				targetStatusCache.delete(oldestKey);
+			}
 		}
 
 		const result = computeCellTargetStatus(category, monthStr);
@@ -3878,7 +3965,13 @@
 	}
 
 	function computeCellTargetStatus(category: Category, monthStr: string) {
-		return computeCellTargetStatusEngine(category, monthStr, categories, budgetLookupMap);
+		return computeCellTargetStatusEngine(
+			category,
+			monthStr,
+			categories,
+			budgetLookupMap,
+			groupCompanionSettingsMap
+		);
 	}
 
 	function calculateAutoAssign(catId: string, monthStr: string, option: string): number {
@@ -3929,8 +4022,8 @@
 			};
 		}
 		const month = activeAssignModalMonth;
-		const activeCats = categories
-			.filter((c) => !c.hidden && !c.deleted && c.group_id !== 'internal')
+		const activeCats = getVisibleCategories()
+			.filter((c) => !isGroupBudgeted(c.group_id, month))
 			.map((c) => c.category_id);
 		return {
 			underfunded: calculateBulkAutoAssignTotal(activeCats, month, 'underfunded'),
@@ -3949,7 +4042,11 @@
 		const month = selectedMonth;
 		const catIds =
 			selectedCategoryIds.size > 0
-				? Array.from(selectedCategoryIds)
+				? Array.from(selectedCategoryIds).filter((catId) => {
+						if (!month) return false;
+						const cat = categories.find((c) => c.category_id === catId);
+						return cat ? !isGroupBudgeted(cat.group_id, month) : false;
+					})
 				: selectedGroupId
 					? categories
 							.filter((c) => c.group_id === selectedGroupId && !c.hidden && !c.deleted)
@@ -4609,9 +4706,7 @@
 		isAssigningInProgress = true;
 		activeAssignModalMonth = null; // Close modal immediately
 
-		const catsToProcess = categories
-			.filter((c) => !c.hidden && !c.deleted && c.group_id !== 'internal')
-			.map((c) => c.category_id);
+		const catsToProcess = getVisibleCategories().map((c) => c.category_id);
 		const historyUpdates: {
 			category_id: string;
 			month: string;
@@ -5148,18 +5243,22 @@
 																					<div>
 																						<strong
 																							class="user-data"
-																							title="${formatCurrency(
+																							title={formatCurrencyWithSymbol(
 																								headerAutoAssignTotals.assigned_last
-																							)}"
+																							)}
 																						>
 																							<span
 																								class="user-data currency tabular-nums {headerAutoAssignTotals.assigned_last >
 																								0
 																									? 'positive'
-																									: 'zero'}"
+																									: headerAutoAssignTotals.assigned_last < 0
+																										? 'negative'
+																										: 'zero'}"
 																							>
-																								<bdi>$</bdi>{formatCurrency(
-																									headerAutoAssignTotals.assigned_last
+																								{headerAutoAssignTotals.assigned_last < 0
+																									? '-'
+																									: ''}<bdi>$</bdi>{formatCurrency(
+																									Math.abs(headerAutoAssignTotals.assigned_last)
 																								)}
 																							</span>
 																						</strong>
@@ -5174,18 +5273,22 @@
 																					<div>
 																						<strong
 																							class="user-data"
-																							title="${formatCurrency(
+																							title={formatCurrencyWithSymbol(
 																								headerAutoAssignTotals.spent_last
-																							)}"
+																							)}
 																						>
 																							<span
 																								class="user-data currency tabular-nums {headerAutoAssignTotals.spent_last >
 																								0
 																									? 'positive'
-																									: 'zero'}"
+																									: headerAutoAssignTotals.spent_last < 0
+																										? 'negative'
+																										: 'zero'}"
 																							>
-																								<bdi>$</bdi>{formatCurrency(
-																									headerAutoAssignTotals.spent_last
+																								{headerAutoAssignTotals.spent_last < 0
+																									? '-'
+																									: ''}<bdi>$</bdi>{formatCurrency(
+																									Math.abs(headerAutoAssignTotals.spent_last)
 																								)}
 																							</span>
 																						</strong>
@@ -5201,18 +5304,22 @@
 																					<div>
 																						<strong
 																							class="user-data"
-																							title="${formatCurrency(
+																							title={formatCurrencyWithSymbol(
 																								headerAutoAssignTotals.avg_assigned
-																							)}"
+																							)}
 																						>
 																							<span
 																								class="user-data currency tabular-nums {headerAutoAssignTotals.avg_assigned >
 																								0
 																									? 'positive'
-																									: 'zero'}"
+																									: headerAutoAssignTotals.avg_assigned < 0
+																										? 'negative'
+																										: 'zero'}"
 																							>
-																								<bdi>$</bdi>{formatCurrency(
-																									headerAutoAssignTotals.avg_assigned
+																								{headerAutoAssignTotals.avg_assigned < 0
+																									? '-'
+																									: ''}<bdi>$</bdi>{formatCurrency(
+																									Math.abs(headerAutoAssignTotals.avg_assigned)
 																								)}
 																							</span>
 																						</strong>
@@ -5228,18 +5335,22 @@
 																					<div>
 																						<strong
 																							class="user-data"
-																							title="${formatCurrency(
+																							title={formatCurrencyWithSymbol(
 																								headerAutoAssignTotals.avg_spent
-																							)}"
+																							)}
 																						>
 																							<span
 																								class="user-data currency tabular-nums {headerAutoAssignTotals.avg_spent >
 																								0
 																									? 'positive'
-																									: 'zero'}"
+																									: headerAutoAssignTotals.avg_spent < 0
+																										? 'negative'
+																										: 'zero'}"
 																							>
-																								<bdi>$</bdi>{formatCurrency(
-																									headerAutoAssignTotals.avg_spent
+																								{headerAutoAssignTotals.avg_spent < 0
+																									? '-'
+																									: ''}<bdi>$</bdi>{formatCurrency(
+																									Math.abs(headerAutoAssignTotals.avg_spent)
 																								)}
 																							</span>
 																						</strong>
@@ -5258,9 +5369,9 @@
 																					<div>
 																						<strong
 																							class="user-data"
-																							title="${formatCurrency(
-																								Math.abs(headerAutoAssignTotals.reset_available)
-																							)}"
+																							title={formatCurrencyWithSymbol(
+																								headerAutoAssignTotals.reset_available
+																							)}
 																						>
 																							<span
 																								class="user-data currency tabular-nums {headerAutoAssignTotals.reset_available !==
@@ -5268,11 +5379,9 @@
 																									? 'negative'
 																									: 'zero'}"
 																							>
-																								<bdi
-																									>{headerAutoAssignTotals.reset_available < 0
-																										? '-'
-																										: ''}$</bdi
-																								>{formatCurrency(
+																								{headerAutoAssignTotals.reset_available < 0
+																									? '-'
+																									: ''}<bdi>$</bdi>{formatCurrency(
 																									Math.abs(headerAutoAssignTotals.reset_available)
 																								)}
 																							</span>
@@ -6671,29 +6780,3 @@
 		}}
 	/>
 {/if}
-
-<style>
-	/* Force category name inside the inspector header to wrap onto multiple lines and not hide overflow */
-	:global(.budget-inspector-category-header .inspector-category-name),
-	:global(.budget-inspector-category-header .user-entered-text),
-	:global(.budget-inspector-category-header .user-entered-text h1) {
-		white-space: normal !important;
-		word-break: break-word !important;
-		overflow: visible !important;
-		text-overflow: clip !important;
-		max-width: none !important;
-	}
-
-	:global(button.budget-table-cell-add-category),
-	:global(button.budget-table-cell-add-category:hover),
-	:global(button.budget-table-cell-add-category:focus),
-	:global(button.budget-table-cell-add-category:active) {
-		background: transparent !important;
-		background-color: transparent !important;
-		border: none !important;
-		border-radius: 0 !important;
-		box-shadow: none !important;
-		outline: none !important;
-		padding: 0 !important;
-	}
-</style>

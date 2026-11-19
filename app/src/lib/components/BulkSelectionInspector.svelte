@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { slide } from 'svelte/transition';
 	import { ChevronDown, ChevronRight, RefreshCw, Sparkles, X } from '@lucide/svelte';
-	import { formatCurrency, formatMonthHeader } from '$lib/utils';
+	import { formatCurrency, formatCurrencyWithSymbol, formatMonthHeader } from '$lib/utils';
 
 	interface Props {
 		selectedCount: number;
@@ -116,7 +116,7 @@
 						<span class="font-mono text-slate-200 tabular-nums"
 							>{isCalculatingTotals
 								? '...'
-								: `$${formatCurrency(autoAssignOptionTotals[opt.id] || 0)}`}</span
+								: formatCurrencyWithSymbol(autoAssignOptionTotals[opt.id] || 0)}</span
 						>
 					</button>
 				{/each}
@@ -150,7 +150,7 @@
 					<span class="font-mono text-slate-200 tabular-nums"
 						>{isCalculatingTotals
 							? '...'
-							: `$${formatCurrency(autoAssignOptionTotals.reset_available || 0)}`}</span
+							: formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}</span
 					>
 				</button>
 				<button

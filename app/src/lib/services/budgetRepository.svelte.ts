@@ -10,6 +10,7 @@ import {
 } from '../db';
 import { browser } from '$app/environment';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { adjustMonthStr, generateContinuousMonths, getTimestamp } from '../utils';
 import { emberSync } from './emberSync.svelte';
 import { settingsService } from './settingsService.svelte';
 import { roundToCent } from './targetAndAutoAssignEngine';
@@ -50,57 +51,6 @@ export function setEmberSyncMode(enabled: boolean) {
 		// ensuring the XHR interceptor is installed before we request data.
 		emberSync.initialize();
 	}
-}
-
-function getTimestamp(): string {
-	const d = new Date();
-	return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
-}
-
-// Helper to adjust month strings without relying on UI modules
-function adjustMonthStr(monthStr: string, delta: number): string {
-	if (!monthStr) return '';
-	const [yStr, mStr, dStr] = monthStr.split('-');
-	let y = parseInt(yStr);
-	let m = parseInt(mStr);
-	m += delta;
-	while (m < 1) {
-		m += 12;
-		y--;
-	}
-	while (m > 12) {
-		m -= 12;
-		y++;
-	}
-	const hasDay = dStr !== undefined;
-	return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
-}
-
-// Helper to generate a continuous list of calendar month strings
-function generateContinuousMonths(startStr: string, endStr: string): string[] {
-	const monthsList: string[] = [];
-	const [startYStr, startMStr] = startStr.split('-');
-	const [endYStr, endMStr] = endStr.split('-');
-
-	let currY = parseInt(startYStr);
-	let currM = parseInt(startMStr);
-	const endY = parseInt(endYStr);
-	const endM = parseInt(endMStr);
-
-	const hasDay = startStr.split('-').length >= 3;
-
-	while (currY < endY || (currY === endY && currM <= endM)) {
-		const monthPart = String(currM).padStart(2, '0');
-		const monthStr = hasDay ? `${currY}-${monthPart}-01` : `${currY}-${monthPart}`;
-		monthsList.push(monthStr);
-
-		currM++;
-		if (currM > 12) {
-			currM = 1;
-			currY++;
-		}
-	}
-	return monthsList;
 }
 
 function addMonthsClamped(date: Date, monthsToAdd: number, anchorDay: number) {
@@ -465,7 +415,7 @@ class BudgetRepository {
 				schedTxs,
 				schedSubtxs,
 				activeWindowTxs,
-				uncatSubtxs
+				allBudgetSubtxs
 			] = await Promise.all([
 				db.categories.where('budget_id').equals(activeBudgetId).toArray(),
 				db.category_groups.where('budget_id').equals(activeBudgetId).toArray(),
@@ -486,7 +436,7 @@ class BudgetRepository {
 				db.subtransactions
 					.where('budget_id')
 					.equals(activeBudgetId)
-					.filter((st) => !st.deleted && !st.category_id)
+					.filter((st) => !st.deleted)
 					.toArray()
 			]);
 
@@ -752,15 +702,49 @@ class BudgetRepository {
 
 			// 1.5 Extract uncategorized candidates and map categories with transactions in active window
 			const hasTxsKeys = new Set<string>();
+			const activeWindowTxMap = new Map<string, Transaction>();
 			const uncatCandidates: Transaction[] = [];
 			for (const t of activeWindowTxs) {
-				if (t.deleted || t.is_pending) continue;
+				activeWindowTxMap.set(t.id, t);
+				if (
+					t.deleted ||
+					t.is_pending ||
+					t.source === 'matched_pending' ||
+					t.source === 'matched_import'
+				) {
+					continue;
+				}
 				if (!t.category_id && !t.transfer_account_id) {
 					uncatCandidates.push(t);
 				}
 				if (t.category_id && t.date) {
 					const month = t.date.slice(0, 7) + '-01';
 					hasTxsKeys.add(`${t.category_id}_${month}`);
+				}
+			}
+
+			// Map all split parents (even when every subtransaction is categorized) and track categorized split activity
+			const splitParentIds = new Set<string>();
+			const uncatSubtxs: typeof allBudgetSubtxs = [];
+			for (const st of allBudgetSubtxs) {
+				if (st.transaction_id) {
+					splitParentIds.add(st.transaction_id);
+				}
+				if (!st.category_id) {
+					uncatSubtxs.push(st);
+				} else if (st.transaction_id) {
+					const parent = activeWindowTxMap.get(st.transaction_id);
+					if (
+						parent &&
+						!parent.deleted &&
+						!parent.is_pending &&
+						parent.source !== 'matched_pending' &&
+						parent.source !== 'matched_import' &&
+						parent.date
+					) {
+						const month = parent.date.slice(0, 7) + '-01';
+						hasTxsKeys.add(`${st.category_id}_${month}`);
+					}
 				}
 			}
 
@@ -771,15 +755,16 @@ class BudgetRepository {
 				const matchedIds = uncatCandidates
 					.map((t) => t.matched_transaction_id)
 					.filter((id): id is string => Boolean(id));
-				const idsToFetch = [...new Set([...parentIds, ...matchedIds])];
+				const idsToFetch = [...new Set([...parentIds, ...matchedIds])].filter(
+					(id) => !activeWindowTxMap.has(id)
+				);
 
 				const fetchedTxsRaw =
 					idsToFetch.length > 0 ? await db.transactions.bulkGet(idsToFetch) : [];
-				const txsMap = new Map<string, Transaction>(
-					fetchedTxsRaw.filter((t): t is Transaction => Boolean(t)).map((t) => [t.id, t])
-				);
-
-				const splitParentIds = new Set<string>(parentIds);
+				const txsMap = new Map<string, Transaction>(activeWindowTxMap);
+				for (const t of fetchedTxsRaw) {
+					if (t) txsMap.set(t.id, t);
+				}
 
 				const validUncatTxs = uncatCandidates.filter((t) => {
 					if (
@@ -792,33 +777,45 @@ class BudgetRepository {
 					if (meta && !meta.onBudget) return false;
 					if (t.matched_transaction_id) {
 						const matched = txsMap.get(t.matched_transaction_id);
-						if (matched && (matched.category_id || matched.transfer_account_id)) {
+						if (
+							matched &&
+							(matched.category_id ||
+								matched.transfer_account_id ||
+								splitParentIds.has(matched.id) ||
+								(matched.id.includes('_') && splitParentIds.has(matched.id.split('_')[0])))
+						) {
 							return false;
 						}
 					}
 					return true;
 				});
 
-				const validUncatSubtxs = uncatSubtxs
-					.map((st) => {
-						const parent = txsMap.get(st.transaction_id);
-						return {
-							id: st.id,
-							date: parent ? parent.date : '',
-							amount: st.amount,
-							payee: parent ? parent.payee || 'Split Transaction' : 'Split Transaction',
-							memo: st.memo || (parent ? parent.memo : '') || '',
-							parentDeleted: parent ? parent.deleted : true,
-							parentPending: parent ? parent.is_pending : false,
-							accountId: parent ? parent.account_id : null
-						};
-					})
-					.filter((st) => {
-						if (st.date === '' || st.parentDeleted || st.parentPending) return false;
-						const meta = st.accountId ? emberSync.accountMeta[st.accountId] : null;
-						if (meta && !meta.onBudget) return false;
-						return true;
+				const validUncatSubtxs: UncategorizedTransactionEntry[] = [];
+				for (const st of uncatSubtxs) {
+					const parent = txsMap.get(st.transaction_id);
+					if (
+						!parent ||
+						!parent.date ||
+						parent.deleted ||
+						parent.is_pending ||
+						parent.source === 'matched_pending' ||
+						parent.source === 'matched_import'
+					) {
+						continue;
+					}
+					const meta = parent.account_id ? emberSync.accountMeta[parent.account_id] : null;
+					if (meta && !meta.onBudget) continue;
+					validUncatSubtxs.push({
+						id: st.id,
+						date: parent.date,
+						amount: st.amount,
+						payee: parent.payee || 'Split Transaction',
+						memo: st.memo || parent.memo || '',
+						parentDeleted: parent.deleted,
+						parentPending: parent.is_pending,
+						accountId: parent.account_id
 					});
+				}
 
 				computedUncategorizedTransactions = [
 					...validUncatTxs.map((t) => ({
@@ -1481,7 +1478,20 @@ class BudgetRepository {
 					(b) => !existingKeySet.has(`${b.category_id}_${b.month}`)
 				);
 				if (missing.length > 0) {
+					const newBudgetedTotals = { ...this._monthlyBudgetedTotals };
+					const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
+
+					for (const b of missing) {
+						newBudgetedTotals[b.month] = (newBudgetedTotals[b.month] || 0) + b.budgeted;
+						if (b.balance < 0) {
+							newOverspendingTotals[b.month] =
+								(newOverspendingTotals[b.month] || 0) + Math.abs(b.balance);
+						}
+					}
+
 					this._monthlyBudgets = [...this._monthlyBudgets, ...missing];
+					this._monthlyBudgetedTotals = newBudgetedTotals;
+					this._monthlyOverspendingTotals = newOverspendingTotals;
 				}
 			}
 		} catch (err) {

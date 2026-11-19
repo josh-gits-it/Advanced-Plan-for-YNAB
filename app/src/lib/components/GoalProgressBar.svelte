@@ -699,13 +699,3 @@
 		</div>
 	{/if}
 </div>
-
-<style>
-	.goal-tooltip-popover {
-		--ynab-border-default: var(--separatorStandard, var(--border-card));
-		--ynab-color-text-primary: var(--labelPrimary, var(--ynab-label-primary));
-		--ynab-color-text-secondary: var(--labelSecondary);
-		--ynab-color-positive: var(--currencyPositive, var(--color-emerald-400));
-		--ynab-color-warning: var(--currencyCaution, var(--color-amber-400));
-	}
-</style>

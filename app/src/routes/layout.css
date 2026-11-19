@@ -90,6 +90,17 @@
 	--ynab-separator-strong: var(--separatorStrong);
 	--ynab-separator-subdued: var(--separatorSubdued);
 
+	/* Canonical theme tokens required by AGENTS.md (dark mode defaults) */
+	--ynab-color-background: var(--backgroundPrimary, var(--ynab-bg-primary, #0b0f19));
+	--ynab-color-surface: var(--backgroundSecondary, var(--ynab-bg-secondary, #0f172a));
+	--ynab-color-text-primary: var(--labelPrimary, var(--ynab-label-primary, #f1f5f9));
+	--ynab-color-text-secondary: var(--labelSecondary, #94a3b8);
+	--ynab-color-accent: var(--actionPrimary, #6366f1);
+	--ynab-border-default: var(--separatorStandard, var(--border-card, #1e293b));
+	--ynab-color-positive: var(--currencyPositive, #34d399);
+	--ynab-color-negative: var(--currencyNegative, #fb7185);
+	--ynab-color-warning: var(--currencyCaution, #fbbf24);
+
 	/* Dark mode theme variables */
 	/* Dark mode theme variables - We use YNAB vars primarily and fallback to these */
 	--bg-app-bg: var(--ynab-bg-primary, #0b0f19);
@@ -212,12 +223,23 @@
 .ynab-advanced-plan-root :focus.sticky-border-r-b-t-current {
 	box-shadow:
 		inset -1px -1px 0 0 var(--separatorStandard),
-		inset 0 2px 0 0 #6366f1 !important;
+		inset 0 2px 0 0 var(--actionPrimary, #6366f1) !important;
 }
 
 .ynab-advanced-plan-root.light,
 #ynab-advanced-plan-container.light .ynab-advanced-plan-root,
 body.theme-light .ynab-advanced-plan-root:not(.dark) {
+	/* Canonical theme tokens (light mode defaults) */
+	--ynab-color-background: var(--backgroundPrimary, #f4f5f7);
+	--ynab-color-surface: var(--backgroundSecondary, #ffffff);
+	--ynab-color-text-primary: var(--labelPrimary, #0e1e38);
+	--ynab-color-text-secondary: var(--labelSecondary, #475569);
+	--ynab-color-accent: var(--actionPrimary, #4f46e5);
+	--ynab-border-default: var(--separatorStandard, #e2e8f0);
+	--ynab-color-positive: var(--currencyPositive, #137333);
+	--ynab-color-negative: var(--currencyNegative, #c5221f);
+	--ynab-color-warning: var(--currencyCaution, #b06000);
+
 	/* Light mode theme variables */
 	--bg-app-bg: var(--ynab-bg-primary, #f4f5f7);
 	--bg-header-bar: #ffffff;
@@ -2181,4 +2203,28 @@ body.theme-light
 	.target-inspector-card
 	.ynab-button.secondary:hover {
 	background-color: #e0e7ff;
+}
+
+/* Force category name inside the inspector header to wrap onto multiple lines and not hide overflow */
+.ynab-advanced-plan-root .budget-inspector-category-header .inspector-category-name,
+.ynab-advanced-plan-root .budget-inspector-category-header .user-entered-text,
+.ynab-advanced-plan-root .budget-inspector-category-header .user-entered-text h1 {
+	white-space: normal !important;
+	word-break: break-word !important;
+	overflow: visible !important;
+	text-overflow: clip !important;
+	max-width: none !important;
+}
+
+.ynab-advanced-plan-root button.budget-table-cell-add-category,
+.ynab-advanced-plan-root button.budget-table-cell-add-category:hover,
+.ynab-advanced-plan-root button.budget-table-cell-add-category:focus,
+.ynab-advanced-plan-root button.budget-table-cell-add-category:active {
+	background: transparent !important;
+	background-color: transparent !important;
+	border: none !important;
+	border-radius: 0 !important;
+	box-shadow: none !important;
+	outline: none !important;
+	padding: 0 !important;
 }

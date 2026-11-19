@@ -354,10 +354,12 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 
 				// Apply highlight overlay when DOM element shows up
 				const highlightIntervals = [100, 300, 600, 1000, 1500, 2000];
+				const highlightTimers: Array<ReturnType<typeof setTimeout>> = [];
 				highlightIntervals.forEach((delay) => {
-					setTimeout(() => {
+					const timerId = setTimeout(() => {
 						const el = findElementForTransaction(transactionId, owner);
 						if (el && !(el as any).__highlighted) {
+							highlightTimers.forEach((id) => clearTimeout(id));
 							(el as any).__highlighted = true;
 							const originalBg = el.style.backgroundColor;
 							el.style.transition = 'background-color 0.5s ease';
@@ -368,6 +370,7 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 							}, 1500);
 						}
 					}, delay);
+					highlightTimers.push(timerId);
 				});
 				return true;
 			}
@@ -580,11 +583,11 @@ export function runUndoRedoDiagnostic() {
 }
 
 export function registerDevtoolsDiagnostics() {
+	if (!import.meta.env.DEV) return;
+
 	if (typeof window !== 'undefined') {
 		(window as any).runUndoRedoDiagnostic = runUndoRedoDiagnostic;
 	}
-
-	if (!import.meta.env.DEV) return;
 
 	(window as any).__YNAB_DEBUG_ROUTER = function () {
 		console.log('--- YNAB Router Debug Diagnostics ---');

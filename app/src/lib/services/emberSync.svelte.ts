@@ -13,6 +13,9 @@ import { type Table } from 'dexie';
 import { historyManager } from './history.svelte';
 import { budgetRepository, getNextOccurrence } from './budgetRepository.svelte';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { cleanPayeeName, getTimestamp } from '../utils';
+
+export { cleanPayeeName } from '../utils';
 
 const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 
@@ -20,23 +23,6 @@ export type EmberSyncStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type RawBridgeEntity = Record<string, any>;
-
-export function cleanPayeeName(payee: unknown): string {
-	if (!payee) return '';
-	if (typeof payee === 'object') {
-		const obj = payee as Record<string, unknown>;
-		return String(obj.userImportedPayee || obj.importedPayee || obj.payeeName || obj.name || payee);
-	}
-	if (typeof payee === 'string' && payee.trim().startsWith('{') && payee.trim().endsWith('}')) {
-		try {
-			const parsed = JSON.parse(payee) as Record<string, unknown>;
-			return String(parsed.userImportedPayee || parsed.importedPayee || parsed.payeeName || payee);
-		} catch (e) {
-			return payee;
-		}
-	}
-	return String(payee);
-}
 
 export function parseMonthFromId(id: string): string {
 	if (!id) return '';
@@ -49,11 +35,6 @@ export function parseMonthFromId(id: string): string {
 		return `${dateParts[0]}-${dateParts[1].padStart(2, '0')}-01`;
 	}
 	return rawMonth;
-}
-
-function getTimestamp(): string {
-	const d = new Date();
-	return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
 }
 
 export class EmberSyncManager {
@@ -76,7 +57,8 @@ export class EmberSyncManager {
 		batchId: string,
 		success: boolean,
 		error?: string,
-		createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>
+		createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>,
+		failedItems?: Array<{ index: number; error: string }>
 	) => void;
 
 	// Callback to notify sync queue when a budget switch occurs or queue length refresh is needed
@@ -139,6 +121,19 @@ export class EmberSyncManager {
 			active.push({ categoryId, month, budgeted: item.budgeted });
 		}
 		return active;
+	}
+
+	public reconcileCreatedCategoryId(tempCategoryId: string, realCategoryId?: string | null) {
+		if (!tempCategoryId || !realCategoryId || tempCategoryId === realCategoryId) return;
+		for (const [key, val] of Array.from(this.recentlyEditedBudgets.entries())) {
+			const needle = `_${tempCategoryId}_`;
+			const idx = key.indexOf(needle);
+			if (idx !== -1) {
+				const newKey = `${key.slice(0, idx)}_${realCategoryId}_${key.slice(idx + needle.length)}`;
+				this.recentlyEditedBudgets.set(newKey, val);
+				this.recentlyEditedBudgets.delete(key);
+			}
+		}
 	}
 
 	extractBudgetIdFromUrl(): string {
@@ -462,9 +457,9 @@ export class EmberSyncManager {
 		} else if (type === 'UNDO_REDO_STATE') {
 			historyManager.setUndoRedoState(payload.canUndo, payload.canRedo);
 		} else if (type === 'APPLY_NATIVE_BATCH_WRITE_SUCCESS') {
-			const { batchId, createdCategories } = payload || {};
+			const { batchId, createdCategories, failedItems } = payload || {};
 			if (batchId && this.onBatchAcknowledged) {
-				this.onBatchAcknowledged(batchId, true, undefined, createdCategories);
+				this.onBatchAcknowledged(batchId, true, undefined, createdCategories, failedItems);
 			}
 		} else if (type === 'APPLY_NATIVE_BATCH_WRITE_ERROR') {
 			const { batchId, error: batchError } = payload || {};
@@ -487,17 +482,12 @@ export class EmberSyncManager {
 		return 'Your Advanced Plan data could not be loaded. Please refresh the page and try again.';
 	}
 
-	private getTimestamp(): string {
-		const d = new Date();
-		return d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
-	}
-
 	// ─── Data ingestion from intercepted /api/v1/catalog responses ────────────
 
 	private async ingestCatalogData(payload: RawBridgeEntity) {
 		if (payload?.source === 'xhr_request_intercept') {
 			console.warn(
-				`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring outgoing XHR request intercept payload to prevent transient display revert.`
+				`[${getTimestamp()}] [Advanced Plan Ingest] Ignoring outgoing XHR request intercept payload to prevent transient display revert.`
 			);
 			return;
 		}
@@ -511,7 +501,7 @@ export class EmberSyncManager {
 			isSameBudget
 		) {
 			console.warn(
-				`[${this.getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest for active budget to protect calculation stability.`
+				`[${getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest for active budget to protect calculation stability.`
 			);
 			return;
 		}
@@ -539,7 +529,7 @@ export class EmberSyncManager {
 		} = payload;
 
 		console.warn(
-			`[${this.getTimestamp()}] [Advanced Plan Ingest] ingestCatalogData start: ` +
+			`[${getTimestamp()}] [Advanced Plan Ingest] ingestCatalogData start: ` +
 				JSON.stringify({
 					syncType,
 					masterCategories: masterCategories.length,
@@ -677,6 +667,282 @@ export class EmberSyncManager {
 			await this.clearPromise;
 		}
 
+		// Update payees & accounts before opening any write lock so transaction diffing
+		// and scheduled transaction mapping share consistent lookup maps.
+		let payeesChanged = false;
+		for (const p of payees) {
+			if (p && p.id) {
+				if (p.is_tombstone) {
+					if (this.payees[p.id]) {
+						delete this.payees[p.id];
+						payeesChanged = true;
+					}
+				} else {
+					const pName = p.name || p.payee_name || p.payeeName || '';
+					if (pName && this.payees[p.id] !== pName) {
+						this.payees[p.id] = pName;
+						payeesChanged = true;
+					}
+				}
+			}
+		}
+		if (payeesChanged) {
+			this.saveSessionState(incomingId);
+		}
+
+		const payeeMap = new Map<string, string>(Object.entries(this.payees));
+		for (const p of payees) {
+			if (p && p.id && !p.is_tombstone) {
+				const pName = p.name || p.payee_name || p.payeeName || '';
+				if (pName) payeeMap.set(p.id, pName);
+			}
+		}
+
+		let accountsChanged = false;
+		for (const a of accounts) {
+			if (a && a.id) {
+				if (a.is_tombstone) {
+					if (this.accounts[a.id]) {
+						delete this.accounts[a.id];
+						delete this.accountMeta[a.id];
+						accountsChanged = true;
+					}
+				} else {
+					const nameVal = a.account_name || a.accountName || a.name || 'Unnamed Account';
+					const onBudgetVal =
+						a.on_budget !== undefined
+							? !!a.on_budget
+							: a.onBudget !== undefined
+								? !!a.onBudget
+								: true;
+					const closedVal =
+						a.closed !== undefined ? !!a.closed : a.is_closed !== undefined ? !!a.is_closed : false;
+					const typeVal = a.type || a.account_type || '';
+
+					const existingMeta = this.accountMeta[a.id];
+					const metaChanged =
+						!existingMeta ||
+						existingMeta.onBudget !== onBudgetVal ||
+						existingMeta.closed !== closedVal ||
+						existingMeta.type !== typeVal;
+
+					if (this.accounts[a.id] !== nameVal || metaChanged) {
+						this.accounts[a.id] = nameVal;
+						this.accountMeta[a.id] = {
+							onBudget: onBudgetVal,
+							closed: closedVal,
+							type: typeVal
+						};
+						accountsChanged = true;
+					}
+				}
+			}
+		}
+		if (accountsChanged) {
+			this.saveSessionState(incomingId);
+		}
+		const accountMap = new Map<string, string>(Object.entries(this.accounts));
+
+		// Pre-load and diff transactions and subtransactions outside the multi-table 'rw' write lock
+		// so read-heavy 20k+ transaction checks do not hold write locks across all budget tables.
+		const existingTxsMap = new Map<string, Transaction>();
+		const incomingTxIds = transactions.map((t: RawBridgeEntity) => t.id).filter(Boolean);
+		if (incomingTxIds.length > 500) {
+			const existingTxs = await db.transactions.where('budget_id').equals(incomingId).toArray();
+			for (const et of existingTxs) {
+				existingTxsMap.set(et.id, et);
+			}
+		} else if (incomingTxIds.length > 0) {
+			for (let i = 0; i < incomingTxIds.length; i += 500) {
+				const chunk = incomingTxIds.slice(i, i + 500);
+				const existingTxs = await db.transactions.where('id').anyOf(chunk).toArray();
+				for (const et of existingTxs) {
+					existingTxsMap.set(et.id, et);
+				}
+			}
+		}
+
+		const txsToPut: Transaction[] = [];
+		const txsToDelete: string[] = [];
+		for (const t of transactions) {
+			if (!t?.id) continue;
+			const isPending = t.source === 'Pending';
+			if (t.is_tombstone || isPending) {
+				txsToDelete.push(t.id);
+				continue;
+			}
+
+			const existing = existingTxsMap.get(t.id) || null;
+
+			let category_id = t.entities_subcategory_id;
+			if (category_id === undefined && existing) {
+				category_id = existing.category_id;
+			}
+
+			let date = t.date;
+			if (date === undefined && existing) {
+				date = existing.date;
+			}
+
+			const amount = t.amount !== undefined ? t.amount / 1000 : existing ? existing.amount : 0;
+
+			const payee_id =
+				t.entities_payee_id !== undefined
+					? t.entities_payee_id
+					: existing
+						? existing.payee_id
+						: null;
+
+			let payeeName = '';
+			if (payee_id) {
+				payeeName = payeeMap.get(payee_id) || this.payees[payee_id] || '';
+			}
+			if (!payeeName) {
+				payeeName = t.imported_payee || '';
+			}
+			if (!payeeName && t.transfer_account_id) {
+				const accName = accountMap.get(t.transfer_account_id);
+				payeeName = accName ? `Transfer: ${accName}` : 'Transfer';
+			}
+			if (!payeeName && existing && existing.payee && existing.payee !== 'Transaction') {
+				payeeName = existing.payee;
+			}
+			if (!payeeName) {
+				payeeName = 'Transaction';
+			}
+			payeeName = cleanPayeeName(payeeName);
+
+			const memo = t.memo !== undefined ? t.memo : existing ? existing.memo : '';
+			const transfer_account_id =
+				t.transfer_account_id !== undefined
+					? t.transfer_account_id
+					: existing
+						? existing.transfer_account_id
+						: null;
+			const account_id =
+				t.entities_account_id !== undefined
+					? t.entities_account_id
+					: existing
+						? existing.account_id
+						: null;
+			const matched_transaction_id =
+				t.matched_transaction_id !== undefined
+					? t.matched_transaction_id
+					: existing
+						? existing.matched_transaction_id
+						: null;
+			const sourceVal = t.source !== undefined ? t.source : existing ? existing.source : null;
+			const ynab_id = t.ynab_id !== undefined ? t.ynab_id : existing ? existing.ynab_id : null;
+
+			const isTxDifferent =
+				!existing ||
+				existing.budget_id !== incomingId ||
+				existing.category_id !== category_id ||
+				existing.date !== date ||
+				existing.amount !== amount ||
+				existing.payee !== payeeName ||
+				existing.payee_id !== payee_id ||
+				existing.memo !== memo ||
+				existing.transfer_account_id !== transfer_account_id ||
+				existing.deleted !== false ||
+				existing.account_id !== account_id ||
+				existing.is_pending !== isPending ||
+				existing.matched_transaction_id !== matched_transaction_id ||
+				existing.source !== sourceVal ||
+				existing.ynab_id !== ynab_id;
+
+			if (isTxDifferent) {
+				txsToPut.push({
+					id: t.id,
+					budget_id: incomingId,
+					category_id,
+					date,
+					amount,
+					payee: payeeName,
+					payee_id,
+					memo,
+					transfer_account_id,
+					deleted: false,
+					account_id,
+					is_pending: isPending,
+					matched_transaction_id,
+					source: sourceVal,
+					ynab_id
+				});
+			}
+		}
+
+		const existingSubTxsMap = new Map<string, Subtransaction>();
+		const incomingSubTxIds = subtransactions.map((st: RawBridgeEntity) => st.id).filter(Boolean);
+		if (incomingSubTxIds.length > 500) {
+			const existingSubTxs = await db.subtransactions
+				.where('budget_id')
+				.equals(incomingId)
+				.toArray();
+			for (const est of existingSubTxs) {
+				existingSubTxsMap.set(est.id, est);
+			}
+		} else if (incomingSubTxIds.length > 0) {
+			for (let i = 0; i < incomingSubTxIds.length; i += 500) {
+				const chunk = incomingSubTxIds.slice(i, i + 500);
+				const existingSubTxs = await db.subtransactions.where('id').anyOf(chunk).toArray();
+				for (const est of existingSubTxs) {
+					existingSubTxsMap.set(est.id, est);
+				}
+			}
+		}
+
+		const subTxsToPut: Subtransaction[] = [];
+		const subTxsToDelete: string[] = [];
+		for (const st of subtransactions) {
+			if (!st?.id) continue;
+			if (st.is_tombstone) {
+				subTxsToDelete.push(st.id);
+				continue;
+			}
+
+			const existing = existingSubTxsMap.get(st.id) || null;
+			const txId =
+				st.entities_transaction_id !== undefined
+					? st.entities_transaction_id
+					: st.transaction_id !== undefined
+						? st.transaction_id
+						: existing
+							? existing.transaction_id
+							: '';
+			const catId =
+				st.entities_subcategory_id !== undefined
+					? st.entities_subcategory_id
+					: st.category_id !== undefined
+						? st.category_id
+						: existing
+							? existing.category_id
+							: null;
+			const subAmount = st.amount !== undefined ? st.amount / 1000 : existing ? existing.amount : 0;
+			const subMemo = st.memo !== undefined ? st.memo : existing ? existing.memo : '';
+
+			const isSubTxDifferent =
+				!existing ||
+				existing.budget_id !== incomingId ||
+				existing.transaction_id !== txId ||
+				existing.category_id !== catId ||
+				existing.amount !== subAmount ||
+				existing.memo !== subMemo ||
+				existing.deleted !== false;
+
+			if (isSubTxDifferent) {
+				subTxsToPut.push({
+					id: st.id,
+					budget_id: incomingId,
+					transaction_id: txId,
+					category_id: catId,
+					amount: subAmount,
+					memo: subMemo,
+					deleted: false
+				});
+			}
+		}
+
 		const isDelta = syncType === 'delta';
 		let hasDBChanges = false;
 
@@ -703,11 +969,11 @@ export class EmberSyncManager {
 			addTable(db.category_groups);
 			addTable(db.sync_queue);
 		}
-		if (transactions.length > 0) {
+		if (txsToPut.length > 0 || txsToDelete.length > 0) {
 			addTable(db.transactions);
 			addTable(db.subtransactions);
 		}
-		if (subtransactions.length > 0) {
+		if (subTxsToPut.length > 0 || subTxsToDelete.length > 0) {
 			addTable(db.subtransactions);
 		}
 		if (scheduledTransactions.length > 0 || isFullScheduledSnapshot) {
@@ -730,8 +996,6 @@ export class EmberSyncManager {
 			// Pre-load existing data for delta merging only when not doing a cold clear
 			const existingBudgetsMap = new Map<string, MonthlyBudget>();
 			const existingMetadataMap = new Map<string, MonthlyMetadata>();
-			const existingTxsMap = new Map<string, Transaction>();
-			const existingSubTxsMap = new Map<string, Subtransaction>();
 			const existingSchedTxsMap = new Map<string, Transaction>();
 			const existingSchedSubTxsMap = new Map<string, Subtransaction>();
 
@@ -786,43 +1050,6 @@ export class EmberSyncManager {
 				.toArray();
 			for (const em of existingMetadata) {
 				existingMetadataMap.set(em.month, em);
-			}
-
-			// Pre-load existing transactions for merging and change detection
-			const incomingTxIds = transactions.map((t: RawBridgeEntity) => t.id).filter(Boolean);
-			if (incomingTxIds.length > 500) {
-				const existingTxs = await db.transactions.where('budget_id').equals(incomingId).toArray();
-				for (const et of existingTxs) {
-					existingTxsMap.set(et.id, et);
-				}
-			} else if (incomingTxIds.length > 0) {
-				for (let i = 0; i < incomingTxIds.length; i += 500) {
-					const chunk = incomingTxIds.slice(i, i + 500);
-					const existingTxs = await db.transactions.where('id').anyOf(chunk).toArray();
-					for (const et of existingTxs) {
-						existingTxsMap.set(et.id, et);
-					}
-				}
-			}
-
-			// Pre-load existing subtransactions for merging and change detection
-			const incomingSubTxIds = subtransactions.map((st: RawBridgeEntity) => st.id).filter(Boolean);
-			if (incomingSubTxIds.length > 500) {
-				const existingSubTxs = await db.subtransactions
-					.where('budget_id')
-					.equals(incomingId)
-					.toArray();
-				for (const est of existingSubTxs) {
-					existingSubTxsMap.set(est.id, est);
-				}
-			} else if (incomingSubTxIds.length > 0) {
-				for (let i = 0; i < incomingSubTxIds.length; i += 500) {
-					const chunk = incomingSubTxIds.slice(i, i + 500);
-					const existingSubTxs = await db.subtransactions.where('id').anyOf(chunk).toArray();
-					for (const est of existingSubTxs) {
-						existingSubTxsMap.set(est.id, est);
-					}
-				}
 			}
 
 			// Pre-load existing scheduled transactions for merging
@@ -1537,196 +1764,7 @@ export class EmberSyncManager {
 				hasDBChanges = true;
 			}
 
-			// ── 5. Transactions (be_transactions) & Payees ──────────────────────
-			let payeesChanged = false;
-			for (const p of payees) {
-				if (p && p.id) {
-					if (p.is_tombstone) {
-						if (this.payees[p.id]) {
-							delete this.payees[p.id];
-							payeesChanged = true;
-						}
-					} else {
-						const pName = p.name || p.payee_name || p.payeeName || '';
-						if (pName && this.payees[p.id] !== pName) {
-							this.payees[p.id] = pName;
-							payeesChanged = true;
-						}
-					}
-				}
-			}
-			if (payeesChanged) {
-				this.saveSessionState(incomingId);
-			}
-
-			const payeeMap = new Map<string, string>(Object.entries(this.payees));
-			for (const p of payees) {
-				if (p && p.id && !p.is_tombstone) {
-					const pName = p.name || p.payee_name || p.payeeName || '';
-					if (pName) payeeMap.set(p.id, pName);
-				}
-			}
-
-			// Update the reactive accounts map
-			let accountsChanged = false;
-			for (const a of accounts) {
-				if (a && a.id) {
-					if (a.is_tombstone) {
-						if (this.accounts[a.id]) {
-							delete this.accounts[a.id];
-							delete this.accountMeta[a.id];
-							accountsChanged = true;
-						}
-					} else {
-						const nameVal = a.account_name || a.accountName || a.name || 'Unnamed Account';
-						const onBudgetVal =
-							a.on_budget !== undefined
-								? !!a.on_budget
-								: a.onBudget !== undefined
-									? !!a.onBudget
-									: true;
-						const closedVal =
-							a.closed !== undefined
-								? !!a.closed
-								: a.is_closed !== undefined
-									? !!a.is_closed
-									: false;
-						const typeVal = a.type || a.account_type || '';
-
-						const existingMeta = this.accountMeta[a.id];
-						const metaChanged =
-							!existingMeta ||
-							existingMeta.onBudget !== onBudgetVal ||
-							existingMeta.closed !== closedVal ||
-							existingMeta.type !== typeVal;
-
-						if (this.accounts[a.id] !== nameVal || metaChanged) {
-							this.accounts[a.id] = nameVal;
-							this.accountMeta[a.id] = {
-								onBudget: onBudgetVal,
-								closed: closedVal,
-								type: typeVal
-							};
-							accountsChanged = true;
-						}
-					}
-				}
-			}
-			if (accountsChanged) {
-				this.saveSessionState(incomingId);
-			}
-			const accountMap = new Map<string, string>(Object.entries(this.accounts));
-
-			const txsToPut = [];
-			const txsToDelete = [];
-			for (const t of transactions) {
-				if (!t?.id) continue;
-				const isPending = t.source === 'Pending';
-				if (t.is_tombstone || isPending) {
-					txsToDelete.push(t.id);
-					continue;
-				}
-
-				const existing = existingTxsMap.get(t.id) || null;
-
-				let category_id = t.entities_subcategory_id;
-				if (category_id === undefined && existing) {
-					category_id = existing.category_id;
-				}
-
-				let date = t.date;
-				if (date === undefined && existing) {
-					date = existing.date;
-				}
-
-				const amount = t.amount !== undefined ? t.amount / 1000 : existing ? existing.amount : 0;
-
-				const payee_id =
-					t.entities_payee_id !== undefined
-						? t.entities_payee_id
-						: existing
-							? existing.payee_id
-							: null;
-
-				let payeeName = '';
-				if (payee_id) {
-					payeeName = payeeMap.get(payee_id) || this.payees[payee_id] || '';
-				}
-				if (!payeeName) {
-					payeeName = t.imported_payee || '';
-				}
-				if (!payeeName && t.transfer_account_id) {
-					const accName = accountMap.get(t.transfer_account_id);
-					payeeName = accName ? `Transfer: ${accName}` : 'Transfer';
-				}
-				if (!payeeName && existing && existing.payee && existing.payee !== 'Transaction') {
-					payeeName = existing.payee;
-				}
-				if (!payeeName) {
-					payeeName = 'Transaction';
-				}
-				payeeName = cleanPayeeName(payeeName);
-
-				const memo = t.memo !== undefined ? t.memo : existing ? existing.memo : '';
-				const transfer_account_id =
-					t.transfer_account_id !== undefined
-						? t.transfer_account_id
-						: existing
-							? existing.transfer_account_id
-							: null;
-				const account_id =
-					t.entities_account_id !== undefined
-						? t.entities_account_id
-						: existing
-							? existing.account_id
-							: null;
-				const matched_transaction_id =
-					t.matched_transaction_id !== undefined
-						? t.matched_transaction_id
-						: existing
-							? existing.matched_transaction_id
-							: null;
-				const source = t.source !== undefined ? t.source : existing ? existing.source : null;
-				const ynab_id = t.ynab_id !== undefined ? t.ynab_id : existing ? existing.ynab_id : null;
-
-				const isTxDifferent =
-					!existing ||
-					existing.budget_id !== incomingId ||
-					existing.category_id !== category_id ||
-					existing.date !== date ||
-					existing.amount !== amount ||
-					existing.payee !== payeeName ||
-					existing.payee_id !== payee_id ||
-					existing.memo !== memo ||
-					existing.transfer_account_id !== transfer_account_id ||
-					existing.deleted !== false ||
-					existing.account_id !== account_id ||
-					existing.is_pending !== isPending ||
-					existing.matched_transaction_id !== matched_transaction_id ||
-					existing.source !== source ||
-					existing.ynab_id !== ynab_id;
-
-				if (isTxDifferent) {
-					txsToPut.push({
-						id: t.id,
-						budget_id: incomingId,
-						category_id,
-						date,
-						amount,
-						payee: payeeName,
-						payee_id,
-						memo,
-						transfer_account_id,
-						deleted: false,
-						account_id,
-						is_pending: isPending,
-						matched_transaction_id,
-						source,
-						ynab_id
-					});
-				}
-			}
-
+			// ── 5. Transactions (be_transactions) ───────────────────────────────
 			if (txsToDelete.length > 0) {
 				await Promise.all([
 					...txsToDelete.map((id) => db.transactions.delete(id)),
@@ -1743,58 +1781,6 @@ export class EmberSyncManager {
 			}
 
 			// ── 6. Subtransactions (be_subtransactions) ──────────────────────────
-			const subTxsToPut = [];
-			const subTxsToDelete = [];
-			for (const st of subtransactions) {
-				if (!st?.id) continue;
-				if (st.is_tombstone) {
-					subTxsToDelete.push(st.id);
-					continue;
-				}
-
-				const existing = existingSubTxsMap.get(st.id) || null;
-				const txId =
-					st.entities_transaction_id !== undefined
-						? st.entities_transaction_id
-						: st.transaction_id !== undefined
-							? st.transaction_id
-							: existing
-								? existing.transaction_id
-								: '';
-				const catId =
-					st.entities_subcategory_id !== undefined
-						? st.entities_subcategory_id
-						: st.category_id !== undefined
-							? st.category_id
-							: existing
-								? existing.category_id
-								: null;
-				const subAmount =
-					st.amount !== undefined ? st.amount / 1000 : existing ? existing.amount : 0;
-				const subMemo = st.memo !== undefined ? st.memo : existing ? existing.memo : '';
-
-				const isSubTxDifferent =
-					!existing ||
-					existing.budget_id !== incomingId ||
-					existing.transaction_id !== txId ||
-					existing.category_id !== catId ||
-					existing.amount !== subAmount ||
-					existing.memo !== subMemo ||
-					existing.deleted !== false;
-
-				if (isSubTxDifferent) {
-					subTxsToPut.push({
-						id: st.id,
-						budget_id: incomingId,
-						transaction_id: txId,
-						category_id: catId,
-						amount: subAmount,
-						memo: subMemo,
-						deleted: false
-					});
-				}
-			}
-
 			if (subTxsToDelete.length > 0) {
 				await Promise.all(subTxsToDelete.map((id) => db.subtransactions.delete(id)));
 				hasDBChanges = true;
@@ -2060,7 +2046,7 @@ export class EmberSyncManager {
 
 		if (hasDBChanges) {
 			console.warn(
-				`[${this.getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. Dispatching ynab-db-mutated to Svelte.`
+				`[${getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. Dispatching ynab-db-mutated to Svelte.`
 			);
 
 			// Notify budgetRepository (and any other listeners) that DB data changed.
@@ -2072,12 +2058,12 @@ export class EmberSyncManager {
 
 			// Directly invoke budgetRepository scheduleRefresh to ensure Svelte UI sync is debounced and coalesced
 			console.warn(
-				`[${this.getTimestamp()}] [Advanced Plan Ingest] Scheduling debounced budgetRepository.scheduleRefresh(60).`
+				`[${getTimestamp()}] [Advanced Plan Ingest] Scheduling debounced budgetRepository.scheduleRefresh(60).`
 			);
 			budgetRepository.scheduleRefresh(60);
 		} else {
 			console.warn(
-				`[${this.getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. No changes detected. Skipping event dispatch.`
+				`[${getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. No changes detected. Skipping event dispatch.`
 			);
 		}
 

@@ -22,7 +22,7 @@
 
 				/* Ensure our container fills the content area properly */
 				#ynab-advanced-plan-container {
-					background-color: var(--backgroundPrimary, #fff);
+					background-color: var(--ynab-color-background, var(--backgroundPrimary));
 					font-family: 'Figtree', system-ui, sans-serif;
 					overflow: hidden;
 				}
@@ -42,8 +42,8 @@
 	style="
 		width: 100%;
 		height: 100%;
-		background-color: var(--backgroundPrimary, #fff);
-		color: var(--labelPrimary, #191818);
+		background-color: var(--ynab-color-background, var(--backgroundPrimary));
+		color: var(--ynab-color-text-primary, var(--labelPrimary));
 		font-family: 'Figtree', system-ui, sans-serif;
 		font-size: 14px;
 		overflow: hidden;

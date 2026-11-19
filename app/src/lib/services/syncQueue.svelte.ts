@@ -9,19 +9,17 @@ import {
 	isBudgetAssignmentItem
 } from '../db';
 export { isBudgetAssignmentItem };
-import { parseCategoryNote, getGroupBudgetStatus } from '../utils';
+import {
+	generateUUID,
+	getGroupBudgetStatus,
+	getPreviousMonthStr,
+	getTrailing12Months,
+	parseCategoryNote
+} from '../utils';
 import { budgetRepository, adjustOptimisticGoalUnderFunded } from './budgetRepository.svelte';
 import { emberSync } from './emberSync.svelte';
 import { ingestYnabBudget } from './ynabSync';
 import { roundToCent } from './targetAndAutoAssignEngine';
-
-function generateUUID(): string {
-	return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-		const r = (Math.random() * 16) | 0;
-		const v = c === 'x' ? r : (r & 0x3) | 0x8;
-		return v.toString(16);
-	});
-}
 
 export interface SyncLog {
 	id: number;
@@ -50,12 +48,38 @@ class SyncManager {
 	_lastRequestTimestamp = 0;
 	_lastDeltaSyncTimestamp = 0;
 
+	private static readonly MAX_AUTO_RETRIES = 3;
+	private failedRetryCounts = new Map<number, number>();
+
+	private isEligibleForSync(item: SyncQueueItem): boolean {
+		if (item.status === 'pending') return true;
+		if (item.status !== 'failed') return false;
+		return (
+			item.id === undefined ||
+			(this.failedRetryCounts.get(item.id) ?? 0) < SyncManager.MAX_AUTO_RETRIES
+		);
+	}
+
+	private recordRetryFailure(items: SyncQueueItem[]): number {
+		let exhaustedCount = 0;
+		for (const item of items) {
+			if (item.id === undefined) continue;
+			const nextCount = (this.failedRetryCounts.get(item.id) ?? 0) + 1;
+			this.failedRetryCounts.set(item.id, nextCount);
+			if (nextCount >= SyncManager.MAX_AUTO_RETRIES) {
+				exhaustedCount++;
+			}
+		}
+		return exhaustedCount;
+	}
+
 	private inFlightBatchResolvers = new SvelteMap<
 		string,
 		(result: {
 			success: boolean;
 			error?: string;
 			createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>;
+			failedItems?: Array<{ index: number; error: string }>;
 		}) => void
 	>();
 
@@ -63,11 +87,12 @@ class SyncManager {
 		batchId: string,
 		success: boolean,
 		error?: string,
-		createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>
+		createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>,
+		failedItems?: Array<{ index: number; error: string }>
 	) {
 		const resolver = this.inFlightBatchResolvers.get(batchId);
 		if (resolver) {
-			resolver({ success, error, createdCategories });
+			resolver({ success, error, createdCategories, failedItems });
 			this.inFlightBatchResolvers.delete(batchId);
 		}
 	}
@@ -78,9 +103,10 @@ class SyncManager {
 				batchId: string,
 				success: boolean,
 				error?: string,
-				createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>
+				createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>,
+				failedItems?: Array<{ index: number; error: string }>
 			) => {
-				this.acknowledgeBatch(batchId, success, error, createdCategories);
+				this.acknowledgeBatch(batchId, success, error, createdCategories, failedItems);
 			};
 
 			emberSync.onBudgetSwitched = () => {
@@ -1487,15 +1513,28 @@ class SyncManager {
 				const allPending = await db.sync_queue.where('status').anyOf('pending', 'failed').toArray();
 
 				const currentBudgetId = emberSync.activeBudgetId;
-				const pendingItems = currentBudgetId
+				const activeBudgetItems = currentBudgetId
 					? allPending.filter((i) => !i.budget_id || i.budget_id === currentBudgetId)
 					: allPending;
+				const pendingItems = activeBudgetItems.filter((item) => this.isEligibleForSync(item));
 
 				if (pendingItems.length === 0) {
-					this._status = 'idle';
+					const hasExhaustedFailures = activeBudgetItems.some((i) => i.status === 'failed');
+					this._status = hasExhaustedFailures ? 'error' : 'idle';
 					this._processingId = undefined;
-					this.addLog('Queue processed completely. Sync worker idling.', 'success');
+					this.addLog(
+						hasExhaustedFailures
+							? 'Sync worker paused: failed operations reached retry limit.'
+							: 'Queue processed completely. Sync worker idling.',
+						hasExhaustedFailures ? 'warn' : 'success'
+					);
 					break;
+				}
+
+				for (const item of pendingItems) {
+					if (item.status === 'pending' && item.id !== undefined) {
+						this.failedRetryCounts.delete(item.id);
+					}
 				}
 
 				this._status = 'syncing';
@@ -1653,24 +1692,24 @@ class SyncManager {
 				});
 
 				const batchId = generateUUID();
-				const itemIds = pendingItems
-					.map((i) => i.id)
-					.filter((id): id is number => id !== undefined);
 
 				const ackPromise = new Promise<{
 					success: boolean;
 					error?: string;
 					createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>;
+					failedItems?: Array<{ index: number; error: string }>;
 				}>((resolve) => {
 					this.inFlightBatchResolvers.set(batchId, resolve);
 				});
 
+				let timeoutId: ReturnType<typeof setTimeout> | null = null;
 				const timeoutPromise = new Promise<{
 					success: boolean;
 					error?: string;
 					createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>;
+					failedItems?: Array<{ index: number; error: string }>;
 				}>((resolve) => {
-					setTimeout(() => {
+					timeoutId = setTimeout(() => {
 						resolve({
 							success: false,
 							error: 'Timed out waiting for Ember bridge acknowledgement (8s)'
@@ -1682,6 +1721,7 @@ class SyncManager {
 					await emberSync.applyNativeBatchWrite({ batchId, items: batchPayloads });
 
 					const result = await Promise.race([ackPromise, timeoutPromise]);
+					if (timeoutId) clearTimeout(timeoutId);
 					this.inFlightBatchResolvers.delete(batchId);
 
 					if (!this._isOnline) {
@@ -1699,10 +1739,34 @@ class SyncManager {
 					}
 
 					if (result.success) {
+						const failedByIndex = new Map<number, string>(
+							(result.failedItems ?? []).map((f) => [f.index, f.error])
+						);
+						const succeededItems: SyncQueueItem[] = [];
+						const failedBatchItems: Array<{ item: SyncQueueItem; error: string }> = [];
+						for (let idx = 0; idx < pendingItems.length; idx++) {
+							const item = pendingItems[idx];
+							const itemErr = failedByIndex.get(idx);
+							if (itemErr !== undefined) {
+								failedBatchItems.push({ item, error: itemErr });
+							} else {
+								succeededItems.push(item);
+							}
+						}
+						const succeededIds = succeededItems
+							.map((i) => i.id)
+							.filter((id): id is number => id !== undefined);
+						const succeededIdSet = new Set(succeededIds);
+
 						if (result.createdCategories && result.createdCategories.length > 0) {
 							for (const { tempCategoryId, realCategoryId } of result.createdCategories) {
 								if (!tempCategoryId || !realCategoryId || tempCategoryId === realCategoryId) {
 									continue;
+								}
+								for (const item of pendingItems) {
+									if (item.category_id === tempCategoryId) {
+										item.category_id = realCategoryId;
+									}
 								}
 								await db.transaction(
 									'rw',
@@ -1741,7 +1805,7 @@ class SyncManager {
 											.equals(tempCategoryId)
 											.toArray();
 										for (const qi of remainingQueueItems) {
-											if (qi.id !== undefined && !itemIds.includes(qi.id)) {
+											if (qi.id !== undefined && !succeededIdSet.has(qi.id)) {
 												qi.category_id = realCategoryId;
 												await db.sync_queue.put(qi);
 											}
@@ -1749,11 +1813,12 @@ class SyncManager {
 									}
 								);
 								budgetRepository.reconcileCreatedCategoryId(tempCategoryId, realCategoryId);
+								emberSync.reconcileCreatedCategoryId(tempCategoryId, realCategoryId);
 							}
 						}
 
-						// Keep recent edit timestamp fresh so post-write settlement window is fully protected
-						for (const item of pendingItems) {
+						// Keep recent edit timestamp fresh for succeeded items so post-write settlement window is protected
+						for (const item of succeededItems) {
 							if (
 								isBudgetAssignmentItem(item) &&
 								item.budgeted !== undefined &&
@@ -1769,8 +1834,35 @@ class SyncManager {
 							}
 						}
 
-						// Delete all acknowledged items from queue in a single transaction
-						await db.sync_queue.bulkDelete(itemIds);
+						// Delete only acknowledged succeeded items from queue in a single transaction
+						if (succeededIds.length > 0) {
+							await db.sync_queue.bulkDelete(succeededIds);
+							for (const id of succeededIds) {
+								this.failedRetryCounts.delete(id);
+							}
+						}
+
+						if (failedBatchItems.length > 0) {
+							await db.transaction('rw', [db.sync_queue], async () => {
+								for (const { item, error } of failedBatchItems) {
+									item.status = 'failed';
+									item.errorMessage = error;
+									await db.sync_queue.put(item);
+								}
+							});
+							const exhausted = this.recordRetryFailure(failedBatchItems.map((f) => f.item));
+							this._lastRequestTimestamp = Date.now();
+							await this.updateQueueLength();
+							const errSummary = failedBatchItems.map((f) => f.error).join('; ');
+							this.addLog(
+								exhausted > 0
+									? `Partial batch sync: ${succeededItems.length} succeeded, ${failedBatchItems.length} failed (${exhausted} reached auto-retry limit of ${SyncManager.MAX_AUTO_RETRIES}): ${errSummary}`
+									: `Partial batch sync: ${succeededItems.length} succeeded, ${failedBatchItems.length} failed: ${errSummary}`,
+								'error'
+							);
+							this._status = 'error';
+							break;
+						}
 
 						this._lastRequestTimestamp = Date.now();
 						await this.updateQueueLength();
@@ -1784,7 +1876,7 @@ class SyncManager {
 							);
 						} else {
 							this.addLog(
-								`YNAB API Accepted batch! Synced ${pendingItems.length} category operations in 1 pass.`,
+								`YNAB API Accepted batch! Synced ${succeededItems.length} category operations in 1 pass.`,
 								'success'
 							);
 						}
@@ -1796,7 +1888,13 @@ class SyncManager {
 								await db.sync_queue.put(item);
 							}
 						});
-						this.addLog(`Sync batch patch failed: ${result.error}`, 'error');
+						const exhausted = this.recordRetryFailure(pendingItems);
+						this.addLog(
+							exhausted > 0
+								? `Sync batch patch failed (${exhausted} item(s) reached auto-retry limit of ${SyncManager.MAX_AUTO_RETRIES}): ${result.error}`
+								: `Sync batch patch failed: ${result.error}`,
+							'error'
+						);
 						this._status = 'error';
 						break;
 					}
@@ -1810,19 +1908,40 @@ class SyncManager {
 							await db.sync_queue.put(item);
 						}
 					});
-					this.addLog(`Sync batch patch failed: ${errMsg}`, 'error');
+					const exhausted = this.recordRetryFailure(pendingItems);
+					this.addLog(
+						exhausted > 0
+							? `Sync batch patch failed (${exhausted} item(s) reached auto-retry limit of ${SyncManager.MAX_AUTO_RETRIES}): ${errMsg}`
+							: `Sync batch patch failed: ${errMsg}`,
+						'error'
+					);
 					this._status = 'error';
 					break;
 				}
 			} else {
 				// Standard rate-limited loop for non-Ember sync (e.g. REST API / Mock mode)
-				const nextItem = await db.sync_queue.where('status').anyOf('pending', 'failed').first();
+				const allQueued = await db.sync_queue.where('status').anyOf('pending', 'failed').toArray();
+				const currentBudgetId = emberSync.activeBudgetId;
+				const activeBudgetItems = currentBudgetId
+					? allQueued.filter((i) => !i.budget_id || i.budget_id === currentBudgetId)
+					: allQueued;
+				const nextItem = activeBudgetItems.find((item) => this.isEligibleForSync(item));
 
 				if (!nextItem) {
-					this._status = 'idle';
+					const hasExhaustedFailures = activeBudgetItems.some((i) => i.status === 'failed');
+					this._status = hasExhaustedFailures ? 'error' : 'idle';
 					this._processingId = undefined;
-					this.addLog('Queue processed completely. Sync worker idling.', 'success');
+					this.addLog(
+						hasExhaustedFailures
+							? 'Sync worker paused: failed operations reached retry limit.'
+							: 'Queue processed completely. Sync worker idling.',
+						hasExhaustedFailures ? 'warn' : 'success'
+					);
 					break;
+				}
+
+				if (nextItem.status === 'pending' && nextItem.id !== undefined) {
+					this.failedRetryCounts.delete(nextItem.id);
 				}
 
 				// --- STRICT GLOBAL PRE-REQUEST RATE LIMIT PROTECTION ---
@@ -1864,6 +1983,7 @@ class SyncManager {
 					}
 
 					if (nextItem.id !== undefined) {
+						this.failedRetryCounts.delete(nextItem.id);
 						await db.sync_queue.delete(nextItem.id);
 					}
 
@@ -1877,8 +1997,15 @@ class SyncManager {
 				} catch (err: unknown) {
 					const errMsg = err instanceof Error ? err.message : String(err);
 					nextItem.status = 'failed';
+					nextItem.errorMessage = errMsg;
 					await db.sync_queue.put(nextItem);
-					this.addLog(`Sync patch failed for "${categoryName}": ${errMsg}`, 'error');
+					const exhausted = this.recordRetryFailure([nextItem]);
+					this.addLog(
+						exhausted > 0
+							? `Sync patch failed for "${categoryName}" (${errMsg}); auto-retry limit (${SyncManager.MAX_AUTO_RETRIES}) reached.`
+							: `Sync patch failed for "${categoryName}": ${errMsg}`,
+						'error'
+					);
 					this._status = 'error';
 					break;
 				}
@@ -1920,6 +2047,7 @@ class SyncManager {
 	 */
 	async deleteQueueItem(id: number): Promise<void> {
 		this.addLog(`Queue: Removing item ID ${id} manually.`, 'warn');
+		this.failedRetryCounts.delete(id);
 		await db.sync_queue.delete(id);
 		await this.updateQueueLength();
 
@@ -1942,8 +2070,13 @@ class SyncManager {
 	 * Only targets actual monthly budget assignments, leaving structural operations intact.
 	 */
 	async revertPendingMutations(): Promise<void> {
+		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl();
 		const pendingItems = await db.sync_queue.toArray();
-		const budgetItems = pendingItems.filter(isBudgetAssignmentItem);
+		const budgetItems = pendingItems.filter(
+			(i) =>
+				(!i.budget_id || !activeBudgetId || i.budget_id === activeBudgetId) &&
+				isBudgetAssignmentItem(i)
+		);
 		if (budgetItems.length > 0) {
 			const ids = budgetItems.map((i) => i.id).filter((id): id is number => id !== undefined);
 			await db.sync_queue.bulkDelete(ids);
@@ -1956,6 +2089,7 @@ class SyncManager {
 	 */
 	async clearQueue(): Promise<void> {
 		this.addLog('Manual Action: Clearing sync queue.', 'warn');
+		this.failedRetryCounts.clear();
 		const activeBudgetId = emberSync.activeBudgetId;
 		if (activeBudgetId) {
 			const items = await db.sync_queue
@@ -1977,12 +2111,16 @@ class SyncManager {
 	 */
 	async retryQueue(): Promise<void> {
 		this.addLog('Manual Action: Retrying all failed operations in sync queue.', 'info');
+		this.failedRetryCounts.clear();
+		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl();
 		await db.transaction('rw', [db.sync_queue], async () => {
 			const failedItems = await db.sync_queue.where('status').equals('failed').toArray();
 
 			for (const item of failedItems) {
-				item.status = 'pending';
-				await db.sync_queue.put(item);
+				if (!item.budget_id || !activeBudgetId || item.budget_id === activeBudgetId) {
+					item.status = 'pending';
+					await db.sync_queue.put(item);
+				}
 			}
 		});
 
@@ -1998,16 +2136,35 @@ class SyncManager {
 	 * and redistributes the category budgeted assignments if they don't match the current activity.
 	 */
 	async redistributeAllActiveGroupBudgets(): Promise<void> {
+		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl();
+		if (!activeBudgetId) return;
+
 		this.addLog('Sync Manager: Verifying group-level budget distributions...', 'info');
 
-		const categories = await db.categories.toArray();
-		const groups = await db.category_groups.toArray();
+		const [categories, groups, allBudgets] = await Promise.all([
+			db.categories.where('budget_id').equals(activeBudgetId).toArray(),
+			db.category_groups.where('budget_id').equals(activeBudgetId).toArray(),
+			db.monthly_budgets.where('budget_id').equals(activeBudgetId).toArray()
+		]);
 
 		// Find all months that have budget entries
-		const months = [...new Set((await db.monthly_budgets.toArray()).map((b) => b.month))];
+		const months = [...new Set(allBudgets.map((b) => b.month))];
 		if (months.length === 0) {
 			this.addLog('Sync Manager: No monthly budgets found. Skipping verification.', 'info');
 			return;
+		}
+
+		const budgetByKey = new Map<string, MonthlyBudget>(
+			allBudgets.map((b) => [`${b.category_id}_${b.month}`, b])
+		);
+		const budgetsByCat = new Map<string, MonthlyBudget[]>();
+		for (const b of allBudgets) {
+			let list = budgetsByCat.get(b.category_id);
+			if (!list) {
+				list = [];
+				budgetsByCat.set(b.category_id, list);
+			}
+			list.push(b);
 		}
 
 		const redistributionUpdates: Array<{
@@ -2045,7 +2202,7 @@ class SyncManager {
 				const currentBudgets: MonthlyBudget[] = [];
 
 				for (const cat of groupCats) {
-					let b = await db.monthly_budgets.get([cat.category_id, month]);
+					let b = budgetByKey.get(`${cat.category_id}_${month}`);
 					if (!b) {
 						b = {
 							category_id: cat.category_id,
@@ -2067,11 +2224,23 @@ class SyncManager {
 						'info'
 					);
 
-					// Fetch average spendings for ratio distribution
+					// Compute average spendings from in-memory budget cache for ratio distribution
+					const trailingSet = new Set(getTrailing12Months(month));
 					const averageSpendings: number[] = [];
 					for (const cat of groupCats) {
-						const avg = await this.getAverageSpending(cat.category_id, month);
-						averageSpendings.push(avg);
+						const catBudgets = budgetsByCat.get(cat.category_id) || [];
+						const matched = catBudgets.filter((b) => trailingSet.has(b.month));
+						if (matched.length === 0) {
+							averageSpendings.push(0);
+						} else {
+							const sum = matched.reduce(
+								(acc, curr) =>
+									acc +
+									(curr && typeof curr.activity === 'number' ? Math.max(0, -curr.activity) : 0),
+								0
+							);
+							averageSpendings.push(parseFloat((sum / matched.length).toFixed(2)));
+						}
 					}
 					const expectedAssignments = this.calculateRatioDistribution(
 						targetGroupBudget,
@@ -2274,26 +2443,3 @@ class SyncManager {
 }
 
 export const syncManager = new SyncManager();
-
-function getTrailing12Months(monthStr: string): string[] {
-	const monthsList: string[] = [];
-	let current = monthStr;
-	for (let i = 0; i < 12; i++) {
-		current = getPreviousMonthStr(current);
-		monthsList.push(current);
-	}
-	return monthsList;
-}
-
-function getPreviousMonthStr(monthStr: string): string {
-	const [yStr, mStr, dStr] = monthStr.split('-');
-	let y = parseInt(yStr);
-	let m = parseInt(mStr);
-	m--;
-	if (m < 1) {
-		m = 12;
-		y--;
-	}
-	const hasDay = dStr !== undefined;
-	return hasDay ? `${y}-${String(m).padStart(2, '0')}-01` : `${y}-${String(m).padStart(2, '0')}`;
-}

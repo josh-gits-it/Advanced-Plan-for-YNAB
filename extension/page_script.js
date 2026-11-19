@@ -29,6 +29,7 @@ function getTimestamp() {
 	return d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
 }
 function generateUUID() {
+	if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
 	return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
 		const r = Math.random() * 16 | 0;
 		return (c === "x" ? r : r & 3 | 8).toString(16);
@@ -707,17 +708,20 @@ function navigateToTransaction(accountId, transactionId) {
 			if (txRecord) {
 				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record, calling native accountsService.jumpToTransaction:`, txRecord);
 				accountsService.jumpToTransaction(txRecord);
-				[
+				const highlightIntervals = [
 					100,
 					300,
 					600,
 					1e3,
 					1500,
 					2e3
-				].forEach((delay) => {
-					setTimeout(() => {
+				];
+				const highlightTimers = [];
+				highlightIntervals.forEach((delay) => {
+					const timerId = setTimeout(() => {
 						const el = findElementForTransaction(transactionId, owner);
 						if (el && !el.__highlighted) {
+							highlightTimers.forEach((id) => clearTimeout(id));
 							el.__highlighted = true;
 							const originalBg = el.style.backgroundColor;
 							el.style.transition = "background-color 0.5s ease";
@@ -728,6 +732,7 @@ function navigateToTransaction(accountId, transactionId) {
 							}, 1500);
 						}
 					}, delay);
+					highlightTimers.push(timerId);
 				});
 				return true;
 			}
@@ -782,81 +787,6 @@ function navigateToTransaction(accountId, transactionId) {
 			}
 		}, delay);
 	});
-}
-function runUndoRedoDiagnostic() {
-	try {
-		const owner = getEmberOwner();
-		if (!owner) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Ember owner not found.`);
-			return;
-		}
-		console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] --- Running Undo/Redo Diagnostic ---`);
-		try {
-			const keys = [];
-			const registry = owner.__registry__ || owner.registry || owner.base?.registry || owner.application?.registry;
-			if (registry && registry.registrations) keys.push(...Object.keys(registry.registrations));
-			const fallback = registry?.fallback || registry?.fallbackRegistry;
-			if (fallback && fallback.registrations) keys.push(...Object.keys(fallback.registrations));
-			const container = owner.__container__ || owner.container;
-			if (container && container.factoryCache) keys.push(...Object.keys(container.factoryCache));
-			const matchingKeys = Array.from(new Set(keys)).filter((k) => k.toLowerCase().includes("undo") || k.toLowerCase().includes("redo") || k.toLowerCase().includes("history") || k.toLowerCase().includes("stack"));
-			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Matching Ember registry keys:`, matchingKeys);
-			matchingKeys.forEach((srvName) => {
-				try {
-					const service = owner.lookup(srvName);
-					if (service) {
-						console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Found service "${srvName}":`, service);
-						const props = [
-							"canUndo",
-							"canRedo",
-							"undoStack",
-							"redoStack",
-							"undoActions",
-							"redoActions",
-							"stack",
-							"undo",
-							"redo"
-						];
-						const info = {};
-						props.forEach((p) => {
-							try {
-								const val = service.get ? service.get(p) : service[p];
-								if (val !== void 0) info[p] = val;
-							} catch {}
-						});
-						console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Service "${srvName}" states:`, info);
-					}
-				} catch {}
-			});
-		} catch (registryErr) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Registry scan failed:`, registryErr.message);
-		}
-		try {
-			const undoRelated = Array.from(document.querySelectorAll("button, a, div[role=\"button\"]")).filter((btn) => {
-				const text = (btn.textContent || "").toLowerCase();
-				const aria = (btn.getAttribute("aria-label") || "").toLowerCase();
-				const title = (btn.getAttribute("title") || "").toLowerCase();
-				const cls = btn.className.toLowerCase();
-				return text.includes("undo") || aria.includes("undo") || title.includes("undo") || cls.includes("undo") || text.includes("redo") || aria.includes("redo") || title.includes("redo") || cls.includes("redo");
-			});
-			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] Undo/Redo related DOM elements:`, undoRelated.map((btn) => ({
-				tagName: btn.tagName,
-				className: btn.className,
-				text: (btn.textContent || "").trim().slice(0, 30),
-				title: btn.getAttribute("title"),
-				aria: btn.getAttribute("aria-label"),
-				disabledAttribute: btn.hasAttribute("disabled"),
-				disabledProperty: btn.disabled
-			})));
-		} catch (domErr) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Diagnostic] DOM button scan failed:`, domErr.message);
-		}
-	} catch (err) {
-		console.error(`[${getTimestamp()}] [Advanced Plan Diagnostic] Diagnostic error:`, err.message);
-	}
-}
-function registerDevtoolsDiagnostics() {
-	if (typeof window !== "undefined") window.runUndoRedoDiagnostic = runUndoRedoDiagnostic;
 }
 //#endregion
 //#region src/extension/page_script.ts
@@ -964,15 +894,6 @@ window.XMLHttpRequest = function() {
 				}
 			}
 			if (isCatalogRequest) try {
-				try {
-					const store = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager()?._sharedLibInstance?.store;
-					if (store && store._budgetKnowledge) {
-						const bk = store._budgetKnowledge;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] XHR Load - _budgetKnowledge keys:`, Object.keys(bk), "JSON:", JSON.stringify(bk));
-					}
-				} catch (bkErr) {
-					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to log _budgetKnowledge on XHR load:`, bkErr.message);
-				}
 				if (isBackfillRequest || requestBody && requestBody.includes("backfill")) {
 					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill XHR completed (payload size: ${xhr.responseText ? xhr.responseText.length : 0} bytes). Scheduling direct Ember SOC reconciliation.`);
 					scheduleSocReconciliation(100, "backfill_xhr_completion");
@@ -980,8 +901,6 @@ window.XMLHttpRequest = function() {
 				}
 				const data = JSON.parse(xhr.responseText);
 				if (data && data.changed_entities) cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
-				if (xhr.responseText.length > 5e3) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response (length: ${xhr.responseText.length} bytes)`);
-				else console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Intercepted XHR response responseText:`, xhr.responseText);
 				if (requestUrl.includes("operation_name=getInitialUserData") || requestBody && requestBody.includes("getInitialUserData")) bridgePostMessage({
 					namespace: NAMESPACE,
 					type: "INITIAL_USER_DATA",
@@ -1734,6 +1653,7 @@ var socReconcileTimer = null;
 var socRetryCount = 0;
 var lastSocReconciledBudget = "";
 var lastSocReconciledFingerprint = "";
+var lastSocTxFingerprint = "";
 var lastSocReconciledTimestamp = 0;
 function scheduleSocReconciliation(delay = 100, reason = "backfill_xhr_completion") {
 	if (socReconcileTimer) clearTimeout(socReconcileTimer);
@@ -1741,7 +1661,7 @@ function scheduleSocReconciliation(delay = 100, reason = "backfill_xhr_completio
 		triggerSocReconciliation(reason);
 	}, delay);
 }
-function scrapeServerObjectCollections(em) {
+function scrapeServerObjectCollections(em, includeTransactions = true) {
 	try {
 		const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
 		const mcbcColl = em.budgetCalcCollections?.map?.["monthlySubCategoryBudgetCalculationsCollection"];
@@ -1778,8 +1698,8 @@ function scrapeServerObjectCollections(em) {
 		const monthlyBudgetCalculations = mergeSocAndLiveCollection(mbcColl, true);
 		const masterCategories = mergeSocAndLiveCollection(groupColl, true);
 		const subcategories = mergeSocAndLiveCollection(catColl, true);
-		const transactions = mergeSocAndLiveCollection(txColl, false);
-		const subtransactions = mergeSocAndLiveCollection(subTxColl, false);
+		const transactions = includeTransactions ? mergeSocAndLiveCollection(txColl, false) : [];
+		const subtransactions = includeTransactions ? mergeSocAndLiveCollection(subTxColl, false) : [];
 		const payees = mergeSocAndLiveCollection(payeeColl, false);
 		const accounts = mergeSocAndLiveCollection(accColl, false);
 		const liveSched = getScheduledEntitiesFromEmber(em);
@@ -1836,7 +1756,9 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		}
 		const socDict = (em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"])?.serverObjectCollection?.collectionById?.dictionaryObj;
 		const socCount = socDict ? Object.keys(socDict).length : 0;
-		if (socCount < 1e3) {
+		const catColl = em.budgetSourceCollections?.map?.["subCategoriesCollection"];
+		const catCount = Object.keys(catColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length + Object.keys(catColl?.collectionByEntityId?.dictionaryObj || {}).length;
+		if (socCount === 0 || catCount === 0 || socCount < 1e3 && activeBackfillBudgetId !== "") {
 			if (socRetryCount < 25) {
 				socRetryCount++;
 				scheduleSocReconciliation(250, reason);
@@ -1844,14 +1766,23 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			}
 		}
 		const txColl = em.budgetSourceCollections?.map?.["transactionsCollection"];
-		const socFingerprint = `${socCount}:${Object.keys(txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length}:${Object.keys(txColl?.collectionByEntityId?.dictionaryObj || {}).length}`;
-		socRetryCount = 0;
+		const txSocCount = Object.keys(txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length;
+		const txLiveCount = Object.keys(txColl?.collectionByEntityId?.dictionaryObj || {}).length;
+		const subTxColl = em.budgetSourceCollections?.map?.["subTransactionsCollection"];
+		const subTxSocCount = Object.keys(subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length;
+		const subTxLiveCount = Object.keys(subTxColl?.collectionByEntityId?.dictionaryObj || {}).length;
+		const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
+		const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
 		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
-		if (lastSocReconciledBudget === currentBudget && lastSocReconciledFingerprint === socFingerprint && Date.now() - lastSocReconciledTimestamp < 5e3) return;
-		const payload = scrapeServerObjectCollections(em);
+		const txFingerprint = `${currentBudget}:${txSocCount}:${txLiveCount}:${subTxSocCount}:${subTxLiveCount}:${serverKnowledge}:${deviceKnowledge}`;
+		const socFingerprint = `${socCount}:${catCount}:${txFingerprint}`;
+		socRetryCount = 0;
+		if (lastSocReconciledBudget === currentBudget && lastSocReconciledFingerprint === socFingerprint && (reason === "periodic_watchdog" || Date.now() - lastSocReconciledTimestamp < 5e3)) return;
+		const payload = scrapeServerObjectCollections(em, txFingerprint !== lastSocTxFingerprint);
 		if (!payload) return;
 		lastSocReconciledBudget = currentBudget;
 		lastSocReconciledFingerprint = socFingerprint;
+		lastSocTxFingerprint = txFingerprint;
 		lastSocReconciledTimestamp = Date.now();
 		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Dispatched SOC reconciliation (${payload.mcbs.length} mcbs, ${payload.mcbcs.length} mcbcs, ${payload.monthlyBudgets.length} monthlyBudgets, ${payload.transactions.length} txs). Reason: ${reason}`);
 		bridgePostMessage({
@@ -1898,7 +1829,7 @@ function handleFetchBudget(requestedBudgetId) {
 					if (em) {
 						const socDict = (em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"])?.serverObjectCollection?.collectionById?.dictionaryObj;
 						const socCount = socDict ? Object.keys(socDict).length : 0;
-						if (socCount > 1e3) {
+						if (socCount > 1e3 || socCount > 0 && activeBackfillBudgetId === "") {
 							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] SOC already populated (${socCount} records). Triggering instant SOC reconciliation.`);
 							triggerSocReconciliation("fetch_budget_soc_ready");
 							emberScrapeSuccess = true;
@@ -2262,337 +2193,346 @@ function handleApplyNativeBatchWrite(payload) {
 		};
 		let appliedCount = 0;
 		const itemErrors = [];
+		const failedItems = [];
 		em.performAsSingleChangeSet(() => {
-			for (const payload of items) try {
-				const { type, categoryId: rawCategoryId, month, movementAmount, targetBudgeted, note, goalType, goalTarget, goalCreatedOn, goalTargetMonth, goalNeedsWholeAmount, goalCadence, goalCadenceFrequency, goalDay, isSnoozed } = payload;
-				const categoryId = rawCategoryId && tempToRealCategoryId.has(rawCategoryId) ? tempToRealCategoryId.get(rawCategoryId) : rawCategoryId;
-				if (type === "budget") {
-					const monthPrefix = month.slice(0, 7);
-					const mcbId = `mcb/${monthPrefix}/${categoryId}`;
-					const target = resolveMcbForWrite(categoryId, monthPrefix);
-					if (!target) {
-						console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Target MCB not found for native write:`, mcbId);
-						throw new Error(`Target MCB not found: ${mcbId}`);
-					}
-					touchedCategoryIds.add(categoryId);
-					recordTouchedMonth(monthPrefix);
-					hasBudgetOrMonthChange = true;
-					const currentBudgetedMilliunits = target.budgeted || 0;
-					const targetBudgetedMilliunits = targetBudgeted !== void 0 ? Math.round(targetBudgeted * 1e3) : currentBudgetedMilliunits + Math.round((movementAmount || 0) * 1e3);
-					const deltaMilliunits = targetBudgetedMilliunits - currentBudgetedMilliunits;
-					if (deltaMilliunits === 0) {
-						appliedCount++;
-						continue;
-					}
-					if (typeof bvm?.moveMoneyBetweenMonthlySubCategoryBudgets === "function") try {
-						if (deltaMilliunits > 0) bvm.moveMoneyBetweenMonthlySubCategoryBudgets(null, target, deltaMilliunits);
-						else bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
-					} catch (e) {
-						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`, e.message);
-					}
-					if (typeof target.set === "function") target.set("budgeted", targetBudgetedMilliunits);
-					else target.budgeted = targetBudgetedMilliunits;
-					appliedCount++;
-				} else if (type === "note") {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						const currentNote = cat.note || null;
-						const targetNote = note || null;
-						if (currentNote !== targetNote) if (typeof cat.setNote === "function") cat.setNote(targetNote);
-						else cat.note = targetNote;
-						touchedCategoryIds.add(categoryId);
-						appliedCount++;
-					}
-				} else if (type === "month_note") {
-					const monthPrefix = month.slice(0, 7);
-					const mbId = `mb/${monthPrefix}/${activeBudgetVersionId}`;
-					let mb = em.getMonthlyBudgetById?.(mbId);
-					if (!mb) {
-						const socMb = mbColl?.serverObjectCollection?.collectionById?.dictionaryObj?.[mbId];
-						if (socMb && typeof em.mergeEntityFromServerObject === "function") try {
-							em.mergeEntityFromServerObject("monthlyBudget", socMb);
-							mb = em.getMonthlyBudgetById?.(mbId);
-						} catch {}
-						if (!mb) {
-							const dwt = toDateWithoutTime(`${monthPrefix}-01`);
-							try {
-								mb = em.getOrCreateMonthlyBudgetByMonth?.(dwt || `${monthPrefix}-01`);
-							} catch {}
+			for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+				const payload = items[itemIndex];
+				try {
+					const { type, categoryId: rawCategoryId, month, movementAmount, targetBudgeted, note, goalType, goalTarget, goalCreatedOn, goalTargetMonth, goalNeedsWholeAmount, goalCadence, goalCadenceFrequency, goalDay, isSnoozed } = payload;
+					const categoryId = rawCategoryId && tempToRealCategoryId.has(rawCategoryId) ? tempToRealCategoryId.get(rawCategoryId) : rawCategoryId;
+					if (type === "budget") {
+						const monthPrefix = month.slice(0, 7);
+						const mcbId = `mcb/${monthPrefix}/${categoryId}`;
+						const target = resolveMcbForWrite(categoryId, monthPrefix);
+						if (!target) {
+							console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Target MCB not found for native write:`, mcbId);
+							throw new Error(`Target MCB not found: ${mcbId}`);
 						}
-					}
-					if (mb) {
-						const currentNote = mb.note || null;
-						const targetNote = note || null;
-						if (currentNote !== targetNote) if (typeof mb.setNote === "function") mb.setNote(targetNote);
-						else mb.note = targetNote;
+						touchedCategoryIds.add(categoryId);
 						recordTouchedMonth(monthPrefix);
 						hasBudgetOrMonthChange = true;
+						const currentBudgetedMilliunits = target.budgeted || 0;
+						const targetBudgetedMilliunits = targetBudgeted !== void 0 ? Math.round(targetBudgeted * 1e3) : currentBudgetedMilliunits + Math.round((movementAmount || 0) * 1e3);
+						const deltaMilliunits = targetBudgetedMilliunits - currentBudgetedMilliunits;
+						if (deltaMilliunits === 0) {
+							appliedCount++;
+							continue;
+						}
+						if (typeof bvm?.moveMoneyBetweenMonthlySubCategoryBudgets === "function") try {
+							if (deltaMilliunits > 0) bvm.moveMoneyBetweenMonthlySubCategoryBudgets(null, target, deltaMilliunits);
+							else bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
+						} catch (e) {
+							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`, e.message);
+						}
+						if (typeof target.set === "function") target.set("budgeted", targetBudgetedMilliunits);
+						else target.budgeted = targetBudgetedMilliunits;
 						appliedCount++;
-					}
-				} else if (type === "target") {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						const gType = goalType || null;
-						const gTarget = gType && goalTarget ? Math.round(goalTarget * 1e3) : 0;
-						const gTargetMonth = gType ? goalTargetMonth || null : null;
-						const gWholeAmount = gType ? Boolean(goalNeedsWholeAmount) : false;
-						const gCadence = gType && goalCadence !== void 0 ? goalCadence : null;
-						const gCadenceFreq = gType && goalCadenceFrequency !== void 0 ? goalCadenceFrequency : null;
-						const gDay = gType && goalDay !== void 0 ? goalDay : null;
-						const gCreatedOn = gType ? goalCreatedOn || null : null;
-						const toYnabDate = (dStr) => {
-							if (!dStr) return null;
-							const cleanStr = dStr.length === 7 ? `${dStr}-01` : dStr;
-							return toDateWithoutTime(cleanStr, cat) || cleanStr;
-						};
-						const budgetMonthDate = toYnabDate(gCreatedOn);
-						const targetDateObj = toYnabDate(gTargetMonth);
-						if (typeof cat.getCategoryEditor === "function") try {
-							const editor = cat.getCategoryEditor(budgetMonthDate);
-							if (editor) {
-								if (budgetMonthDate && "budgetMonth" in editor) editor.budgetMonth = budgetMonthDate;
-								if (gType === null) {
-									if (typeof editor.clearTarget === "function") editor.clearTarget();
-								} else if (typeof editor.createOrUpdateTargetByType === "function") {
-									editor.createOrUpdateTargetByType(gType, gTarget, targetDateObj, gCadence, gCadenceFreq, gDay, budgetMonthDate);
-									if (typeof editor.setGoalNeedsWholeAmount === "function") editor.setGoalNeedsWholeAmount(gWholeAmount);
-									else if ("goalNeedsWholeAmount" in editor) editor.goalNeedsWholeAmount = gWholeAmount;
+					} else if (type === "note") {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							const currentNote = cat.note || null;
+							const targetNote = note || null;
+							if (currentNote !== targetNote) if (typeof cat.setNote === "function") cat.setNote(targetNote);
+							else cat.note = targetNote;
+							touchedCategoryIds.add(categoryId);
+							appliedCount++;
+						}
+					} else if (type === "month_note") {
+						const monthPrefix = month.slice(0, 7);
+						const mbId = `mb/${monthPrefix}/${activeBudgetVersionId}`;
+						let mb = em.getMonthlyBudgetById?.(mbId);
+						if (!mb) {
+							const socMb = mbColl?.serverObjectCollection?.collectionById?.dictionaryObj?.[mbId];
+							if (socMb && typeof em.mergeEntityFromServerObject === "function") try {
+								em.mergeEntityFromServerObject("monthlyBudget", socMb);
+								mb = em.getMonthlyBudgetById?.(mbId);
+							} catch {}
+							if (!mb) {
+								const dwt = toDateWithoutTime(`${monthPrefix}-01`);
+								try {
+									mb = em.getOrCreateMonthlyBudgetByMonth?.(dwt || `${monthPrefix}-01`);
+								} catch {}
+							}
+						}
+						if (mb) {
+							const currentNote = mb.note || null;
+							const targetNote = note || null;
+							if (currentNote !== targetNote) if (typeof mb.setNote === "function") mb.setNote(targetNote);
+							else mb.note = targetNote;
+							recordTouchedMonth(monthPrefix);
+							hasBudgetOrMonthChange = true;
+							appliedCount++;
+						}
+					} else if (type === "target") {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							const gType = goalType || null;
+							const gTarget = gType && goalTarget ? Math.round(goalTarget * 1e3) : 0;
+							const gTargetMonth = gType ? goalTargetMonth || null : null;
+							const gWholeAmount = gType ? Boolean(goalNeedsWholeAmount) : false;
+							const gCadence = gType && goalCadence !== void 0 ? goalCadence : null;
+							const gCadenceFreq = gType && goalCadenceFrequency !== void 0 ? goalCadenceFrequency : null;
+							const gDay = gType && goalDay !== void 0 ? goalDay : null;
+							const gCreatedOn = gType ? goalCreatedOn || null : null;
+							const toYnabDate = (dStr) => {
+								if (!dStr) return null;
+								const cleanStr = dStr.length === 7 ? `${dStr}-01` : dStr;
+								return toDateWithoutTime(cleanStr, cat) || cleanStr;
+							};
+							const budgetMonthDate = toYnabDate(gCreatedOn);
+							const targetDateObj = toYnabDate(gTargetMonth);
+							if (typeof cat.getCategoryEditor === "function") try {
+								const editor = cat.getCategoryEditor(budgetMonthDate);
+								if (editor) {
+									if (budgetMonthDate && "budgetMonth" in editor) editor.budgetMonth = budgetMonthDate;
+									if (gType === null) {
+										if (typeof editor.clearTarget === "function") editor.clearTarget();
+									} else if (typeof editor.createOrUpdateTargetByType === "function") {
+										editor.createOrUpdateTargetByType(gType, gTarget, targetDateObj, gCadence, gCadenceFreq, gDay, budgetMonthDate);
+										if (typeof editor.setGoalNeedsWholeAmount === "function") editor.setGoalNeedsWholeAmount(gWholeAmount);
+										else if ("goalNeedsWholeAmount" in editor) editor.goalNeedsWholeAmount = gWholeAmount;
+									}
+									if (typeof editor.saveChanges === "function") editor.saveChanges();
 								}
-								if (typeof editor.saveChanges === "function") editor.saveChanges();
+							} catch (editorErr) {
+								console.warn(`[${getTimestamp()}] [Advanced Plan] Category editor failed, falling back to direct setters:`, editorErr);
 							}
-						} catch (editorErr) {
-							console.warn(`[${getTimestamp()}] [Advanced Plan] Category editor failed, falling back to direct setters:`, editorErr);
-						}
-						if (typeof cat.setGoalType === "function") {
-							cat.setGoalType(gType);
-							cat.setGoalTargetAmount(gTarget);
-							cat.setGoalTargetDate(targetDateObj);
-							cat.setGoalNeedsWholeAmount(gWholeAmount);
-							if (typeof cat.setMonthlyFunding === "function") cat.setMonthlyFunding(gType === "MF" ? gTarget : 0);
-							else cat.monthlyFunding = gType === "MF" ? gTarget : 0;
-							if (budgetMonthDate) if (typeof cat.setGoalCreatedOn === "function") cat.setGoalCreatedOn(budgetMonthDate);
-							else if (typeof cat.set === "function") cat.set("goalCreatedOn", budgetMonthDate);
-							else cat.goalCreatedOn = budgetMonthDate;
-							else if (gType === null) if (typeof cat.setGoalCreatedOn === "function") cat.setGoalCreatedOn(null);
-							else if (typeof cat.set === "function") cat.set("goalCreatedOn", null);
-							else cat.goalCreatedOn = null;
-							if (typeof cat.setGoalCadence === "function") cat.setGoalCadence(gCadence);
-							else cat.goalCadence = gCadence;
-							if (typeof cat.setGoalCadenceFrequency === "function") cat.setGoalCadenceFrequency(gCadenceFreq);
-							else cat.goalCadenceFrequency = gCadenceFreq;
-							if (typeof cat.setGoalDay === "function") cat.setGoalDay(gDay);
-							else cat.goalDay = gDay;
-						} else {
-							cat.goalType = gType;
-							cat.goalTargetAmount = gTarget;
-							cat.monthlyFunding = gType === "MF" ? gTarget : 0;
-							cat.goalTargetDate = targetDateObj;
-							cat.goalNeedsWholeAmount = gWholeAmount;
-							if (budgetMonthDate) if (typeof cat.set === "function") cat.set("goalCreatedOn", budgetMonthDate);
-							else cat.goalCreatedOn = budgetMonthDate;
-							else if (gType === null) if (typeof cat.set === "function") cat.set("goalCreatedOn", null);
-							else cat.goalCreatedOn = null;
-							cat.goalCadence = gCadence;
-							cat.goalCadenceFrequency = gCadenceFreq;
-							cat.goalDay = gDay;
-						}
-						touchedCategoryIds.add(categoryId);
-						hasTargetOrCategoryChange = true;
-						appliedCount++;
-					}
-				} else if (type === "snooze") {
-					const monthPrefix = month.slice(0, 7);
-					const mcbId = `mcb/${monthPrefix}/${categoryId}`;
-					const mcb = resolveMcbForWrite(categoryId, monthPrefix);
-					if (mcb) {
-						const currentlySnoozed = !!(mcb.goal_snoozed_at || mcb.goalSnoozedAt || mcb.isGoalSnoozed || mcb.isSnoozed);
-						const targetSnoozed = !!isSnoozed;
-						if (currentlySnoozed !== targetSnoozed) {
-							if (typeof mcb.toggleGoalSnooze === "function") mcb.toggleGoalSnooze();
-							else if (typeof mcb.toggleSnooze === "function") mcb.toggleSnooze();
-							else if (typeof mcb.setGoalSnoozedAt === "function") mcb.setGoalSnoozedAt(targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null);
-							else {
-								const isoString = targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null;
-								if (typeof mcb.set === "function") {
-									mcb.set("goal_snoozed_at", isoString);
-									mcb.set("goalSnoozedAt", isoString);
-								} else {
-									mcb.goal_snoozed_at = isoString;
-									mcb.goalSnoozedAt = isoString;
-								}
+							if (typeof cat.setGoalType === "function") {
+								cat.setGoalType(gType);
+								cat.setGoalTargetAmount(gTarget);
+								cat.setGoalTargetDate(targetDateObj);
+								cat.setGoalNeedsWholeAmount(gWholeAmount);
+								if (typeof cat.setMonthlyFunding === "function") cat.setMonthlyFunding(gType === "MF" ? gTarget : 0);
+								else cat.monthlyFunding = gType === "MF" ? gTarget : 0;
+								if (budgetMonthDate) if (typeof cat.setGoalCreatedOn === "function") cat.setGoalCreatedOn(budgetMonthDate);
+								else if (typeof cat.set === "function") cat.set("goalCreatedOn", budgetMonthDate);
+								else cat.goalCreatedOn = budgetMonthDate;
+								else if (gType === null) if (typeof cat.setGoalCreatedOn === "function") cat.setGoalCreatedOn(null);
+								else if (typeof cat.set === "function") cat.set("goalCreatedOn", null);
+								else cat.goalCreatedOn = null;
+								if (typeof cat.setGoalCadence === "function") cat.setGoalCadence(gCadence);
+								else cat.goalCadence = gCadence;
+								if (typeof cat.setGoalCadenceFrequency === "function") cat.setGoalCadenceFrequency(gCadenceFreq);
+								else cat.goalCadenceFrequency = gCadenceFreq;
+								if (typeof cat.setGoalDay === "function") cat.setGoalDay(gDay);
+								else cat.goalDay = gDay;
+							} else {
+								cat.goalType = gType;
+								cat.goalTargetAmount = gTarget;
+								cat.monthlyFunding = gType === "MF" ? gTarget : 0;
+								cat.goalTargetDate = targetDateObj;
+								cat.goalNeedsWholeAmount = gWholeAmount;
+								if (budgetMonthDate) if (typeof cat.set === "function") cat.set("goalCreatedOn", budgetMonthDate);
+								else cat.goalCreatedOn = budgetMonthDate;
+								else if (gType === null) if (typeof cat.set === "function") cat.set("goalCreatedOn", null);
+								else cat.goalCreatedOn = null;
+								cat.goalCadence = gCadence;
+								cat.goalCadenceFrequency = gCadenceFreq;
+								cat.goalDay = gDay;
 							}
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Executed goal snooze toggle for ${mcbId} (targetSnoozed: ${targetSnoozed})`);
-						}
-						touchedCategoryIds.add(categoryId);
-						recordTouchedMonth(monthPrefix);
-						appliedCount++;
-					} else throw new Error(`Target MCB not found for snooze: ${mcbId}`);
-				} else if (type === "create_category") {
-					const groupId = payload.groupId || payload.categoryGroupId || categoryId;
-					const name = payload.name || payload.categoryName || "New Category";
-					if (groupId) if (budgetSvc && typeof budgetSvc.createCategory === "function") try {
-						const group = em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
-						if (group) {
-							const subCollBefore = getCollectionByName(em, "subCategoriesCollection") || em.subCategories;
-							const existingIds = new Set(getEntitiesFromCollection(subCollBefore).map((s) => s.entityId || s.__entityId || s.id));
-							const created = budgetSvc.createCategory(group, name);
-							let realCategoryId = created?.entityId || created?.__entityId || created?.id || created?.subCategory?.entityId || created?.subCategory?.id || null;
-							if (!realCategoryId) {
-								const matchingSub = getEntitiesFromCollection(getCollectionByName(em, "subCategoriesCollection") || em.subCategories).find((s) => {
-									const sid = s.entityId || s.__entityId || s.id;
-									return sid && !existingIds.has(sid);
-								});
-								realCategoryId = matchingSub?.entityId || matchingSub?.__entityId || matchingSub?.id || null;
-							}
-							if (rawCategoryId) {
-								createdCategories.push({
-									tempCategoryId: rawCategoryId,
-									realCategoryId
-								});
-								if (realCategoryId) tempToRealCategoryId.set(rawCategoryId, realCategoryId);
-							}
-							if (realCategoryId) touchedCategoryIds.add(realCategoryId);
-							touchedGroupIds.add(groupId);
+							touchedCategoryIds.add(categoryId);
 							hasTargetOrCategoryChange = true;
 							appliedCount++;
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} via budgetService (realId: ${realCategoryId})`);
-						} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Master category group ${groupId} not found for category creation`);
-					} catch (e) {
-						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory failed:`, e);
-					}
-					else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory not available on Ember budget service`);
-				} else if (type === "rename_category") {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						const targetName = payload.name;
-						if (targetName && cat.name !== targetName) {
-							if (typeof cat.setName === "function") cat.setName(targetName);
-							else if (typeof cat.set === "function") cat.set("name", targetName);
-							else cat.name = targetName;
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Renamed category ${categoryId} to "${targetName}"`);
 						}
-						touchedCategoryIds.add(categoryId);
-						appliedCount++;
-					}
-				} else if (type === "hide_category") {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						if (typeof cat.setIsHidden === "function") cat.setIsHidden(true);
-						else if (typeof cat.set === "function") {
-							cat.set("isHidden", true);
-							cat.set("hidden", true);
-							cat.set("is_hidden", true);
-						} else {
-							cat.hidden = true;
-							cat.is_hidden = true;
-						}
-						touchedCategoryIds.add(categoryId);
-						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid category ${categoryId}`);
-					}
-				} else if (type === "unhide_category") {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						if (typeof cat.setIsHidden === "function") cat.setIsHidden(false);
-						else if (typeof cat.set === "function") {
-							cat.set("isHidden", false);
-							cat.set("hidden", false);
-							cat.set("is_hidden", false);
-						} else {
-							cat.hidden = false;
-							cat.is_hidden = false;
-						}
-						touchedCategoryIds.add(categoryId);
-						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Unhid category ${categoryId}`);
-					}
-				} else if (type === "delete_category") {
-					const cat = em.getSubCategoryById?.(categoryId);
-					if (cat) {
-						if (budgetSvc && typeof budgetSvc.deleteCategory === "function") try {
-							budgetSvc.deleteCategory(cat);
+					} else if (type === "snooze") {
+						const monthPrefix = month.slice(0, 7);
+						const mcbId = `mcb/${monthPrefix}/${categoryId}`;
+						const mcb = resolveMcbForWrite(categoryId, monthPrefix);
+						if (mcb) {
+							const currentlySnoozed = !!(mcb.goal_snoozed_at || mcb.goalSnoozedAt || mcb.isGoalSnoozed || mcb.isSnoozed);
+							const targetSnoozed = !!isSnoozed;
+							if (currentlySnoozed !== targetSnoozed) {
+								if (typeof mcb.toggleGoalSnooze === "function") mcb.toggleGoalSnooze();
+								else if (typeof mcb.toggleSnooze === "function") mcb.toggleSnooze();
+								else if (typeof mcb.setGoalSnoozedAt === "function") mcb.setGoalSnoozedAt(targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null);
+								else {
+									const isoString = targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null;
+									if (typeof mcb.set === "function") {
+										mcb.set("goal_snoozed_at", isoString);
+										mcb.set("goalSnoozedAt", isoString);
+									} else {
+										mcb.goal_snoozed_at = isoString;
+										mcb.goalSnoozedAt = isoString;
+									}
+								}
+								console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Executed goal snooze toggle for ${mcbId} (targetSnoozed: ${targetSnoozed})`);
+							}
+							touchedCategoryIds.add(categoryId);
+							recordTouchedMonth(monthPrefix);
+							appliedCount++;
+						} else throw new Error(`Target MCB not found for snooze: ${mcbId}`);
+					} else if (type === "create_category") {
+						const groupId = payload.groupId || payload.categoryGroupId || categoryId;
+						const name = payload.name || payload.categoryName || "New Category";
+						if (groupId) if (budgetSvc && typeof budgetSvc.createCategory === "function") try {
+							const group = em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
+							if (group) {
+								const subCollBefore = getCollectionByName(em, "subCategoriesCollection") || em.subCategories;
+								const existingIds = new Set(getEntitiesFromCollection(subCollBefore).map((s) => s.entityId || s.__entityId || s.id));
+								const created = budgetSvc.createCategory(group, name);
+								let realCategoryId = created?.entityId || created?.__entityId || created?.id || created?.subCategory?.entityId || created?.subCategory?.id || null;
+								if (!realCategoryId) {
+									const matchingSub = getEntitiesFromCollection(getCollectionByName(em, "subCategoriesCollection") || em.subCategories).find((s) => {
+										const sid = s.entityId || s.__entityId || s.id;
+										return sid && !existingIds.has(sid);
+									});
+									realCategoryId = matchingSub?.entityId || matchingSub?.__entityId || matchingSub?.id || null;
+								}
+								if (rawCategoryId) {
+									createdCategories.push({
+										tempCategoryId: rawCategoryId,
+										realCategoryId
+									});
+									if (realCategoryId) tempToRealCategoryId.set(rawCategoryId, realCategoryId);
+								}
+								if (realCategoryId) touchedCategoryIds.add(realCategoryId);
+								touchedGroupIds.add(groupId);
+								hasTargetOrCategoryChange = true;
+								appliedCount++;
+								console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} via budgetService (realId: ${realCategoryId})`);
+							} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Master category group ${groupId} not found for category creation`);
 						} catch (e) {
-							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed, marking tombstone:`, e);
-							cat.is_tombstone = true;
-							cat.isTombstone = true;
+							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory failed:`, e);
 						}
-						else if (typeof cat.deleteRecord === "function") cat.deleteRecord();
-						else {
-							cat.is_tombstone = true;
-							cat.isTombstone = true;
+						else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.createCategory not available on Ember budget service`);
+					} else if (type === "rename_category") {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							const targetName = payload.name;
+							if (targetName && cat.name !== targetName) {
+								if (typeof cat.setName === "function") cat.setName(targetName);
+								else if (typeof cat.set === "function") cat.set("name", targetName);
+								else cat.name = targetName;
+								console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Renamed category ${categoryId} to "${targetName}"`);
+							}
+							touchedCategoryIds.add(categoryId);
+							appliedCount++;
 						}
-						hasBudgetOrMonthChange = true;
-						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Deleted category ${categoryId}`);
+					} else if (type === "hide_category") {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							if (typeof cat.setIsHidden === "function") cat.setIsHidden(true);
+							else if (typeof cat.set === "function") {
+								cat.set("isHidden", true);
+								cat.set("hidden", true);
+								cat.set("is_hidden", true);
+							} else {
+								cat.hidden = true;
+								cat.is_hidden = true;
+							}
+							touchedCategoryIds.add(categoryId);
+							appliedCount++;
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid category ${categoryId}`);
+						}
+					} else if (type === "unhide_category") {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							if (typeof cat.setIsHidden === "function") cat.setIsHidden(false);
+							else if (typeof cat.set === "function") {
+								cat.set("isHidden", false);
+								cat.set("hidden", false);
+								cat.set("is_hidden", false);
+							} else {
+								cat.hidden = false;
+								cat.is_hidden = false;
+							}
+							touchedCategoryIds.add(categoryId);
+							appliedCount++;
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Unhid category ${categoryId}`);
+						}
+					} else if (type === "delete_category") {
+						const cat = em.getSubCategoryById?.(categoryId);
+						if (cat) {
+							if (budgetSvc && typeof budgetSvc.deleteCategory === "function") try {
+								budgetSvc.deleteCategory(cat);
+							} catch (e) {
+								console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed, marking tombstone:`, e);
+								cat.is_tombstone = true;
+								cat.isTombstone = true;
+							}
+							else if (typeof cat.deleteRecord === "function") cat.deleteRecord();
+							else {
+								cat.is_tombstone = true;
+								cat.isTombstone = true;
+							}
+							hasBudgetOrMonthChange = true;
+							appliedCount++;
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Deleted category ${categoryId}`);
+						}
+					} else if (type === "rename_master_category") {
+						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
+						if (group) {
+							const targetName = payload.name;
+							if (targetName && group.name !== targetName) {
+								if (typeof group.setName === "function") group.setName(targetName);
+								else if (typeof group.set === "function") group.set("name", targetName);
+								else group.name = targetName;
+								console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Renamed master category group ${categoryId} to "${targetName}"`);
+							}
+							touchedGroupIds.add(categoryId);
+							appliedCount++;
+						}
+					} else if (type === "hide_master_category") {
+						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
+						if (group) {
+							if (typeof group.setIsHidden === "function") group.setIsHidden(true);
+							else if (typeof group.set === "function") {
+								group.set("isHidden", true);
+								group.set("hidden", true);
+								group.set("is_hidden", true);
+							} else {
+								group.hidden = true;
+								group.is_hidden = true;
+							}
+							touchedGroupIds.add(categoryId);
+							appliedCount++;
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid master category group ${categoryId}`);
+						}
+					} else if (type === "unhide_master_category") {
+						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
+						if (group) {
+							if (typeof group.setIsHidden === "function") group.setIsHidden(false);
+							else if (typeof group.set === "function") {
+								group.set("isHidden", false);
+								group.set("hidden", false);
+								group.set("is_hidden", false);
+							} else {
+								group.hidden = false;
+								group.is_hidden = false;
+							}
+							touchedGroupIds.add(categoryId);
+							appliedCount++;
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Unhid master category group ${categoryId}`);
+						}
+					} else if (type === "delete_master_category") {
+						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
+						if (group) {
+							if (budgetSvc && typeof budgetSvc.deleteCategory === "function") try {
+								budgetSvc.deleteCategory(group);
+							} catch (e) {
+								console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed for group, marking tombstone:`, e);
+								group.is_tombstone = true;
+								group.isTombstone = true;
+							}
+							else if (typeof group.deleteRecord === "function") group.deleteRecord();
+							else {
+								group.is_tombstone = true;
+								group.isTombstone = true;
+							}
+							hasBudgetOrMonthChange = true;
+							appliedCount++;
+							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Deleted master category group ${categoryId}`);
+						}
 					}
-				} else if (type === "rename_master_category") {
-					const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
-					if (group) {
-						const targetName = payload.name;
-						if (targetName && group.name !== targetName) {
-							if (typeof group.setName === "function") group.setName(targetName);
-							else if (typeof group.set === "function") group.set("name", targetName);
-							else group.name = targetName;
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Renamed master category group ${categoryId} to "${targetName}"`);
-						}
-						touchedGroupIds.add(categoryId);
-						appliedCount++;
-					}
-				} else if (type === "hide_master_category") {
-					const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
-					if (group) {
-						if (typeof group.setIsHidden === "function") group.setIsHidden(true);
-						else if (typeof group.set === "function") {
-							group.set("isHidden", true);
-							group.set("hidden", true);
-							group.set("is_hidden", true);
-						} else {
-							group.hidden = true;
-							group.is_hidden = true;
-						}
-						touchedGroupIds.add(categoryId);
-						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid master category group ${categoryId}`);
-					}
-				} else if (type === "unhide_master_category") {
-					const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
-					if (group) {
-						if (typeof group.setIsHidden === "function") group.setIsHidden(false);
-						else if (typeof group.set === "function") {
-							group.set("isHidden", false);
-							group.set("hidden", false);
-							group.set("is_hidden", false);
-						} else {
-							group.hidden = false;
-							group.is_hidden = false;
-						}
-						touchedGroupIds.add(categoryId);
-						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Unhid master category group ${categoryId}`);
-					}
-				} else if (type === "delete_master_category") {
-					const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
-					if (group) {
-						if (budgetSvc && typeof budgetSvc.deleteCategory === "function") try {
-							budgetSvc.deleteCategory(group);
-						} catch (e) {
-							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed for group, marking tombstone:`, e);
-							group.is_tombstone = true;
-							group.isTombstone = true;
-						}
-						else if (typeof group.deleteRecord === "function") group.deleteRecord();
-						else {
-							group.is_tombstone = true;
-							group.isTombstone = true;
-						}
-						hasBudgetOrMonthChange = true;
-						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Deleted master category group ${categoryId}`);
-					}
+				} catch (itemErr) {
+					const errMsg = itemErr?.message || String(itemErr);
+					itemErrors.push(errMsg);
+					failedItems.push({
+						index: itemIndex,
+						error: errMsg
+					});
+					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Item write error in batch (${payload?.type}):`, itemErr?.message || itemErr);
 				}
-			} catch (itemErr) {
-				itemErrors.push(itemErr?.message || String(itemErr));
-				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Item write error in batch (${payload?.type}):`, itemErr?.message || itemErr);
 			}
 		});
 		if (appliedCount === 0 && itemErrors.length > 0) throw new Error(itemErrors.join("; "));
@@ -2604,7 +2544,8 @@ function handleApplyNativeBatchWrite(payload) {
 			payload: {
 				batchId,
 				count: appliedCount,
-				createdCategories
+				createdCategories,
+				failedItems
 			}
 		});
 		try {
@@ -2937,7 +2878,6 @@ bridgePostMessage({
 	namespace: NAMESPACE,
 	type: "PAGE_SCRIPT_READY"
 });
-registerDevtoolsDiagnostics();
 [
 	3e3,
 	6e3,

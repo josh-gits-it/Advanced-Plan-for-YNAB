@@ -183,14 +183,3 @@
 		</div>
 	</div>
 </div>
-
-<style>
-	.settings-modal-card {
-		--ynab-border-default: var(--separatorStandard, var(--border-card));
-		--ynab-color-background: var(--backgroundPrimary, var(--ynab-bg-primary));
-		--ynab-color-surface: var(--backgroundSecondary, var(--ynab-bg-secondary));
-		--ynab-color-text-primary: var(--labelPrimary, var(--ynab-label-primary));
-		--ynab-color-text-secondary: var(--labelSecondary);
-		--ynab-color-accent: var(--actionPrimary, var(--color-indigo-400));
-	}
-</style>
