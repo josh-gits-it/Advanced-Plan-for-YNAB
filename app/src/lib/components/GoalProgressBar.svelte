@@ -578,7 +578,10 @@
 	let opensDown = $state(false);
 	let barElement: HTMLDivElement | null = $state(null);
 
+	let isHovered = $state(false);
+
 	function handleMouseEnter() {
+		isHovered = true;
 		if (!barElement) return;
 		const rect = barElement.getBoundingClientRect();
 		const table = barElement.closest('table');
@@ -596,6 +599,7 @@
 <div
 	bind:this={barElement}
 	onmouseenter={handleMouseEnter}
+	onmouseleave={() => (isHovered = false)}
 	style="width: {width}px;"
 	class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px]"
 >
@@ -614,7 +618,7 @@
 	</figure>
 
 	<!-- Tooltip popup expanding on hover -->
-	{#if shouldShowTooltip}
+	{#if isHovered && shouldShowTooltip}
 		{@const statusParts = getGoalStatusParts()}
 		<div
 			class="goal-tooltip-popover pointer-events-none absolute left-1/2 z-[500] w-60 -translate-x-1/2 scale-95 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-0 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none group-hover/tbar:scale-100 group-hover/tbar:opacity-100 {opensDown
@@ -651,7 +655,7 @@
 						>{/if}{#if statusParts.suffix}<span>{statusParts.suffix}</span>{/if}
 				</div>
 			{/if}
-			{#if Math.max(0, -budget.activity) > 0.005 && tStatus.needsMore > 0.005}
+			{#if !isSnoozed && Math.max(0, -budget.activity) > 0.005 && tStatus.needsMore > 0.005}
 				{@const neededSub = getNeededSubParts()}
 				<div class="mt-1 text-[11px] text-[var(--ynab-color-text-secondary)]">
 					{#if neededSub.highlight}<strong

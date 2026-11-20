@@ -440,6 +440,12 @@ class BudgetRepository {
 					.toArray()
 			]);
 
+			const currentActiveBudgetId =
+				emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
+			if (currentActiveBudgetId && currentActiveBudgetId !== activeBudgetId) {
+				return;
+			}
+
 			const cats = rawCats;
 			const groups = rawGroups;
 			const allBudgets = rawBudgets;
@@ -761,9 +767,18 @@ class BudgetRepository {
 
 				const fetchedTxsRaw =
 					idsToFetch.length > 0 ? await db.transactions.bulkGet(idsToFetch) : [];
+				if (
+					idsToFetch.length > 0 &&
+					(emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || activeBudgetId) !==
+						activeBudgetId
+				) {
+					return;
+				}
 				const txsMap = new Map<string, Transaction>(activeWindowTxMap);
 				for (const t of fetchedTxsRaw) {
-					if (t) txsMap.set(t.id, t);
+					if (t && (!t.budget_id || t.budget_id === activeBudgetId)) {
+						txsMap.set(t.id, t);
+					}
 				}
 
 				const validUncatTxs = uncatCandidates.filter((t) => {
@@ -845,23 +860,34 @@ class BudgetRepository {
 			const projMonths = settingsService.scheduledProjectionMonths;
 			let horizonMonthStr = '';
 			if (projMonths === 0) {
-				horizonMonthStr =
+				const lastAllMonth =
 					computedAllMonths.length > 0 ? computedAllMonths[computedAllMonths.length - 1] : '';
+				if (lastAllMonth) {
+					const [lyStr, lmStr] = lastAllMonth.split('-');
+					const ly = parseInt(lyStr, 10);
+					const lm = parseInt(lmStr, 10);
+					const lastDay = new Date(ly, lm, 0).getDate();
+					horizonMonthStr = `${lyStr}-${lmStr}-${String(lastDay).padStart(2, '0')}`;
+				}
 			} else {
 				const todayDate = new Date();
-				todayDate.setMonth(todayDate.getMonth() + projMonths - 1);
-				const y = todayDate.getFullYear();
-				const m = String(todayDate.getMonth() + 1).padStart(2, '0');
-				const lastDay = new Date(y, todayDate.getMonth() + 1, 0).getDate();
-				horizonMonthStr = `${y}-${m}-${String(lastDay).padStart(2, '0')}`;
+				const endOfTargetMonth = new Date(
+					todayDate.getFullYear(),
+					todayDate.getMonth() + projMonths,
+					0
+				);
+				const y = endOfTargetMonth.getFullYear();
+				const m = String(endOfTargetMonth.getMonth() + 1).padStart(2, '0');
+				const d = String(endOfTargetMonth.getDate()).padStart(2, '0');
+				horizonMonthStr = `${y}-${m}-${d}`;
 			}
 			if (!horizonMonthStr) {
-				const fallbackDate = new Date();
-				fallbackDate.setMonth(fallbackDate.getMonth() + 2);
-				const y = fallbackDate.getFullYear();
-				const m = String(fallbackDate.getMonth() + 1).padStart(2, '0');
-				const lastDay = new Date(y, fallbackDate.getMonth() + 1, 0).getDate();
-				horizonMonthStr = `${y}-${m}-${String(lastDay).padStart(2, '0')}`;
+				const nowRef = new Date();
+				const endOfFallbackMonth = new Date(nowRef.getFullYear(), nowRef.getMonth() + 3, 0);
+				const y = endOfFallbackMonth.getFullYear();
+				const m = String(endOfFallbackMonth.getMonth() + 1).padStart(2, '0');
+				const d = String(endOfFallbackMonth.getDate()).padStart(2, '0');
+				horizonMonthStr = `${y}-${m}-${d}`;
 			}
 
 			const nowDate = new Date();
@@ -1001,9 +1027,25 @@ class BudgetRepository {
 			const computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
 
 			// Retain existing historical budgets older than activeCutoff so we don't discard and re-fetch them every cycle
-			const existingHistorical = this._monthlyBudgets.filter((b) => b.month < activeCutoff);
+			const existingHistorical = this._monthlyBudgets.filter(
+				(b) => b.month < activeCutoff && (!b.budget_id || b.budget_id === activeBudgetId)
+			);
 			const combinedBudgets =
 				existingHistorical.length > 0 ? [...existingHistorical, ...allBudgets] : allBudgets;
+			for (const hb of existingHistorical) {
+				budgetedTotals[hb.month] = roundToCent((budgetedTotals[hb.month] || 0) + hb.budgeted);
+				if (hb.balance < -0.005) {
+					overspendingTotals[hb.month] = roundToCent(
+						(overspendingTotals[hb.month] || 0) + Math.abs(hb.balance)
+					);
+				}
+			}
+
+			const postAwaitBudgetId =
+				emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
+			if (postAwaitBudgetId && postAwaitBudgetId !== activeBudgetId) {
+				return;
+			}
 
 			// Synchronously assign all reactive properties at once to prevent Svelte UI tearing
 			this._categories = cats;
@@ -1405,6 +1447,12 @@ class BudgetRepository {
 				.between([activeBudgetId, ''], [activeBudgetId, cutoffMonth], true, false)
 				.toArray();
 
+			const postAwaitBudgetId =
+				emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
+			if (postAwaitBudgetId && postAwaitBudgetId !== activeBudgetId) {
+				return;
+			}
+
 			this._hasHydratedHistoryForBudget = activeBudgetId;
 
 			if (historicalBudgets.length === 0) {
@@ -1425,10 +1473,11 @@ class BudgetRepository {
 				const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
 
 				for (const b of missingHistorical) {
-					newBudgetedTotals[b.month] = (newBudgetedTotals[b.month] || 0) + b.budgeted;
-					if (b.balance < 0) {
-						newOverspendingTotals[b.month] =
-							(newOverspendingTotals[b.month] || 0) + Math.abs(b.balance);
+					newBudgetedTotals[b.month] = roundToCent((newBudgetedTotals[b.month] || 0) + b.budgeted);
+					if (b.balance < -0.005) {
+						newOverspendingTotals[b.month] = roundToCent(
+							(newOverspendingTotals[b.month] || 0) + Math.abs(b.balance)
+						);
 					}
 				}
 
@@ -1470,6 +1519,11 @@ class BudgetRepository {
 				.where('[budget_id+month]')
 				.equals([activeBudgetId, month])
 				.toArray();
+			const postAwaitBudgetId =
+				emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
+			if (postAwaitBudgetId && postAwaitBudgetId !== activeBudgetId) {
+				return;
+			}
 			if (monthBudgets.length > 0) {
 				const existingKeySet = new Set(
 					this._monthlyBudgets.map((b) => `${b.category_id}_${b.month}`)
@@ -1482,10 +1536,13 @@ class BudgetRepository {
 					const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
 
 					for (const b of missing) {
-						newBudgetedTotals[b.month] = (newBudgetedTotals[b.month] || 0) + b.budgeted;
-						if (b.balance < 0) {
-							newOverspendingTotals[b.month] =
-								(newOverspendingTotals[b.month] || 0) + Math.abs(b.balance);
+						newBudgetedTotals[b.month] = roundToCent(
+							(newBudgetedTotals[b.month] || 0) + b.budgeted
+						);
+						if (b.balance < -0.005) {
+							newOverspendingTotals[b.month] = roundToCent(
+								(newOverspendingTotals[b.month] || 0) + Math.abs(b.balance)
+							);
 						}
 					}
 

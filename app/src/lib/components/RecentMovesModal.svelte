@@ -355,14 +355,13 @@
 					<div
 						class="segmented-control textOnlyOption refreshed-recent-moves-filter-options"
 						role="tablist"
-						tabindex="0"
 					>
 						<button
 							onclick={() => (activeFilter = 'all')}
 							class="segmented-control-button {activeFilter === 'all' ? 'selected' : ''}"
 							aria-selected={activeFilter === 'all'}
 							role="tab"
-							tabindex="-1"
+							tabindex="0"
 							type="button"
 						>
 							All
@@ -372,7 +371,7 @@
 							class="segmented-control-button {activeFilter === 'moved' ? 'selected' : ''}"
 							aria-selected={activeFilter === 'moved'}
 							role="tab"
-							tabindex="-1"
+							tabindex="0"
 							type="button"
 						>
 							Moved
@@ -382,7 +381,7 @@
 							class="segmented-control-button {activeFilter === 'assigned' ? 'selected' : ''}"
 							aria-selected={activeFilter === 'assigned'}
 							role="tab"
-							tabindex="-1"
+							tabindex="0"
 							type="button"
 						>
 							Assigned

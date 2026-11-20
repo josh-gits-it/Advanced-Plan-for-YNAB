@@ -10,18 +10,28 @@
 	let { onClose }: Props = $props();
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<div class="settings-modal-overlay" onclick={onClose}>
+<div class="settings-modal-overlay" role="presentation" onclick={onClose}>
 	<div
 		class="settings-modal-card flex w-full max-w-[420px] flex-col gap-5 rounded-2xl p-6"
+		role="dialog"
+		aria-modal="true"
+		aria-labelledby="settings-modal-title"
+		tabindex="-1"
 		onclick={(e) => e.stopPropagation()}
+		onkeydown={(e) => {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				onClose();
+			}
+		}}
 	>
 		<!-- Header -->
 		<div
 			class="flex items-center justify-between border-b border-[var(--ynab-border-default)] pb-3"
 		>
 			<span
+				id="settings-modal-title"
 				class="flex items-center gap-2 font-sans text-sm font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase"
 			>
 				<Settings class="h-5 w-5" />
@@ -30,6 +40,7 @@
 			<button
 				type="button"
 				onclick={onClose}
+				aria-label="Close settings"
 				class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]"
 				style="min-width: unset; padding: 4px;"
 			>

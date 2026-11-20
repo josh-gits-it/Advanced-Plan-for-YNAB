@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { formatCurrency, cleanPayeeName, formatDateDisplay } from '$lib/utils';
+	import { formatCurrencyWithSymbol, cleanPayeeName, formatDateDisplay } from '$lib/utils';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { X, ArrowLeft, RefreshCw } from '@lucide/svelte';
 	import { fade } from 'svelte/transition';
@@ -119,9 +119,7 @@
 											? 'negative'
 											: 'zero'} tabular-nums"
 								>
-									<bdi>{breakdown.total < 0 ? '-' : ''}$</bdi>{formatCurrency(
-										Math.abs(breakdown.total)
-									)}
+									{formatCurrencyWithSymbol(breakdown.total)}
 								</span>
 								<svg class="ynab-new-icon" width="10" height="10" aria-hidden="true">
 									<use href="#icon_sprite_info_circle_fill"></use>
@@ -165,9 +163,7 @@
 											? 'negative'
 											: 'zero'} tabular-nums"
 								>
-									<bdi>{breakdown.rolloverRta < 0 ? '-' : ''}$</bdi>{formatCurrency(
-										Math.abs(breakdown.rolloverRta)
-									)}
+									{formatCurrencyWithSymbol(breakdown.rolloverRta)}
 								</span>
 								<svg class="ynab-new-icon" width="10" height="10" aria-hidden="true">
 									<use href="#icon_sprite_info_circle_fill"></use>
@@ -232,23 +228,23 @@
 											{/if}
 										</span>
 										<span class="font-mono font-bold text-slate-200">
-											{breakdown.leftover < 0 ? '-' : ''}${formatCurrency(
-												Math.abs(breakdown.leftover)
-											)}
+											{formatCurrencyWithSymbol(breakdown.leftover)}
 										</span>
 									</div>
 									{#if breakdown.overspendingPrev > 0}
 										<div class="flex items-center justify-between">
 											<span class="font-medium">Overspending in {breakdown.prevMonthStr}</span>
-											<span class="text-rose-405 font-mono font-bold">
-												-${formatCurrency(breakdown.overspendingPrev)}
+											<span class="font-mono font-bold text-rose-400">
+												{formatCurrencyWithSymbol(-Math.abs(breakdown.overspendingPrev))}
 											</span>
 										</div>
 									{/if}
 									<div class="flex items-center justify-between">
 										<span class="font-medium">Assigned this month</span>
 										<span class="font-mono font-bold text-slate-200">
-											-${formatCurrency(breakdown.assignedThis)}
+											{-breakdown.assignedThis > 0 ? '+' : ''}{formatCurrencyWithSymbol(
+												-breakdown.assignedThis
+											)}
 										</span>
 									</div>
 
@@ -259,9 +255,7 @@
 										>
 											<span class="font-bold text-indigo-300">Rollover RTA</span>
 											<span class="font-mono font-bold text-indigo-400">
-												{breakdown.rolloverRta < 0
-													? `-$${formatCurrency(Math.abs(breakdown.rolloverRta))}`
-													: `$${formatCurrency(breakdown.rolloverRta)}`}
+												{formatCurrencyWithSymbol(breakdown.rolloverRta)}
 											</span>
 										</div>
 									{/if}
@@ -276,27 +270,33 @@
 												></span>
 											{/if}
 										</span>
-										{#if breakdown.inflow > 0}
+										{#if breakdown.inflow !== 0}
 											<button
 												type="button"
 												onclick={(e) => {
 													e.stopPropagation();
 													onLoadInflowTransactions();
 												}}
-												class="hover:text-emerald-350 cursor-pointer border-0 bg-transparent p-0 font-mono font-bold text-emerald-400 underline transition"
+												class="cursor-pointer border-0 bg-transparent p-0 font-mono font-bold text-emerald-400 underline transition hover:text-emerald-300"
 											>
-												+${formatCurrency(breakdown.inflow)}
+												{breakdown.inflow > 0 ? '+' : ''}{formatCurrencyWithSymbol(
+													breakdown.inflow
+												)}
 											</button>
 										{:else}
 											<span class="font-mono font-bold text-emerald-400">
-												+${formatCurrency(breakdown.inflow)}
+												{breakdown.inflow > 0 ? '+' : ''}{formatCurrencyWithSymbol(
+													breakdown.inflow
+												)}
 											</span>
 										{/if}
 									</div>
 									<div class="flex items-center justify-between">
 										<span class="font-medium">Assigned in future months</span>
 										<span class="font-mono font-bold text-slate-200">
-											-${formatCurrency(breakdown.assignedFuture)}
+											{-breakdown.assignedFuture > 0 ? '+' : ''}{formatCurrencyWithSymbol(
+												-breakdown.assignedFuture
+											)}
 										</span>
 									</div>
 								</div>
@@ -315,9 +315,7 @@
 													? 'text-slate-400'
 													: 'text-rose-400'}"
 										>
-											{breakdown.total < 0
-												? `-$${formatCurrency(Math.abs(breakdown.total))}`
-												: `$${formatCurrency(breakdown.total)}`}
+											{formatCurrencyWithSymbol(breakdown.total)}
 										</span>
 									</div>
 								{/if}
@@ -423,13 +421,9 @@
 																	: tx.amount > 0
 																		? 'positive'
 																		: ''}"
-																title="{tx.amount < 0 ? '-' : ''}${formatCurrency(
-																	Math.abs(tx.amount)
-																)}"
+																title={formatCurrencyWithSymbol(tx.amount)}
 															>
-																{tx.amount < 0 ? '-' : ''}<bdi>$</bdi>{formatCurrency(
-																	Math.abs(tx.amount)
-																)}
+																{formatCurrencyWithSymbol(tx.amount)}
 															</td>
 														</tr>
 													{/each}

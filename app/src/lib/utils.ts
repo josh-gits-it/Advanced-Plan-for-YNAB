@@ -9,27 +9,55 @@ export interface YnabCurrencyFormat {
 	display_symbol: boolean;
 }
 
+const DEFAULT_CURRENCY_FORMAT: YnabCurrencyFormat = {
+	iso_code: 'USD',
+	example_format: '123,456.78',
+	decimal_digits: 2,
+	decimal_separator: '.',
+	symbol_first: true,
+	group_separator: ',',
+	currency_symbol: '$',
+	display_symbol: true
+};
+
+let cachedCurrencyFormat: YnabCurrencyFormat | null = null;
+let cachedCurrencyFormatRaw: string | null = null;
+
+export function setCurrencyFormat(raw: string | YnabCurrencyFormat): void {
+	const serialized = typeof raw === 'string' ? raw : JSON.stringify(raw);
+	if (typeof localStorage !== 'undefined') {
+		localStorage.setItem('ynab_currency_format', serialized);
+	}
+	try {
+		cachedCurrencyFormat = typeof raw === 'string' ? (JSON.parse(raw) as YnabCurrencyFormat) : raw;
+		cachedCurrencyFormatRaw = serialized;
+	} catch {
+		cachedCurrencyFormat = null;
+		cachedCurrencyFormatRaw = null;
+	}
+}
+
 export function getCurrencyFormat(): YnabCurrencyFormat {
-	if (typeof window !== 'undefined') {
+	if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
 		const saved = localStorage.getItem('ynab_currency_format');
 		if (saved) {
+			if (saved === cachedCurrencyFormatRaw && cachedCurrencyFormat) {
+				return cachedCurrencyFormat;
+			}
 			try {
-				return JSON.parse(saved);
+				const parsed = JSON.parse(saved) as YnabCurrencyFormat;
+				cachedCurrencyFormat = parsed;
+				cachedCurrencyFormatRaw = saved;
+				return parsed;
 			} catch {
 				// Ignore invalid JSON in localStorage
 			}
+		} else {
+			cachedCurrencyFormat = null;
+			cachedCurrencyFormatRaw = null;
 		}
 	}
-	return {
-		iso_code: 'USD',
-		example_format: '123,456.78',
-		decimal_digits: 2,
-		decimal_separator: '.',
-		symbol_first: true,
-		group_separator: ',',
-		currency_symbol: '$',
-		display_symbol: true
-	};
+	return cachedCurrencyFormat || DEFAULT_CURRENCY_FORMAT;
 }
 
 export function safeEvaluate(expr: string): number {
@@ -106,16 +134,29 @@ export function evaluateMathExpression(expr: string): number | null {
 	}
 
 	if (fmt.decimal_separator === ',') {
-		// European locale: ',' is decimal separator, '.' may be group separator
-		if (fmt.group_separator && cleanExpr.includes(fmt.group_separator) && cleanExpr.includes(',')) {
+		// European comma-decimal locale: ',' is decimal separator; strip group separator carefully
+		if (fmt.group_separator && fmt.group_separator !== '.' && fmt.group_separator !== ',') {
 			cleanExpr = cleanExpr.split(fmt.group_separator).join('');
+		}
+		if (cleanExpr.includes(',')) {
+			if (fmt.group_separator && fmt.group_separator !== ',') {
+				cleanExpr = cleanExpr.split(fmt.group_separator).join('');
+			}
 			cleanExpr = cleanExpr.replace(/,/g, '.');
-		} else if (cleanExpr.includes(',')) {
-			cleanExpr = cleanExpr.replace(/,/g, '.');
+		} else if (fmt.group_separator === '.') {
+			if ((fmt.decimal_digits ?? 2) === 0) {
+				cleanExpr = cleanExpr.replace(/\./g, '');
+			} else {
+				// Only strip '.' when multiple dots appear in one number token (e.g. 1.000.000), preserving JS float strings like "150.50"
+				cleanExpr = cleanExpr.replace(/\d+(?:\.\d+){2,}/g, (m) => m.replace(/\./g, ''));
+			}
 		}
 	} else {
-		// Standard locale: ',' is group separator
+		// Standard dot-decimal locale: ',' is group separator
 		cleanExpr = cleanExpr.replace(/,/g, '');
+		if (fmt.group_separator && fmt.group_separator !== '.' && fmt.group_separator !== ',') {
+			cleanExpr = cleanExpr.split(fmt.group_separator).join('');
+		}
 	}
 
 	if (!/^[0-9.+\-*/()]+$/.test(cleanExpr)) {
@@ -159,13 +200,14 @@ export function formatCurrency(
 	} else if (isNaN(Number(val))) {
 		val = 0;
 	}
-	let num = Number(val);
-	if (Math.abs(num) < 0.005) {
-		num = 0;
-	}
-
 	const fmt = getCurrencyFormat();
 	const decimalDigits = maxDec !== undefined ? maxDec : (fmt.decimal_digits ?? 2);
+	const zeroThreshold = 0.5 * Math.pow(10, -decimalDigits);
+
+	let num = Number(val);
+	if (Math.abs(num) < zeroThreshold) {
+		num = 0;
+	}
 
 	const parts = num.toFixed(decimalDigits).split('.');
 	const integerPart = parts[0];
@@ -196,10 +238,15 @@ export function formatCurrencyWithSymbol(val: number | string | null | undefined
 	if (val === null || val === undefined || isNaN(Number(val))) {
 		val = 0;
 	}
-	const numVal = Number(val);
-	const isNegative = numVal < 0 || (numVal === 0 && 1 / numVal === -Infinity);
-
 	const fmt = getCurrencyFormat();
+	const decimalDigits = fmt.decimal_digits ?? 2;
+	const zeroThreshold = 0.5 * Math.pow(10, -decimalDigits);
+
+	let numVal = Number(val);
+	if (Math.abs(numVal) < zeroThreshold) {
+		numVal = 0;
+	}
+	const isNegative = numVal < 0;
 	const formattedNum = formatCurrency(Math.abs(numVal));
 
 	if (!fmt.display_symbol) {
@@ -281,7 +328,7 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 		startIdx = fullNote.indexOf(oldMarker);
 		markerLength = oldMarker.length;
 	}
-	const endIdx = fullNote.indexOf(END_MARKER);
+	const endIdx = startIdx !== -1 ? fullNote.indexOf(END_MARKER, startIdx + markerLength) : -1;
 
 	if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
 		const userNote = (
@@ -308,9 +355,11 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 				return;
 			}
 
-			const groupNoteMatch = line.match(/^\s*Group Note\s*:\s*(.*)\s*$/i);
+			const groupNoteMatch = line.match(/^\s*Group Note\s*:\s*(.*)$/i);
 			if (groupNoteMatch) {
-				settings.groupNote = groupNoteMatch[1];
+				settings.groupNote = groupNoteMatch[1].replace(/\\([\\n])/g, (_, ch) =>
+					ch === 'n' ? '\n' : '\\'
+				);
 				return;
 			}
 
@@ -360,9 +409,9 @@ export function formatCategoryNote(userNote: string, settings: CompanionSettings
 		settings.events.length === 0 &&
 		!settings.groupNote &&
 		!settings.groupTargetType &&
-		settings.groupTargetAmount === undefined &&
+		settings.groupTargetAmount == null &&
 		!settings.groupTargetMonth &&
-		settings.groupTargetNeedsWholeAmount === undefined
+		settings.groupTargetNeedsWholeAmount == null
 	) {
 		return trimmedUser;
 	}
@@ -378,22 +427,24 @@ export function formatCategoryNote(userNote: string, settings: CompanionSettings
 	});
 
 	if (settings.groupNote !== undefined && settings.groupNote !== null) {
-		settingsLines.push(`Group Note: ${settings.groupNote}`);
+		const escapedGroupNote = settings.groupNote.replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n');
+		settingsLines.push(`Group Note: ${escapedGroupNote}`);
 	}
 	if (settings.groupTargetType) {
 		settingsLines.push(`Group Target Type: ${settings.groupTargetType}`);
 	}
-	if (settings.groupTargetAmount !== undefined && settings.groupTargetAmount !== null) {
+	if (settings.groupTargetAmount != null) {
 		settingsLines.push(`Group Target Amount: ${settings.groupTargetAmount.toFixed(2)}`);
 	}
 	if (settings.groupTargetMonth) {
 		settingsLines.push(`Group Target Month: ${settings.groupTargetMonth}`);
 	}
-	if (
-		settings.groupTargetNeedsWholeAmount !== undefined &&
-		settings.groupTargetNeedsWholeAmount !== null
-	) {
+	if (settings.groupTargetNeedsWholeAmount != null) {
 		settingsLines.push(`Group Target Needs Whole Amount: ${settings.groupTargetNeedsWholeAmount}`);
+	}
+
+	if (settingsLines.length === 0) {
+		return trimmedUser;
 	}
 
 	const settingsBlock = `\n\n${START_MARKER}\n${settingsLines.join('\n')}\n${END_MARKER}`;

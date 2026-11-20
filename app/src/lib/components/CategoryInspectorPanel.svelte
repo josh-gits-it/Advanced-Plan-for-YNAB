@@ -2,12 +2,7 @@
 	import { slide } from 'svelte/transition';
 	import { ArrowRight, Calendar, Target, X } from '@lucide/svelte';
 	import { type Category } from '$lib/db';
-	import {
-		formatCurrency,
-		formatCurrencyWithSymbol,
-		formatMonthHeader,
-		parseCategoryNote
-	} from '$lib/utils';
+	import { formatCurrencyWithSymbol, formatMonthHeader, parseCategoryNote } from '$lib/utils';
 	import {
 		autoResize,
 		getAvailablePillClass,
@@ -190,6 +185,14 @@
 
 	function getTargetInspectorTexts(s: InspectorTargetStatus) {
 		return getTargetInspectorTextsEngine(s, categories);
+	}
+
+	function getTargetFundedValue(s: InspectorTargetStatus) {
+		return s.isTrueBalanceGoal
+			? s.balance
+			: s.isDateBasedNeed
+				? (s.overallFunded ?? s.balance)
+				: s.assigned;
 	}
 </script>
 
@@ -378,10 +381,7 @@
 								? 'positive'
 								: status.balance < 0
 									? 'negative'
-									: 'zero'}"
-							>{status.balance < 0 ? '-' : ''}<bdi>$</bdi>{formatCurrency(
-								Math.abs(status.balance)
-							)}</span
+									: 'zero'}">{formatCurrencyWithSymbol(status.balance)}</span
 						>
 					</div>
 				</h2>
@@ -392,29 +392,27 @@
 					<div class="ynab-breakdown">
 						<div>
 							<div>Cash Left Over From Last Month</div>
-							<div
-								class="user-data"
-								title="{status.prevBalance < 0 ? '-' : ''}${formatCurrency(
-									Math.abs(status.prevBalance)
-								)}"
-							>
-								<span class="user-data currency positive tabular-nums"
-									>{status.prevBalance < 0 ? '-' : ''}<bdi>$</bdi>{formatCurrency(
-										Math.abs(status.prevBalance)
-									)}</span
+							<div class="user-data" title={formatCurrencyWithSymbol(status.prevBalance)}>
+								<span
+									class="user-data currency tabular-nums {status.prevBalance > 0
+										? 'positive'
+										: status.prevBalance < 0
+											? 'negative'
+											: 'zero'}">{formatCurrencyWithSymbol(status.prevBalance)}</span
 								>
 							</div>
 						</div>
 
 						<div>
 							<div>Assigned This Month</div>
-							<div
-								class="user-data"
-								title="{status.assigned < 0 ? '-' : ''}${formatCurrency(Math.abs(status.assigned))}"
-							>
-								<span class="user-data currency positive tabular-nums"
-									>{status.assigned > 0 ? '+' : status.assigned < 0 ? '-' : ''}<bdi>$</bdi
-									>{formatCurrency(Math.abs(status.assigned))}</span
+							<div class="user-data" title={formatCurrencyWithSymbol(status.assigned)}>
+								<span
+									class="user-data currency tabular-nums {status.assigned > 0
+										? 'positive'
+										: status.assigned < 0
+											? 'negative'
+											: 'zero'}"
+									>{status.assigned > 0 ? '+' : ''}{formatCurrencyWithSymbol(status.assigned)}</span
 								>
 							</div>
 						</div>
@@ -424,9 +422,7 @@
 							<div title={formatCurrencyWithSymbol(cashSpending)}>
 								<span
 									class="user-data currency tabular-nums {cashSpending < 0 ? 'negative' : 'zero'}"
-									>{cashSpending < 0 ? '−' : ''}<bdi>$</bdi>{formatCurrency(
-										Math.abs(cashSpending)
-									)}</span
+									>{formatCurrencyWithSymbol(cashSpending)}</span
 								>
 							</div>
 						</div>
@@ -436,9 +432,7 @@
 							<div title={formatCurrencyWithSymbol(creditSpending)}>
 								<span
 									class="user-data currency tabular-nums {creditSpending < 0 ? 'negative' : 'zero'}"
-									>{creditSpending < 0 ? '−' : ''}<bdi>$</bdi>{formatCurrency(
-										Math.abs(creditSpending)
-									)}</span
+									>{formatCurrencyWithSymbol(creditSpending)}</span
 								>
 							</div>
 						</div>
@@ -470,10 +464,14 @@
 								</a>
 								<div
 									class="inspector-message-currency"
-									title="-${formatCurrency(Math.abs(upcomingTotal))}"
+									title={formatCurrencyWithSymbol(upcomingTotal)}
 								>
-									<span class="user-data currency negative tabular-nums"
-										>−<bdi>$</bdi>{formatCurrency(Math.abs(upcomingTotal))}</span
+									<span
+										class="user-data currency tabular-nums {upcomingTotal < 0
+											? 'negative'
+											: upcomingTotal > 0
+												? 'positive'
+												: 'zero'}">{formatCurrencyWithSymbol(upcomingTotal)}</span
 									>
 								</div>
 							</div>
@@ -489,9 +487,7 @@
 									</div>
 									<div
 										class="inspector-message-currency"
-										title="{status.balance + upcomingTotal < 0 ? '-' : ''}${formatCurrency(
-											Math.abs(status.balance + upcomingTotal)
-										)}"
+										title={formatCurrencyWithSymbol(status.balance + upcomingTotal)}
 									>
 										<span
 											class="user-data currency tabular-nums {status.balance + upcomingTotal > 0
@@ -499,9 +495,7 @@
 												: status.balance + upcomingTotal < 0
 													? 'negative'
 													: 'zero'}"
-											>{status.balance + upcomingTotal < 0 ? '−' : ''}<bdi>$</bdi>{formatCurrency(
-												Math.abs(status.balance + upcomingTotal)
-											)}</span
+											>{formatCurrencyWithSymbol(status.balance + upcomingTotal)}</span
 										>
 									</div>
 								</div>
@@ -692,12 +686,12 @@
 																			bind:value={targetFormBehavior}
 																		>
 																			<option value="refill"
-																				>Refill up to ${formatCurrency(
+																				>Refill up to {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}/week</option
 																			>
 																			<option value="set_aside"
-																				>Set aside another ${formatCurrency(
+																				>Set aside another {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}/week</option
 																			>
@@ -747,17 +741,17 @@
 																			bind:value={targetFormBehavior}
 																		>
 																			<option value="refill"
-																				>Refill up to ${formatCurrency(
+																				>Refill up to {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}</option
 																			>
 																			<option value="set_aside"
-																				>Set aside another ${formatCurrency(
+																				>Set aside another {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}</option
 																			>
 																			<option value="balance"
-																				>Have a balance of ${formatCurrency(
+																				>Have a balance of {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}</option
 																			>
@@ -798,17 +792,17 @@
 																			bind:value={targetFormBehavior}
 																		>
 																			<option value="refill"
-																				>Refill up to ${formatCurrency(
+																				>Refill up to {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}</option
 																			>
 																			<option value="set_aside"
-																				>Set aside another ${formatCurrency(
+																				>Set aside another {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}</option
 																			>
 																			<option value="balance"
-																				>Have a balance of ${formatCurrency(
+																				>Have a balance of {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}</option
 																			>
@@ -830,17 +824,17 @@
 																			bind:value={targetFormBehavior}
 																		>
 																			<option value="refill"
-																				>Fill up to ${formatCurrency(
+																				>Fill up to {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}</option
 																			>
 																			<option value="set_aside"
-																				>Set aside another ${formatCurrency(
+																				>Set aside another {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}</option
 																			>
 																			<option value="balance"
-																				>Have a balance of ${formatCurrency(
+																				>Have a balance of {formatCurrencyWithSymbol(
 																					parseTargetAmount(targetFormAmount)
 																				)}</option
 																			>
@@ -1169,7 +1163,7 @@
 											{:else if status.isOnTrack}
 												You're on track to meet your target!
 											{:else}
-												You need ${formatCurrency(status.monthlyNeedsMore)} more this month.
+												You need {formatCurrencyWithSymbol(status.monthlyNeedsMore)} more this month.
 											{/if}
 										</div>
 									</div>
@@ -1196,7 +1190,7 @@
 													status.goal_snoozed_at
 														? 'positive'
 														: 'warning'}"
-													><bdi>$</bdi>{formatCurrency(
+													>{formatCurrencyWithSymbol(
 														status.isBalanceGoal ? (status.goal_target ?? 0) : status.required
 													)}</span
 												>
@@ -1213,14 +1207,13 @@
 												{/if}
 											</div>
 											<div class="target-breakdown-item-value">
-												<span class="user-data currency positive tabular-nums"
-													><bdi>$</bdi>{formatCurrency(
-														status.isTrueBalanceGoal
-															? status.balance
-															: status.isDateBasedNeed
-																? (status.overallFunded ?? status.balance)
-																: status.assigned
-													)}</span
+												<span
+													class="user-data currency tabular-nums {getTargetFundedValue(status) > 0
+														? 'positive'
+														: getTargetFundedValue(status) < 0
+															? 'negative'
+															: 'zero'}"
+													>{formatCurrencyWithSymbol(getTargetFundedValue(status))}</span
 												>
 											</div>
 										</div>
@@ -1233,7 +1226,7 @@
 														? 'zero'
 														: status.isOnTrack || status.goal_snoozed_at
 															? ''
-															: 'warning'}"><bdi>$</bdi>{formatCurrency(status.needsMore)}</span
+															: 'warning'}">{formatCurrencyWithSymbol(status.needsMore)}</span
 												>
 											</div>
 										</div>
@@ -1327,9 +1320,9 @@
 									<div>
 										<strong
 											class="user-data"
-											title="${formatCurrency(autoAssignOptionTotals.underfunded || 0)}"
+											title={formatCurrencyWithSymbol(autoAssignOptionTotals.underfunded || 0)}
 											><span class="user-data currency warning tabular-nums"
-												><bdi>$</bdi>{formatCurrency(autoAssignOptionTotals.underfunded)}</span
+												>{formatCurrencyWithSymbol(autoAssignOptionTotals.underfunded)}</span
 											></strong
 										>
 									</div>
@@ -1351,11 +1344,8 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.assigned_last || 0)}
 											><span class="user-data currency positive tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.assigned_last ||
-														0) < 0
-														? '-'
-														: ''}<bdi>$</bdi>{formatCurrency(
-														Math.abs(autoAssignOptionTotals.assigned_last || 0)
+												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
+														autoAssignOptionTotals.assigned_last || 0
 													)}{/if}</span
 											></strong
 										>
@@ -1373,11 +1363,8 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.spent_last || 0)}
 											><span class="user-data currency positive tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.spent_last ||
-														0) < 0
-														? '-'
-														: ''}<bdi>$</bdi>{formatCurrency(
-														Math.abs(autoAssignOptionTotals.spent_last || 0)
+												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
+														autoAssignOptionTotals.spent_last || 0
 													)}{/if}</span
 											></strong
 										>
@@ -1396,11 +1383,8 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.avg_assigned || 0)}
 											><span class="user-data currency positive tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.avg_assigned ||
-														0) < 0
-														? '-'
-														: ''}<bdi>$</bdi>{formatCurrency(
-														Math.abs(autoAssignOptionTotals.avg_assigned || 0)
+												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
+														autoAssignOptionTotals.avg_assigned || 0
 													)}{/if}</span
 											></strong
 										>
@@ -1419,11 +1403,8 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.avg_spent || 0)}
 											><span class="user-data currency positive tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.avg_spent ||
-														0) < 0
-														? '-'
-														: ''}<bdi>$</bdi>{formatCurrency(
-														Math.abs(autoAssignOptionTotals.avg_spent || 0)
+												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
+														autoAssignOptionTotals.avg_spent || 0
 													)}{/if}</span
 											></strong
 										>
@@ -1444,11 +1425,8 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}
 											><span class="user-data currency zero tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{(autoAssignOptionTotals.reset_available ||
-														0) < 0
-														? '-'
-														: ''}<bdi>$</bdi>{formatCurrency(
-														Math.abs(autoAssignOptionTotals.reset_available || 0)
+												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
+														autoAssignOptionTotals.reset_available || 0
 													)}{/if}</span
 											></strong
 										>
@@ -1463,8 +1441,9 @@
 								>
 									<div>Reset Assigned Amount</div>
 									<div>
-										<strong class="user-data" title="$0.00"
-											><span class="user-data currency zero tabular-nums"><bdi>$</bdi>0.00</span
+										<strong class="user-data" title={formatCurrencyWithSymbol(0)}
+											><span class="user-data currency zero tabular-nums"
+												>{formatCurrencyWithSymbol(0)}</span
 											></strong
 										>
 									</div>
@@ -1481,10 +1460,12 @@
 										<div>
 											<strong
 												class="user-data"
-												title="-${formatCurrency(autoAssignOptionTotals.reduce_overfunding || 0)}"
+												title={formatCurrencyWithSymbol(
+													-(autoAssignOptionTotals.reduce_overfunding || 0)
+												)}
 												><span class="user-data currency negative tabular-nums"
-													>−<bdi>$</bdi>{formatCurrency(
-														autoAssignOptionTotals.reduce_overfunding || 0
+													>{formatCurrencyWithSymbol(
+														-(autoAssignOptionTotals.reduce_overfunding || 0)
 													)}</span
 												></strong
 											>
@@ -1520,6 +1501,12 @@
 						}}
 						readonly={!isEditingNote}
 						class={isEditingNote ? 'is-editing' : ''}
+						onfocus={() => {
+							if (!isEditingNote) {
+								editingNoteValue = parseCategoryNote(status.category.note).userNote;
+								isEditingNote = true;
+							}
+						}}
 						onmousedown={(e) => {
 							if (!isEditingNote) {
 								editingNoteValue = parseCategoryNote(status.category.note).userNote;
@@ -1540,7 +1527,9 @@
 								onSaveCategoryNote();
 								isEditingNote = false;
 							} else if (e.key === 'Escape') {
+								editingNoteValue = parseCategoryNote(status.category.note).userNote;
 								isEditingNote = false;
+								e.currentTarget.blur();
 							}
 						}}
 						placeholder="Click to enter a note..."

@@ -98,6 +98,7 @@
     --color-indigo-500: oklch(58.5% .233 277.117);
     --color-indigo-600: oklch(51.1% .262 276.966);
     --color-indigo-950: oklch(25.7% .09 281.288);
+    --color-violet-500: oklch(60.6% .25 292.717);
     --color-violet-600: oklch(54.1% .281 293.009);
     --color-rose-400: oklch(71.2% .194 13.428);
     --color-rose-500: oklch(64.5% .246 16.439);
@@ -1525,6 +1526,16 @@
     }
   }
 
+  #ynab-advanced-plan-container .bg-indigo-500\/\[0\.04\] {
+    background-color: #625fff0a;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    #ynab-advanced-plan-container .bg-indigo-500\/\[0\.04\] {
+      background-color: color-mix(in oklab, var(--color-indigo-500) 4%, transparent);
+    }
+  }
+
   #ynab-advanced-plan-container .bg-indigo-600 {
     background-color: var(--color-indigo-600);
   }
@@ -1714,6 +1725,11 @@
   #ynab-advanced-plan-container .bg-gradient-to-r {
     --tw-gradient-position: to right in oklab;
     background-image: linear-gradient(var(--tw-gradient-stops));
+  }
+
+  #ynab-advanced-plan-container .from-indigo-500 {
+    --tw-gradient-from: var(--color-indigo-500);
+    --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
   }
 
   #ynab-advanced-plan-container .to-violet-600 {
@@ -2709,6 +2725,11 @@
       --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
     }
 
+    #ynab-advanced-plan-container .hover\:to-violet-500:hover {
+      --tw-gradient-to: var(--color-violet-500);
+      --tw-gradient-stops: var(--tw-gradient-via-stops, var(--tw-gradient-position), var(--tw-gradient-from) var(--tw-gradient-from-position), var(--tw-gradient-to) var(--tw-gradient-to-position));
+    }
+
     #ynab-advanced-plan-container .hover\:text-\[var\(--actionPrimaryActive\,\#2563eb\)\]:hover {
       color: var(--actionPrimaryActive, #2563eb);
     }
@@ -2939,6 +2960,8 @@
   --slate-100: #f1f5f9;
   --slate-200: #e2e8f0;
   --slate-300: #cbd5e1;
+  --slate-350: #cbd5e1;
+  --slate-355: #cbd5e1;
   --slate-400: #94a3b8;
   --slate-450: #64748b;
   --slate-455: #475569;

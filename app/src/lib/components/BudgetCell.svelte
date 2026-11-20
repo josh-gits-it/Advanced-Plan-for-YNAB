@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { formatCurrency, evaluateMathExpression } from '$lib/utils';
+	import { formatCurrencyWithSymbol, evaluateMathExpression } from '$lib/utils';
 	import { Lock } from '@lucide/svelte';
 
 	interface Props {
@@ -78,11 +78,13 @@
 		activeEditingCell?.categoryId === categoryId && activeEditingCell?.month === month
 	);
 	let isSelected = $derived(selectedMonth === month && selectedCategoryIds.has(categoryId));
-	let displayVal = $derived(optimisticValue !== null ? parseFloat(optimisticValue) || 0 : budgeted);
+	let displayVal = $derived(
+		optimisticValue !== null ? (evaluateMathExpression(optimisticValue) ?? 0) : budgeted
+	);
 	let calcVal = $derived(
 		liveCalculationResult !== null
 			? liveCalculationResult
-			: parseFloat(currentExpression) || budgeted
+			: (evaluateMathExpression(currentExpression) ?? budgeted)
 	);
 
 	$effect(() => {
@@ -91,7 +93,7 @@
 			lastBudgeted = budgeted;
 		} else if (
 			optimisticValue !== null &&
-			Math.abs((parseFloat(optimisticValue) || 0) - budgeted) < 0.005
+			Math.abs((evaluateMathExpression(optimisticValue) ?? 0) - budgeted) < 0.005
 		) {
 			optimisticValue = null;
 		}
@@ -100,7 +102,7 @@
 
 <td
 	class="group/cell relative px-1.5 py-1.5 align-middle {isSelected
-		? 'bg-indigo-550/[0.04]'
+		? 'bg-indigo-500/[0.04]'
 		: bgClass} {hoverClass} border-standard-b cursor-pointer transition-colors duration-200 ease-out has-[.group\/tbar:hover]:z-50"
 	onclick={onSelectCellRowClick}
 >
@@ -157,7 +159,7 @@
 						{disabled}
 						onfocus={onFocus}
 						oninput={(e) => {
-							let val = e.currentTarget.value.replace(/[^0-9.+\-*/() ]/g, '');
+							let val = e.currentTarget.value.replace(/[^0-9.,'+\-*/() ]/g, '');
 							onInput(val);
 							e.currentTarget.value = val;
 						}}
@@ -174,7 +176,7 @@
 								isCancelling = false;
 								return;
 							}
-							const val = e.currentTarget.value.replace(/[^0-9.+\-*/() ]/g, '').trim();
+							const val = e.currentTarget.value.replace(/[^0-9.,'+\-*/() ]/g, '').trim();
 							if (val === '') {
 								const formatted = '0.00';
 								optimisticValue = Math.abs(budgeted) < 0.005 ? null : formatted;
@@ -213,16 +215,18 @@
 							: 'pointer-events: none;'}"
 						class="ynab-multimonth-display-val user-data currency tabular-nums {(optimisticValue !==
 						null
-							? parseFloat(optimisticValue) || 0
+							? (evaluateMathExpression(optimisticValue) ?? 0)
 							: budgeted) === 0
 							? 'zero'
-							: (optimisticValue !== null ? parseFloat(optimisticValue) || 0 : budgeted) < 0
+							: (optimisticValue !== null
+										? (evaluateMathExpression(optimisticValue) ?? 0)
+										: budgeted) < 0
 								? 'negative'
 								: ''} absolute inset-0 h-full w-full border-none bg-transparent select-none"
 						type="button"
 						tabindex="-1"
 					>
-						{displayVal < 0 ? '-' : ''}<bdi>$</bdi>{formatCurrency(Math.abs(displayVal))}
+						{formatCurrencyWithSymbol(displayVal)}
 					</button>
 				</div>
 
@@ -262,7 +266,7 @@
 								class="font-mono text-sm font-bold"
 								style="color: var(--labelPrimary, #0f172a);"
 							>
-								{calcVal < 0 ? '-' : ''}${formatCurrency(Math.abs(calcVal))}
+								{formatCurrencyWithSymbol(calcVal)}
 							</span>
 						</div>
 

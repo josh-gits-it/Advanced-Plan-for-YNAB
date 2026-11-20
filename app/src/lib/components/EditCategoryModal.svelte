@@ -193,7 +193,15 @@
 		tabindex="-1"
 		style="top: {position.top}px; left: {position.left}px;"
 		onclick={(e) => e.stopPropagation()}
-		onkeydown={(e) => e.stopPropagation()}
+		onkeydown={(e) => {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				onClose();
+			} else {
+				e.stopPropagation();
+			}
+		}}
 		bind:clientHeight={modalHeight}
 	>
 		<form

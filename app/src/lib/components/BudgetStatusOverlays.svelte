@@ -28,10 +28,10 @@
 	}: Props = $props();
 </script>
 
-{#if isInitialLoading}
+{#if isInitialLoading || (isEmberSyncMode && syncStatus === 'error')}
 	<div
 		transition:fade={{ duration: 300 }}
-		class="fixed inset-0 z-[9999] flex flex-col items-center justify-center transition-colors duration-300 select-none
+		class="absolute inset-0 z-[9999] flex flex-col items-center justify-center transition-colors duration-300 select-none
 			{targetThemeColor === 'light' ? 'bg-[#f4f5f7]' : 'bg-[#0c0d14]'}"
 	>
 		{#if isEmberSyncMode && syncStatus === 'error'}
@@ -147,7 +147,7 @@
 
 {#if isChangingTheme}
 	<div
-		class="pointer-events-auto fixed inset-0 z-[9999] flex flex-col items-center justify-center"
+		class="pointer-events-auto absolute inset-0 z-[9999] flex flex-col items-center justify-center"
 		style="background-color: var(--backgroundPrimary, {targetThemeColor === 'dark'
 			? '#080b12'
 			: '#ffffff'});"

@@ -1,7 +1,7 @@
 import type { Category, MonthlyBudget } from '$lib/db';
 import {
 	evaluateMathExpression,
-	formatCurrency,
+	formatCurrencyWithSymbol,
 	formatMonthHeader,
 	getGroupCompanionSettings,
 	getPreviousMonthStr,
@@ -174,11 +174,13 @@ export function normalizeDateToYMD(dStr?: string | null): string {
 
 export function parseTargetAmount(val: string): number {
 	if (!val) return 0;
-	const clean = val.replace(/,/g, '').trim();
-	const mathVal = evaluateMathExpression(clean);
-	if (mathVal !== null && !isNaN(mathVal)) return mathVal;
-	const num = parseFloat(clean);
-	return !isNaN(num) ? num : 0;
+	const raw = val.trim();
+	const directVal = evaluateMathExpression(raw);
+	if (directVal !== null && !isNaN(directVal)) return directVal;
+	const sanitized = raw.replace(/[^0-9.,'+\-*/() ]/g, '').trim();
+	if (!sanitized) return 0;
+	const mathVal = evaluateMathExpression(sanitized);
+	return mathVal !== null && !isNaN(mathVal) ? mathVal : 0;
 }
 
 export function generateCategorySimulatedTransactions(
@@ -418,7 +420,7 @@ export function getTargetInspectorTexts(status: TargetStatusLike, categories: Ca
 	const goalCadence = status.goal_cadence ?? 1;
 	const goalFreq = status.goal_cadence_frequency ?? 1;
 
-	const formatted = `${targetVal < 0 ? '-' : ''}$${formatCurrency(Math.abs(targetVal))}`;
+	const formatted = formatCurrencyWithSymbol(targetVal);
 	let behavior: string;
 	let byDate: string;
 
@@ -534,10 +536,7 @@ export function getAvailableTooltipText(
 	tStatus: TargetStatusLike | null | undefined,
 	_monthStr: string
 ): string {
-	const formattedBalance =
-		budget.balance < 0
-			? `-$${formatCurrency(Math.abs(budget.balance))}`
-			: `$${formatCurrency(budget.balance)}`;
+	const formattedBalance = formatCurrencyWithSymbol(budget.balance);
 
 	if (
 		!tStatus ||
@@ -556,33 +555,33 @@ export function getAvailableTooltipText(
 	let desc = '';
 	if (isCompleted) {
 		if (tStatus.goal_type === 'MF') {
-			desc = `You've funded your $${formatCurrency(totalGoal)} target for the month!`;
+			desc = `You've funded your ${formatCurrencyWithSymbol(totalGoal)} target for the month!`;
 		} else if (tStatus.goal_type === 'NEED') {
 			desc = tStatus.isDateBased
-				? `You've funded your $${formatCurrency(totalGoal)} target!`
-				: `You've funded your $${formatCurrency(totalGoal)} target for the month!`;
+				? `You've funded your ${formatCurrencyWithSymbol(totalGoal)} target!`
+				: `You've funded your ${formatCurrencyWithSymbol(totalGoal)} target for the month!`;
 		} else if (tStatus.goal_type === 'TB' || tStatus.goal_type === 'TBD') {
-			desc = `You've reached your $${formatCurrency(totalGoal)} target balance!`;
+			desc = `You've reached your ${formatCurrencyWithSymbol(totalGoal)} target balance!`;
 		}
 	} else if (isSnoozed) {
 		desc = `Target snoozed for the month.`;
 	} else if (monthlyShortfall > 0.005) {
 		if (tStatus.goal_type === 'MF') {
-			desc = `Assign another $${formatCurrency(monthlyShortfall)} to fund your $${formatCurrency(totalGoal)} target for the month.`;
+			desc = `Assign another ${formatCurrencyWithSymbol(monthlyShortfall)} to fund your ${formatCurrencyWithSymbol(totalGoal)} target for the month.`;
 		} else if (tStatus.goal_type === 'NEED') {
 			desc = tStatus.isDateBased
-				? `Assign another $${formatCurrency(monthlyShortfall)} to stay on track for your $${formatCurrency(totalGoal)} target.`
-				: `Assign another $${formatCurrency(monthlyShortfall)} to fund your $${formatCurrency(totalGoal)} target for the month.`;
+				? `Assign another ${formatCurrencyWithSymbol(monthlyShortfall)} to stay on track for your ${formatCurrencyWithSymbol(totalGoal)} target.`
+				: `Assign another ${formatCurrencyWithSymbol(monthlyShortfall)} to fund your ${formatCurrencyWithSymbol(totalGoal)} target for the month.`;
 		} else if (tStatus.goal_type === 'TB') {
-			desc = `Assign another $${formatCurrency(monthlyShortfall)} to reach your $${formatCurrency(totalGoal)} target balance.`;
+			desc = `Assign another ${formatCurrencyWithSymbol(monthlyShortfall)} to reach your ${formatCurrencyWithSymbol(totalGoal)} target balance.`;
 		} else if (tStatus.goal_type === 'TBD') {
-			desc = `Assign another $${formatCurrency(monthlyShortfall)} to stay on track for your $${formatCurrency(totalGoal)} target balance.`;
+			desc = `Assign another ${formatCurrencyWithSymbol(monthlyShortfall)} to stay on track for your ${formatCurrencyWithSymbol(totalGoal)} target balance.`;
 		}
 	} else {
 		desc =
 			tStatus.isDateBased && tStatus.goal_target_month
-				? `You're on track to fund your $${formatCurrency(totalGoal)} target by ${formatMonthHeader(tStatus.goal_target_month)}.`
-				: `You're on track to fund your $${formatCurrency(totalGoal)} target.`;
+				? `You're on track to fund your ${formatCurrencyWithSymbol(totalGoal)} target by ${formatMonthHeader(tStatus.goal_target_month)}.`
+				: `You're on track to fund your ${formatCurrencyWithSymbol(totalGoal)} target.`;
 	}
 
 	return desc ? `${formattedBalance} ${desc}` : formattedBalance;
@@ -1155,12 +1154,15 @@ export function calculateAutoAssignEngine(
 			return Math.max(unified.monthlyNeedsMore, overspending);
 		}
 
-		if (!unified.hasTarget || !unified.appliesThisMonth) {
+		if (!unified.hasTarget || !unified.appliesThisMonth || unified.goal_snoozed_at) {
 			return 0;
 		}
 
-		// reduce_overfunding: reduce current month's budgeted down to required
-		return Math.max(0, roundToCent(unified.assigned - unified.required));
+		// reduce_overfunding: reduce current month's budgeted down to required, capped by available balance
+		return Math.min(
+			Math.max(0, roundToCent(unified.assigned - unified.required)),
+			Math.max(0, roundToCent(unified.balance))
+		);
 	}
 
 	if (option === 'assigned_last') {
@@ -1170,7 +1172,7 @@ export function calculateAutoAssignEngine(
 
 	if (option === 'spent_last') {
 		const prevBudget = budgetLookupMap.get(`${catId}_${prevMonth}`);
-		return prevBudget ? roundToCent(Math.abs(safeNum(prevBudget.activity))) : 0;
+		return prevBudget ? Math.max(0, roundToCent(-safeNum(prevBudget.activity))) : 0;
 	}
 
 	if (option === 'avg_assigned') {
@@ -1197,12 +1199,12 @@ export function calculateAutoAssignEngine(
 			const key = `${catId}_${m}`;
 			if (rawMonthlyBudgetsMap.has(key)) {
 				const b = budgetLookupMap.get(key);
-				sum += b ? Math.abs(safeNum(b.activity)) : 0;
+				sum += b ? -safeNum(b.activity) : 0;
 				count++;
 			}
 		}
 		if (count === 0) return 0;
-		return roundToCent(sum / count);
+		return Math.max(0, roundToCent(sum / count));
 	}
 
 	return 0;

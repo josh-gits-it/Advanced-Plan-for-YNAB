@@ -1,5 +1,10 @@
 <script lang="ts">
-	import { formatCurrency, formatMonthHeader, cleanPayeeName, formatDateDisplay } from '$lib/utils';
+	import {
+		formatCurrencyWithSymbol,
+		formatMonthHeader,
+		cleanPayeeName,
+		formatDateDisplay
+	} from '$lib/utils';
 	import { RefreshCw, CheckCircle } from '@lucide/svelte';
 
 	interface ModalTransaction {
@@ -95,7 +100,15 @@
 		tabindex="-1"
 		style="top: {position.top}px; left: {position.left}px; width: 520px;"
 		onclick={(e) => e.stopPropagation()}
-		onkeydown={(e) => e.stopPropagation()}
+		onkeydown={(e) => {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				onClose();
+			} else {
+				e.stopPropagation();
+			}
+		}}
 		onwheel={handleModalTableWheel}
 		bind:clientHeight={modalHeight}
 	>
@@ -163,9 +176,9 @@
 											: tx.amount > 0
 												? 'positive'
 												: ''}"
-										title="{tx.amount < 0 ? '-' : ''}${formatCurrency(Math.abs(tx.amount))}"
+										title={formatCurrencyWithSymbol(tx.amount)}
 									>
-										{tx.amount < 0 ? '-' : ''}<bdi>$</bdi>{formatCurrency(Math.abs(tx.amount))}
+										{formatCurrencyWithSymbol(tx.amount)}
 									</td>
 								</tr>
 							{/each}

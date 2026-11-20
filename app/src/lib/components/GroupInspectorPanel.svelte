@@ -10,7 +10,11 @@
 		X
 	} from '@lucide/svelte';
 	import { type Category, type CategoryGroup } from '$lib/db';
-	import { formatCurrency, formatCurrencyWithSymbol, getGroupCompanionSettings } from '$lib/utils';
+	import {
+		evaluateMathExpression,
+		formatCurrencyWithSymbol,
+		getGroupCompanionSettings
+	} from '$lib/utils';
 	import InspectorCard from '$lib/components/InspectorCard.svelte';
 
 	interface Props {
@@ -160,7 +164,7 @@
 
 <!-- Target Section (Mirrors single category) -->
 <div
-	class="bg-indigo-550/[0.02] flex flex-col space-y-3 rounded-xl border border-indigo-950/20 p-3.5 font-sans"
+	class="flex flex-col space-y-3 rounded-xl border border-indigo-950/20 bg-indigo-500/[0.02] p-3.5 font-sans"
 >
 	<button
 		type="button"
@@ -191,7 +195,7 @@
 					<button
 						type="button"
 						onclick={() => (editingGroupTarget = true)}
-						class="bg-indigo-550/10 cursor-pointer rounded-lg border border-indigo-500/35 px-3 py-1.5 text-[10.5px] font-bold text-indigo-400 transition hover:bg-indigo-500/20"
+						class="cursor-pointer rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-3 py-1.5 text-[10.5px] font-bold text-indigo-400 transition hover:bg-indigo-500/20"
 					>
 						+ Set a Group Target
 					</button>
@@ -232,16 +236,19 @@
 									if (e.key === 'Enter') {
 										if (isSavingTarget) return;
 										isSavingTarget = true;
-										await onSaveGroupSettings(inspectorGroupId, {
-											targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
-											targetAmount:
-												groupTargetTypeInput === 'none'
-													? null
-													: parseFloat(groupTargetAmountInput) || 0
-										});
-										await new Promise((resolve) => setTimeout(resolve, 150));
-										editingGroupTarget = false;
-										isSavingTarget = false;
+										try {
+											await onSaveGroupSettings(inspectorGroupId, {
+												targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
+												targetAmount:
+													groupTargetTypeInput === 'none'
+														? null
+														: evaluateMathExpression(groupTargetAmountInput) || 0
+											});
+											await new Promise((resolve) => setTimeout(resolve, 150));
+											editingGroupTarget = false;
+										} finally {
+											isSavingTarget = false;
+										}
 									}
 								}}
 								class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 tabular-nums outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/50 disabled:opacity-60"
@@ -254,15 +261,21 @@
 						<button
 							type="button"
 							onclick={async () => {
+								if (isSavingTarget) return;
 								isSavingTarget = true;
-								await onSaveGroupSettings(inspectorGroupId, {
-									targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
-									targetAmount:
-										groupTargetTypeInput === 'none' ? null : parseFloat(groupTargetAmountInput) || 0
-								});
-								await new Promise((resolve) => setTimeout(resolve, 150));
-								editingGroupTarget = false;
-								isSavingTarget = false;
+								try {
+									await onSaveGroupSettings(inspectorGroupId, {
+										targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
+										targetAmount:
+											groupTargetTypeInput === 'none'
+												? null
+												: evaluateMathExpression(groupTargetAmountInput) || 0
+									});
+									await new Promise((resolve) => setTimeout(resolve, 150));
+									editingGroupTarget = false;
+								} finally {
+									isSavingTarget = false;
+								}
 							}}
 							disabled={isSavingTarget}
 							class="flex cursor-pointer items-center space-x-1.5 rounded-lg bg-indigo-500 px-4 py-1.5 text-[11px] font-bold tracking-wide text-white shadow-sm transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
@@ -293,7 +306,7 @@
 						<span class="text-xs font-semibold text-slate-400">{groupSettings.groupTargetType}</span
 						>
 						<span class="font-mono text-xs font-bold text-indigo-400 tabular-nums"
-							>${formatCurrency(groupSettings.groupTargetAmount || 0)}</span
+							>{formatCurrencyWithSymbol(groupSettings.groupTargetAmount || 0)}</span
 						>
 					</div>
 					<button
@@ -317,7 +330,7 @@
 
 <!-- Auto-Assign Section -->
 <div
-	class="bg-indigo-550/[0.02] flex flex-col space-y-3 rounded-xl border border-indigo-950/20 p-3.5 font-sans"
+	class="flex flex-col space-y-3 rounded-xl border border-indigo-950/20 bg-indigo-500/[0.02] p-3.5 font-sans"
 >
 	<button
 		type="button"
@@ -350,11 +363,11 @@
 						type="button"
 						onclick={() => onRunGroupAutoAssign('underfunded')}
 						disabled={isAssigningInProgress}
-						class="from-indigo-550 hover:to-violet-550 flex w-full cursor-pointer items-center justify-between rounded-xl border border-indigo-500/35 bg-gradient-to-r to-violet-600 px-3.5 py-2.5 text-[11px] font-black tracking-wider text-slate-100 uppercase shadow-md shadow-indigo-950/35 transition duration-150 hover:scale-[1.01] hover:from-indigo-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
+						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-indigo-500/35 bg-gradient-to-r from-indigo-500 to-violet-600 px-3.5 py-2.5 text-[11px] font-black tracking-wider text-slate-100 uppercase shadow-md shadow-indigo-950/35 transition duration-150 hover:scale-[1.01] hover:from-indigo-500 hover:to-violet-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
 					>
 						<span>Underfunded</span>
 						<span class="rounded-md bg-white/10 px-2 py-0.5 font-mono text-slate-100 tabular-nums"
-							>${formatCurrency(autoAssignOptionTotals.underfunded)}</span
+							>{formatCurrencyWithSymbol(autoAssignOptionTotals.underfunded)}</span
 						>
 					</button>
 				</div>
@@ -393,7 +406,9 @@
 							class="rounded-md bg-emerald-500/10 px-2 py-0.5 font-mono text-emerald-300 tabular-nums"
 							>{isCalculatingTotals
 								? '...'
-								: `-$${formatCurrency(autoAssignOptionTotals.reduce_overfunding || 0)}`}</span
+								: formatCurrencyWithSymbol(
+										-Math.abs(autoAssignOptionTotals.reduce_overfunding || 0)
+									)}</span
 						>
 					</button>
 				{/if}
@@ -417,7 +432,7 @@
 					class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
 				>
 					<span>Reset Assigned Amount</span>
-					<span class="font-mono text-slate-200 tabular-nums">$0.00</span>
+					<span class="font-mono text-slate-200 tabular-nums">{formatCurrencyWithSymbol(0)}</span>
 				</button>
 			</div>
 		</div>

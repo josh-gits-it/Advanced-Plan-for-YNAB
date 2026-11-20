@@ -48,18 +48,11 @@
 
 	// Parse amount input including math formulas (e.g. 50 + 25)
 	function parseAmount(val: string): number | null {
-		const cleaned = val
-			.replace(/,/g, '')
-			.replace(/[^0-9.+\-*/() ]/g, '')
-			.trim();
+		const cleaned = val.replace(/[^0-9.,'+\-*/() ]/g, '').trim();
 		if (!cleaned) return null;
 		const mathVal = evaluateMathExpression(cleaned);
 		if (mathVal !== null && !isNaN(mathVal) && mathVal > 0) {
 			return mathVal;
-		}
-		const num = parseFloat(cleaned);
-		if (!isNaN(num) && num > 0) {
-			return num;
 		}
 		return null;
 	}
@@ -377,8 +370,21 @@
 		aria-modal="true"
 		tabindex="-1"
 		style="top: {position.top}px; left: {position.left}px;"
-		onclick={(e) => e.stopPropagation()}
-		onkeydown={(e) => e.stopPropagation()}
+		onclick={(e) => {
+			if (!(e.target as HTMLElement)?.closest('.dropdown-container')) {
+				isDropdownOpen = false;
+			}
+			e.stopPropagation();
+		}}
+		onkeydown={(e) => {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				onClose();
+			} else {
+				e.stopPropagation();
+			}
+		}}
 		bind:clientHeight={modalHeight}
 	>
 		<form
@@ -444,6 +450,8 @@
 							isDropdownOpen = true;
 						}}
 						oninput={() => {
+							selectedTargetId = '';
+							selectedTargetName = '';
 							isDropdownOpen = true;
 							highlightedIndex = 0;
 						}}
@@ -513,9 +521,7 @@
 																? 'negative'
 																: 'zero'}"
 													>
-														{#if rtaAmount < 0}-<bdi>$</bdi>{formatCurrency(
-																Math.abs(rtaAmount)
-															)}{:else}<bdi>$</bdi>{formatCurrency(rtaAmount)}{/if}
+														{formatCurrencyWithSymbol(rtaAmount)}
 													</span>
 												</div>
 											</div>
@@ -552,9 +558,7 @@
 																	? 'negative'
 																	: 'zero'}"
 														>
-															{#if bal < 0}-<bdi>$</bdi>{formatCurrency(Math.abs(bal))}{:else}<bdi
-																	>$</bdi
-																>{formatCurrency(bal)}{/if}
+															{formatCurrencyWithSymbol(bal)}
 														</span>
 													</div>
 												</div>

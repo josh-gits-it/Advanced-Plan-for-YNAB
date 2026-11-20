@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { slide } from 'svelte/transition';
 	import { ChevronDown, ChevronRight, RefreshCw, Sparkles, X } from '@lucide/svelte';
-	import { formatCurrency, formatCurrencyWithSymbol, formatMonthHeader } from '$lib/utils';
+	import { formatCurrencyWithSymbol, formatMonthHeader } from '$lib/utils';
 
 	interface Props {
 		selectedCount: number;
@@ -58,7 +58,7 @@
 </div>
 
 <div
-	class="bg-indigo-550/[0.02] flex flex-col space-y-3 rounded-xl border border-indigo-950/20 p-3.5 font-sans"
+	class="flex flex-col space-y-3 rounded-xl border border-indigo-950/20 bg-indigo-500/[0.02] p-3.5 font-sans"
 >
 	<!-- Header (clickable) -->
 	<button
@@ -93,11 +93,11 @@
 						type="button"
 						onclick={() => onRunAutoAssign('underfunded')}
 						disabled={isAssigningInProgress}
-						class="from-indigo-550 hover:to-violet-550 flex w-full cursor-pointer items-center justify-between rounded-xl border border-indigo-500/35 bg-gradient-to-r to-violet-600 px-3.5 py-2.5 text-[11px] font-black tracking-wider text-slate-100 uppercase shadow-md shadow-indigo-950/35 transition duration-150 hover:scale-[1.01] hover:from-indigo-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
+						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-indigo-500/35 bg-gradient-to-r from-indigo-500 to-violet-600 px-3.5 py-2.5 text-[11px] font-black tracking-wider text-slate-100 uppercase shadow-md shadow-indigo-950/35 transition duration-150 hover:scale-[1.01] hover:from-indigo-500 hover:to-violet-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
 					>
 						<span>Underfunded</span>
 						<span class="rounded-md bg-white/10 px-2 py-0.5 font-mono text-slate-100 tabular-nums"
-							>${formatCurrency(autoAssignOptionTotals.underfunded)}</span
+							>{formatCurrencyWithSymbol(autoAssignOptionTotals.underfunded)}</span
 						>
 					</button>
 				</div>
@@ -136,7 +136,7 @@
 							class="rounded-md bg-emerald-500/10 px-2 py-0.5 font-mono text-emerald-300 tabular-nums"
 							>{isCalculatingTotals
 								? '...'
-								: `-$${formatCurrency(autoAssignOptionTotals.reduce_overfunding || 0)}`}</span
+								: formatCurrencyWithSymbol(-(autoAssignOptionTotals.reduce_overfunding || 0))}</span
 						>
 					</button>
 				{/if}
@@ -160,7 +160,7 @@
 					class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
 				>
 					<span>Reset Assigned Amount</span>
-					<span class="font-mono text-slate-200 tabular-nums">$0.00</span>
+					<span class="font-mono text-slate-200 tabular-nums">{formatCurrencyWithSymbol(0)}</span>
 				</button>
 			</div>
 
