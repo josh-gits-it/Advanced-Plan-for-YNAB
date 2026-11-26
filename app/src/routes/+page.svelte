@@ -461,41 +461,15 @@
 	let isAssigningInProgress = $state(false);
 
 	// Target Settings & Editor states (Read-only status HUD active)
-	let _showInspectorDetails = $state(false);
 	let isTargetSectionOpen = $state(true);
 	let isAutoAssignSectionOpen = $state(true);
 	let currentTheme = $state<'light' | 'dark' | 'system'>('system');
-	let showThemeMenu = $state(false);
-	let isChangingTheme = $state(false);
 	let targetThemeColor = $state<'light' | 'dark'>('dark');
 	let activeAssignModalMonth = $state<string | null>(null);
 	let activeNoteModalMonth = $state<string | null>(null);
 	let editingNoteText = $state<string>('');
 	let showSettingsModal = $state(false);
 	let showRecentMovesModal = $state(false);
-
-	function _changeTheme(theme: 'light' | 'dark' | 'system') {
-		if (typeof window !== 'undefined') {
-			let resolved: 'light' | 'dark';
-			if (theme === 'system') {
-				const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-				resolved = prefersDark ? 'dark' : 'light';
-			} else {
-				resolved = theme;
-			}
-			targetThemeColor = resolved;
-		}
-
-		isChangingTheme = true;
-
-		setTimeout(() => {
-			currentTheme = theme;
-
-			setTimeout(() => {
-				isChangingTheme = false;
-			}, 450);
-		}, 180);
-	}
 
 	$effect(() => {
 		if (import.meta.env.DEV && typeof window !== 'undefined') {
@@ -560,7 +534,6 @@
 		}
 	});
 
-	let _isFullscreenGrid = $state(false);
 	let tableWrapperHeight = $state(0);
 	let tableWrapperWidth = $state(0);
 	let tableScrollContainer = $state<HTMLDivElement | null>(null);
@@ -749,13 +722,10 @@
 		};
 	});
 
-	let _isResizingCategoryCol = $state(false);
-
 	function handleCategoryResizeStart(e: MouseEvent) {
 		e.preventDefault();
 		e.stopPropagation();
 		cleanupCategoryResize?.();
-		_isResizingCategoryCol = true;
 
 		const startX = e.clientX;
 		const startWidth = categoryColumnWidth;
@@ -777,7 +747,6 @@
 		}
 
 		function onMouseUp() {
-			_isResizingCategoryCol = false;
 			localStorage.setItem('ynab_category_column_width', preferredCategoryColumnWidth.toString());
 			cleanup();
 		}
@@ -792,7 +761,6 @@
 		e.preventDefault();
 		e.stopPropagation();
 		cleanupCategoryResize?.();
-		_isResizingCategoryCol = true;
 
 		const startX = e.touches[0].clientX;
 		const startWidth = categoryColumnWidth;
@@ -815,7 +783,6 @@
 		}
 
 		function onTouchEnd() {
-			_isResizingCategoryCol = false;
 			localStorage.setItem('ynab_category_column_width', preferredCategoryColumnWidth.toString());
 			cleanup();
 		}
@@ -834,7 +801,6 @@
 	let anchorMonthStr = $state(getInitialMonthFromUrl() || currentMonthStr);
 	let isTransitioningView = $state(false);
 	let isLayoutReflowing = $state(false);
-	let _isInspectorLoading = $state(false);
 	let hasAutoAligned = $state(false);
 	let sliderValue = $derived(allMonths.indexOf(anchorMonthStr));
 
@@ -1532,20 +1498,16 @@
 				if (isMobileMode) {
 					// Instantly set width on mobile synchronously to avoid layout thrashing and flashing
 					animatedInspectorWidth.set(maxInspectorWidth, { duration: 0 });
-					_isInspectorLoading = false;
 				} else {
 					// Defer start of open width tween to allow Svelte DOM updates and browser layout to settle
 					setTimeout(() => {
 						if ((selectedCategoryIds.size > 0 || selectedGroupId !== null) && selectedMonth) {
-							animatedInspectorWidth.set(maxInspectorWidth, { duration }).then(() => {
-								_isInspectorLoading = false;
-							});
+							animatedInspectorWidth.set(maxInspectorWidth, { duration });
 						}
 					}, 50);
 				}
 				isSlidingClosed = false;
 			} else {
-				_isInspectorLoading = false;
 				const duration = isMobileMode ? 0 : 1000;
 				isTransitioningView = true;
 				isSlidingClosed = false;
@@ -3094,7 +3056,6 @@
 	}
 
 	function handleCellFocus(e: FocusEvent, categoryId: string, month: string) {
-		_isInspectorLoading = true;
 		activeEditingCell = { categoryId, month };
 		const targetInput = e.currentTarget as HTMLInputElement;
 		const rawVal = targetInput.value.replace(/[^0-9.,'+\-*/() ]/g, '');
@@ -3337,7 +3298,6 @@
 	let showTxModal = $state(false);
 	let selectedCategoryName = $state('');
 	let selectedTxMonth = $state('');
-	let _selectedActivityVal = $state(0);
 	let modalTransactions = $state<
 		Array<{
 			id?: string;
@@ -3416,7 +3376,6 @@
 		activeTargetElement = targetElement || null;
 		selectedCategoryName = name;
 		selectedTxMonth = monthStr;
-		_selectedActivityVal = activityVal;
 		showTxModal = true;
 
 		isLoadingTransactions = true;
@@ -3634,7 +3593,6 @@
 				const parentIds = [...new Set(subTxs.map((st) => st.transaction_id))];
 				const parentsRaw = await db.transactions.bulkGet(parentIds);
 				if (requestSeq !== txModalRequestSeq) return;
-				if (requestSeq !== txModalRequestSeq) return;
 				const parents = parentsRaw.filter((p): p is Transaction => p !== undefined);
 				const parentMap = new Map(parents.map((p) => [p.id, p]));
 
@@ -3707,7 +3665,6 @@
 
 			// C. Query scheduled transactions from pre-calculated memory array if enabled
 			let mappedSchedTxs: typeof modalTransactions = [];
-			let matchedSchedSubTxs: typeof modalTransactions = [];
 
 			if (settingsService.enableScheduledInActivity || includeScheduled) {
 				const matches = budgetRepository.scheduledTransactions.filter(
@@ -3744,12 +3701,7 @@
 			// D. Combine, deduplicate by rowKey/ID, and sort
 			const seenTxIds = new Set<string>();
 			const results: typeof modalTransactions = [];
-			for (const tx of [
-				...mappedSchedTxs,
-				...mappedRegularTxs,
-				...matchedSubTxs,
-				...matchedSchedSubTxs
-			]) {
+			for (const tx of [...mappedSchedTxs, ...mappedRegularTxs, ...matchedSubTxs]) {
 				const dedupKey = tx.rowKey || tx.id;
 				if (dedupKey) {
 					if (seenTxIds.has(dedupKey)) continue;
@@ -3998,9 +3950,7 @@
 					return sum + (b ? b.budgeted : 0);
 				}, 0);
 
-				underfunded = roundToCent(
-					Math.max(0, groupSettings.groupTargetAmount - currentlyAssigned)
-				);
+				underfunded = roundToCent(Math.max(0, groupSettings.groupTargetAmount - currentlyAssigned));
 				reduce_overfunding = roundToCent(
 					Math.max(0, currentlyAssigned - groupSettings.groupTargetAmount)
 				);
@@ -4023,7 +3973,6 @@
 	});
 
 	function handleSelectCellRowClick(catId: string, monthStr: string) {
-		_isInspectorLoading = true;
 		if (selectedMonth !== monthStr) {
 			isTransitioningView = true;
 		}
@@ -4041,7 +3990,6 @@
 
 	function handleSelectCell(catId: string, monthStr: string, checked: boolean) {
 		if (checked) {
-			_isInspectorLoading = true;
 			if (selectedMonth !== monthStr) {
 				isTransitioningView = true;
 				selectedMonth = monthStr;
@@ -4074,7 +4022,6 @@
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
 
-		_isInspectorLoading = true;
 		const isDifferentMonth = selectedMonth !== monthStr;
 		if (isDifferentMonth) {
 			isTransitioningView = true;
@@ -4120,7 +4067,6 @@
 
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length > 0) {
-			_isInspectorLoading = true;
 			selectedMonth = monthStr;
 			selectedGroupId = null; // Clear group inspector selection
 			selectedCategoryIds = new Set(groupCats.map((c) => c.category_id));
@@ -4132,7 +4078,6 @@
 	function handleSelectAllMonth(monthStr: string, checked: boolean) {
 		const visibleCats = getVisibleCategories();
 		if (checked) {
-			_isInspectorLoading = true;
 			if (selectedMonth !== monthStr) {
 				isTransitioningView = true;
 			}
@@ -4236,7 +4181,6 @@
 	}
 
 	function handleSelectGroupInspector(groupId: string, monthStr: string) {
-		_isInspectorLoading = true;
 		if (selectedMonth !== monthStr) {
 			isTransitioningView = true;
 		}
@@ -4590,12 +4534,6 @@
 				activeNoteModalMonth = null;
 			}
 		}
-		if (showThemeMenu) {
-			const target = e.target as HTMLElement;
-			if (!target.closest('[data-theme-container]')) {
-				showThemeMenu = false;
-			}
-		}
 		if (showMonthPicker) {
 			const target = e.target as HTMLElement;
 			if (!target.closest('[data-month-picker-container]')) {
@@ -4695,9 +4633,6 @@
 			} else if (activeAssignModalMonth !== null) {
 				e.preventDefault();
 				activeAssignModalMonth = null;
-			} else if (showThemeMenu) {
-				e.preventDefault();
-				showThemeMenu = false;
 			} else if (showMonthPicker) {
 				e.preventDefault();
 				showMonthPicker = false;
@@ -4862,6 +4797,8 @@
 										/>
 										{#if searchQuery}
 											<button
+												type="button"
+												aria-label="Clear search"
 												onclick={() => (searchQuery = '')}
 												class="absolute top-2.5 right-2 text-slate-400 hover:text-slate-200"
 											>
@@ -5543,7 +5480,7 @@
 												class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"
 											>
 												<div class="budget-table-cell-edit-category-label">
-													<button title="Uncategorized Transactions" class="truncate"
+													<button type="button" title="Uncategorized Transactions" class="truncate"
 														>Uncategorized Transactions</button
 													>
 												</div>
@@ -6214,11 +6151,9 @@
 																}}
 															>
 																<span
-																	class="user-data currency tabular-nums {budget.activity === 0
+																	class="user-data currency tabular-nums {budget.activity <= 0
 																		? 'zero'
-																		: budget.activity < 0
-																			? 'zero'
-																			: ''} font-medium"
+																		: ''} font-medium"
 																>
 																	{formatCurrencyWithSymbol(budget.activity)}
 																</span>
@@ -6399,7 +6334,7 @@
 		syncStatus={emberSyncStatus}
 		errorMessage={emberSyncError || emberSync.errorMessage}
 		{targetThemeColor}
-		{isChangingTheme}
+		isChangingTheme={false}
 		onRetry={() => {
 			emberSync.requestBudget();
 			isInitialLoading = true;
