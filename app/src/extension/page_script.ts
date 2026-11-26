@@ -25,7 +25,6 @@ import {
 	navigateToTransaction,
 	refreshNativeRoute,
 	registerDevtoolsDiagnostics,
-	runUndoRedoDiagnostic,
 	transitionToNativeMonth,
 	triggerNativeSync
 } from './bridge/navigationAndDiagnostics';
@@ -519,64 +518,6 @@ const OriginalFetch = window.fetch;
 };
 
 // ─── Forward catalog response to the content script ──────────────────────────
-
-function openNativeRecentMoves(): boolean {
-	try {
-		const selectors = [
-			'button.budget-toolbar-open-recent-moves',
-			'.recent-moves-open-modal-container button',
-			'.budget-header-item--recent-moves button',
-			'button.budget-header-recent-moves',
-			'button.recent-moves-button',
-			'button.recent-moves',
-			'.js-recent-moves-button',
-			'.budget-header-recent-moves button'
-		];
-		for (const sel of selectors) {
-			const btn = document.querySelector(sel) as HTMLButtonElement | null;
-			if (btn) {
-				btn.click();
-				return true;
-			}
-		}
-		const buttons = Array.from(document.querySelectorAll('button'));
-		for (const btn of buttons) {
-			const text = (btn.textContent || '').trim().toLowerCase();
-			const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-			const title = (btn.getAttribute('title') || '').toLowerCase();
-			if (
-				text.includes('recent moves') ||
-				aria.includes('recent moves') ||
-				title.includes('recent moves')
-			) {
-				btn.click();
-				return true;
-			}
-		}
-		const useElems = Array.from(document.querySelectorAll('use'));
-		for (const use of useElems) {
-			const href = use.getAttribute('href') || '';
-			if (
-				href.includes('recent_moves') ||
-				href.includes('history') ||
-				href.includes('clock') ||
-				href.includes('clock_arrow_back')
-			) {
-				const btn = use.closest('button');
-				if (btn) {
-					btn.click();
-					return true;
-				}
-			}
-		}
-	} catch (e: any) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Error clicking Recent Moves button:`,
-			e.message
-		);
-	}
-	return false;
-}
 
 function getPropertyValue(model: any, field: string): any {
 	if (!model) return null;
@@ -1138,9 +1079,6 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 			deviceKnowledge = responseData.current_device_knowledge;
 		}
 	}
-
-	// Synced budgetKnowledge with incoming server/device response values
-	syncYnabDeviceKnowledge(responseData, syncType);
 
 	const hasData =
 		masterCategories.length > 0 ||
@@ -1716,8 +1654,6 @@ function markNativeUndoStart() {
 
 function handleFetchBudget(requestedBudgetId?: string) {
 	hasSvelteListenerConnected = true;
-	// Restore YNAB's native device knowledge from LocalStorage on page load/action
-	restoreYnabDeviceKnowledge();
 	tryHookUndoRedo();
 
 	const activeBudget = requestedBudgetId || extractBudgetVersionFromPage();
@@ -2443,10 +2379,12 @@ function handleApplyNativeBatchWrite(payload: any) {
 						}
 
 						// Ensure target.budgeted is explicitly set to targetBudgetedMilliunits on the Ember entity
-						if (typeof (target as any).set === 'function') {
-							(target as any).set('budgeted', targetBudgetedMilliunits);
-						} else {
-							(target as any).budgeted = targetBudgetedMilliunits;
+						if ((target as any).budgeted !== targetBudgetedMilliunits) {
+							if (typeof (target as any).set === 'function') {
+								(target as any).set('budgeted', targetBudgetedMilliunits);
+							} else {
+								(target as any).budgeted = targetBudgetedMilliunits;
+							}
 						}
 						appliedCount++;
 					} else if (type === 'note') {
@@ -2524,6 +2462,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 						const targetDateObj = toYnabDate(gTargetMonth);
 
 						// 1. Invoke native CategoryEditor if available
+						let appliedViaEditor = false;
 						if (typeof cat.getCategoryEditor === 'function') {
 							try {
 								const editor = cat.getCategoryEditor(budgetMonthDate);
@@ -2532,7 +2471,10 @@ function handleApplyNativeBatchWrite(payload: any) {
 										editor.budgetMonth = budgetMonthDate;
 									}
 									if (gType === null) {
-										if (typeof editor.clearTarget === 'function') editor.clearTarget();
+										if (typeof editor.clearTarget === 'function') {
+											editor.clearTarget();
+											appliedViaEditor = true;
+										}
 									} else if (typeof editor.createOrUpdateTargetByType === 'function') {
 										editor.createOrUpdateTargetByType(
 											gType,
@@ -2548,12 +2490,14 @@ function handleApplyNativeBatchWrite(payload: any) {
 										} else if ('goalNeedsWholeAmount' in editor) {
 											editor.goalNeedsWholeAmount = gWholeAmount;
 										}
+										appliedViaEditor = true;
 									}
-									if (typeof editor.saveChanges === 'function') {
+									if (appliedViaEditor && typeof editor.saveChanges === 'function') {
 										editor.saveChanges();
 									}
 								}
 							} catch (editorErr) {
+								appliedViaEditor = false;
 								console.warn(
 									`[${getTimestamp()}] [Advanced Plan] Category editor failed, falling back to direct setters:`,
 									editorErr
@@ -2561,50 +2505,52 @@ function handleApplyNativeBatchWrite(payload: any) {
 							}
 						}
 
-						// 2. Direct Ember model setters & properties
-						if (typeof cat.setGoalType === 'function') {
-							cat.setGoalType(gType);
-							cat.setGoalTargetAmount(gTarget);
-							cat.setGoalTargetDate(targetDateObj);
-							cat.setGoalNeedsWholeAmount(gWholeAmount);
-							if (typeof cat.setMonthlyFunding === 'function') {
-								cat.setMonthlyFunding(gType === 'MF' ? gTarget : 0);
+						// 2. Direct Ember model setters & properties (fallback when CategoryEditor did not apply)
+						if (!appliedViaEditor) {
+							if (typeof cat.setGoalType === 'function') {
+								cat.setGoalType(gType);
+								cat.setGoalTargetAmount(gTarget);
+								cat.setGoalTargetDate(targetDateObj);
+								cat.setGoalNeedsWholeAmount(gWholeAmount);
+								if (typeof cat.setMonthlyFunding === 'function') {
+									cat.setMonthlyFunding(gType === 'MF' ? gTarget : 0);
+								} else {
+									cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
+								}
+								if (budgetMonthDate) {
+									if (typeof cat.setGoalCreatedOn === 'function')
+										cat.setGoalCreatedOn(budgetMonthDate);
+									else if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
+									else cat.goalCreatedOn = budgetMonthDate;
+								} else if (gType === null) {
+									if (typeof cat.setGoalCreatedOn === 'function') cat.setGoalCreatedOn(null);
+									else if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
+									else cat.goalCreatedOn = null;
+								}
+								if (typeof cat.setGoalCadence === 'function') cat.setGoalCadence(gCadence);
+								else cat.goalCadence = gCadence;
+								if (typeof cat.setGoalCadenceFrequency === 'function')
+									cat.setGoalCadenceFrequency(gCadenceFreq);
+								else cat.goalCadenceFrequency = gCadenceFreq;
+								if (typeof cat.setGoalDay === 'function') cat.setGoalDay(gDay);
+								else cat.goalDay = gDay;
 							} else {
+								cat.goalType = gType;
+								cat.goalTargetAmount = gTarget;
 								cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
+								cat.goalTargetDate = targetDateObj;
+								cat.goalNeedsWholeAmount = gWholeAmount;
+								if (budgetMonthDate) {
+									if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
+									else cat.goalCreatedOn = budgetMonthDate;
+								} else if (gType === null) {
+									if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
+									else cat.goalCreatedOn = null;
+								}
+								cat.goalCadence = gCadence;
+								cat.goalCadenceFrequency = gCadenceFreq;
+								cat.goalDay = gDay;
 							}
-							if (budgetMonthDate) {
-								if (typeof cat.setGoalCreatedOn === 'function')
-									cat.setGoalCreatedOn(budgetMonthDate);
-								else if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
-								else cat.goalCreatedOn = budgetMonthDate;
-							} else if (gType === null) {
-								if (typeof cat.setGoalCreatedOn === 'function') cat.setGoalCreatedOn(null);
-								else if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
-								else cat.goalCreatedOn = null;
-							}
-							if (typeof cat.setGoalCadence === 'function') cat.setGoalCadence(gCadence);
-							else cat.goalCadence = gCadence;
-							if (typeof cat.setGoalCadenceFrequency === 'function')
-								cat.setGoalCadenceFrequency(gCadenceFreq);
-							else cat.goalCadenceFrequency = gCadenceFreq;
-							if (typeof cat.setGoalDay === 'function') cat.setGoalDay(gDay);
-							else cat.goalDay = gDay;
-						} else {
-							cat.goalType = gType;
-							cat.goalTargetAmount = gTarget;
-							cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
-							cat.goalTargetDate = targetDateObj;
-							cat.goalNeedsWholeAmount = gWholeAmount;
-							if (budgetMonthDate) {
-								if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
-								else cat.goalCreatedOn = budgetMonthDate;
-							} else if (gType === null) {
-								if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
-								else cat.goalCreatedOn = null;
-							}
-							cat.goalCadence = gCadence;
-							cat.goalCadenceFrequency = gCadenceFreq;
-							cat.goalDay = gDay;
 						}
 
 						touchedCategoryIds.add(categoryId);
@@ -3072,10 +3018,6 @@ function handleApplyNativeWrite(payload: any) {
 	handleApplyNativeBatchWrite([payload]);
 }
 
-function syncYnabDeviceKnowledge(_result: any, _syncType = 'delta') {
-	// No-op: Native YNAB handles device knowledge sync natively when using Option A.
-}
-
 function autoTombstoneMoneyMovements(reqData: any): boolean {
 	if (!reqData || !reqData.changed_entities) {
 		return false;
@@ -3247,87 +3189,6 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 	return false;
 }
 
-function restoreYnabDeviceKnowledge() {
-	// No-op: Native YNAB handles device knowledge restore natively.
-}
-
-function _pushToEmberStore(result: any, _isOptimistic = false): boolean {
-	tryHookUndoRedo();
-	if (notifyUndoRedoState) {
-		setTimeout(() => notifyUndoRedoState!('pushToEmberStore'), 0);
-	}
-	try {
-		const owner = getEmberOwner();
-		const budgetSvc = owner?.lookup('service:budget');
-		const bvm = budgetSvc?.budgetViewModel;
-		const em = bvm?.getEntityManager();
-
-		// Update YNAB native shared library device knowledge to keep in sync with server changes
-		if (em && result) {
-			syncYnabDeviceKnowledge(result);
-		}
-
-		if (em && result && result.changed_entities) {
-			const entities = result.changed_entities;
-			cacheBudgetedValues(entities.be_monthly_subcategory_budgets);
-
-			// Map of collection name to entityType string.
-			// MCBs are included here so native YNAB edits (and their Undo responses)
-			// correctly update Ember's store. AP budget edits now bypass this path
-			// entirely — they go through the native Ember mutation in handleSyncDelta.
-			const typeMap: Record<string, string> = {
-				be_master_categories: 'masterCategory',
-				be_subcategories: 'subCategory',
-				be_monthly_subcategory_budgets: 'monthlySubCategoryBudget',
-				be_monthly_subcategory_budget_calculations: 'monthlySubCategoryBudgetCalculation',
-				be_monthly_budgets: 'monthlyBudget',
-				be_monthly_budget_calculations: 'monthlyBudgetCalculation',
-				be_money_movements: 'moneyMovement',
-				be_money_movement_groups: 'moneyMovementGroup'
-			};
-
-			// We merge everything inside a single transactional changeset
-			em.performAsSingleChangeSet(() => {
-				for (const [collName, entityType] of Object.entries(typeMap)) {
-					const items = entities[collName];
-					if (Array.isArray(items)) {
-						for (const item of items) {
-							if (item && item.id) {
-								try {
-									em.mergeEntityFromServerObject(entityType, item);
-								} catch (mergeErr: any) {
-									console.error(
-										`[${getTimestamp()}] [Advanced Plan Bridge] Failed to merge ${entityType} ${item.id}:`,
-										mergeErr.message
-									);
-								}
-							}
-						}
-					}
-				}
-			});
-
-			// Notify native budget table of the size/calculations change
-			if (budgetSvc && typeof budgetSvc.triggerBudgetTableResized === 'function') {
-				try {
-					budgetSvc.triggerBudgetTableResized();
-				} catch {}
-			}
-
-			// Automatically schedule diagnostic scan post-merge
-			setTimeout(runUndoRedoDiagnostic, 100);
-
-			return true;
-		}
-	} catch (e: any) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Failed to push to Ember store:`,
-			e.message
-		);
-	}
-	return false;
-}
-
 // ─── Message listener ─────────────────────────────────────────────────────────
 
 const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
@@ -3340,11 +3201,9 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	'GET_UNDO_REDO_STATE',
 	'TRIGGER_NATIVE_UNDO',
 	'TRIGGER_NATIVE_REDO',
-	'TRIGGER_RECENT_MOVES',
 	'GET_RECENT_MOVES',
 	'TRIGGER_NATIVE_REFRESH',
-	'NAVIGATE_TO_TRANSACTION',
-	'NAVIGATE_TO_URL'
+	'NAVIGATE_TO_TRANSACTION'
 ]);
 
 // YNAB entity IDs are usually UUIDs, but materialized scheduled transactions carry
@@ -3483,11 +3342,14 @@ window.addEventListener('message', (event) => {
 				e.message
 			);
 		}
-	} else if (type === 'TRIGGER_RECENT_MOVES') {
-		openNativeRecentMoves();
 	} else if (type === 'GET_RECENT_MOVES') {
 		const data = getRecentMovesData();
-		bridgePostMessage({ namespace: NAMESPACE, type: 'GET_RECENT_MOVES_RESPONSE', payload: data });
+		bridgePostMessage({
+			namespace: NAMESPACE,
+			type: 'GET_RECENT_MOVES_RESPONSE',
+			requestId: payload?.requestId,
+			payload: data
+		});
 	} else if (type === 'TRIGGER_NATIVE_REFRESH') {
 		const { targetMonth, hasEdits } = payload || {};
 		// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] TRIGGER_NATIVE_REFRESH received. targetMonth:`, targetMonth, 'hasEdits:', hasEdits);
@@ -3521,35 +3383,6 @@ window.addEventListener('message', (event) => {
 			return;
 		}
 		navigateToTransaction(accountId ?? '', transactionId);
-	} else if (type === 'NAVIGATE_TO_URL') {
-		// Posted by content.ts when the user clicks an account row from within Advanced Plan.
-		// Ember's internal router state still believes it is on that account route (we only used
-		// replaceState to change the URL bar, never a real router transition), so a normal click
-		// would be a silent no-op.  We force a genuine router.transitionTo here so Ember
-		// re-enters the route, resets is-selected, and the URL bar updates correctly.
-		const { url } = payload || {};
-		if (typeof url === 'string' && url.startsWith('/') && !url.startsWith('//')) {
-			const owner = getEmberOwner();
-			const router =
-				owner?.lookup('service:router') ||
-				owner?.lookup('service:ynab-router') ||
-				owner?.lookup('router:main');
-			if (router && typeof router.transitionTo === 'function') {
-				try {
-					router.transitionTo(url);
-				} catch (e) {
-					// transitionTo with a URL string can fail in older Ember builds —
-					// fall back to direct browser navigation which will trigger a full
-					// Ember route resolution via the URL.
-					console.warn(
-						`[${getTimestamp()}] [Advanced Plan Bridge] NAVIGATE_TO_URL transitionTo failed, falling back to replaceState:`,
-						e
-					);
-					window.history.replaceState(null, '', url);
-					window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
-				}
-			}
-		}
 	}
 });
 

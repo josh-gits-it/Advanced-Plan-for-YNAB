@@ -321,18 +321,6 @@ export function getEmberOwner(): any {
 		return null;
 	}
 
-	// Global properties scan
-	for (const key of Object.keys(window)) {
-		try {
-			const val = (window as any)[key];
-			const owner = getOwnerFromObject(val);
-			if (owner) {
-				cachedEmberOwner = owner;
-				return owner;
-			}
-		} catch {}
-	}
-
 	// Inner helper to check a DOM element for the Ember owner
 	function checkElementForOwner(el: any): any {
 		if (!el) return null;
@@ -406,6 +394,18 @@ export function getEmberOwner(): any {
 			}
 		}
 	} catch {}
+
+	// 6. Fallback: scan global window properties
+	for (const key of Object.keys(window)) {
+		try {
+			const val = (window as any)[key];
+			const owner = getOwnerFromObject(val);
+			if (owner) {
+				cachedEmberOwner = owner;
+				return owner;
+			}
+		} catch {}
+	}
 
 	return null;
 }
