@@ -255,6 +255,13 @@
 
 	// 1. Reactive state populated directly from budgetRepository (Svelte 5 Runes)
 	let categories = $derived(budgetRepository.categories);
+	let categoryByIdMap = $derived.by(() => {
+		const map = new Map<string, Category>();
+		for (const c of categories) {
+			map.set(c.category_id, c);
+		}
+		return map;
+	});
 	let groups = $derived(budgetRepository.groups);
 	let monthlyBudgets = $derived(budgetRepository.monthlyBudgets);
 	let syncQueue = $derived(budgetRepository.syncQueue);
@@ -646,10 +653,14 @@
 	let emberSyncStatus = $state(emberSync.status);
 	let emberSyncError = $state(emberSync.errorMessage);
 
-	emberSync.onStatusChange = (status, errorMsg) => {
+	const handleEmberSyncStatusChange: NonNullable<typeof emberSync.onStatusChange> = (
+		status,
+		errorMsg
+	) => {
 		emberSyncStatus = status;
 		emberSyncError = errorMsg;
 	};
+	emberSync.onStatusChange = handleEmberSyncStatusChange;
 
 	$effect(() => {
 		const ready = categories.length > 0 && groups.length > 0 && allMonths.length > 0;
@@ -710,6 +721,16 @@
 		Math.max(minCategoryColWidth, Math.min(preferredCategoryColumnWidth, maxCategoryColWidth))
 	);
 
+	let recentMovesScrollInterval: ReturnType<typeof setInterval> | null = null;
+	let cleanupCategoryResize: (() => void) | null = null;
+
+	function clearRecentMovesScrollInterval() {
+		if (recentMovesScrollInterval !== null) {
+			clearInterval(recentMovesScrollInterval);
+			recentMovesScrollInterval = null;
+		}
+	}
+
 	onMount(() => {
 		const stored = localStorage.getItem('ynab_category_column_width');
 		if (stored) {
@@ -718,6 +739,14 @@
 				preferredCategoryColumnWidth = parsed;
 			}
 		}
+
+		return () => {
+			clearRecentMovesScrollInterval();
+			cleanupCategoryResize?.();
+			if (emberSync.onStatusChange === handleEmberSyncStatusChange) {
+				emberSync.onStatusChange = undefined;
+			}
+		};
 	});
 
 	let _isResizingCategoryCol = $state(false);
@@ -725,6 +754,7 @@
 	function handleCategoryResizeStart(e: MouseEvent) {
 		e.preventDefault();
 		e.stopPropagation();
+		cleanupCategoryResize?.();
 		_isResizingCategoryCol = true;
 
 		const startX = e.clientX;
@@ -738,13 +768,21 @@
 			);
 		}
 
+		function cleanup() {
+			window.removeEventListener('mousemove', onMouseMove);
+			window.removeEventListener('mouseup', onMouseUp);
+			if (cleanupCategoryResize === cleanup) {
+				cleanupCategoryResize = null;
+			}
+		}
+
 		function onMouseUp() {
 			_isResizingCategoryCol = false;
 			localStorage.setItem('ynab_category_column_width', preferredCategoryColumnWidth.toString());
-			window.removeEventListener('mousemove', onMouseMove);
-			window.removeEventListener('mouseup', onMouseUp);
+			cleanup();
 		}
 
+		cleanupCategoryResize = cleanup;
 		window.addEventListener('mousemove', onMouseMove);
 		window.addEventListener('mouseup', onMouseUp);
 	}
@@ -753,6 +791,7 @@
 		if (e.touches.length !== 1) return;
 		e.preventDefault();
 		e.stopPropagation();
+		cleanupCategoryResize?.();
 		_isResizingCategoryCol = true;
 
 		const startX = e.touches[0].clientX;
@@ -767,13 +806,21 @@
 			);
 		}
 
+		function cleanup() {
+			window.removeEventListener('touchmove', onTouchMove);
+			window.removeEventListener('touchend', onTouchEnd);
+			if (cleanupCategoryResize === cleanup) {
+				cleanupCategoryResize = null;
+			}
+		}
+
 		function onTouchEnd() {
 			_isResizingCategoryCol = false;
 			localStorage.setItem('ynab_category_column_width', preferredCategoryColumnWidth.toString());
-			window.removeEventListener('touchmove', onTouchMove);
-			window.removeEventListener('touchend', onTouchEnd);
+			cleanup();
 		}
 
+		cleanupCategoryResize = cleanup;
 		window.addEventListener('touchmove', onTouchMove, { passive: false });
 		window.addEventListener('touchend', onTouchEnd);
 	}
@@ -3608,7 +3655,7 @@
 
 						let payeeName = parent.payee || 'Split Transaction';
 						if (isGroup) {
-							const cat = categories.find((c) => c.category_id === st.category_id);
+							const cat = st.category_id ? categoryByIdMap.get(st.category_id) : undefined;
 							if (cat) payeeName = `[${cat.name}] ${payeeName}`;
 						}
 
@@ -3636,7 +3683,7 @@
 			const mappedRegularTxs = dedupedRegularTxs.map((t) => {
 				let payeeName = t.payee || 'Transaction';
 				if (isGroup) {
-					const cat = categories.find((c) => c.category_id === t.category_id);
+					const cat = t.category_id ? categoryByIdMap.get(t.category_id) : undefined;
 					if (cat) payeeName = `[${cat.name}] ${payeeName}`;
 				}
 				const accountName =
@@ -3673,7 +3720,7 @@
 						t.payee ||
 						(t.isSubtransaction ? 'Scheduled Split Transaction' : 'Scheduled Transaction');
 					if (isGroup) {
-						const cat = categories.find((c) => c.category_id === t.category_id);
+						const cat = t.category_id ? categoryByIdMap.get(t.category_id) : undefined;
 						if (cat) payeeName = `[${cat.name}] ${payeeName}`;
 					}
 					const accountName = t.account_id
@@ -3859,18 +3906,6 @@
 		);
 	}
 
-	let autoAssignOptionTotals = $state<Record<string, number>>({
-		underfunded: 0,
-		assigned_last: 0,
-		spent_last: 0,
-		avg_assigned: 0,
-		avg_spent: 0,
-		reset_available: 0,
-		reset_assigned: 0,
-		reduce_overfunding: 0
-	});
-	let isCalculatingTotals = $state(false);
-
 	function calculateBulkAutoAssignTotal(catIds: string[], month: string, option: string): number {
 		let total = 0;
 		for (const catId of catIds) {
@@ -3880,7 +3915,7 @@
 				// Prevent failure, default to 0 for this category
 			}
 		}
-		return parseFloat(total.toFixed(2));
+		return roundToCent(total);
 	}
 
 	let headerAutoAssignTotals = $derived.by(() => {
@@ -3912,13 +3947,13 @@
 
 	// Target synchronization effect removed to reflect read-only target status view
 
-	$effect(() => {
+	let autoAssignOptionTotals: Record<string, number> = $derived.by(() => {
 		const month = selectedMonth;
 		const catIds =
 			selectedCategoryIds.size > 0
 				? Array.from(selectedCategoryIds).filter((catId) => {
 						if (!month) return false;
-						const cat = categories.find((c) => c.category_id === catId);
+						const cat = categoryByIdMap.get(catId);
 						return cat ? !isGroupBudgeted(cat.group_id, month) : false;
 					})
 				: selectedGroupId
@@ -3926,57 +3961,11 @@
 							.filter((c) => c.group_id === selectedGroupId && !c.hidden && !c.deleted)
 							.map((c) => c.category_id)
 					: [];
-		const _trigger = categories; // Explicit dependency trigger for target updates!
-		const _triggerBudgets = monthlyBudgets; // Explicit dependency trigger for budget updates!
+		void categories; // Explicit dependency trigger for target updates!
+		void monthlyBudgets; // Explicit dependency trigger for budget updates!
 
-		if (month && catIds.length > 0) {
-			isCalculatingTotals = true;
-
-			let underfunded = calculateBulkAutoAssignTotal(catIds, month, 'underfunded');
-			const assigned_last = calculateBulkAutoAssignTotal(catIds, month, 'assigned_last');
-			const spent_last = calculateBulkAutoAssignTotal(catIds, month, 'spent_last');
-			const avg_assigned = calculateBulkAutoAssignTotal(catIds, month, 'avg_assigned');
-			const avg_spent = calculateBulkAutoAssignTotal(catIds, month, 'avg_spent');
-			const reset_available = calculateBulkAutoAssignTotal(catIds, month, 'reset_available');
-			const reset_assigned = calculateBulkAutoAssignTotal(catIds, month, 'reset_assigned');
-			let reduce_overfunding = calculateBulkAutoAssignTotal(catIds, month, 'reduce_overfunding');
-
-			// Override underfunded / reduce_overfunding calculations for groups based on collective group-level target
-			if (selectedGroupId && selectedCategoryIds.size === 0) {
-				const groupCats = categories.filter(
-					(c) => c.group_id === selectedGroupId && !c.hidden && !c.deleted
-				);
-				const groupSettings = getGroupCompanionSettings(groupCats);
-				if (groupSettings.groupTargetType && groupSettings.groupTargetAmount !== null) {
-					const currentlyAssigned = groupCats.reduce((sum, cat) => {
-						const b = budgetLookupMap.get(`${cat.category_id}_${month}`);
-						return sum + (b ? b.budgeted : 0);
-					}, 0);
-
-					underfunded = Math.max(0, groupSettings.groupTargetAmount - currentlyAssigned);
-					reduce_overfunding = Math.max(0, currentlyAssigned - groupSettings.groupTargetAmount);
-
-					underfunded = parseFloat(underfunded.toFixed(2));
-					reduce_overfunding = parseFloat(reduce_overfunding.toFixed(2));
-				} else {
-					underfunded = 0;
-					reduce_overfunding = 0;
-				}
-			}
-
-			autoAssignOptionTotals = {
-				underfunded,
-				assigned_last,
-				spent_last,
-				avg_assigned,
-				avg_spent,
-				reset_available,
-				reset_assigned,
-				reduce_overfunding
-			};
-			isCalculatingTotals = false;
-		} else {
-			autoAssignOptionTotals = {
+		if (!month || catIds.length === 0) {
+			return {
 				underfunded: 0,
 				assigned_last: 0,
 				spent_last: 0,
@@ -3986,8 +3975,51 @@
 				reset_assigned: 0,
 				reduce_overfunding: 0
 			};
-			isCalculatingTotals = false;
 		}
+
+		let underfunded = calculateBulkAutoAssignTotal(catIds, month, 'underfunded');
+		const assigned_last = calculateBulkAutoAssignTotal(catIds, month, 'assigned_last');
+		const spent_last = calculateBulkAutoAssignTotal(catIds, month, 'spent_last');
+		const avg_assigned = calculateBulkAutoAssignTotal(catIds, month, 'avg_assigned');
+		const avg_spent = calculateBulkAutoAssignTotal(catIds, month, 'avg_spent');
+		const reset_available = calculateBulkAutoAssignTotal(catIds, month, 'reset_available');
+		const reset_assigned = calculateBulkAutoAssignTotal(catIds, month, 'reset_assigned');
+		let reduce_overfunding = calculateBulkAutoAssignTotal(catIds, month, 'reduce_overfunding');
+
+		// Override underfunded / reduce_overfunding calculations for groups based on collective group-level target
+		if (selectedGroupId && selectedCategoryIds.size === 0) {
+			const groupCats = categories.filter(
+				(c) => c.group_id === selectedGroupId && !c.hidden && !c.deleted
+			);
+			const groupSettings = getGroupCompanionSettings(groupCats);
+			if (groupSettings.groupTargetType && groupSettings.groupTargetAmount !== null) {
+				const currentlyAssigned = groupCats.reduce((sum, cat) => {
+					const b = budgetLookupMap.get(`${cat.category_id}_${month}`);
+					return sum + (b ? b.budgeted : 0);
+				}, 0);
+
+				underfunded = roundToCent(
+					Math.max(0, groupSettings.groupTargetAmount - currentlyAssigned)
+				);
+				reduce_overfunding = roundToCent(
+					Math.max(0, currentlyAssigned - groupSettings.groupTargetAmount)
+				);
+			} else {
+				underfunded = 0;
+				reduce_overfunding = 0;
+			}
+		}
+
+		return {
+			underfunded,
+			assigned_last,
+			spent_last,
+			avg_assigned,
+			avg_spent,
+			reset_available,
+			reset_assigned,
+			reduce_overfunding
+		};
 	});
 
 	function handleSelectCellRowClick(catId: string, monthStr: string) {
@@ -4314,11 +4346,11 @@
 				if (option === 'underfunded') {
 					const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
 					const currentAmount = currBudget ? currBudget.budgeted : 0;
-					finalValue = parseFloat((currentAmount + assignedValue).toFixed(2));
+					finalValue = roundToCent(currentAmount + assignedValue);
 				} else if (option === 'reduce_overfunding') {
 					const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
 					const currentAmount = currBudget ? currBudget.budgeted : 0;
-					finalValue = parseFloat((currentAmount - assignedValue).toFixed(2));
+					finalValue = roundToCent(currentAmount - assignedValue);
 				}
 
 				const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
@@ -4404,7 +4436,7 @@
 			);
 
 			for (const catId of catsToProcess) {
-				const category = categories.find((c) => c.category_id === catId);
+				const category = categoryByIdMap.get(catId);
 				if (!category) continue;
 
 				if (isGroupBudgeted(category.group_id, monthStr)) {
@@ -4416,11 +4448,11 @@
 				if (option === 'underfunded') {
 					const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
 					const currentAmount = currBudget ? currBudget.budgeted : 0;
-					finalValue = parseFloat((currentAmount + assignedValue).toFixed(2));
+					finalValue = roundToCent(currentAmount + assignedValue);
 				} else if (option === 'reduce_overfunding') {
 					const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
 					const currentAmount = currBudget ? currBudget.budgeted : 0;
-					finalValue = parseFloat((currentAmount - assignedValue).toFixed(2));
+					finalValue = roundToCent(currentAmount - assignedValue);
 				}
 
 				const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
@@ -4482,7 +4514,7 @@
 			);
 
 			for (const catId of catsToProcess) {
-				const category = categories.find((c) => c.category_id === catId);
+				const category = categoryByIdMap.get(catId);
 				if (!category) continue;
 
 				if (isGroupBudgeted(category.group_id, monthStr)) {
@@ -4494,7 +4526,7 @@
 				if (option === 'underfunded') {
 					const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
 					const currentAmount = currBudget ? currBudget.budgeted : 0;
-					finalValue = parseFloat((currentAmount + assignedValue).toFixed(2));
+					finalValue = roundToCent(currentAmount + assignedValue);
 				}
 
 				const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
@@ -5414,7 +5446,7 @@
 													bind:groupTargetAmountInput
 													bind:isAutoAssignSectionOpen
 													{isAssigningInProgress}
-													{isCalculatingTotals}
+													isCalculatingTotals={false}
 													{autoAssignOptionTotals}
 													bind:groupNoteText
 													onCancelSelection={handleCancelSelection}
@@ -5452,7 +5484,7 @@
 													{targetOriginalCreationMonth}
 													bind:isAutoAssignSectionOpen
 													{isAssigningInProgress}
-													{isCalculatingTotals}
+													isCalculatingTotals={false}
 													{autoAssignOptionTotals}
 													bind:isEditingNote
 													bind:isMouseOverNotesCard
@@ -5484,7 +5516,7 @@
 													{inspectorMonth}
 													bind:isAutoAssignSectionOpen
 													{isAssigningInProgress}
-													{isCalculatingTotals}
+													isCalculatingTotals={false}
 													{autoAssignOptionTotals}
 													onRunAutoAssign={(opt) => runAutoAssign(opt)}
 													onCancelSelection={handleCancelSelection}
@@ -6401,7 +6433,7 @@
 				selectedMonth = monthStr;
 
 				// 1. Expand the parent category group if it is collapsed
-				const cat = categories.find((c) => c.category_id === categoryId);
+				const cat = categoryByIdMap.get(categoryId);
 				const groupId = cat?.group_id || cat?.category_group_id || cat?.master_category_id;
 				if (groupId && collapsedGroups[groupId]) {
 					collapsedGroups[groupId] = false;
@@ -6414,12 +6446,13 @@
 				}
 
 				// 3. Scroll the category row vertically into view using robust polling & collision-free scrollTo
+				clearRecentMovesScrollInterval();
 				let attempts = 0;
-				const scrollInterval = setInterval(() => {
+				recentMovesScrollInterval = setInterval(() => {
 					const el = document.querySelector(`[data-category-id="${categoryId}"]`);
 					const rowEl = el?.closest('tr');
 					if (rowEl && tableScrollContainer) {
-						clearInterval(scrollInterval);
+						clearRecentMovesScrollInterval();
 
 						const container = tableScrollContainer;
 						const containerRect = container.getBoundingClientRect();
@@ -6440,7 +6473,7 @@
 					}
 					attempts++;
 					if (attempts > 15) {
-						clearInterval(scrollInterval);
+						clearRecentMovesScrollInterval();
 					}
 				}, 50);
 			}}

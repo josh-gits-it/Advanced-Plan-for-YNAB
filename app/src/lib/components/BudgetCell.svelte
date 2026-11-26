@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { formatCurrencyWithSymbol, evaluateMathExpression } from '$lib/utils';
+	import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
 	import { Lock } from '@lucide/svelte';
 
 	interface Props {
@@ -186,7 +187,7 @@
 							}
 							const calculated = evaluateMathExpression(val);
 							if (calculated !== null && !isNaN(calculated) && isFinite(calculated)) {
-								const rounded = Math.round((calculated + Number.EPSILON) * 100) / 100;
+								const rounded = roundToCent(calculated);
 								const formatted = rounded.toFixed(2);
 								optimisticValue = Math.abs(rounded - budgeted) < 0.005 ? null : formatted;
 								e.currentTarget.value = formatted;
@@ -213,14 +214,9 @@
 						style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important; {isEditingThis
 							? 'display: none !important; pointer-events: none !important;'
 							: 'pointer-events: none;'}"
-						class="ynab-multimonth-display-val user-data currency tabular-nums {(optimisticValue !==
-						null
-							? (evaluateMathExpression(optimisticValue) ?? 0)
-							: budgeted) === 0
+						class="ynab-multimonth-display-val user-data currency tabular-nums {displayVal === 0
 							? 'zero'
-							: (optimisticValue !== null
-										? (evaluateMathExpression(optimisticValue) ?? 0)
-										: budgeted) < 0
+							: displayVal < 0
 								? 'negative'
 								: ''} absolute inset-0 h-full w-full border-none bg-transparent select-none"
 						type="button"
