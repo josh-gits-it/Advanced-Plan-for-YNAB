@@ -421,7 +421,7 @@ export class EmberSyncManager {
 			} else if (type === 'BUDGET_SWITCH_STARTING') {
 				const { budgetId } = payload || {};
 				if (budgetId && this.activeBudgetId !== budgetId) {
-					console.warn(
+					console.debug(
 						`[${getTimestamp()}] [Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`
 					);
 					this.activeBudgetId = budgetId;
@@ -540,7 +540,7 @@ export class EmberSyncManager {
 
 	private async ingestCatalogData(payload: RawBridgeEntity) {
 		if (payload?.source === 'xhr_request_intercept') {
-			console.warn(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan Ingest] Ignoring outgoing XHR request intercept payload to prevent transient display revert.`
 			);
 			return;
@@ -554,7 +554,7 @@ export class EmberSyncManager {
 			this.isInitialBackfillComplete &&
 			isSameBudget
 		) {
-			console.warn(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest for active budget to protect calculation stability.`
 			);
 			return;
@@ -582,7 +582,7 @@ export class EmberSyncManager {
 			scheduledSubtransactions = []
 		} = payload;
 
-		console.warn(
+		console.debug(
 			`[${getTimestamp()}] [Advanced Plan Ingest] ingestCatalogData start: ` +
 				JSON.stringify({
 					syncType,
@@ -613,7 +613,7 @@ export class EmberSyncManager {
 			this.activeBudgetId !== incomingId
 		);
 
-		console.warn(
+		console.debug(
 			`[${getTimestamp()}] [Advanced Plan Ingest] Switch Check: ` +
 				JSON.stringify({
 					activeBudgetId: this.activeBudgetId,
@@ -624,7 +624,7 @@ export class EmberSyncManager {
 		);
 
 		if (isBudgetSwitch) {
-			console.warn(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Partitioned switch.`
 			);
 
@@ -688,7 +688,7 @@ export class EmberSyncManager {
 			isFullScheduledSnapshot;
 
 		if (!hasEntities) {
-			console.warn(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan Ingest] Ingest catalog data called with no entities. Skipping DB transaction.`
 			);
 			return;
@@ -1750,7 +1750,7 @@ export class EmberSyncManager {
 						.filter((g) => !incomingGroupIds.has(g.group_id))
 						.map((g) => g.group_id);
 					if (orphanedGroupIds.length > 0) {
-						console.warn(
+						console.debug(
 							`[Advanced Plan Ingest] Purging ${orphanedGroupIds.length} orphaned category groups from budget ${incomingId}.`
 						);
 						await db.category_groups.bulkDelete(orphanedGroupIds);
@@ -1773,7 +1773,7 @@ export class EmberSyncManager {
 						)
 						.map((c) => c.category_id);
 					if (orphanedCatIds.length > 0) {
-						console.warn(
+						console.debug(
 							`[Advanced Plan Ingest] Purging ${orphanedCatIds.length} orphaned categories from budget ${incomingId}.`
 						);
 						await db.categories.bulkDelete(orphanedCatIds);
@@ -2265,7 +2265,7 @@ export class EmberSyncManager {
 		});
 
 		if (hasDBChanges) {
-			console.warn(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. Dispatching ynab-db-mutated to Svelte.`
 			);
 
@@ -2276,7 +2276,7 @@ export class EmberSyncManager {
 				window.dispatchEvent(new CustomEvent('ynab-db-mutated'));
 			}
 		} else {
-			console.warn(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. No changes detected. Skipping event dispatch.`
 			);
 		}

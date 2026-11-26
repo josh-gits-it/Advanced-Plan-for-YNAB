@@ -695,16 +695,16 @@ function getRecentMovesData(): any {
 
 		// Debug logging to help identify any field mismatches in YNAB console
 		if (movementsList.length > 0) {
-			console.log(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan Debug] Sample movement raw:`,
 				movementsList[0]
 			);
-			console.log(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan Debug] Sample movement serialized:`,
 				serializedMovements[0]
 			);
 		}
-		console.log(`[${getTimestamp()}] [Advanced Plan Debug] Member Map compiled:`, memberMap);
+		console.debug(`[${getTimestamp()}] [Advanced Plan Debug] Member Map compiled:`, memberMap);
 
 		return {
 			movements: serializedMovements,
