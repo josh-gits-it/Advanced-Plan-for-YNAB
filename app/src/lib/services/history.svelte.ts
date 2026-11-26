@@ -1,18 +1,3 @@
-export interface HistorySubUpdate {
-	category_id: string;
-	month: string; // 'note' for settings note updates, or 'YYYY-MM-DD' for budget updates
-	oldBudgeted?: number;
-	newBudgeted?: number;
-	oldNote?: string | null;
-	newNote?: string | null;
-	categoryName: string;
-}
-
-export interface HistoryAction {
-	description: string;
-	updates: HistorySubUpdate[];
-}
-
 class HistoryManager {
 	_canUndo = $state(false);
 	_canRedo = $state(false);
@@ -34,11 +19,6 @@ class HistoryManager {
 		this._canRedo = canRedo;
 	}
 
-	pushAction(_action: HistoryAction) {
-		void _action;
-		// No-op: Undo/Redo is tracked natively by YNAB when we execute native writes
-	}
-
 	async undo() {
 		if (!this.canUndo) return;
 		window.postMessage(
@@ -53,10 +33,6 @@ class HistoryManager {
 			{ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'TRIGGER_NATIVE_REDO' },
 			window.location.origin
 		);
-	}
-
-	clear() {
-		// No-op: Native YNAB clears its stack when switching budgets automatically
 	}
 }
 

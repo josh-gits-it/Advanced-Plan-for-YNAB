@@ -597,11 +597,19 @@ function initExtension(): boolean {
 		injectPageScript();
 		injectExtensionCSS();
 		invoke();
-		// Keep polling every 500ms to handle SPA route changes that re-render the nav
-		setInterval(invoke, 500);
+		// Keep polling every 500ms to handle SPA route changes that re-render the nav (skip while tab is hidden)
+		setInterval(() => {
+			if (document.hidden) return;
+			invoke();
+		}, 500);
 
 		window.addEventListener('popstate', invoke);
 		window.addEventListener('hashchange', invoke);
+		document.addEventListener('visibilitychange', () => {
+			if (!document.hidden) {
+				invoke();
+			}
+		});
 		return true;
 	}
 	return false;

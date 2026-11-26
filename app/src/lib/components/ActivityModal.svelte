@@ -159,7 +159,14 @@
 									class="budget-activity ynab-table-row {tx.id
 										? 'cursor-pointer'
 										: ''} {tx.isScheduled ? 'italic opacity-60' : ''}"
+									tabindex={tx.id ? 0 : undefined}
 									onclick={() => onTransactionClick(tx)}
+									onkeydown={(e) => {
+										if (tx.id && (e.key === 'Enter' || e.key === ' ')) {
+											e.preventDefault();
+											onTransactionClick(tx);
+										}
+									}}
 									title={tx.id ? 'Click to view in YNAB register' : ''}
 								>
 									<td class="ynab-table-col user-data account-column" title={tx.accountName}
@@ -171,7 +178,7 @@
 									>
 									<td class="ynab-table-col user-data" title={tx.memo}>{tx.memo}</td>
 									<td
-										class="ynab-table-col user-data amount-column {tx.amount < 0
+										class="ynab-table-col user-data amount-column tabular-nums {tx.amount < 0
 											? 'negative'
 											: tx.amount > 0
 												? 'positive'

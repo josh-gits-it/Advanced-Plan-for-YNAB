@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { formatCurrency, formatCurrencyWithSymbol, evaluateMathExpression } from '$lib/utils';
+	import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
 	import type { Category, CategoryGroup, MonthlyBudget } from '$lib/db';
 
@@ -186,7 +187,7 @@
 
 			if (direction === 'to') {
 				// Moving money OUT of source category INTO target category
-				const newSourceBudgeted = parseFloat((currentSourceBudgeted - amountToMove).toFixed(2));
+				const newSourceBudgeted = roundToCent(currentSourceBudgeted - amountToMove);
 
 				if (selectedTargetId === 'ready_to_assign') {
 					await syncManager.bulkUpdateBudgets([
@@ -200,7 +201,7 @@
 				} else {
 					const currentTargetBudgeted =
 						budgetLookupMap.get(`${selectedTargetId}_${sourceMonth}`)?.budgeted ?? 0;
-					const newTargetBudgeted = parseFloat((currentTargetBudgeted + amountToMove).toFixed(2));
+					const newTargetBudgeted = roundToCent(currentTargetBudgeted + amountToMove);
 
 					await syncManager.bulkUpdateBudgets([
 						{
@@ -220,7 +221,7 @@
 				onMoved?.(sourceCategoryId, selectedTargetId, amountToMove);
 			} else {
 				// Moving money FROM target category INTO source category
-				const newSourceBudgeted = parseFloat((currentSourceBudgeted + amountToMove).toFixed(2));
+				const newSourceBudgeted = roundToCent(currentSourceBudgeted + amountToMove);
 
 				if (selectedTargetId === 'ready_to_assign') {
 					await syncManager.bulkUpdateBudgets([
@@ -234,7 +235,7 @@
 				} else {
 					const currentTargetBudgeted =
 						budgetLookupMap.get(`${selectedTargetId}_${sourceMonth}`)?.budgeted ?? 0;
-					const newTargetBudgeted = parseFloat((currentTargetBudgeted - amountToMove).toFixed(2));
+					const newTargetBudgeted = roundToCent(currentTargetBudgeted - amountToMove);
 
 					await syncManager.bulkUpdateBudgets([
 						{

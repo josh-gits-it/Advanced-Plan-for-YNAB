@@ -25,7 +25,6 @@ import {
 	navigateToTransaction,
 	refreshNativeRoute,
 	registerDevtoolsDiagnostics,
-	runUndoRedoDiagnostic,
 	transitionToNativeMonth,
 	triggerNativeSync
 } from './bridge/navigationAndDiagnostics';
@@ -52,8 +51,44 @@ let capturedBudgetId = extractBudgetVersionFromPage();
 let capturedBudgetVersionId = '';
 let capturedSchemaVersion = 42;
 let capturedActiveUserId = extractActiveUserIdFromDOM();
-let hasCapturedAuthHeaders = false; // true once we have session/auth tokens
+let hasCapturedAuthHeaders = false; // true once capturedHeaders['x-session-token'] is populated
 let pendingFetchBudget = false; // FETCH_BUDGET arrived before headers captured
+let inFlightOrSeenNativeBootstrap = false; // true once a native bootstrap request starts
+
+function captureAuthHeaders(headers: Record<string, string>, isCatalog: boolean): boolean {
+	if (!headers['x-session-token']) return false;
+	const wasCaptured = hasCapturedAuthHeaders;
+	if (!hasCapturedAuthHeaders || isCatalog) {
+		capturedHeaders = {
+			...capturedHeaders,
+			...headers,
+			// YNAB uses form encoding for its bodies
+			'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+			accept: 'application/json, text/javascript, */*; q=0.01'
+		};
+		// Castle tokens are often one-time-use per request body signature. Remove it so we don't trigger 401s
+		delete capturedHeaders['x-castle-client-id'];
+		delete capturedHeaders['x-castle-signature'];
+		delete capturedHeaders['content-length'];
+		hasCapturedAuthHeaders = true;
+
+		if (!wasCaptured) {
+			bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
+		}
+
+		// If a FETCH_BUDGET or backfill was already requested before we had headers, serve it now
+		if (pendingFetchBudget) {
+			pendingFetchBudget = false;
+			// Redundant bootstrap removed. Interceptor handles native payloads.
+		}
+		if (pendingBackfill && !inFlightOrSeenNativeBootstrap) {
+			pendingBackfill = false;
+			triggerBackfill();
+		}
+		return true;
+	}
+	return false;
+}
 
 // ─── XMLHttpRequest interception ─────────────────────────────────────────────
 // We intercept ALL XHR calls to capture auth headers (X-Session-Token, etc.)
@@ -155,14 +190,10 @@ const OriginalXHR = window.XMLHttpRequest;
 					}
 
 					if (reqData.sync_type === 'bootstrap') {
-						if (!hasCapturedAuthHeaders) {
-							hasCapturedAuthHeaders = true;
-							capturedBudgetVersionId = reqData.budget_version_id;
-							capturedBudgetId = extractBudgetVersionFromPage();
-							// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Auth headers captured from:`, requestUrl);
-
-							bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
-						}
+						inFlightOrSeenNativeBootstrap = true;
+						pendingBackfill = false;
+						if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+						capturedBudgetId = extractBudgetVersionFromPage();
 					} else if (reqData.sync_type === 'backfill') {
 						isBackfillRequest = true;
 					} else if (
@@ -197,33 +228,15 @@ const OriginalXHR = window.XMLHttpRequest;
 			}
 		}
 
-		xhr.addEventListener('load', function () {
-			// Merge auth headers we collected for this request
-			// ALWAYS update if it's a catalog request to ensure we have the freshest tokens
-			if (Object.keys(pendingHeaders).length > 0 && pendingHeaders['x-session-token']) {
-				if (!hasCapturedAuthHeaders || isCatalogRequest) {
-					capturedHeaders = {
-						...pendingHeaders,
-						// YNAB uses form encoding for its bodies
-						'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-						accept: 'application/json, text/javascript, */*; q=0.01'
-					};
-					// Castle tokens are often one-time-use per request body signature. Remove it so we don't trigger 401s
-					delete capturedHeaders['x-castle-client-id'];
-					delete capturedHeaders['x-castle-signature'];
-					delete capturedHeaders['content-length'];
-					hasCapturedAuthHeaders = true;
+		// Capture auth headers directly in xhr.send (after setRequestHeader and bootstrap detection)
+		if (pendingHeaders['x-session-token']) {
+			captureAuthHeaders(pendingHeaders, isCatalogRequest);
+		}
 
-					// If a FETCH_BUDGET was already requested before we had headers, serve it now
-					if (pendingFetchBudget) {
-						pendingFetchBudget = false;
-						// Redundant bootstrap removed. Interceptor handles native payloads.
-					}
-					if (pendingBackfill) {
-						pendingBackfill = false;
-						triggerBackfill();
-					}
-				}
+		xhr.addEventListener('load', function () {
+			// Defensive header refresh on load if not yet captured
+			if (!hasCapturedAuthHeaders && pendingHeaders['x-session-token']) {
+				captureAuthHeaders(pendingHeaders, isCatalogRequest);
 			}
 
 			// Forward catalog response data regardless
@@ -351,11 +364,10 @@ const OriginalFetch = window.fetch;
 
 	const isExtensionRequest = getHeader('x-mm-client-request') === 'true';
 
-	// Capture auth headers from fetch requests if not already captured
+	// Collect auth headers from fetch requests; capture after parsing body so native bootstrap
+	// detection prevents firing a duplicate manual backfill.
+	const headersToCapture: Record<string, string> = {};
 	if (!isExtensionRequest) {
-		const headersToCapture: Record<string, string> = {};
-		let hasSessionToken = false;
-
 		const processHeader = (name: string, value: string) => {
 			const lower = name.toLowerCase();
 			const isAuth =
@@ -366,7 +378,6 @@ const OriginalFetch = window.fetch;
 				lower === 'authorization';
 			if (isAuth) {
 				headersToCapture[lower] = value;
-				if (lower === 'x-session-token') hasSessionToken = true;
 			}
 		};
 
@@ -381,32 +392,11 @@ const OriginalFetch = window.fetch;
 		} else if (input instanceof Request && input.headers) {
 			input.headers.forEach((value, name) => processHeader(name, value));
 		}
-
-		if (hasSessionToken && (!hasCapturedAuthHeaders || isCatalog)) {
-			capturedHeaders = {
-				...capturedHeaders,
-				...headersToCapture,
-				'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-				accept: 'application/json, text/javascript, */*; q=0.01'
-			};
-			delete capturedHeaders['x-castle-client-id'];
-			delete capturedHeaders['x-castle-signature'];
-			delete capturedHeaders['content-length'];
-			hasCapturedAuthHeaders = true;
-
-			if (pendingFetchBudget) {
-				pendingFetchBudget = false;
-				// We used to trigger a redundant bootstrap here.
-				// Now we just let the interceptor handle the incoming payload natively.
-			}
-			if (pendingBackfill) {
-				pendingBackfill = false;
-				triggerBackfill();
-			}
-		}
 	}
 
 	// Intercept outgoing catalog request changes (for client-side optimistic delta writes)
+	let fetchInput: RequestInfo | URL = input;
+	let fetchInit: RequestInit | undefined = init;
 	let requestBody = '';
 	let isBackfillRequest = false;
 	if (isBudgetData && !isExtensionRequest) {
@@ -437,7 +427,7 @@ const OriginalFetch = window.fetch;
 					// Auto-tombstone money movements for native Undo/Redo requests
 					const didMutate = autoTombstoneMoneyMovements(reqData);
 
-					// Re-serialize the body only when modified
+					// Re-serialize the body only when modified without mutating caller's init in-place
 					if (didMutate) {
 						if (trimmed.startsWith('{')) {
 							requestBody = JSON.stringify(reqData);
@@ -446,18 +436,20 @@ const OriginalFetch = window.fetch;
 							params.set('request_data', JSON.stringify(reqData));
 							requestBody = params.toString();
 						}
-						if (init) {
-							init.body = requestBody;
+						if (fetchInit !== undefined) {
+							fetchInit = { ...fetchInit, body: requestBody };
+						} else if (fetchInput instanceof Request) {
+							fetchInput = new Request(fetchInput, { body: requestBody });
+						} else {
+							fetchInit = { body: requestBody };
 						}
 					}
 
 					if (reqData.sync_type === 'bootstrap') {
-						if (!hasCapturedAuthHeaders) {
-							hasCapturedAuthHeaders = true;
-							capturedBudgetVersionId = reqData.budget_version_id;
-							capturedBudgetId = extractBudgetVersionFromPage();
-							bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
-						}
+						inFlightOrSeenNativeBootstrap = true;
+						pendingBackfill = false;
+						if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+						capturedBudgetId = extractBudgetVersionFromPage();
 					} else if (reqData.sync_type === 'backfill') {
 						isBackfillRequest = true;
 					} else if (reqData.changed_entities) {
@@ -480,8 +472,12 @@ const OriginalFetch = window.fetch;
 		}
 	}
 
+	if (!isExtensionRequest && headersToCapture['x-session-token']) {
+		captureAuthHeaders(headersToCapture, isCatalog);
+	}
+
 	// Execute original fetch
-	const response = await OriginalFetch(input, init);
+	const response = await OriginalFetch(fetchInput, fetchInit);
 
 	// Intercept incoming catalog response
 	if (isBudgetData && !isExtensionRequest && response.ok) {
@@ -522,64 +518,6 @@ const OriginalFetch = window.fetch;
 };
 
 // ─── Forward catalog response to the content script ──────────────────────────
-
-function openNativeRecentMoves(): boolean {
-	try {
-		const selectors = [
-			'button.budget-toolbar-open-recent-moves',
-			'.recent-moves-open-modal-container button',
-			'.budget-header-item--recent-moves button',
-			'button.budget-header-recent-moves',
-			'button.recent-moves-button',
-			'button.recent-moves',
-			'.js-recent-moves-button',
-			'.budget-header-recent-moves button'
-		];
-		for (const sel of selectors) {
-			const btn = document.querySelector(sel) as HTMLButtonElement | null;
-			if (btn) {
-				btn.click();
-				return true;
-			}
-		}
-		const buttons = Array.from(document.querySelectorAll('button'));
-		for (const btn of buttons) {
-			const text = (btn.textContent || '').trim().toLowerCase();
-			const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-			const title = (btn.getAttribute('title') || '').toLowerCase();
-			if (
-				text.includes('recent moves') ||
-				aria.includes('recent moves') ||
-				title.includes('recent moves')
-			) {
-				btn.click();
-				return true;
-			}
-		}
-		const useElems = Array.from(document.querySelectorAll('use'));
-		for (const use of useElems) {
-			const href = use.getAttribute('href') || '';
-			if (
-				href.includes('recent_moves') ||
-				href.includes('history') ||
-				href.includes('clock') ||
-				href.includes('clock_arrow_back')
-			) {
-				const btn = use.closest('button');
-				if (btn) {
-					btn.click();
-					return true;
-				}
-			}
-		}
-	} catch (e: any) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Error clicking Recent Moves button:`,
-			e.message
-		);
-	}
-	return false;
-}
 
 function getPropertyValue(model: any, field: string): any {
 	if (!model) return null;
@@ -757,16 +695,16 @@ function getRecentMovesData(): any {
 
 		// Debug logging to help identify any field mismatches in YNAB console
 		if (movementsList.length > 0) {
-			console.log(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan Debug] Sample movement raw:`,
 				movementsList[0]
 			);
-			console.log(
+			console.debug(
 				`[${getTimestamp()}] [Advanced Plan Debug] Sample movement serialized:`,
 				serializedMovements[0]
 			);
 		}
-		console.log(`[${getTimestamp()}] [Advanced Plan Debug] Member Map compiled:`, memberMap);
+		console.debug(`[${getTimestamp()}] [Advanced Plan Debug] Member Map compiled:`, memberMap);
 
 		return {
 			movements: serializedMovements,
@@ -1141,9 +1079,6 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 			deviceKnowledge = responseData.current_device_knowledge;
 		}
 	}
-
-	// Synced budgetKnowledge with incoming server/device response values
-	syncYnabDeviceKnowledge(responseData, syncType);
 
 	const hasData =
 		masterCategories.length > 0 ||
@@ -1697,7 +1632,16 @@ let currentUrm: any = null;
 let notifyUndoRedoState: ((source: string) => void) | null = null;
 let undoRedoScrapeTimer: ReturnType<typeof setTimeout> | null = null;
 let isPerformingNativeUndo = false;
+let isInsideUrmUndo = false;
 let nativeUndoTimer: any = null;
+
+function clearNativeUndoState() {
+	isPerformingNativeUndo = false;
+	if (nativeUndoTimer) {
+		clearTimeout(nativeUndoTimer);
+		nativeUndoTimer = null;
+	}
+}
 
 function markNativeUndoStart() {
 	isPerformingNativeUndo = true;
@@ -1710,8 +1654,6 @@ function markNativeUndoStart() {
 
 function handleFetchBudget(requestedBudgetId?: string) {
 	hasSvelteListenerConnected = true;
-	// Restore YNAB's native device knowledge from LocalStorage on page load/action
-	restoreYnabDeviceKnowledge();
 	tryHookUndoRedo();
 
 	const activeBudget = requestedBudgetId || extractBudgetVersionFromPage();
@@ -1720,7 +1662,8 @@ function handleFetchBudget(requestedBudgetId?: string) {
 		capturedBudgetVersionId = activeBudget;
 	}
 
-	const hasNativeBootstrap = cachedPayloads.some((p) => p.syncType === 'bootstrap');
+	const hasNativeBootstrap =
+		inFlightOrSeenNativeBootstrap || cachedPayloads.some((p) => p.syncType === 'bootstrap');
 
 	// 1. Try Ember Store instantly if YNAB is fully booted.
 	// Ember's memory store contains the full active budget state (at least 3 months).
@@ -1825,7 +1768,7 @@ function handleFetchBudget(requestedBudgetId?: string) {
 			`[${getTimestamp()}] [Advanced Plan Bridge] No native bootstrap intercepted. Triggering manual backfill.`
 		);
 		pendingBackfill = true;
-		if (hasCapturedAuthHeaders) {
+		if (hasCapturedAuthHeaders && capturedHeaders['x-session-token']) {
 			pendingBackfill = false;
 			triggerBackfill();
 		}
@@ -1846,6 +1789,10 @@ function handleFetchBudget(requestedBudgetId?: string) {
 let activeBackfillBudgetId = '';
 
 async function triggerBackfill() {
+	if (!hasCapturedAuthHeaders || !capturedHeaders['x-session-token']) {
+		pendingBackfill = true;
+		return;
+	}
 	if (!capturedBudgetVersionId) {
 		capturedBudgetVersionId = extractBudgetVersionFromPage();
 	}
@@ -2016,17 +1963,33 @@ function hookUndoRedoManager(urm: any) {
 				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} called`);
 				if (methodName === 'undo') {
 					markNativeUndoStart();
+					isInsideUrmUndo = true;
+				} else if (
+					methodName === 'redo' ||
+					methodName === 'clearUndoRedoStacks' ||
+					methodName === 'initialize' ||
+					(methodName === 'closeChangeSet' && !isInsideUrmUndo)
+				) {
+					clearNativeUndoState();
 				}
-				const res = orig.apply(this, args);
+				let res: any;
+				try {
+					res = orig.apply(this, args);
+				} catch (err) {
+					if (methodName === 'undo') isInsideUrmUndo = false;
+					throw err;
+				}
 				if (res && typeof res.then === 'function') {
 					res.then(
 						() => {
+							if (methodName === 'undo') isInsideUrmUndo = false;
 							console.log(
 								`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} resolved successfully`
 							);
 							notify(methodName, this);
 						},
 						(err: any) => {
+							if (methodName === 'undo') isInsideUrmUndo = false;
 							console.error(
 								`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} rejected:`,
 								err.message,
@@ -2036,6 +1999,7 @@ function hookUndoRedoManager(urm: any) {
 						}
 					);
 				} else {
+					if (methodName === 'undo') isInsideUrmUndo = false;
 					notify(methodName, this);
 				}
 				return res;
@@ -2070,6 +2034,8 @@ function hookRouterTransitions() {
 					);
 					capturedBudgetId = currentBudget;
 					capturedBudgetVersionId = currentBudget;
+					inFlightOrSeenNativeBootstrap = false;
+					clearNativeUndoState();
 					cachedPayloads = [];
 					previousBudgetedValues.clear();
 					bridgePostMessage({
@@ -2337,6 +2303,9 @@ function handleApplyNativeBatchWrite(payload: any) {
 		const itemErrors: string[] = [];
 		const failedItems: Array<{ index: number; error: string }> = [];
 
+		// Clear any pending native undo flag before executing a non-undo write changeset
+		clearNativeUndoState();
+
 		// Wrap all operations inside a single transactional changeset
 		em.performAsSingleChangeSet(() => {
 			for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
@@ -2410,10 +2379,12 @@ function handleApplyNativeBatchWrite(payload: any) {
 						}
 
 						// Ensure target.budgeted is explicitly set to targetBudgetedMilliunits on the Ember entity
-						if (typeof (target as any).set === 'function') {
-							(target as any).set('budgeted', targetBudgetedMilliunits);
-						} else {
-							(target as any).budgeted = targetBudgetedMilliunits;
+						if ((target as any).budgeted !== targetBudgetedMilliunits) {
+							if (typeof (target as any).set === 'function') {
+								(target as any).set('budgeted', targetBudgetedMilliunits);
+							} else {
+								(target as any).budgeted = targetBudgetedMilliunits;
+							}
 						}
 						appliedCount++;
 					} else if (type === 'note') {
@@ -2491,6 +2462,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 						const targetDateObj = toYnabDate(gTargetMonth);
 
 						// 1. Invoke native CategoryEditor if available
+						let appliedViaEditor = false;
 						if (typeof cat.getCategoryEditor === 'function') {
 							try {
 								const editor = cat.getCategoryEditor(budgetMonthDate);
@@ -2499,7 +2471,10 @@ function handleApplyNativeBatchWrite(payload: any) {
 										editor.budgetMonth = budgetMonthDate;
 									}
 									if (gType === null) {
-										if (typeof editor.clearTarget === 'function') editor.clearTarget();
+										if (typeof editor.clearTarget === 'function') {
+											editor.clearTarget();
+											appliedViaEditor = true;
+										}
 									} else if (typeof editor.createOrUpdateTargetByType === 'function') {
 										editor.createOrUpdateTargetByType(
 											gType,
@@ -2515,12 +2490,14 @@ function handleApplyNativeBatchWrite(payload: any) {
 										} else if ('goalNeedsWholeAmount' in editor) {
 											editor.goalNeedsWholeAmount = gWholeAmount;
 										}
+										appliedViaEditor = true;
 									}
-									if (typeof editor.saveChanges === 'function') {
+									if (appliedViaEditor && typeof editor.saveChanges === 'function') {
 										editor.saveChanges();
 									}
 								}
 							} catch (editorErr) {
+								appliedViaEditor = false;
 								console.warn(
 									`[${getTimestamp()}] [Advanced Plan] Category editor failed, falling back to direct setters:`,
 									editorErr
@@ -2528,50 +2505,52 @@ function handleApplyNativeBatchWrite(payload: any) {
 							}
 						}
 
-						// 2. Direct Ember model setters & properties
-						if (typeof cat.setGoalType === 'function') {
-							cat.setGoalType(gType);
-							cat.setGoalTargetAmount(gTarget);
-							cat.setGoalTargetDate(targetDateObj);
-							cat.setGoalNeedsWholeAmount(gWholeAmount);
-							if (typeof cat.setMonthlyFunding === 'function') {
-								cat.setMonthlyFunding(gType === 'MF' ? gTarget : 0);
+						// 2. Direct Ember model setters & properties (fallback when CategoryEditor did not apply)
+						if (!appliedViaEditor) {
+							if (typeof cat.setGoalType === 'function') {
+								cat.setGoalType(gType);
+								cat.setGoalTargetAmount(gTarget);
+								cat.setGoalTargetDate(targetDateObj);
+								cat.setGoalNeedsWholeAmount(gWholeAmount);
+								if (typeof cat.setMonthlyFunding === 'function') {
+									cat.setMonthlyFunding(gType === 'MF' ? gTarget : 0);
+								} else {
+									cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
+								}
+								if (budgetMonthDate) {
+									if (typeof cat.setGoalCreatedOn === 'function')
+										cat.setGoalCreatedOn(budgetMonthDate);
+									else if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
+									else cat.goalCreatedOn = budgetMonthDate;
+								} else if (gType === null) {
+									if (typeof cat.setGoalCreatedOn === 'function') cat.setGoalCreatedOn(null);
+									else if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
+									else cat.goalCreatedOn = null;
+								}
+								if (typeof cat.setGoalCadence === 'function') cat.setGoalCadence(gCadence);
+								else cat.goalCadence = gCadence;
+								if (typeof cat.setGoalCadenceFrequency === 'function')
+									cat.setGoalCadenceFrequency(gCadenceFreq);
+								else cat.goalCadenceFrequency = gCadenceFreq;
+								if (typeof cat.setGoalDay === 'function') cat.setGoalDay(gDay);
+								else cat.goalDay = gDay;
 							} else {
+								cat.goalType = gType;
+								cat.goalTargetAmount = gTarget;
 								cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
+								cat.goalTargetDate = targetDateObj;
+								cat.goalNeedsWholeAmount = gWholeAmount;
+								if (budgetMonthDate) {
+									if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
+									else cat.goalCreatedOn = budgetMonthDate;
+								} else if (gType === null) {
+									if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
+									else cat.goalCreatedOn = null;
+								}
+								cat.goalCadence = gCadence;
+								cat.goalCadenceFrequency = gCadenceFreq;
+								cat.goalDay = gDay;
 							}
-							if (budgetMonthDate) {
-								if (typeof cat.setGoalCreatedOn === 'function')
-									cat.setGoalCreatedOn(budgetMonthDate);
-								else if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
-								else cat.goalCreatedOn = budgetMonthDate;
-							} else if (gType === null) {
-								if (typeof cat.setGoalCreatedOn === 'function') cat.setGoalCreatedOn(null);
-								else if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
-								else cat.goalCreatedOn = null;
-							}
-							if (typeof cat.setGoalCadence === 'function') cat.setGoalCadence(gCadence);
-							else cat.goalCadence = gCadence;
-							if (typeof cat.setGoalCadenceFrequency === 'function')
-								cat.setGoalCadenceFrequency(gCadenceFreq);
-							else cat.goalCadenceFrequency = gCadenceFreq;
-							if (typeof cat.setGoalDay === 'function') cat.setGoalDay(gDay);
-							else cat.goalDay = gDay;
-						} else {
-							cat.goalType = gType;
-							cat.goalTargetAmount = gTarget;
-							cat.monthlyFunding = gType === 'MF' ? gTarget : 0;
-							cat.goalTargetDate = targetDateObj;
-							cat.goalNeedsWholeAmount = gWholeAmount;
-							if (budgetMonthDate) {
-								if (typeof cat.set === 'function') cat.set('goalCreatedOn', budgetMonthDate);
-								else cat.goalCreatedOn = budgetMonthDate;
-							} else if (gType === null) {
-								if (typeof cat.set === 'function') cat.set('goalCreatedOn', null);
-								else cat.goalCreatedOn = null;
-							}
-							cat.goalCadence = gCadence;
-							cat.goalCadenceFrequency = gCadenceFreq;
-							cat.goalDay = gDay;
 						}
 
 						touchedCategoryIds.add(categoryId);
@@ -3039,10 +3018,6 @@ function handleApplyNativeWrite(payload: any) {
 	handleApplyNativeBatchWrite([payload]);
 }
 
-function syncYnabDeviceKnowledge(_result: any, _syncType = 'delta') {
-	// No-op: Native YNAB handles device knowledge sync natively when using Option A.
-}
-
 function autoTombstoneMoneyMovements(reqData: any): boolean {
 	if (!reqData || !reqData.changed_entities) {
 		return false;
@@ -3092,6 +3067,10 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 		});
 
 		const movementsToTombstone: any[] = [];
+		const existingMovements = reqData.changed_entities.be_money_movements || [];
+		const queuedMovementIds = new Set<string>(
+			existingMovements.map((m: any) => m?.id).filter((id: unknown): id is string => Boolean(id))
+		);
 		const now = Date.now();
 		const MAX_UNDO_RECENCY_MS = 120_000; // 2 minutes maximum recency to prevent matching old historical moves
 
@@ -3181,9 +3160,8 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 					move_accepted_at: serialized.moveAcceptedAt
 				};
 
-				const existingMovements = reqData.changed_entities.be_money_movements || [];
-				const alreadyAdded = existingMovements.some((m: any) => m.id === snakeObj.id);
-				if (!alreadyAdded) {
+				if (snakeObj.id && !queuedMovementIds.has(snakeObj.id)) {
+					queuedMovementIds.add(snakeObj.id);
 					movementsToTombstone.push(snakeObj);
 					console.log(
 						`[${getTimestamp()}] [Advanced Plan Bridge] Auto-tombstoning matching recent money movement for Undo:`,
@@ -3199,97 +3177,12 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 			}
 			reqData.changed_entities.be_money_movements.push(...movementsToTombstone);
 			// Reset undo flag once handled for this request
-			isPerformingNativeUndo = false;
-			if (nativeUndoTimer) {
-				clearTimeout(nativeUndoTimer);
-				nativeUndoTimer = null;
-			}
+			clearNativeUndoState();
 			return true;
 		}
 	} catch (e: any) {
 		console.warn(
 			`[${getTimestamp()}] [Advanced Plan Bridge] Error in autoTombstoneMoneyMovements:`,
-			e.message
-		);
-	}
-	return false;
-}
-
-function restoreYnabDeviceKnowledge() {
-	// No-op: Native YNAB handles device knowledge restore natively.
-}
-
-function _pushToEmberStore(result: any, _isOptimistic = false): boolean {
-	tryHookUndoRedo();
-	if (notifyUndoRedoState) {
-		setTimeout(() => notifyUndoRedoState!('pushToEmberStore'), 0);
-	}
-	try {
-		const owner = getEmberOwner();
-		const budgetSvc = owner?.lookup('service:budget');
-		const bvm = budgetSvc?.budgetViewModel;
-		const em = bvm?.getEntityManager();
-
-		// Update YNAB native shared library device knowledge to keep in sync with server changes
-		if (em && result) {
-			syncYnabDeviceKnowledge(result);
-		}
-
-		if (em && result && result.changed_entities) {
-			const entities = result.changed_entities;
-			cacheBudgetedValues(entities.be_monthly_subcategory_budgets);
-
-			// Map of collection name to entityType string.
-			// MCBs are included here so native YNAB edits (and their Undo responses)
-			// correctly update Ember's store. AP budget edits now bypass this path
-			// entirely — they go through the native Ember mutation in handleSyncDelta.
-			const typeMap: Record<string, string> = {
-				be_master_categories: 'masterCategory',
-				be_subcategories: 'subCategory',
-				be_monthly_subcategory_budgets: 'monthlySubCategoryBudget',
-				be_monthly_subcategory_budget_calculations: 'monthlySubCategoryBudgetCalculation',
-				be_monthly_budgets: 'monthlyBudget',
-				be_monthly_budget_calculations: 'monthlyBudgetCalculation',
-				be_money_movements: 'moneyMovement',
-				be_money_movement_groups: 'moneyMovementGroup'
-			};
-
-			// We merge everything inside a single transactional changeset
-			em.performAsSingleChangeSet(() => {
-				for (const [collName, entityType] of Object.entries(typeMap)) {
-					const items = entities[collName];
-					if (Array.isArray(items)) {
-						for (const item of items) {
-							if (item && item.id) {
-								try {
-									em.mergeEntityFromServerObject(entityType, item);
-								} catch (mergeErr: any) {
-									console.error(
-										`[${getTimestamp()}] [Advanced Plan Bridge] Failed to merge ${entityType} ${item.id}:`,
-										mergeErr.message
-									);
-								}
-							}
-						}
-					}
-				}
-			});
-
-			// Notify native budget table of the size/calculations change
-			if (budgetSvc && typeof budgetSvc.triggerBudgetTableResized === 'function') {
-				try {
-					budgetSvc.triggerBudgetTableResized();
-				} catch {}
-			}
-
-			// Automatically schedule diagnostic scan post-merge
-			setTimeout(runUndoRedoDiagnostic, 100);
-
-			return true;
-		}
-	} catch (e: any) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Failed to push to Ember store:`,
 			e.message
 		);
 	}
@@ -3308,11 +3201,9 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	'GET_UNDO_REDO_STATE',
 	'TRIGGER_NATIVE_UNDO',
 	'TRIGGER_NATIVE_REDO',
-	'TRIGGER_RECENT_MOVES',
 	'GET_RECENT_MOVES',
 	'TRIGGER_NATIVE_REFRESH',
-	'NAVIGATE_TO_TRANSACTION',
-	'NAVIGATE_TO_URL'
+	'NAVIGATE_TO_TRANSACTION'
 ]);
 
 // YNAB entity IDs are usually UUIDs, but materialized scheduled transactions carry
@@ -3362,6 +3253,8 @@ window.addEventListener('message', (event) => {
 				capturedBudgetId = newBudgetId;
 				capturedBudgetVersionId = newBudgetId;
 				activeBackfillBudgetId = '';
+				inFlightOrSeenNativeBootstrap = false;
+				clearNativeUndoState();
 				cachedPayloads = [];
 				previousBudgetedValues.clear();
 				setTimeout(() => {
@@ -3417,6 +3310,7 @@ window.addEventListener('message', (event) => {
 		}
 	} else if (type === 'TRIGGER_NATIVE_REDO') {
 		tryHookUndoRedo();
+		clearNativeUndoState();
 		try {
 			if (document.activeElement && typeof (document.activeElement as any).blur === 'function') {
 				(document.activeElement as any).blur();
@@ -3448,11 +3342,14 @@ window.addEventListener('message', (event) => {
 				e.message
 			);
 		}
-	} else if (type === 'TRIGGER_RECENT_MOVES') {
-		openNativeRecentMoves();
 	} else if (type === 'GET_RECENT_MOVES') {
 		const data = getRecentMovesData();
-		bridgePostMessage({ namespace: NAMESPACE, type: 'GET_RECENT_MOVES_RESPONSE', payload: data });
+		bridgePostMessage({
+			namespace: NAMESPACE,
+			type: 'GET_RECENT_MOVES_RESPONSE',
+			requestId: payload?.requestId,
+			payload: data
+		});
 	} else if (type === 'TRIGGER_NATIVE_REFRESH') {
 		const { targetMonth, hasEdits } = payload || {};
 		// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] TRIGGER_NATIVE_REFRESH received. targetMonth:`, targetMonth, 'hasEdits:', hasEdits);
@@ -3486,35 +3383,6 @@ window.addEventListener('message', (event) => {
 			return;
 		}
 		navigateToTransaction(accountId ?? '', transactionId);
-	} else if (type === 'NAVIGATE_TO_URL') {
-		// Posted by content.ts when the user clicks an account row from within Advanced Plan.
-		// Ember's internal router state still believes it is on that account route (we only used
-		// replaceState to change the URL bar, never a real router transition), so a normal click
-		// would be a silent no-op.  We force a genuine router.transitionTo here so Ember
-		// re-enters the route, resets is-selected, and the URL bar updates correctly.
-		const { url } = payload || {};
-		if (typeof url === 'string' && url.startsWith('/') && !url.startsWith('//')) {
-			const owner = getEmberOwner();
-			const router =
-				owner?.lookup('service:router') ||
-				owner?.lookup('service:ynab-router') ||
-				owner?.lookup('router:main');
-			if (router && typeof router.transitionTo === 'function') {
-				try {
-					router.transitionTo(url);
-				} catch (e) {
-					// transitionTo with a URL string can fail in older Ember builds —
-					// fall back to direct browser navigation which will trigger a full
-					// Ember route resolution via the URL.
-					console.warn(
-						`[${getTimestamp()}] [Advanced Plan Bridge] NAVIGATE_TO_URL transitionTo failed, falling back to replaceState:`,
-						e
-					);
-					window.history.replaceState(null, '', url);
-					window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
-				}
-			}
-		}
 	}
 });
 

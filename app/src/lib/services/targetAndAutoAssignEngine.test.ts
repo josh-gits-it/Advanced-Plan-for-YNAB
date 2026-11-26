@@ -1,0 +1,597 @@
+import { describe, expect, it } from 'vitest';
+import type { Category, MonthlyBudget } from '$lib/db';
+import { formatCategoryNote } from '$lib/utils';
+import {
+	calculateAutoAssignEngine,
+	ceilToCentFromDivision,
+	computeCellTargetStatusEngine,
+	computeUnifiedTargetStatus,
+	countWeekdayOccurrencesInMonth,
+	getAvailablePillClass,
+	getCadenceMonths,
+	getCycleStartMonth,
+	roundToCent
+} from './targetAndAutoAssignEngine';
+
+function makeCategory(overrides: Partial<Category> = {}): Category {
+	return {
+		category_id: 'cat-1',
+		name: 'Groceries',
+		group_id: 'grp-1',
+		hidden: false,
+		deleted: false,
+		...overrides
+	};
+}
+
+function makeBudget(
+	categoryId: string,
+	month: string,
+	overrides: Partial<MonthlyBudget> = {}
+): MonthlyBudget {
+	return {
+		category_id: categoryId,
+		month,
+		budgeted: 0,
+		activity: 0,
+		balance: 0,
+		...overrides
+	};
+}
+
+function makeBudgetMap(items: MonthlyBudget[]): Map<string, MonthlyBudget> {
+	const map = new Map<string, MonthlyBudget>();
+	for (const b of items) {
+		map.set(`${b.category_id}_${b.month}`, b);
+	}
+	return map;
+}
+
+describe('roundToCent', () => {
+	it('rounds positive and negative half-cents symmetrically away from zero', () => {
+		expect(roundToCent(1.005)).toBe(1.01);
+		expect(roundToCent(-1.005)).toBe(-1.01);
+		expect(roundToCent(2.675)).toBe(2.68);
+		expect(roundToCent(-2.675)).toBe(-2.68);
+		expect(roundToCent(0.005)).toBe(0.01);
+		expect(roundToCent(-0.005)).toBe(-0.01);
+		expect(roundToCent(0.145)).toBe(0.15);
+		expect(roundToCent(-0.145)).toBe(-0.15);
+		expect(roundToCent(-35.855)).toBe(-roundToCent(35.855));
+	});
+
+	it('eliminates IEEE-754 float drift', () => {
+		expect(roundToCent(0.1 + 0.2)).toBe(0.3);
+		expect(roundToCent(-(0.1 + 0.2))).toBe(-0.3);
+		expect(roundToCent(19.99 * 3)).toBe(59.97);
+		expect(roundToCent(123.454)).toBe(123.45);
+		expect(roundToCent(-123.454)).toBe(-123.45);
+		expect(roundToCent(123.456)).toBe(123.46);
+		expect(roundToCent(-123.456)).toBe(-123.46);
+	});
+
+	it('normalizes -0 and near-zero negative values to +0', () => {
+		expect(Object.is(roundToCent(0), 0)).toBe(true);
+		expect(Object.is(roundToCent(-0), 0)).toBe(true);
+		expect(Object.is(roundToCent(-0.004), 0)).toBe(true);
+		expect(Object.is(roundToCent(0.004), 0)).toBe(true);
+	});
+
+	it('returns 0 for non-finite inputs', () => {
+		expect(roundToCent(NaN)).toBe(0);
+		expect(roundToCent(Infinity)).toBe(0);
+		expect(roundToCent(-Infinity)).toBe(0);
+	});
+});
+
+describe('ceilToCentFromDivision', () => {
+	it('rounds up fractional cents like YNAB native targets', () => {
+		expect(ceilToCentFromDivision(100, 3)).toBe(33.34);
+		expect(ceilToCentFromDivision(0.01, 3)).toBe(0.01);
+		expect(ceilToCentFromDivision(10, 6)).toBe(1.67);
+	});
+
+	it('avoids adding an extra cent on exact cent divisions', () => {
+		expect(ceilToCentFromDivision(0.87, 3)).toBe(0.29);
+		expect(ceilToCentFromDivision(100, 4)).toBe(25);
+		expect(ceilToCentFromDivision(1200, 12)).toBe(100);
+	});
+
+	it('handles non-positive amounts, non-finite inputs, and small divisors safely', () => {
+		expect(ceilToCentFromDivision(0, 3)).toBe(0);
+		expect(ceilToCentFromDivision(-50, 3)).toBe(0);
+		expect(ceilToCentFromDivision(NaN, 3)).toBe(0);
+		expect(ceilToCentFromDivision(Infinity, 3)).toBe(0);
+		expect(ceilToCentFromDivision(50, 0)).toBe(50);
+		expect(ceilToCentFromDivision(50, -2)).toBe(50);
+		expect(ceilToCentFromDivision(100, 2.9)).toBe(50);
+	});
+});
+
+describe('countWeekdayOccurrencesInMonth', () => {
+	it('counts weekly occurrences accurately for 28-, 29-, and 31-day months', () => {
+		// Feb 2026: 28 days -> every weekday occurs 4 times
+		for (let dow = 0; dow <= 6; dow++) {
+			expect(countWeekdayOccurrencesInMonth('2026-02-01', dow, 1)).toBe(4);
+		}
+
+		// Mar 2026: 31 days starting Sunday (0) -> Sun(0), Mon(1), Tue(2) occur 5 times
+		expect(countWeekdayOccurrencesInMonth('2026-03-01', 0, 1)).toBe(5);
+		expect(countWeekdayOccurrencesInMonth('2026-03-01', 1, 1)).toBe(5);
+		expect(countWeekdayOccurrencesInMonth('2026-03-01', 2, 1)).toBe(5);
+		expect(countWeekdayOccurrencesInMonth('2026-03-01', 3, 1)).toBe(4);
+		expect(countWeekdayOccurrencesInMonth('2026-03-01', 6, 1)).toBe(4);
+
+		// Feb 2024 (leap year): 29 days starting Thursday (4) -> Thu occurs 5 times
+		expect(countWeekdayOccurrencesInMonth('2024-02-01', 4, 1)).toBe(5);
+		expect(countWeekdayOccurrencesInMonth('2024-02-01', 5, 1)).toBe(4);
+	});
+
+	it('defaults missing weekday to Saturday and invalid months to 4', () => {
+		// Jan 2026 starts Thu -> Saturdays are 3, 10, 17, 24, 31 (5)
+		expect(countWeekdayOccurrencesInMonth('2026-01-01', null, 1)).toBe(5);
+		expect(countWeekdayOccurrencesInMonth('', 0, 1)).toBe(4);
+		expect(countWeekdayOccurrencesInMonth('invalid', 0, 1)).toBe(4);
+		expect(countWeekdayOccurrencesInMonth('2026-13-01', 0, 1)).toBe(4);
+	});
+
+	it('counts biweekly occurrences anchored to anchorDateStr', () => {
+		// Sundays in Mar 2026: 1, 8, 15, 22, 29 -> anchored at Mar 1 gives 1, 15, 29 (3)
+		expect(countWeekdayOccurrencesInMonth('2026-03-01', 0, 2, '2026-03-01')).toBe(3);
+		// Sundays in Apr 2026: 5 (wk 5), 12 (wk 6), 19 (wk 7), 26 (wk 8) -> 12, 26 (2)
+		expect(countWeekdayOccurrencesInMonth('2026-04-01', 0, 2, '2026-03-01')).toBe(2);
+		// Every 3 weeks from Mar 1 -> Mar 1, Mar 22 (2)
+		expect(countWeekdayOccurrencesInMonth('2026-03-01', 0, 3, '2026-03-01')).toBe(2);
+	});
+});
+
+describe('cadence helpers', () => {
+	it('maps YNAB goal_cadence and frequency to month intervals', () => {
+		expect(getCadenceMonths(0, 1)).toBe(0);
+		expect(getCadenceMonths(1, 1)).toBe(1);
+		expect(getCadenceMonths(1, 3)).toBe(3);
+		expect(getCadenceMonths(2, 1)).toBe(1);
+		expect(getCadenceMonths(4, 1)).toBe(3);
+		expect(getCadenceMonths(12, 1)).toBe(11);
+		expect(getCadenceMonths(13, 1)).toBe(12);
+		expect(getCadenceMonths(13, 2)).toBe(24);
+		expect(getCadenceMonths(14, 1)).toBe(24);
+	});
+
+	it('computes cycle start month across year boundaries', () => {
+		expect(getCycleStartMonth('2026-03-01', 12)).toBe('2025-04-01');
+		expect(getCycleStartMonth('2026-06-01', 3)).toBe('2026-04-01');
+		expect(getCycleStartMonth('2026-01-01', 1)).toBe('2026-01-01');
+	});
+});
+
+describe('computeUnifiedTargetStatus', () => {
+	it('evaluates monthly savings (MF) underfunded, funded, and pre-creation months', () => {
+		const cat = makeCategory({
+			goal_type: 'MF',
+			goal_target: 200,
+			goal_creation_month: '2026-03-01',
+			goal_cadence: 1,
+			goal_cadence_frequency: 1
+		});
+		const budgets = makeBudgetMap([
+			makeBudget('cat-1', '2026-02-01', { budgeted: 0, balance: 0 }),
+			makeBudget('cat-1', '2026-03-01', { budgeted: 199.5, balance: 199.5 }),
+			makeBudget('cat-1', '2026-04-01', { budgeted: 200, balance: 399.5 })
+		]);
+
+		const before = computeUnifiedTargetStatus(cat, '2026-02-01', budgets);
+		expect(before.hasTarget).toBe(true);
+		expect(before.appliesThisMonth).toBe(false);
+		expect(before.monthlyNeedsMore).toBe(0);
+
+		const partial = computeUnifiedTargetStatus(cat, '2026-03-01', budgets);
+		expect(partial.appliesThisMonth).toBe(true);
+		expect(partial.required).toBe(200);
+		expect(partial.monthlyNeedsMore).toBe(0.5);
+		expect(partial.isOnTrack).toBe(false);
+		expect(partial.isMet).toBe(false);
+		// 199.5 / 200 = 99.75% -> floored to 99 so underfunded never reads 100%
+		expect(partial.percent).toBe(99);
+
+		const met = computeUnifiedTargetStatus(cat, '2026-04-01', budgets);
+		expect(met.monthlyNeedsMore).toBe(0);
+		expect(met.isOnTrack).toBe(true);
+		expect(met.isMet).toBe(true);
+		expect(met.percent).toBe(100);
+	});
+
+	it('evaluates monthly NEED refill (uses rollover) vs set-aside (ignores rollover)', () => {
+		const refillCat = makeCategory({
+			goal_type: 'NEED',
+			goal_target: 300,
+			goal_needs_whole_amount: false,
+			goal_cadence: 1
+		});
+		const setAsideCat = makeCategory({
+			category_id: 'cat-2',
+			goal_type: 'NEED',
+			goal_target: 300,
+			goal_needs_whole_amount: true,
+			goal_cadence: 1
+		});
+		// Rollover = balance - assigned - activity = 200 - 100 - (-20) = 120
+		const budgets = makeBudgetMap([
+			makeBudget('cat-1', '2026-03-01', { budgeted: 100, activity: -20, balance: 200 }),
+			makeBudget('cat-2', '2026-03-01', { budgeted: 100, activity: -20, balance: 200 })
+		]);
+
+		const refill = computeUnifiedTargetStatus(refillCat, '2026-03-01', budgets);
+		expect(refill.isRefillGoal).toBe(true);
+		expect(refill.required).toBe(180);
+		expect(refill.monthlyNeedsMore).toBe(80);
+		expect(refill.overallFunded).toBe(220);
+
+		const setAside = computeUnifiedTargetStatus(setAsideCat, '2026-03-01', budgets);
+		expect(setAside.isRefillGoal).toBe(false);
+		expect(setAside.required).toBe(300);
+		expect(setAside.monthlyNeedsMore).toBe(200);
+		expect(setAside.overallFunded).toBe(100);
+	});
+
+	it('scales weekly targets by exact weekday occurrences in the viewed month', () => {
+		const weeklyCat = makeCategory({
+			goal_type: 'NEED',
+			goal_target: 50,
+			goal_cadence: 2,
+			goal_cadence_frequency: 1,
+			goal_day: 0, // Sunday
+			goal_needs_whole_amount: true
+		});
+		const budgets = makeBudgetMap([
+			makeBudget('cat-1', '2026-02-01', { budgeted: 200, balance: 200 }),
+			makeBudget('cat-1', '2026-03-01', { budgeted: 200, balance: 200 })
+		]);
+
+		// Feb 2026 has 4 Sundays -> $200 target
+		const feb = computeUnifiedTargetStatus(weeklyCat, '2026-02-01', budgets);
+		expect(feb.perPeriodTarget).toBe(50);
+		expect(feb.goal_target).toBe(200);
+		expect(feb.monthlyNeedsMore).toBe(0);
+		expect(feb.isMet).toBe(true);
+
+		// Mar 2026 has 5 Sundays -> $250 target
+		const mar = computeUnifiedTargetStatus(weeklyCat, '2026-03-01', budgets);
+		expect(mar.goal_target).toBe(250);
+		expect(mar.monthlyNeedsMore).toBe(50);
+		expect(mar.isMet).toBe(false);
+	});
+
+	it('handles custom cadence, date-based rollover, and cycle reset after target month', () => {
+		// Every 3 months ($100 due Mar 2026 -> next cycle due Jun 2026: Apr, May, Jun)
+		const quarterlyCat = makeCategory({
+			goal_type: 'NEED',
+			goal_target: 100,
+			goal_cadence: 1,
+			goal_cadence_frequency: 3,
+			goal_creation_month: '2026-01-01',
+			goal_target_month: '2026-03-01',
+			goal_needs_whole_amount: false
+		});
+
+		const budgets = makeBudgetMap([
+			makeBudget('cat-1', '2025-12-01', { budgeted: 0, activity: 0, balance: 0 }),
+			makeBudget('cat-1', '2026-01-01', { budgeted: 33.34, activity: 0, balance: 33.34 }),
+			makeBudget('cat-1', '2026-02-01', { budgeted: 33.33, activity: 0, balance: 66.67 }),
+			makeBudget('cat-1', '2026-03-01', { budgeted: 33.33, activity: -80, balance: 20 }),
+			// New cycle starts Apr 2026 with $20 rollover carried from Mar 2026
+			makeBudget('cat-1', '2026-04-01', { budgeted: 0, activity: 0, balance: 20 })
+		]);
+
+		// In Jan 2026 (3 months remaining): ceil(100 / 3) = 33.34
+		const jan = computeUnifiedTargetStatus(quarterlyCat, '2026-01-01', budgets);
+		expect(jan.goal_target_month).toBe('2026-03-01');
+		expect(jan.required).toBe(33.34);
+		expect(jan.isOnTrack).toBe(true);
+		expect(jan.isMet).toBe(false);
+		expect(jan.isFutureGoal).toBe(true);
+
+		// In Mar 2026 (final month): fundedPrior = 66.67, remaining = 33.33, assigned = 33.33 -> met
+		const mar = computeUnifiedTargetStatus(quarterlyCat, '2026-03-01', budgets);
+		expect(mar.required).toBe(33.33);
+		expect(mar.overallFunded).toBe(100);
+		expect(mar.overallLeft).toBe(0);
+		expect(mar.isMet).toBe(true);
+
+		// In Apr 2026: cycle resets to Jun 2026; $20 rollover reduces remaining to $80 across 3 months -> ceil(80/3) = 26.67
+		const apr = computeUnifiedTargetStatus(quarterlyCat, '2026-04-01', budgets);
+		expect(apr.goal_target_month).toBe('2026-06-01');
+		expect(apr.required).toBe(26.67);
+		expect(apr.overallFunded).toBe(20);
+		expect(apr.overallLeft).toBe(80);
+	});
+
+	it('completes non-repeating (cadence 0) NEED target after its due month', () => {
+		const oneTimeCat = makeCategory({
+			goal_type: 'NEED',
+			goal_target: 500,
+			goal_cadence: 0,
+			goal_creation_month: '2026-01-01',
+			goal_target_month: '2026-03-01'
+		});
+		const budgets = makeBudgetMap([makeBudget('cat-1', '2026-04-01', { budgeted: 0, balance: 0 })]);
+
+		const afterDue = computeUnifiedTargetStatus(oneTimeCat, '2026-04-01', budgets);
+		expect(afterDue.goal_target_month).toBe('2026-03-01');
+		expect(afterDue.required).toBe(0);
+		expect(afterDue.overallLeft).toBe(0);
+		expect(afterDue.isMet).toBe(true);
+		expect(afterDue.percent).toBe(100);
+	});
+
+	it('handles snoozed targets and reflects snooze in pill styling', () => {
+		const cat = makeCategory({
+			goal_type: 'MF',
+			goal_target: 150,
+			goal_cadence: 1
+		});
+		const budgets = makeBudgetMap([
+			makeBudget('cat-1', '2026-03-01', {
+				budgeted: 0,
+				balance: 0,
+				goal_snoozed_at: '2026-03-05T12:00:00Z'
+			})
+		]);
+
+		const status = computeUnifiedTargetStatus(cat, '2026-03-01', budgets);
+		expect(status.goal_snoozed_at).toBe('2026-03-05T12:00:00Z');
+		expect(status.monthlyNeedsMore).toBe(150);
+		expect(getAvailablePillClass(0, status, true)).toBe('positive goal');
+		expect(getAvailablePillClass(0, status, false)).toBe('cautious goal');
+	});
+
+	it('clamps negative rollover to 0 when previous month was overspent', () => {
+		const refillCat = makeCategory({
+			goal_type: 'NEED',
+			goal_target: 200,
+			goal_needs_whole_amount: false,
+			goal_cadence: 1
+		});
+		// balance (-50) - assigned (0) - activity (-20) = -30 -> clamped to 0 rollover
+		const budgets = makeBudgetMap([
+			makeBudget('cat-1', '2026-03-01', { budgeted: 0, activity: -20, balance: -50 })
+		]);
+
+		const status = computeUnifiedTargetStatus(refillCat, '2026-03-01', budgets);
+		expect(status.required).toBe(200);
+		expect(status.monthlyNeedsMore).toBe(200);
+	});
+
+	it('evaluates Target Balance (TB) and Target Balance by Date (TBD)', () => {
+		const tbCat = makeCategory({
+			category_id: 'cat-tb',
+			goal_type: 'TB',
+			goal_target: 1000
+		});
+		const tbdCat = makeCategory({
+			category_id: 'cat-tbd',
+			goal_type: 'TBD',
+			goal_target: 1000,
+			goal_target_month: '2026-05-01'
+		});
+		// Rollover 400, activity 0, assigned 100 -> balance 500
+		const budgets = makeBudgetMap([
+			makeBudget('cat-tb', '2026-03-01', { budgeted: 100, activity: 0, balance: 500 }),
+			// Rollover 400, activity 0, assigned 200 -> balance 600; 3 months left (Mar, Apr, May)
+			makeBudget('cat-tbd', '2026-03-01', { budgeted: 200, activity: 0, balance: 600 })
+		]);
+
+		const tb = computeUnifiedTargetStatus(tbCat, '2026-03-01', budgets);
+		expect(tb.isTrueBalanceGoal).toBe(true);
+		expect(tb.required).toBe(600);
+		expect(tb.monthlyNeedsMore).toBe(500);
+		expect(tb.overallNeedsMore).toBe(500);
+		expect(tb.isMet).toBe(false);
+		expect(tb.percent).toBe(50);
+
+		const tbd = computeUnifiedTargetStatus(tbdCat, '2026-03-01', budgets);
+		expect(tbd.isTrueBalanceGoal).toBe(true);
+		expect(tbd.isDateBased).toBe(true);
+		// Needed from Mar onward: 1000 - 400 = 600 across 3 months = 200/month
+		expect(tbd.required).toBe(200);
+		expect(tbd.monthlyNeedsMore).toBe(0);
+		expect(tbd.isOnTrack).toBe(true);
+		expect(tbd.overallNeedsMore).toBe(400);
+		expect(tbd.isMet).toBe(false);
+		expect(tbd.percent).toBe(60);
+	});
+});
+
+describe('computeCellTargetStatusEngine and calculateAutoAssignEngine', () => {
+	it('suppresses individual cell target when group has a group companion target (locked group)', () => {
+		const groupTargetNote = formatCategoryNote('', {
+			events: [],
+			groupTargetType: 'MF',
+			groupTargetAmount: 500
+		});
+		const cat1 = makeCategory({
+			category_id: 'cat-1',
+			group_id: 'grp-locked',
+			goal_type: 'MF',
+			goal_target: 100,
+			note: groupTargetNote
+		});
+		const cat2 = makeCategory({
+			category_id: 'cat-2',
+			group_id: 'grp-locked',
+			goal_type: 'MF',
+			goal_target: 200
+		});
+		const budgets = makeBudgetMap([
+			makeBudget('cat-2', '2026-03-01', { budgeted: 50, balance: 50 })
+		]);
+
+		expect(computeCellTargetStatusEngine(cat2, '2026-03-01', [cat1, cat2], budgets)).toBeNull();
+	});
+
+	it('calculates underfunded, overspending recovery, reduce_overfunding, and historical auto-assign options', () => {
+		const catUnderfunded = makeCategory({
+			category_id: 'cat-under',
+			goal_type: 'MF',
+			goal_target: 100,
+			goal_cadence: 1
+		});
+		const catOverspent = makeCategory({
+			category_id: 'cat-over',
+			goal_type: 'MF',
+			goal_target: 50,
+			goal_cadence: 1
+		});
+		const catSnoozedOverspent = makeCategory({
+			category_id: 'cat-snoozed',
+			goal_type: 'MF',
+			goal_target: 200,
+			goal_cadence: 1
+		});
+		const catOverfunded = makeCategory({
+			category_id: 'cat-excess',
+			goal_type: 'MF',
+			goal_target: 100,
+			goal_cadence: 1
+		});
+
+		const categories = [catUnderfunded, catOverspent, catSnoozedOverspent, catOverfunded];
+		const entries: MonthlyBudget[] = [
+			makeBudget('cat-under', '2026-02-01', { budgeted: 80, activity: -60, balance: 20 }),
+			makeBudget('cat-under', '2026-03-01', { budgeted: 40, activity: 0, balance: 60 }),
+			// Overspent by $75 (> $25 target shortfall)
+			makeBudget('cat-over', '2026-03-01', { budgeted: 25, activity: -100, balance: -75 }),
+			// Snoozed target ($200) but overspent by $30 -> underfunded recovers only overspending
+			makeBudget('cat-snoozed', '2026-03-01', {
+				budgeted: 0,
+				activity: -30,
+				balance: -30,
+				goal_snoozed_at: '2026-03-02T00:00:00Z'
+			}),
+			// Assigned $150 on $100 target, spent $120 -> available $30 caps reduce_overfunding at $30
+			makeBudget('cat-excess', '2026-03-01', { budgeted: 150, activity: -120, balance: 30 })
+		];
+		const budgetMap = makeBudgetMap(entries);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-under',
+				'2026-03-01',
+				'underfunded',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(60);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-over',
+				'2026-03-01',
+				'underfunded',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(75);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-snoozed',
+				'2026-03-01',
+				'underfunded',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(30);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-excess',
+				'2026-03-01',
+				'reduce_overfunding',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(30);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-snoozed',
+				'2026-03-01',
+				'reduce_overfunding',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(0);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-under',
+				'2026-03-01',
+				'assigned_last',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(80);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-under',
+				'2026-03-01',
+				'spent_last',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(60);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-under',
+				'2026-03-01',
+				'avg_assigned',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(80);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-under',
+				'2026-03-01',
+				'avg_spent',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(60);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-over',
+				'2026-03-01',
+				'reset_available',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(100);
+
+		expect(
+			calculateAutoAssignEngine(
+				'cat-under',
+				'2026-03-01',
+				'reset_assigned',
+				categories,
+				budgetMap,
+				budgetMap
+			)
+		).toBe(0);
+	});
+});

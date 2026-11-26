@@ -127,8 +127,10 @@
 				class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"
 			>
 				<div class="flex flex-col gap-0.5">
-					<span class="text-xs font-bold text-[var(--ynab-color-text-primary)]"
-						>Scheduled Transactions</span
+					<label
+						for="settings-scheduled-in-activity"
+						class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]"
+						>Scheduled Transactions</label
 					>
 					<span class="text-[11px] text-[var(--ynab-color-text-secondary)]"
 						>Include scheduled transactions in Activity</span
@@ -136,7 +138,9 @@
 				</div>
 				<label class="toggle-switch">
 					<input
+						id="settings-scheduled-in-activity"
 						type="checkbox"
+						aria-label="Include scheduled transactions in Activity"
 						checked={settingsService.enableScheduledInActivity}
 						onchange={(e) =>
 							settingsService.saveSetting('enableScheduledInActivity', e.currentTarget.checked)}
@@ -149,14 +153,17 @@
 				class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"
 			>
 				<div class="flex flex-col gap-0.5">
-					<span class="text-xs font-bold text-[var(--ynab-color-text-primary)]"
-						>Projection Horizon</span
+					<label
+						for="settings-projection-horizon"
+						class="text-xs font-bold text-[var(--ynab-color-text-primary)]"
+						>Projection Horizon</label
 					>
 					<span class="text-[11px] text-[var(--ynab-color-text-secondary)]"
 						>How far to project future scheduled occurrences</span
 					>
 				</div>
 				<select
+					id="settings-projection-horizon"
 					value={settingsService.scheduledProjectionMonths}
 					onchange={async (e) => {
 						await settingsService.saveSetting(

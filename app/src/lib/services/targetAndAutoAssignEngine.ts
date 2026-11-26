@@ -68,9 +68,9 @@ export function safeNum(val: unknown): number {
  * Rounds a currency value to the nearest cent (2 decimal places), eliminating IEEE-754 float drift.
  */
 export function roundToCent(val: number): number {
-	if (!isFinite(val) || isNaN(val)) return 0;
-	const rounded = Math.round((val + Number.EPSILON) * 100) / 100;
-	return Object.is(rounded, -0) ? 0 : rounded;
+	if (!Number.isFinite(val)) return 0;
+	const rounded = (Math.sign(val) * Math.round((Math.abs(val) + Number.EPSILON) * 100)) / 100;
+	return rounded === 0 ? 0 : rounded;
 }
 
 /**
