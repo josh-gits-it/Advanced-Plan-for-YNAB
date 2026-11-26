@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
 
 	interface Props {
@@ -28,10 +28,12 @@
 		onDeleted
 	}: Props = $props();
 
-	let nameInput = $derived(categoryName);
+	let nameInput = $state(untrack(() => categoryName));
 	let isSubmitting = $state(false);
+	let isConfirmingDelete = $state(false);
 	let modalHeight = $state(0);
 	let inputRef = $state<HTMLInputElement | null>(null);
+	let cancelDeleteBtnRef = $state<HTMLButtonElement | null>(null);
 
 	let isValid = $derived(nameInput.trim().length > 0);
 
@@ -97,7 +99,7 @@
 	});
 
 	function handleSave() {
-		if (!isValid || isSubmitting) return;
+		if (!isValid || isSubmitting || isConfirmingDelete) return;
 		const trimmed = nameInput.trim();
 		if (!trimmed) return;
 
@@ -145,6 +147,18 @@
 			.finally(() => (isSubmitting = false));
 	}
 
+	function requestDelete() {
+		if (isSubmitting) return;
+		isConfirmingDelete = true;
+		tick().then(() => cancelDeleteBtnRef?.focus());
+	}
+
+	function cancelDelete() {
+		if (isSubmitting) return;
+		isConfirmingDelete = false;
+		tick().then(() => inputRef?.focus());
+	}
+
 	function handleDelete() {
 		if (isSubmitting) return;
 		isSubmitting = true;
@@ -162,7 +176,12 @@
 	function handleKeyDown(e: KeyboardEvent) {
 		if (e.key === 'Escape') {
 			e.preventDefault();
-			onClose();
+			e.stopPropagation();
+			if (isConfirmingDelete) {
+				isConfirmingDelete = false;
+			} else {
+				onClose();
+			}
 		} else if (e.key === 'Enter') {
 			e.preventDefault();
 			handleSave();
@@ -170,7 +189,6 @@
 	}
 
 	onMount(() => {
-		nameInput = categoryName;
 		tick().then(() => {
 			if (inputRef) {
 				inputRef.focus();
@@ -197,7 +215,11 @@
 			if (e.key === 'Escape') {
 				e.preventDefault();
 				e.stopPropagation();
-				onClose();
+				if (isConfirmingDelete) {
+					cancelDelete();
+				} else {
+					onClose();
+				}
 			} else {
 				e.stopPropagation();
 			}
@@ -227,55 +249,90 @@
 			</div>
 		</form>
 
-		<div class="modal-actions">
-			<div class="modal-actions-left">
-				{#if isHidden}
-					<button
-						class="ynab-button secondary button-unhide"
-						type="button"
-						onclick={handleUnhide}
-						disabled={isSubmitting}
-					>
-						Unhide
-					</button>
-				{:else}
-					<button
-						class="ynab-button secondary button-hide"
-						type="button"
-						onclick={handleHide}
-						disabled={isSubmitting}
-					>
-						Hide
-					</button>
-				{/if}
+		{#if isConfirmingDelete}
+			<div class="delete-confirm-banner" role="alert">
+				<p class="delete-confirm-title">
+					Delete {isGroup ? 'category group' : 'category'} "{categoryName}"?
+				</p>
+				<p class="delete-confirm-message">
+					{#if isGroup}
+						Deleting this group will also permanently delete all child categories inside it.
+					{:else}
+						This will permanently delete this category.
+					{/if}
+				</p>
+			</div>
+
+			<div class="modal-actions modal-actions-confirm">
+				<button
+					bind:this={cancelDeleteBtnRef}
+					class="ynab-button secondary button-cancel"
+					type="button"
+					onclick={cancelDelete}
+					disabled={isSubmitting}
+				>
+					Cancel
+				</button>
 				<button
 					class="ynab-button destructive button-delete"
 					type="button"
 					onclick={handleDelete}
 					disabled={isSubmitting}
 				>
-					Delete
+					Confirm Delete
 				</button>
 			</div>
-			<div class="modal-actions-right">
-				<button
-					class="ynab-button secondary button-cancel"
-					type="button"
-					onclick={onClose}
-					disabled={isSubmitting}
-				>
-					Cancel
-				</button>
-				<button
-					class="ynab-button primary"
-					type="button"
-					disabled={!isValid || isSubmitting}
-					onclick={handleSave}
-				>
-					OK
-				</button>
+		{:else}
+			<div class="modal-actions">
+				<div class="modal-actions-left">
+					{#if isHidden}
+						<button
+							class="ynab-button secondary button-unhide"
+							type="button"
+							onclick={handleUnhide}
+							disabled={isSubmitting}
+						>
+							Unhide
+						</button>
+					{:else}
+						<button
+							class="ynab-button secondary button-hide"
+							type="button"
+							onclick={handleHide}
+							disabled={isSubmitting}
+						>
+							Hide
+						</button>
+					{/if}
+					<button
+						class="ynab-button destructive button-delete"
+						type="button"
+						onclick={requestDelete}
+						disabled={isSubmitting}
+					>
+						Delete
+					</button>
+				</div>
+				<div class="modal-actions-right">
+					<button
+						class="ynab-button secondary button-cancel"
+						type="button"
+						onclick={onClose}
+						disabled={isSubmitting}
+					>
+						Cancel
+					</button>
+					<button
+						class="ynab-button primary"
+						type="button"
+						disabled={!isValid || isSubmitting}
+						onclick={handleSave}
+					>
+						OK
+					</button>
+				</div>
 			</div>
-		</div>
+		{/if}
 
 		<svg
 			class="modal-arrow"
@@ -313,5 +370,33 @@
 		display: flex;
 		gap: 0.5rem;
 		align-items: center;
+	}
+
+	.modal-budget-edit-category .delete-confirm-banner {
+		margin-top: 0.75rem;
+		padding: 0.625rem 0.75rem;
+		border-radius: 0.375rem;
+		background-color: color-mix(in srgb, var(--ynab-color-negative) 10%, var(--ynab-color-surface));
+		border: 1px solid var(--ynab-color-negative);
+		color: var(--ynab-color-text-primary);
+	}
+
+	.modal-budget-edit-category .delete-confirm-title {
+		margin: 0 0 0.25rem;
+		font-size: 0.8125rem;
+		font-weight: 600;
+		color: var(--ynab-color-negative);
+	}
+
+	.modal-budget-edit-category .delete-confirm-message {
+		margin: 0;
+		font-size: 0.75rem;
+		line-height: 1.4;
+		color: var(--ynab-color-text-secondary);
+	}
+
+	.modal-budget-edit-category .modal-actions-confirm {
+		justify-content: flex-end;
+		gap: 0.5rem;
 	}
 </style>
