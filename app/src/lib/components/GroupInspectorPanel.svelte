@@ -93,48 +93,40 @@
 			}}
 			class="cursor-pointer rounded-lg border border-slate-850 p-1 text-slate-400 transition hover:bg-slate-850 hover:text-slate-200"
 			title="Collapse Inspector"
+			aria-label="Collapse Inspector"
 		>
 			<X class="h-3.5 w-3.5" />
 		</button>
 	</div>
 	<div class="flex items-center justify-between">
 		<div
-			class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 cursor-pointer items-center space-x-1.5"
-			role="button"
-			tabindex="0"
-			onclick={(e) => {
-				if (currentGroup && currentGroup.group_id !== 'hidden_group_virtual') {
-					e.stopPropagation();
-					onOpenEditCategoryModal(
-						currentGroup.group_id,
-						currentGroup.name,
-						e.currentTarget,
-						true,
-						!!currentGroup.hidden
-					);
-				}
-			}}
-			onkeydown={(e) => {
-				if (e.key === 'Enter' || e.key === ' ') {
-					if (currentGroup && currentGroup.group_id !== 'hidden_group_virtual') {
-						e.preventDefault();
-						e.stopPropagation();
-						onOpenEditCategoryModal(
-							currentGroup.group_id,
-							currentGroup.name,
-							e.currentTarget,
-							true,
-							!!currentGroup.hidden
-						);
-					}
-				}
-			}}
+			class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 items-center space-x-1.5"
 		>
 			<div class="user-entered-text min-w-0 flex-1">
 				<h4
 					class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-slate-100"
 				>
-					{currentGroup?.name || 'Category Group'}
+					{#if currentGroup && currentGroup.group_id !== 'hidden_group_virtual'}
+						<button
+							type="button"
+							class="w-full cursor-pointer border-0 bg-transparent p-0 text-left break-words whitespace-normal"
+							style="font: inherit; color: inherit;"
+							onclick={(e) => {
+								e.stopPropagation();
+								onOpenEditCategoryModal(
+									currentGroup.group_id,
+									currentGroup.name,
+									e.currentTarget,
+									true,
+									!!currentGroup.hidden
+								);
+							}}
+						>
+							{currentGroup.name}
+						</button>
+					{:else}
+						{currentGroup?.name || 'Category Group'}
+					{/if}
 				</h4>
 			</div>
 			{#if currentGroup && currentGroup.group_id !== 'hidden_group_virtual'}

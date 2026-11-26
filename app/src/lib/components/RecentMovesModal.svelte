@@ -32,7 +32,6 @@
 	let loading = $state(true);
 	let error = $state('');
 	let rawMovements = $state<RawMovement[]>([]);
-	let _rawGroups = $state<unknown[]>([]);
 	let membersMap = $state<Record<string, { name: string; initial: string }>>({});
 
 	let categoryNameMap = $state<Record<string, string>>({});
@@ -74,9 +73,12 @@
 	async function loadCategoryNames() {
 		try {
 			const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl();
+			const repoCats = budgetRepository.categories.filter(
+				(c) => !activeBudgetId || !c.budget_id || c.budget_id === activeBudgetId
+			);
 			const cats =
-				budgetRepository.categories.length > 0
-					? budgetRepository.categories
+				repoCats.length > 0
+					? repoCats
 					: activeBudgetId
 						? await db.categories.where('budget_id').equals(activeBudgetId).toArray()
 						: [];
@@ -92,8 +94,16 @@
 
 	onMount(() => {
 		const handleResize = () => calculatePosition();
+		const handleWindowKeyDown = (e: KeyboardEvent) => {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				onClose();
+			}
+		};
 		window.addEventListener('resize', handleResize);
 		window.addEventListener('scroll', handleResize, { passive: true });
+		window.addEventListener('keydown', handleWindowKeyDown);
 
 		(async () => {
 			await loadCategoryNames();
@@ -106,7 +116,6 @@
 					error = payload.error;
 				} else {
 					rawMovements = (payload.movements as RawMovement[]) || [];
-					_rawGroups = payload.groups || [];
 					membersMap = payload.members || {};
 					activeUserId = payload.activeUserId || '';
 				}
@@ -121,6 +130,7 @@
 		return () => {
 			window.removeEventListener('resize', handleResize);
 			window.removeEventListener('scroll', handleResize);
+			window.removeEventListener('keydown', handleWindowKeyDown);
 		};
 	});
 
@@ -266,13 +276,34 @@
 		return row.performedByUserId === activeUserId && row.timestamp >= sessionStartTime;
 	}
 
+	async function getScopedMonthlyBudget(categoryId: string, month: string) {
+		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
+		const inMemory = budgetRepository.monthlyBudgets.find(
+			(b) =>
+				b.category_id === categoryId &&
+				b.month === month &&
+				(!activeBudgetId || !b.budget_id || b.budget_id === activeBudgetId)
+		);
+		if (inMemory) return inMemory;
+
+		if (activeBudgetId) {
+			const monthRecords = await db.monthly_budgets
+				.where('[budget_id+month]')
+				.equals([activeBudgetId, month])
+				.toArray();
+			return monthRecords.find((b) => b.category_id === categoryId);
+		}
+
+		return db.monthly_budgets.get([categoryId, month]);
+	}
+
 	async function handleRevertClick(row: ProcessedMovement) {
 		try {
 			if (!row.toCategoryId || !row.toMonth) return;
 
 			if (row.fromCategoryId === null) {
 				// Revert Assignment
-				const budgetRecord = await db.monthly_budgets.get([row.toCategoryId, row.toMonth]);
+				const budgetRecord = await getScopedMonthlyBudget(row.toCategoryId, row.toMonth);
 				const currentBudgeted = budgetRecord?.budgeted || 0;
 				const targetBudgeted = roundToCent(currentBudgeted - row.amount / 1000);
 
@@ -286,8 +317,8 @@
 				// Revert Move/Transfer
 				const fromMonth = row.fromMonth || row.toMonth;
 				const [toBudgetRecord, fromBudgetRecord] = await Promise.all([
-					db.monthly_budgets.get([row.toCategoryId, row.toMonth]),
-					db.monthly_budgets.get([row.fromCategoryId, fromMonth])
+					getScopedMonthlyBudget(row.toCategoryId, row.toMonth),
+					getScopedMonthlyBudget(row.fromCategoryId, fromMonth)
 				]);
 
 				const currentToBudgeted = toBudgetRecord?.budgeted || 0;
@@ -319,26 +350,34 @@
 	}
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
 <div class="custom-modal-overlay" role="presentation" onclick={onClose}>
 	<div
 		class="custom-modal"
 		role="dialog"
 		aria-modal="true"
+		aria-labelledby="recent-moves-modal-title"
 		tabindex="-1"
 		style={modalStyle}
 		onclick={(e) => e.stopPropagation()}
+		onkeydown={(e) => {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				onClose();
+			}
+		}}
 	>
 		<div class="modal-content">
 			<div class="recent-moves-refreshed">
 				<!-- Modal Header -->
 				<div class="recent-moves-header">
 					<div>
-						<h2>Recent Moves</h2>
+						<h2 id="recent-moves-modal-title">Recent Moves</h2>
 						<div class="recent-moves-member-filter-wrapper">
 							<select
 								bind:value={selectedMemberId}
 								name="recent-moves-member-filter"
+								aria-label="Filter recent moves by member"
 								class="recent-moves-member-filter ghost-button primary"
 							>
 								<option value="">Everyone</option>

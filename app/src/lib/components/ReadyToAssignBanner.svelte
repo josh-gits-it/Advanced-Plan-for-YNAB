@@ -206,6 +206,7 @@
 									>
 									<button
 										type="button"
+										aria-label="Close breakdown"
 										onclick={(e) => {
 											e.stopPropagation();
 											onClose();
@@ -227,21 +228,21 @@
 												></span>
 											{/if}
 										</span>
-										<span class="font-mono font-bold text-slate-200">
+										<span class="font-mono font-bold text-slate-200 tabular-nums">
 											{formatCurrencyWithSymbol(breakdown.leftover)}
 										</span>
 									</div>
 									{#if breakdown.overspendingPrev > 0}
 										<div class="flex items-center justify-between">
 											<span class="font-medium">Overspending in {breakdown.prevMonthStr}</span>
-											<span class="font-mono font-bold text-rose-400">
+											<span class="font-mono font-bold text-rose-400 tabular-nums">
 												{formatCurrencyWithSymbol(-Math.abs(breakdown.overspendingPrev))}
 											</span>
 										</div>
 									{/if}
 									<div class="flex items-center justify-between">
 										<span class="font-medium">Assigned this month</span>
-										<span class="font-mono font-bold text-slate-200">
+										<span class="font-mono font-bold text-slate-200 tabular-nums">
 											{-breakdown.assignedThis > 0 ? '+' : ''}{formatCurrencyWithSymbol(
 												-breakdown.assignedThis
 											)}
@@ -254,7 +255,7 @@
 											class="flex items-center justify-between rounded-lg border border-indigo-500/10 bg-indigo-500/5 px-2 py-1.5"
 										>
 											<span class="font-bold text-indigo-300">Rollover RTA</span>
-											<span class="font-mono font-bold text-indigo-400">
+											<span class="font-mono font-bold text-indigo-400 tabular-nums">
 												{formatCurrencyWithSymbol(breakdown.rolloverRta)}
 											</span>
 										</div>
@@ -277,14 +278,14 @@
 													e.stopPropagation();
 													onLoadInflowTransactions();
 												}}
-												class="cursor-pointer border-0 bg-transparent p-0 font-mono font-bold text-emerald-400 underline transition hover:text-emerald-300"
+												class="cursor-pointer border-0 bg-transparent p-0 font-mono font-bold text-emerald-400 tabular-nums underline transition hover:text-emerald-300"
 											>
 												{breakdown.inflow > 0 ? '+' : ''}{formatCurrencyWithSymbol(
 													breakdown.inflow
 												)}
 											</button>
 										{:else}
-											<span class="font-mono font-bold text-emerald-400">
+											<span class="font-mono font-bold text-emerald-400 tabular-nums">
 												{breakdown.inflow > 0 ? '+' : ''}{formatCurrencyWithSymbol(
 													breakdown.inflow
 												)}
@@ -293,7 +294,7 @@
 									</div>
 									<div class="flex items-center justify-between">
 										<span class="font-medium">Assigned in future months</span>
-										<span class="font-mono font-bold text-slate-200">
+										<span class="font-mono font-bold text-slate-200 tabular-nums">
 											{-breakdown.assignedFuture > 0 ? '+' : ''}{formatCurrencyWithSymbol(
 												-breakdown.assignedFuture
 											)}
@@ -309,7 +310,7 @@
 											>Total RTA</span
 										>
 										<span
-											class="font-mono text-[14.5px] font-black {breakdown.total > 0
+											class="font-mono text-[14.5px] font-black tabular-nums {breakdown.total > 0
 												? 'text-emerald-400'
 												: breakdown.total === 0
 													? 'text-slate-400'
@@ -342,6 +343,7 @@
 									</button>
 									<button
 										type="button"
+										aria-label="Close breakdown"
 										onclick={(e) => {
 											e.stopPropagation();
 											onClose();
@@ -401,7 +403,14 @@
 															class="budget-activity ynab-table-row {tx.id
 																? 'cursor-pointer'
 																: ''} {tx.isScheduled ? 'italic opacity-60' : ''}"
+															tabindex={tx.id ? 0 : undefined}
 															onclick={() => onTransactionClick(tx)}
+															onkeydown={(e) => {
+																if (tx.id && (e.key === 'Enter' || e.key === ' ')) {
+																	e.preventDefault();
+																	onTransactionClick(tx);
+																}
+															}}
 															title={tx.id ? 'Click to view in YNAB register' : ''}
 														>
 															<td
@@ -416,7 +425,8 @@
 															>
 															<td class="ynab-table-col user-data" title={tx.memo}>{tx.memo}</td>
 															<td
-																class="ynab-table-col user-data amount-column {tx.amount < 0
+																class="ynab-table-col user-data amount-column tabular-nums {tx.amount <
+																0
 																	? 'negative'
 																	: tx.amount > 0
 																		? 'positive'

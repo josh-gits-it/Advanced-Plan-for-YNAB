@@ -23,7 +23,7 @@
 		onNextPickerYear: () => void;
 		onSelectMonth: (mStr: string) => void;
 		onJumpToToday: () => void;
-		onScrubberStart: (e: MouseEvent) => void;
+		onScrubberStart?: (e: MouseEvent) => void;
 		onSliderMouseMove: (e: MouseEvent) => void;
 		onSliderMouseEnter: () => void;
 		onSliderMouseLeave: () => void;
@@ -242,6 +242,7 @@
 						<div class="relative flex h-2 flex-1 items-center">
 							<input
 								type="range"
+								aria-label="Scroll budget months"
 								min="0"
 								max={scrubberMax}
 								value={sliderValue === -1 ? 0 : sliderValue}
@@ -275,7 +276,7 @@
 		</div>
 
 		<!-- Right: Quick Actions -->
-		<div class="flex items-center justify-end gap-4" role="cell">
+		<div class="flex items-center justify-end gap-4">
 			<span
 				class="undo-redo-container js-undo-redo-container flex items-center gap-1"
 				style="display: inline-flex !important; align-items: center !important; gap: 4px !important;"

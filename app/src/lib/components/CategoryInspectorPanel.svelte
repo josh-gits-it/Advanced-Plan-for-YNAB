@@ -202,38 +202,29 @@
 		<div class="budget-inspector-category-header">
 			<div class="budget-inspector-category flex w-full items-center justify-between">
 				<div
-					class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 cursor-pointer items-center space-x-1.5"
-					role="button"
-					tabindex="0"
-					onclick={(e) => {
-						e.stopPropagation();
-						onOpenEditCategoryModal(
-							status.category.category_id,
-							status.category.name,
-							e.currentTarget,
-							false,
-							!!status.category.hidden
-						);
-					}}
-					onkeydown={(e) => {
-						if (e.key === 'Enter' || e.key === ' ') {
-							e.preventDefault();
-							e.stopPropagation();
-							onOpenEditCategoryModal(
-								status.category.category_id,
-								status.category.name,
-								e.currentTarget,
-								false,
-								!!status.category.hidden
-							);
-						}
-					}}
+					class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 items-center space-x-1.5"
 				>
 					<div class="user-entered-text min-w-0 flex-1">
 						<h1
 							class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-[var(--labelHeading,#0f172a)]"
 						>
-							{status.category.name}
+							<button
+								type="button"
+								class="w-full cursor-pointer border-0 bg-transparent p-0 text-left break-words whitespace-normal"
+								style="font: inherit; color: inherit;"
+								onclick={(e) => {
+									e.stopPropagation();
+									onOpenEditCategoryModal(
+										status.category.category_id,
+										status.category.name,
+										e.currentTarget,
+										false,
+										!!status.category.hidden
+									);
+								}}
+							>
+								{status.category.name}
+							</button>
 						</h1>
 					</div>
 					<button
@@ -265,6 +256,7 @@
 					}}
 					class="shrink-0 cursor-pointer rounded-lg border border-[var(--ynab-separator-standard,#e2e8f0)] p-1 text-[var(--labelSecondary,#a0a0a0)] transition hover:bg-[var(--backgroundSecondary,#f1f5f9)]"
 					title="Collapse Inspector"
+					aria-label="Collapse Inspector"
 				>
 					<X class="h-3.5 w-3.5" />
 				</button>
@@ -273,14 +265,16 @@
 
 		<!-- Available Balance Section -->
 		<section class="card budget-breakdown-available-balance">
-			<button
-				class="card-roll-up w-full cursor-pointer text-left outline-none focus:outline-none"
-				type="button"
-				onclick={() => (isAvailableBalanceSectionOpen = !isAvailableBalanceSectionOpen)}
-				aria-expanded={isAvailableBalanceSectionOpen}
-			>
-				<h2 class="flex w-full items-center justify-between">
-					<span class="flex items-center">
+			<div class="card-roll-up flex w-full items-center justify-between gap-2">
+				<h2 class="min-w-0 flex-1">
+					<button
+						class="flex w-full cursor-pointer items-center border-0 bg-transparent p-0 text-left outline-none focus:outline-none"
+						style="font: inherit; color: inherit;"
+						type="button"
+						onclick={() => (isAvailableBalanceSectionOpen = !isAvailableBalanceSectionOpen)}
+						aria-expanded={isAvailableBalanceSectionOpen}
+						aria-controls="controls-available-balance"
+					>
 						Available Balance
 						<svg
 							class="ynab-new-icon card-chevron ml-1 transition-transform {isAvailableBalanceSectionOpen
@@ -291,101 +285,102 @@
 						>
 							<use href="#icon_sprite_chevron_down"></use>
 						</svg>
-					</span>
-					<!-- svelte-ignore a11y_click_events_have_key_events -->
-					<div
-						class="ynab-new-budget-available-number js-budget-available-number user-data flex cursor-pointer items-center gap-1 {getAvailablePillClass(
-							status.balance,
-							status,
-							!!status.goal_snoozed_at
-						)}"
-						role="button"
-						tabindex="0"
-						title="Click to move money"
-						onclick={(e) => {
-							e.stopPropagation();
-							onOpenMoveMoneyModal(
-								status.category.category_id,
-								status.category.name,
-								inspectorMonth || currentMonthStr,
-								status.balance,
-								e.currentTarget
-							);
-						}}
-					>
-						{#if status.hasTarget && status.appliesThisMonth}
-							{@const progressPercent = status.percent ?? 0}
-							{@const isSnoozed = !!status.goal_snoozed_at}
-							{@const isCompleted = !isSnoozed && (status.isMet || progressPercent >= 100)}
-							{#if isCompleted}
-								<!-- Completed Checkmark SVG -->
-								<svg
-									width="13"
-									height="13"
-									viewBox="-1 -1 2 2"
-									class="icon-circle-progress complete fill-current"
-									xmlns="http://www.w3.org/2000/svg"
-								>
-									<defs>
-										<clipPath id="clip-inspect-{status.category.category_id}-{inspectorMonth}">
-											<path
-												class="checkmark"
-												transform="scale(.015) rotate(90) translate(-35, -28)"
-												d="M62.7217 10.8417L30.1078 58.1502C29.4223 59.1438 28.4948 59.977 27.3909 60.5596C26.2858 61.1429 25.0439 61.454 23.773 61.454C22.5022 61.454 21.2603 61.1429 20.1551 60.5596C19.0513 59.977 18.1247 59.1451 17.4392 58.1515L1.27863 34.7095C0.350892 33.4061 -0.0848857 31.8439 0.0136661 30.2872C0.113302 28.7133 0.756408 27.1933 1.8757 26.0008L1.91649 25.9574L1.95863 25.9151C2.66751 25.2047 3.53559 24.6456 4.50937 24.2916C5.484 23.9373 6.53103 23.8009 7.57331 23.8971C8.61533 23.9933 9.61275 24.3184 10.4957 24.838C11.3768 25.3567 12.1179 26.0535 12.6786 26.8673L23.7732 42.9608L51.3201 3.00222C51.8809 2.18833 52.6235 1.48932 53.5048 0.970699C54.3877 0.451064 55.3851 0.126086 56.4272 0.0299405C57.4695 -0.0662309 58.5165 0.0703119 59.4911 0.424682C60.4648 0.778745 61.3328 1.33782 62.0417 2.04835L62.0837 2.09048L62.1244 2.13382C63.2435 3.32618 63.8866 4.84599 63.9863 6.41967C64.0849 7.97627 63.6493 9.53835 62.7217 10.8417Z"
-											></path>
-										</clipPath>
-									</defs>
-									<circle r=".9" cx="0" cy="0" stroke-width=".2" fill="none" class="outer"></circle>
-									<circle
-										r=".65"
-										cx="0"
-										cy="0"
-										class="inner"
-										clip-path="url(#clip-inspect-{status.category.category_id}-{inspectorMonth})"
-									></circle>
-								</svg>
-							{:else if isSnoozed}
-								<!-- Snoozed (Zz) SVG -->
-								<svg width="13" height="13" class="icon-snooze fill-current" viewBox="0 0 48 47">
-									<path
-										d="M22.5 14h-20c-1.5 0-2 1.5-2 2.5S1 19 2.5 19h14L.7 41l-.1.2A3 3 0 0 0 0 43v2.5c0 1 .7 1.6 2 1.5h20.5c1.5 0 2-1.5 2-2.5s-.5-2.5-2-2.5h-14s12.7-17.6 15.4-22l.1-.1c.4-.6.5-1.2.5-1.9v-2.5c0-1.1-.6-1.5-2-1.5M46 0H31c-1.1 0-1.5 1.1-1.5 1.9s.4 1.9 1.5 1.9h10.6l-12 16.7v.1c-.3.4-.5.9-.5 1.4v1.9c0 .7.6 1.2 1.5 1H46c1.2 0 1.6-1 1.6-1.8s-.4-1.9-1.6-1.9H35.4S45.1 7.9 47.1 4.5c.3-.5.5-1 .5-1.5V1.1C47.6.3 47 0 46 0"
-									></path>
-								</svg>
-							{:else}
-								<!-- In-Progress Pie Progress SVG -->
-								<svg
-									width="13"
-									height="13"
-									viewBox="-1 -1 2 2"
-									class="icon-circle-progress fill-current"
-									xmlns="http://www.w3.org/2000/svg"
-								>
-									<defs>
-										<clipPath id="clip-inspect-{status.category.category_id}-{inspectorMonth}">
-											<path d={getProgressPiePath(progressPercent)}></path>
-										</clipPath>
-									</defs>
-									<circle r=".9" cx="0" cy="0" stroke-width=".2" fill="none" class="outer"></circle>
-									<circle
-										r=".65"
-										cx="0"
-										cy="0"
-										class="inner"
-										clip-path="url(#clip-inspect-{status.category.category_id}-{inspectorMonth})"
-									></circle>
-								</svg>
-							{/if}
-						{/if}
-						<span
-							class="user-data currency tabular-nums {status.balance > 0
-								? 'positive'
-								: status.balance < 0
-									? 'negative'
-									: 'zero'}">{formatCurrencyWithSymbol(status.balance)}</span
-						>
-					</div>
+					</button>
 				</h2>
-			</button>
+				<button
+					type="button"
+					class="ynab-new-budget-available-number js-budget-available-number user-data flex shrink-0 cursor-pointer items-center gap-1 {getAvailablePillClass(
+						status.balance,
+						status,
+						!!status.goal_snoozed_at
+					)}"
+					title="Click to move money"
+					aria-label="Move money from {status.category.name}, available {formatCurrencyWithSymbol(
+						status.balance
+					)}"
+					onclick={(e) => {
+						e.stopPropagation();
+						onOpenMoveMoneyModal(
+							status.category.category_id,
+							status.category.name,
+							inspectorMonth || currentMonthStr,
+							status.balance,
+							e.currentTarget
+						);
+					}}
+				>
+					{#if status.hasTarget && status.appliesThisMonth}
+						{@const progressPercent = status.percent ?? 0}
+						{@const isSnoozed = !!status.goal_snoozed_at}
+						{@const isCompleted = !isSnoozed && (status.isMet || progressPercent >= 100)}
+						{#if isCompleted}
+							<!-- Completed Checkmark SVG -->
+							<svg
+								width="13"
+								height="13"
+								viewBox="-1 -1 2 2"
+								class="icon-circle-progress complete fill-current"
+								xmlns="http://www.w3.org/2000/svg"
+							>
+								<defs>
+									<clipPath id="clip-inspect-{status.category.category_id}-{inspectorMonth}">
+										<path
+											class="checkmark"
+											transform="scale(.015) rotate(90) translate(-35, -28)"
+											d="M62.7217 10.8417L30.1078 58.1502C29.4223 59.1438 28.4948 59.977 27.3909 60.5596C26.2858 61.1429 25.0439 61.454 23.773 61.454C22.5022 61.454 21.2603 61.1429 20.1551 60.5596C19.0513 59.977 18.1247 59.1451 17.4392 58.1515L1.27863 34.7095C0.350892 33.4061 -0.0848857 31.8439 0.0136661 30.2872C0.113302 28.7133 0.756408 27.1933 1.8757 26.0008L1.91649 25.9574L1.95863 25.9151C2.66751 25.2047 3.53559 24.6456 4.50937 24.2916C5.484 23.9373 6.53103 23.8009 7.57331 23.8971C8.61533 23.9933 9.61275 24.3184 10.4957 24.838C11.3768 25.3567 12.1179 26.0535 12.6786 26.8673L23.7732 42.9608L51.3201 3.00222C51.8809 2.18833 52.6235 1.48932 53.5048 0.970699C54.3877 0.451064 55.3851 0.126086 56.4272 0.0299405C57.4695 -0.0662309 58.5165 0.0703119 59.4911 0.424682C60.4648 0.778745 61.3328 1.33782 62.0417 2.04835L62.0837 2.09048L62.1244 2.13382C63.2435 3.32618 63.8866 4.84599 63.9863 6.41967C64.0849 7.97627 63.6493 9.53835 62.7217 10.8417Z"
+										></path>
+									</clipPath>
+								</defs>
+								<circle r=".9" cx="0" cy="0" stroke-width=".2" fill="none" class="outer"></circle>
+								<circle
+									r=".65"
+									cx="0"
+									cy="0"
+									class="inner"
+									clip-path="url(#clip-inspect-{status.category.category_id}-{inspectorMonth})"
+								></circle>
+							</svg>
+						{:else if isSnoozed}
+							<!-- Snoozed (Zz) SVG -->
+							<svg width="13" height="13" class="icon-snooze fill-current" viewBox="0 0 48 47">
+								<path
+									d="M22.5 14h-20c-1.5 0-2 1.5-2 2.5S1 19 2.5 19h14L.7 41l-.1.2A3 3 0 0 0 0 43v2.5c0 1 .7 1.6 2 1.5h20.5c1.5 0 2-1.5 2-2.5s-.5-2.5-2-2.5h-14s12.7-17.6 15.4-22l.1-.1c.4-.6.5-1.2.5-1.9v-2.5c0-1.1-.6-1.5-2-1.5M46 0H31c-1.1 0-1.5 1.1-1.5 1.9s.4 1.9 1.5 1.9h10.6l-12 16.7v.1c-.3.4-.5.9-.5 1.4v1.9c0 .7.6 1.2 1.5 1H46c1.2 0 1.6-1 1.6-1.8s-.4-1.9-1.6-1.9H35.4S45.1 7.9 47.1 4.5c.3-.5.5-1 .5-1.5V1.1C47.6.3 47 0 46 0"
+								></path>
+							</svg>
+						{:else}
+							<!-- In-Progress Pie Progress SVG -->
+							<svg
+								width="13"
+								height="13"
+								viewBox="-1 -1 2 2"
+								class="icon-circle-progress fill-current"
+								xmlns="http://www.w3.org/2000/svg"
+							>
+								<defs>
+									<clipPath id="clip-inspect-{status.category.category_id}-{inspectorMonth}">
+										<path d={getProgressPiePath(progressPercent)}></path>
+									</clipPath>
+								</defs>
+								<circle r=".9" cx="0" cy="0" stroke-width=".2" fill="none" class="outer"></circle>
+								<circle
+									r=".65"
+									cx="0"
+									cy="0"
+									class="inner"
+									clip-path="url(#clip-inspect-{status.category.category_id}-{inspectorMonth})"
+								></circle>
+							</svg>
+						{/if}
+					{/if}
+					<span
+						class="user-data currency tabular-nums {status.balance > 0
+							? 'positive'
+							: status.balance < 0
+								? 'negative'
+								: 'zero'}">{formatCurrencyWithSymbol(status.balance)}</span
+					>
+				</button>
+			</div>
 
 			{#if isAvailableBalanceSectionOpen}
 				<div transition:slide={{ duration: 150 }} class="card-body" id="controls-available-balance">
