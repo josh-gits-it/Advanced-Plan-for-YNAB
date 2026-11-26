@@ -204,6 +204,62 @@ class SyncManager {
 	}
 
 	/**
+	 * Collapses an incoming mutation into an existing pending/failed sync_queue item
+	 * scoped to the active budget_id, or inserts a new pending item when none is editable
+	 * (e.g. when an earlier mutation is currently 'syncing'). Prevents rapid-edit duplicate
+	 * queue entries caused by `.first()` returning the in-flight 'syncing' row.
+	 */
+	private async upsertPendingQueueItem(
+		categoryId: string,
+		monthKey: string,
+		budgetId: string | undefined,
+		applyUpdate: (existing: SyncQueueItem, duplicates: SyncQueueItem[]) => void,
+		createItem: () => Omit<SyncQueueItem, 'id'>
+	): Promise<{ collapsed: boolean; hasActiveSync: boolean }> {
+		const candidateItems = await db.sync_queue
+			.where('[category_id+month]')
+			.equals([categoryId, monthKey])
+			.toArray();
+		const scopedItems = budgetId
+			? candidateItems.filter((i) => !i.budget_id || i.budget_id === budgetId)
+			: candidateItems;
+		const editableItems = scopedItems.filter(
+			(i) => i.status === 'pending' || i.status === 'failed'
+		);
+
+		if (editableItems.length > 0) {
+			const [primary, ...duplicates] = editableItems;
+			const dupIds = duplicates.map((d) => d.id).filter((id): id is number => id !== undefined);
+			if (dupIds.length > 0) {
+				await db.sync_queue.bulkDelete(dupIds);
+				for (const id of dupIds) {
+					this.failedRetryCounts.delete(id);
+				}
+			}
+			applyUpdate(primary, duplicates);
+			if (budgetId && !primary.budget_id) {
+				primary.budget_id = budgetId;
+			}
+			primary.timestamp = Date.now();
+			primary.status = 'pending';
+			primary.errorMessage = undefined;
+			if (primary.id !== undefined) {
+				this.failedRetryCounts.delete(primary.id);
+			}
+			await db.sync_queue.put(primary);
+			return { collapsed: true, hasActiveSync: false };
+		}
+
+		const hasActiveSync = scopedItems.some((i) => i.status === 'syncing');
+		const newItem = createItem();
+		if (budgetId && !newItem.budget_id) {
+			newItem.budget_id = budgetId;
+		}
+		await db.sync_queue.add(newItem);
+		return { collapsed: false, hasActiveSync };
+	}
+
+	/**
 	 * Persists one or more budget assignment updates to IndexedDB, propagating rollover-clamped
 	 * balances across future months, updating monthly_metadata (budgeted + RTA), and collapsing
 	 * or enqueueing sync_queue mutations inside a single atomic transaction.
@@ -359,51 +415,23 @@ class SyncManager {
 						}
 					}
 
-					// Collapse or enqueue sync_queue item
-					const existingItem = await db.sync_queue
-						.where('[category_id+month]')
-						.equals([u.categoryId, u.month])
-						.first();
-
-					if (existingItem) {
-						if (existingItem.status === 'pending' || existingItem.status === 'failed') {
-							const prevVal = existingItem.budgeted ?? 0;
+					// Collapse or enqueue sync_queue item (budget-scoped, handles in-flight 'syncing' rows)
+					let prevVal = 0;
+					const { collapsed, hasActiveSync } = await this.upsertPendingQueueItem(
+						u.categoryId,
+						u.month,
+						currentBudgetId || undefined,
+						(existingItem, duplicates) => {
+							prevVal = existingItem.budgeted ?? 0;
+							const dupMovement = duplicates.reduce((sum, d) => sum + (d.movement_amount ?? 0), 0);
 							const prevMovement = existingItem.movement_amount ?? 0;
-							existingItem.movement_amount = roundToCent(prevMovement + movementAmount);
+							existingItem.movement_amount = roundToCent(
+								prevMovement + dupMovement + movementAmount
+							);
 							existingItem.budgeted = parsedBudgeted;
 							existingItem.operation_type = 'budget';
-							if (!existingItem.budget_id && currentBudgetId) {
-								existingItem.budget_id = currentBudgetId;
-							}
-							existingItem.timestamp = Date.now();
-							existingItem.status = 'pending';
-							await db.sync_queue.put(existingItem);
-							if (logIndividual) {
-								this.addLog(
-									`Collapsed mutation in queue for ${u.categoryName} (${u.month}): $${prevVal.toFixed(2)} → $${parsedBudgeted.toFixed(2)}`,
-									'info'
-								);
-							}
-						} else {
-							await db.sync_queue.add({
-								category_id: u.categoryId,
-								month: u.month,
-								operation_type: 'budget',
-								budgeted: parsedBudgeted,
-								movement_amount: movementAmount,
-								status: 'pending',
-								timestamp: Date.now(),
-								budget_id: currentBudgetId || undefined
-							});
-							if (logIndividual) {
-								this.addLog(
-									`Queued mutation for "${u.categoryName}" (${u.month}): $${parsedBudgeted.toFixed(2)} (Cell was active in sync)`,
-									'info'
-								);
-							}
-						}
-					} else {
-						await db.sync_queue.add({
+						},
+						() => ({
 							category_id: u.categoryId,
 							month: u.month,
 							operation_type: 'budget',
@@ -412,10 +440,20 @@ class SyncManager {
 							status: 'pending',
 							timestamp: Date.now(),
 							budget_id: currentBudgetId || undefined
-						});
-						if (logIndividual) {
+						})
+					);
+
+					if (logIndividual) {
+						if (collapsed) {
 							this.addLog(
-								`Queued mutation for "${u.categoryName}" (${u.month}): $${parsedBudgeted.toFixed(2)}`,
+								`Collapsed mutation in queue for ${u.categoryName} (${u.month}): $${prevVal.toFixed(2)} → $${parsedBudgeted.toFixed(2)}`,
+								'info'
+							);
+						} else {
+							this.addLog(
+								hasActiveSync
+									? `Queued mutation for "${u.categoryName}" (${u.month}): $${parsedBudgeted.toFixed(2)} (Cell was active in sync)`
+									: `Queued mutation for "${u.categoryName}" (${u.month}): $${parsedBudgeted.toFixed(2)}`,
 								'info'
 							);
 						}
@@ -594,13 +632,11 @@ class SyncManager {
 			}
 
 			// 3. Check for existing pending target config item for this category to collapse/overwrite
-			const existingItem = await db.sync_queue
-				.where('[category_id+month]')
-				.equals([categoryId, 'target'])
-				.first();
-
-			if (existingItem) {
-				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
+			const { collapsed, hasActiveSync } = await this.upsertPendingQueueItem(
+				categoryId,
+				'target',
+				currentBudgetId,
+				(existingItem) => {
 					existingItem.goal_type = goalType;
 					existingItem.goal_target = roundedGoalTarget;
 					existingItem.goal_target_month = goalTargetMonth;
@@ -611,42 +647,9 @@ class SyncManager {
 					if (goalCreatedOn !== undefined) {
 						existingItem.goal_created_on = goalCreatedOn;
 					}
-					if (!existingItem.budget_id && currentBudgetId) {
-						existingItem.budget_id = currentBudgetId;
-					}
 					existingItem.operation_type = 'target';
-					existingItem.timestamp = Date.now();
-					existingItem.status = 'pending';
-					await db.sync_queue.put(existingItem);
-					this.addLog(
-						`Collapsed target mutation in queue for "${categoryName || categoryId}"`,
-						'info'
-					);
-				} else {
-					// Currently syncing, so create a new pending queue item
-					await db.sync_queue.add({
-						budget_id: currentBudgetId,
-						category_id: categoryId,
-						month: 'target',
-						operation_type: 'target',
-						goal_type: goalType,
-						goal_target: roundedGoalTarget,
-						goal_created_on: goalCreatedOn,
-						goal_target_month: goalTargetMonth,
-						goal_needs_whole_amount: goalNeedsWholeAmount,
-						goal_cadence: goalCadence,
-						goal_cadence_frequency: goalCadenceFrequency,
-						goal_day: goalDay,
-						status: 'pending',
-						timestamp: Date.now()
-					});
-					this.addLog(
-						`Queued target mutation for "${categoryName || categoryId}" (Target was active in sync)`,
-						'info'
-					);
-				}
-			} else {
-				await db.sync_queue.add({
+				},
+				() => ({
 					budget_id: currentBudgetId,
 					category_id: categoryId,
 					month: 'target',
@@ -661,8 +664,21 @@ class SyncManager {
 					goal_day: goalDay,
 					status: 'pending',
 					timestamp: Date.now()
-				});
-				this.addLog(`Queued target mutation for "${categoryName || categoryId}"`, 'info');
+				})
+			);
+
+			if (collapsed) {
+				this.addLog(
+					`Collapsed target mutation in queue for "${categoryName || categoryId}"`,
+					'info'
+				);
+			} else {
+				this.addLog(
+					hasActiveSync
+						? `Queued target mutation for "${categoryName || categoryId}" (Target was active in sync)`
+						: `Queued target mutation for "${categoryName || categoryId}"`,
+					'info'
+				);
 			}
 		});
 
@@ -717,34 +733,15 @@ class SyncManager {
 
 			// 2. Add or collapse snooze sync queue item for this cell to trigger sync
 			const queueMonthKey = `${apiMonth}_snooze`;
-			const existingItem = await db.sync_queue
-				.where('[category_id+month]')
-				.equals([categoryId, queueMonthKey])
-				.first();
-
-			if (existingItem) {
-				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
+			await this.upsertPendingQueueItem(
+				categoryId,
+				queueMonthKey,
+				currentBudgetId,
+				(existingItem) => {
 					existingItem.goal_snoozed_at = snoozeVal;
 					existingItem.operation_type = 'snooze';
-					if (!existingItem.budget_id && currentBudgetId) {
-						existingItem.budget_id = currentBudgetId;
-					}
-					existingItem.timestamp = Date.now();
-					existingItem.status = 'pending';
-					await db.sync_queue.put(existingItem);
-				} else {
-					await db.sync_queue.add({
-						budget_id: currentBudgetId,
-						category_id: categoryId,
-						month: queueMonthKey,
-						operation_type: 'snooze',
-						goal_snoozed_at: snoozeVal,
-						status: 'pending',
-						timestamp: Date.now()
-					});
-				}
-			} else {
-				await db.sync_queue.add({
+				},
+				() => ({
 					budget_id: currentBudgetId,
 					category_id: categoryId,
 					month: queueMonthKey,
@@ -752,8 +749,8 @@ class SyncManager {
 					goal_snoozed_at: snoozeVal,
 					status: 'pending',
 					timestamp: Date.now()
-				});
-			}
+				})
+			);
 		});
 
 		await this.updateQueueLength();
@@ -784,39 +781,15 @@ class SyncManager {
 			}
 
 			// 3. Check for existing pending note in sync queue
-			const existingItem = await db.sync_queue
-				.where('[category_id+month]')
-				.equals([categoryId, 'note'])
-				.first();
-
-			if (existingItem) {
-				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
+			const { collapsed, hasActiveSync } = await this.upsertPendingQueueItem(
+				categoryId,
+				'note',
+				currentBudgetId,
+				(existingItem) => {
 					existingItem.note = note;
 					existingItem.operation_type = 'note';
-					if (!existingItem.budget_id && currentBudgetId) {
-						existingItem.budget_id = currentBudgetId;
-					}
-					existingItem.timestamp = Date.now();
-					existingItem.status = 'pending';
-					await db.sync_queue.put(existingItem);
-					this.addLog(`Collapsed note mutation in queue for "${categoryName}"`, 'info');
-				} else {
-					await db.sync_queue.add({
-						budget_id: currentBudgetId,
-						category_id: categoryId,
-						month: 'note',
-						operation_type: 'note',
-						note,
-						status: 'pending',
-						timestamp: Date.now()
-					});
-					this.addLog(
-						`Queued note mutation for "${categoryName}" (Note was active in sync)`,
-						'info'
-					);
-				}
-			} else {
-				await db.sync_queue.add({
+				},
+				() => ({
 					budget_id: currentBudgetId,
 					category_id: categoryId,
 					month: 'note',
@@ -824,8 +797,18 @@ class SyncManager {
 					note,
 					status: 'pending',
 					timestamp: Date.now()
-				});
-				this.addLog(`Queued note mutation for "${categoryName}"`, 'info');
+				})
+			);
+
+			if (collapsed) {
+				this.addLog(`Collapsed note mutation in queue for "${categoryName}"`, 'info');
+			} else {
+				this.addLog(
+					hasActiveSync
+						? `Queued note mutation for "${categoryName}" (Note was active in sync)`
+						: `Queued note mutation for "${categoryName}"`,
+					'info'
+				);
 			}
 		});
 
@@ -871,37 +854,15 @@ class SyncManager {
 			await db.monthly_metadata.put(metadata);
 
 			// 3. Check for existing pending month note in sync queue (scoped by budget_id)
-			const candidateItems = await db.sync_queue
-				.where('[category_id+month]')
-				.equals([month, 'month_note'])
-				.toArray();
-			const scopedItems = currentBudgetId
-				? candidateItems.filter((i) => !i.budget_id || i.budget_id === currentBudgetId)
-				: candidateItems;
-			const editableItems = scopedItems.filter(
-				(i) => i.status === 'pending' || i.status === 'failed'
-			);
-
-			if (editableItems.length > 0) {
-				const [existingItem, ...duplicates] = editableItems;
-				const dupIds = duplicates.map((d) => d.id).filter((id): id is number => id !== undefined);
-				if (dupIds.length > 0) {
-					await db.sync_queue.bulkDelete(dupIds);
-					for (const id of dupIds) {
-						this.failedRetryCounts.delete(id);
-					}
-				}
-				existingItem.note = note;
-				existingItem.operation_type = 'month_note';
-				existingItem.timestamp = Date.now();
-				existingItem.status = 'pending';
-				existingItem.errorMessage = undefined;
-				if (currentBudgetId && !existingItem.budget_id) existingItem.budget_id = currentBudgetId;
-				await db.sync_queue.put(existingItem);
-				this.addLog(`Collapsed month note mutation in queue for ${month}`, 'info');
-			} else {
-				const hasActiveSync = scopedItems.some((i) => i.status === 'syncing');
-				await db.sync_queue.add({
+			const { collapsed, hasActiveSync } = await this.upsertPendingQueueItem(
+				month,
+				'month_note',
+				currentBudgetId || undefined,
+				(existingItem) => {
+					existingItem.note = note;
+					existingItem.operation_type = 'month_note';
+				},
+				() => ({
 					budget_id: currentBudgetId,
 					category_id: month,
 					month: 'month_note',
@@ -909,7 +870,12 @@ class SyncManager {
 					note,
 					status: 'pending',
 					timestamp: Date.now()
-				});
+				})
+			);
+
+			if (collapsed) {
+				this.addLog(`Collapsed month note mutation in queue for ${month}`, 'info');
+			} else {
 				this.addLog(
 					hasActiveSync
 						? `Queued month note mutation for ${month} (Note was active in sync)`
@@ -935,6 +901,7 @@ class SyncManager {
 		if (!trimmedName) return;
 
 		this.addLog(`Local write: Renaming category ${categoryId} to "${trimmedName}"`, 'info');
+		const currentBudgetId = emberSync.activeBudgetId || undefined;
 
 		// 1. Optimistic in-memory update for zero-latency UI update
 		budgetRepository.optimisticRenameCategory(categoryId, trimmedName);
@@ -947,39 +914,25 @@ class SyncManager {
 				await db.categories.put(category);
 			}
 
-			// 3. Queue rename mutation in sync_queue
-			const existingItem = await db.sync_queue
-				.where('[category_id+month]')
-				.equals([categoryId, 'rename_category'])
-				.first();
-
-			if (existingItem) {
-				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
+			// 3. Queue rename mutation in sync_queue (budget-scoped pending collapse)
+			await this.upsertPendingQueueItem(
+				categoryId,
+				'rename_category',
+				currentBudgetId,
+				(existingItem) => {
 					existingItem.category_name = trimmedName;
 					existingItem.operation_type = 'rename_category';
-					existingItem.timestamp = Date.now();
-					existingItem.status = 'pending';
-					await db.sync_queue.put(existingItem);
-				} else {
-					await db.sync_queue.add({
-						category_id: categoryId,
-						month: 'rename_category',
-						operation_type: 'rename_category',
-						category_name: trimmedName,
-						status: 'pending',
-						timestamp: Date.now()
-					});
-				}
-			} else {
-				await db.sync_queue.add({
+				},
+				() => ({
+					budget_id: currentBudgetId,
 					category_id: categoryId,
 					month: 'rename_category',
 					operation_type: 'rename_category',
 					category_name: trimmedName,
 					status: 'pending',
 					timestamp: Date.now()
-				});
-			}
+				})
+			);
 		});
 
 		await this.updateQueueLength();
@@ -1123,6 +1076,7 @@ class SyncManager {
 	 */
 	async deleteCategory(categoryId: string): Promise<void> {
 		this.addLog(`Local write: Deleting category ${categoryId}`, 'info');
+		const currentBudgetId = emberSync.activeBudgetId || undefined;
 
 		// 1. Optimistic in-memory update for instant 0ms UI reactivity
 		budgetRepository.optimisticDeleteCategory(categoryId);
@@ -1134,13 +1088,80 @@ class SyncManager {
 				await db.categories.put(category);
 			}
 
-			await db.sync_queue.add({
-				category_id: categoryId,
-				month: 'delete_category',
-				operation_type: 'delete_category',
-				status: 'pending',
-				timestamp: Date.now()
-			});
+			const allQueueItems = await db.sync_queue.toArray();
+			const scopedCatItems = allQueueItems.filter(
+				(i) =>
+					i.category_id === categoryId &&
+					(!currentBudgetId || !i.budget_id || i.budget_id === currentBudgetId)
+			);
+
+			const isDeleteOp = (i: SyncQueueItem) =>
+				i.operation_type === 'delete_category' ||
+				i.month === 'delete_category' ||
+				i.month === 'delete';
+			const isCreateOp = (i: SyncQueueItem) =>
+				i.operation_type === 'create_category' ||
+				i.month === 'create_category' ||
+				i.month === 'create';
+
+			// Prune superseded pending/failed mutations (rename, visibility, note, target, snooze, budget)
+			const supersededIds = scopedCatItems
+				.filter(
+					(i) =>
+						!isDeleteOp(i) &&
+						!isCreateOp(i) &&
+						(i.status === 'pending' || i.status === 'failed') &&
+						i.id !== undefined
+				)
+				.map((i) => i.id!);
+
+			const existingDeletes = scopedCatItems.filter(isDeleteOp);
+			const hasSyncingDelete = existingDeletes.some((i) => i.status === 'syncing');
+			const editableDeletes = existingDeletes.filter(
+				(i) => i.status === 'pending' || i.status === 'failed'
+			);
+
+			if (hasSyncingDelete) {
+				// Delete already in flight — prune superseded items and any redundant pending deletes
+				const idsToRemove = [
+					...supersededIds,
+					...editableDeletes.map((d) => d.id).filter((id): id is number => id !== undefined)
+				];
+				if (idsToRemove.length > 0) {
+					await db.sync_queue.bulkDelete(idsToRemove);
+					for (const id of idsToRemove) this.failedRetryCounts.delete(id);
+				}
+			} else if (editableDeletes.length > 0) {
+				const [primary, ...dupDeletes] = editableDeletes;
+				const idsToRemove = [
+					...supersededIds,
+					...dupDeletes.map((d) => d.id).filter((id): id is number => id !== undefined)
+				];
+				if (idsToRemove.length > 0) {
+					await db.sync_queue.bulkDelete(idsToRemove);
+					for (const id of idsToRemove) this.failedRetryCounts.delete(id);
+				}
+				primary.operation_type = 'delete_category';
+				if (currentBudgetId && !primary.budget_id) primary.budget_id = currentBudgetId;
+				primary.status = 'pending';
+				primary.errorMessage = undefined;
+				primary.timestamp = Date.now();
+				if (primary.id !== undefined) this.failedRetryCounts.delete(primary.id);
+				await db.sync_queue.put(primary);
+			} else {
+				if (supersededIds.length > 0) {
+					await db.sync_queue.bulkDelete(supersededIds);
+					for (const id of supersededIds) this.failedRetryCounts.delete(id);
+				}
+				await db.sync_queue.add({
+					budget_id: currentBudgetId,
+					category_id: categoryId,
+					month: 'delete_category',
+					operation_type: 'delete_category',
+					status: 'pending',
+					timestamp: Date.now()
+				});
+			}
 		});
 
 		await this.updateQueueLength();
@@ -1252,6 +1273,7 @@ class SyncManager {
 		if (!trimmedName) return;
 
 		this.addLog(`Local write: Renaming category group ${groupId} to "${trimmedName}"`, 'info');
+		const currentBudgetId = emberSync.activeBudgetId || undefined;
 
 		// 1. Optimistic in-memory update
 		budgetRepository.optimisticRenameCategoryGroup(groupId, trimmedName);
@@ -1264,39 +1286,25 @@ class SyncManager {
 				await db.category_groups.put(group);
 			}
 
-			// 3. Queue rename mutation in sync_queue
-			const existingItem = await db.sync_queue
-				.where('[category_id+month]')
-				.equals([groupId, 'rename_master_category'])
-				.first();
-
-			if (existingItem) {
-				if (existingItem.status === 'pending' || existingItem.status === 'failed') {
+			// 3. Queue rename mutation in sync_queue (budget-scoped pending collapse)
+			await this.upsertPendingQueueItem(
+				groupId,
+				'rename_master_category',
+				currentBudgetId,
+				(existingItem) => {
 					existingItem.category_name = trimmedName;
 					existingItem.operation_type = 'rename_master_category';
-					existingItem.timestamp = Date.now();
-					existingItem.status = 'pending';
-					await db.sync_queue.put(existingItem);
-				} else {
-					await db.sync_queue.add({
-						category_id: groupId,
-						month: 'rename_master_category',
-						operation_type: 'rename_master_category',
-						category_name: trimmedName,
-						status: 'pending',
-						timestamp: Date.now()
-					});
-				}
-			} else {
-				await db.sync_queue.add({
+				},
+				() => ({
+					budget_id: currentBudgetId,
 					category_id: groupId,
 					month: 'rename_master_category',
 					operation_type: 'rename_master_category',
 					category_name: trimmedName,
 					status: 'pending',
 					timestamp: Date.now()
-				});
-			}
+				})
+			);
 		});
 
 		await this.updateQueueLength();
@@ -1381,6 +1389,7 @@ class SyncManager {
 	 */
 	async deleteCategoryGroup(groupId: string): Promise<void> {
 		this.addLog(`Local write: Deleting category group ${groupId}`, 'info');
+		const currentBudgetId = emberSync.activeBudgetId || undefined;
 
 		// 1. Optimistic in-memory update for instant 0ms UI reactivity
 		budgetRepository.optimisticDeleteCategoryGroup(groupId);
@@ -1392,8 +1401,11 @@ class SyncManager {
 				await db.category_groups.put(group);
 			}
 
-			// Also mark child categories in Dexie
-			const childCats = await db.categories.where('group_id').equals(groupId).toArray();
+			// Also mark child categories in Dexie (scoped to active budget)
+			const allChildCats = await db.categories.where('group_id').equals(groupId).toArray();
+			const childCats = currentBudgetId
+				? allChildCats.filter((c) => !c.budget_id || c.budget_id === currentBudgetId)
+				: allChildCats;
 			for (const c of childCats) {
 				c.deleted = true;
 			}
@@ -1401,13 +1413,84 @@ class SyncManager {
 				await db.categories.bulkPut(childCats);
 			}
 
-			await db.sync_queue.add({
-				category_id: groupId,
-				month: 'delete_master_category',
-				operation_type: 'delete_master_category',
-				status: 'pending',
-				timestamp: Date.now()
-			});
+			const childCatIdSet = new Set(childCats.map((c) => c.category_id));
+			const allQueueItems = await db.sync_queue.toArray();
+			const scopedItems = allQueueItems.filter(
+				(i) => !currentBudgetId || !i.budget_id || i.budget_id === currentBudgetId
+			);
+
+			const isGroupDeleteOp = (i: SyncQueueItem) =>
+				i.category_id === groupId &&
+				(i.operation_type === 'delete_master_category' ||
+					i.month === 'delete_master_category' ||
+					i.month === 'delete_group');
+			const isCreateOp = (i: SyncQueueItem) =>
+				i.operation_type === 'create_category' ||
+				i.month === 'create_category' ||
+				i.month === 'create';
+
+			// Prune superseded pending/failed mutations on the deleted group and its child categories
+			const supersededIds = scopedItems
+				.filter((i) => {
+					if ((i.status !== 'pending' && i.status !== 'failed') || i.id === undefined) {
+						return false;
+					}
+					if (i.category_id === groupId && !isGroupDeleteOp(i)) {
+						return true;
+					}
+					if (childCatIdSet.has(i.category_id) && !isCreateOp(i)) {
+						return true;
+					}
+					return false;
+				})
+				.map((i) => i.id!);
+
+			const existingDeletes = scopedItems.filter(isGroupDeleteOp);
+			const hasSyncingDelete = existingDeletes.some((i) => i.status === 'syncing');
+			const editableDeletes = existingDeletes.filter(
+				(i) => i.status === 'pending' || i.status === 'failed'
+			);
+
+			if (hasSyncingDelete) {
+				const idsToRemove = [
+					...supersededIds,
+					...editableDeletes.map((d) => d.id).filter((id): id is number => id !== undefined)
+				];
+				if (idsToRemove.length > 0) {
+					await db.sync_queue.bulkDelete(idsToRemove);
+					for (const id of idsToRemove) this.failedRetryCounts.delete(id);
+				}
+			} else if (editableDeletes.length > 0) {
+				const [primary, ...dupDeletes] = editableDeletes;
+				const idsToRemove = [
+					...supersededIds,
+					...dupDeletes.map((d) => d.id).filter((id): id is number => id !== undefined)
+				];
+				if (idsToRemove.length > 0) {
+					await db.sync_queue.bulkDelete(idsToRemove);
+					for (const id of idsToRemove) this.failedRetryCounts.delete(id);
+				}
+				primary.operation_type = 'delete_master_category';
+				if (currentBudgetId && !primary.budget_id) primary.budget_id = currentBudgetId;
+				primary.status = 'pending';
+				primary.errorMessage = undefined;
+				primary.timestamp = Date.now();
+				if (primary.id !== undefined) this.failedRetryCounts.delete(primary.id);
+				await db.sync_queue.put(primary);
+			} else {
+				if (supersededIds.length > 0) {
+					await db.sync_queue.bulkDelete(supersededIds);
+					for (const id of supersededIds) this.failedRetryCounts.delete(id);
+				}
+				await db.sync_queue.add({
+					budget_id: currentBudgetId,
+					category_id: groupId,
+					month: 'delete_master_category',
+					operation_type: 'delete_master_category',
+					status: 'pending',
+					timestamp: Date.now()
+				});
+			}
 		});
 
 		await this.updateQueueLength();
@@ -2237,7 +2320,7 @@ class SyncManager {
 									(curr && typeof curr.activity === 'number' ? Math.max(0, -curr.activity) : 0),
 								0
 							);
-							averageSpendings.push(parseFloat((sum / matched.length).toFixed(2)));
+							averageSpendings.push(roundToCent(sum / matched.length));
 						}
 					}
 					const expectedAssignments = this.calculateRatioDistribution(
@@ -2278,7 +2361,7 @@ class SyncManager {
 				acc + (curr && typeof curr.activity === 'number' ? Math.max(0, -curr.activity) : 0),
 			0
 		);
-		return parseFloat((sum / matched.length).toFixed(2));
+		return roundToCent(sum / matched.length);
 	}
 
 	calculateRatioDistribution(totalAmount: number, averageSpendings: number[]): number[] {
@@ -2289,12 +2372,12 @@ class SyncManager {
 
 		if (totalAvgSpending <= 0.001) {
 			// Fallback to even distribution
-			const base = parseFloat((totalAmount / n).toFixed(2));
+			const base = roundToCent(totalAmount / n);
 			const assignments = new Array(n).fill(base);
 			const currentSum = assignments.reduce((sum, a) => sum + a, 0);
-			const diff = parseFloat((totalAmount - currentSum).toFixed(2));
+			const diff = roundToCent(totalAmount - currentSum);
 			if (Math.abs(diff) > 0.001) {
-				assignments[0] = parseFloat((assignments[0] + diff).toFixed(2));
+				assignments[0] = roundToCent(assignments[0] + diff);
 			}
 			return assignments;
 		}
@@ -2302,12 +2385,12 @@ class SyncManager {
 		// Calculate initial split by ratio
 		const assignments = averageSpendings.map((avg) => {
 			const ratio = avg / totalAvgSpending;
-			return parseFloat((totalAmount * ratio).toFixed(2));
+			return roundToCent(totalAmount * ratio);
 		});
 
 		// Adjust for any small rounding differences
 		const currentSum = assignments.reduce((sum, a) => sum + a, 0);
-		const diff = parseFloat((totalAmount - currentSum).toFixed(2));
+		const diff = roundToCent(totalAmount - currentSum);
 		if (Math.abs(diff) > 0.001) {
 			let maxVal = -1;
 			let maxIdx = 0;
@@ -2317,7 +2400,7 @@ class SyncManager {
 					maxIdx = i;
 				}
 			}
-			assignments[maxIdx] = parseFloat((assignments[maxIdx] + diff).toFixed(2));
+			assignments[maxIdx] = roundToCent(assignments[maxIdx] + diff);
 		}
 
 		return assignments;
@@ -2349,13 +2432,13 @@ class SyncManager {
 
 		const newAssignments = oldAssignments.map((oldVal, idx) => {
 			const val = oldVal - shares[idx];
-			return Math.max(0, parseFloat(val.toFixed(2)));
+			return Math.max(0, roundToCent(val));
 		});
 
 		const currentSum = newAssignments.reduce((sum, a) => sum + a, 0);
 		const oldTotal = oldAssignments.reduce((sum, a) => sum + a, 0);
 		const targetTotal = oldTotal - reductionAmount;
-		const diff = parseFloat((targetTotal - currentSum).toFixed(2));
+		const diff = roundToCent(targetTotal - currentSum);
 
 		if (Math.abs(diff) > 0.001) {
 			let maxVal = -1;
@@ -2366,7 +2449,7 @@ class SyncManager {
 					maxIdx = i;
 				}
 			}
-			newAssignments[maxIdx] = Math.max(0, parseFloat((newAssignments[maxIdx] + diff).toFixed(2)));
+			newAssignments[maxIdx] = Math.max(0, roundToCent(newAssignments[maxIdx] + diff));
 		}
 
 		return newAssignments;
@@ -2383,7 +2466,7 @@ class SyncManager {
 			const shareOfShortage = shortage / n;
 			return spendings.map((s) => {
 				const assigned = s - shareOfShortage;
-				return Math.max(0, parseFloat(assigned.toFixed(2)));
+				return Math.max(0, roundToCent(assigned));
 			});
 		}
 
@@ -2417,7 +2500,7 @@ class SyncManager {
 			} else {
 				for (let i = 0; i < n; i++) {
 					if (!isConstrained[i]) {
-						assignments[i] = parseFloat(fairShare.toFixed(2));
+						assignments[i] = roundToCent(fairShare);
 					}
 				}
 				break;
@@ -2425,12 +2508,12 @@ class SyncManager {
 		}
 
 		const currentSum = assignments.reduce((sum, a) => sum + a, 0);
-		const diff = parseFloat((totalAmount - currentSum).toFixed(2));
+		const diff = roundToCent(totalAmount - currentSum);
 		if (Math.abs(diff) > 0.001) {
 			for (let i = 0; i < n; i++) {
 				const potential = assignments[i] + diff;
 				if (potential >= spendings[i] || totalSpending > totalAmount) {
-					assignments[i] = parseFloat(potential.toFixed(2));
+					assignments[i] = roundToCent(potential);
 					break;
 				}
 			}

@@ -12,6 +12,7 @@ import {
 import { type Table } from 'dexie';
 import { historyManager } from './history.svelte';
 import { budgetRepository, getNextOccurrence } from './budgetRepository.svelte';
+import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { cleanPayeeName, getTimestamp } from '../utils';
 
@@ -440,7 +441,10 @@ export class EmberSyncManager {
 				await this.ingestCatalogData(payload);
 
 				if (syncType === 'bootstrap') {
-					const categoriesCount = await db.categories.count();
+					const activeId = this.activeBudgetId || payload?.budgetVersionId || payload?.budgetId;
+					const categoriesCount = activeId
+						? await db.categories.where('budget_id').equals(activeId).count()
+						: await db.categories.count();
 					const isColdBootstrap = !this.hasIngestedRealData || categoriesCount === 0;
 
 					if (isColdBootstrap) {
@@ -670,8 +674,6 @@ export class EmberSyncManager {
 			console.warn(
 				`[${getTimestamp()}] [Advanced Plan Ingest] Ingest catalog data called with no entities. Skipping DB transaction.`
 			);
-			this.hasIngestedRealData = true;
-			this.saveSessionState(incomingId);
 			return;
 		}
 
@@ -1042,7 +1044,6 @@ export class EmberSyncManager {
 
 		// If no tables need to be updated, we can skip opening the transaction entirely.
 		if (transactionTables.length === 0) {
-			this.hasIngestedRealData = true;
 			return;
 		}
 
@@ -1157,11 +1158,23 @@ export class EmberSyncManager {
 				: [];
 			const isUndoRedo = source === 'undo' || source === 'redo';
 			if (isUndoRedo) {
-				this.recentlyEditedBudgets.clear();
+				if (incomingId) {
+					const prefix = `${incomingId}_`;
+					for (const key of Array.from(this.recentlyEditedBudgets.keys())) {
+						if (key.startsWith(prefix)) {
+							this.recentlyEditedBudgets.delete(key);
+						}
+					}
+				} else {
+					this.recentlyEditedBudgets.clear();
+				}
 			}
 			if (isUndoRedo && pendingQueueItems.length > 0) {
 				const budgetItemIds = pendingQueueItems
-					.filter(isBudgetAssignmentItem)
+					.filter(
+						(item) =>
+							(!item.budget_id || item.budget_id === incomingId) && isBudgetAssignmentItem(item)
+					)
 					.map((item) => item.id)
 					.filter((id): id is number => id !== undefined);
 				if (budgetItemIds.length > 0) {
@@ -1498,7 +1511,6 @@ export class EmberSyncManager {
 				a.catId === b.catId ? a.month.localeCompare(b.month) : a.catId.localeCompare(b.catId)
 			);
 
-			const roundCent = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 			const unresolvedBudgetDiffByMonth = new SvelteMap<string, number>();
 
 			// Perform updates in IndexedDB using read-modify-write merging
@@ -1541,12 +1553,12 @@ export class EmberSyncManager {
 
 				const staleBudgetDiff =
 					budgeted !== undefined && Math.abs(finalBudgeted - budgeted) > 0.005
-						? roundCent(finalBudgeted - budgeted)
+						? roundToCent(finalBudgeted - budgeted)
 						: 0;
 				if (Math.abs(staleBudgetDiff) > 0.005) {
 					unresolvedBudgetDiffByMonth.set(
 						month,
-						roundCent((unresolvedBudgetDiffByMonth.get(month) || 0) + staleBudgetDiff)
+						roundToCent((unresolvedBudgetDiffByMonth.get(month) || 0) + staleBudgetDiff)
 					);
 				}
 
@@ -1585,7 +1597,7 @@ export class EmberSyncManager {
 					}
 				}
 
-				const totalStaleCatDelta = roundCent(staleBudgetDiff + catRolloverDelta);
+				const totalStaleCatDelta = roundToCent(staleBudgetDiff + catRolloverDelta);
 				let balance = existing ? existing.balance : 0;
 				let goal_under_funded = existing ? existing.goal_under_funded : null;
 				let goal_overall_left = existing ? existing.goal_overall_left : null;
@@ -1596,9 +1608,9 @@ export class EmberSyncManager {
 				if (Math.abs(totalStaleCatDelta) > 0.005) {
 					if (calc && calc.balance !== undefined) {
 						const rawBal = (calc.balance ?? 0) / 1000;
-						const adjustedBal = roundCent(rawBal + totalStaleCatDelta);
+						const adjustedBal = roundToCent(rawBal + totalStaleCatDelta);
 						balance = adjustedBal;
-						catRolloverDelta = roundCent(Math.max(0, adjustedBal) - Math.max(0, rawBal));
+						catRolloverDelta = roundToCent(Math.max(0, adjustedBal) - Math.max(0, rawBal));
 					} else {
 						balance = existing ? existing.balance : finalBudgeted;
 					}
@@ -1746,7 +1758,7 @@ export class EmberSyncManager {
 				const mb = mbMap.get(month);
 				const cal = mbcalMap.get(month);
 				const monthUnresolvedDiff = unresolvedBudgetDiffByMonth.get(month) || 0;
-				cumulativeUnresolvedDiff = roundCent(cumulativeUnresolvedDiff + monthUnresolvedDiff);
+				cumulativeUnresolvedDiff = roundToCent(cumulativeUnresolvedDiff + monthUnresolvedDiff);
 
 				if (!mb && !cal) continue;
 
@@ -1761,11 +1773,11 @@ export class EmberSyncManager {
 				if (mb) {
 					const val = mb.to_be_budgeted !== undefined ? mb.to_be_budgeted : mb.toBeBudgeted;
 					if (val !== undefined) {
-						to_be_budgeted = roundCent((val ?? 0) / 1000 - cumulativeUnresolvedDiff);
+						to_be_budgeted = roundToCent((val ?? 0) / 1000 - cumulativeUnresolvedDiff);
 					}
 				}
 				if (cal && cal.available_to_budget !== undefined) {
-					to_be_budgeted = roundCent(
+					to_be_budgeted = roundToCent(
 						(cal.available_to_budget ?? 0) / 1000 - cumulativeUnresolvedDiff
 					);
 				}
@@ -1777,7 +1789,7 @@ export class EmberSyncManager {
 
 				let budgeted = existing ? existing.budgeted : undefined;
 				if (cal && cal.budgeted !== undefined) {
-					budgeted = roundCent((cal.budgeted ?? 0) / 1000 + monthUnresolvedDiff);
+					budgeted = roundToCent((cal.budgeted ?? 0) / 1000 + monthUnresolvedDiff);
 				}
 
 				let cash_outflows = existing ? existing.cash_outflows : undefined;
@@ -1787,7 +1799,7 @@ export class EmberSyncManager {
 
 				let balance = existing ? existing.balance : undefined;
 				if (cal && cal.balance !== undefined) {
-					balance = roundCent((cal.balance ?? 0) / 1000 + cumulativeUnresolvedDiff);
+					balance = roundToCent((cal.balance ?? 0) / 1000 + cumulativeUnresolvedDiff);
 				}
 
 				let over_spent = existing ? existing.over_spent : undefined;
@@ -1797,7 +1809,7 @@ export class EmberSyncManager {
 
 				let available_to_budget = existing ? existing.available_to_budget : undefined;
 				if (cal && cal.available_to_budget !== undefined) {
-					available_to_budget = roundCent(
+					available_to_budget = roundToCent(
 						(cal.available_to_budget ?? 0) / 1000 - cumulativeUnresolvedDiff
 					);
 				}
