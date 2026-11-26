@@ -1,0 +1,287 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+	adjustMonthStr,
+	cleanPayeeName,
+	evaluateMathExpression,
+	formatCategoryNote,
+	formatCurrency,
+	formatCurrencyWithSymbol,
+	generateContinuousMonths,
+	getGroupBudgetStatus,
+	getGroupCompanionSettings,
+	getPreviousMonthStr,
+	getTrailing12Months,
+	parseCategoryNote,
+	safeEvaluate,
+	setCurrencyFormat,
+	type YnabCurrencyFormat
+} from './utils';
+
+const USD_FORMAT: YnabCurrencyFormat = {
+	iso_code: 'USD',
+	example_format: '123,456.78',
+	decimal_digits: 2,
+	decimal_separator: '.',
+	symbol_first: true,
+	group_separator: ',',
+	currency_symbol: '$',
+	display_symbol: true
+};
+
+const EUR_FORMAT: YnabCurrencyFormat = {
+	iso_code: 'EUR',
+	example_format: '123.456,78',
+	decimal_digits: 2,
+	decimal_separator: ',',
+	symbol_first: false,
+	group_separator: '.',
+	currency_symbol: '€',
+	display_symbol: true
+};
+
+const CHF_FORMAT: YnabCurrencyFormat = {
+	iso_code: 'CHF',
+	example_format: "123'456.78",
+	decimal_digits: 2,
+	decimal_separator: '.',
+	symbol_first: true,
+	group_separator: "'",
+	currency_symbol: 'CHF',
+	display_symbol: true
+};
+
+const JPY_FORMAT: YnabCurrencyFormat = {
+	iso_code: 'JPY',
+	example_format: '123,456',
+	decimal_digits: 0,
+	decimal_separator: '.',
+	symbol_first: true,
+	group_separator: ',',
+	currency_symbol: '¥',
+	display_symbol: true
+};
+
+afterEach(() => {
+	setCurrencyFormat(USD_FORMAT);
+});
+
+describe('safeEvaluate and evaluateMathExpression', () => {
+	it('evaluates arithmetic with operator precedence, parentheses, and unary signs', () => {
+		expect(safeEvaluate('2+3*4')).toBe(14);
+		expect(safeEvaluate('(2+3)*4')).toBe(20);
+		expect(safeEvaluate('-10+25.5')).toBe(15.5);
+		expect(safeEvaluate('+5*2')).toBe(10);
+		expect(safeEvaluate('100/4-5')).toBe(20);
+	});
+
+	it('throws on division by zero and malformed input in safeEvaluate', () => {
+		expect(() => safeEvaluate('10/0')).toThrow('Division by zero');
+		expect(() => safeEvaluate('10+abc')).toThrow();
+		expect(() => safeEvaluate('10 20')).toThrow();
+	});
+
+	it('evaluates expressions with USD currency symbols, thousands separators, and trailing operators', () => {
+		setCurrencyFormat(USD_FORMAT);
+		expect(evaluateMathExpression('$1,234.56 + $100.44')).toBeCloseTo(1335, 10);
+		expect(evaluateMathExpression('100.00 +')).toBe(100);
+		expect(evaluateMathExpression('50 * 2 -')).toBe(100);
+		expect(evaluateMathExpression('10 / 0')).toBeNaN();
+		expect(evaluateMathExpression('')).toBeNull();
+		expect(evaluateMathExpression('abc')).toBeNull();
+		expect(evaluateMathExpression('+++')).toBeNull();
+	});
+
+	it('handles European comma-decimal and dot-thousands formats', () => {
+		setCurrencyFormat(EUR_FORMAT);
+		expect(evaluateMathExpression('1.234,56 + 100,44')).toBeCloseTo(1335, 10);
+		expect(evaluateMathExpression('€1.000,50 * 2')).toBeCloseTo(2001, 10);
+		// Multi-dot thousands without comma
+		expect(evaluateMathExpression('1.000.000')).toBe(1000000);
+		// Single dot JS float string preserved when decimal_digits > 0
+		expect(evaluateMathExpression('150.50')).toBe(150.5);
+	});
+
+	it('strips dot group separators when comma-decimal locale has 0 decimal digits', () => {
+		setCurrencyFormat({
+			...EUR_FORMAT,
+			decimal_digits: 0
+		});
+		expect(evaluateMathExpression('1.500 + 500')).toBe(2000);
+	});
+
+	it('handles custom apostrophe group separators (CHF)', () => {
+		setCurrencyFormat(CHF_FORMAT);
+		expect(evaluateMathExpression("CHF 1'250.50 + 49.50")).toBeCloseTo(1300, 10);
+	});
+});
+
+describe('currency formatting and sign placement', () => {
+	it('formats USD with prefix symbol and leading minus sign before symbol', () => {
+		setCurrencyFormat(USD_FORMAT);
+		expect(formatCurrency(1234.5)).toBe('1,234.50');
+		expect(formatCurrency(-1234.5)).toBe('-1,234.50');
+		expect(formatCurrency(-0.001)).toBe('0.00');
+		expect(formatCurrency('100 + 25')).toBe('125.00');
+		expect(formatCurrency(null)).toBe('0.00');
+		expect(formatCurrencyWithSymbol(1234.5)).toBe('$1,234.50');
+		expect(formatCurrencyWithSymbol(-1234.5)).toBe('-$1,234.50');
+		expect(formatCurrencyWithSymbol(-0.004)).toBe('$0.00');
+	});
+
+	it('formats EUR with suffix symbol and leading minus sign', () => {
+		setCurrencyFormat(EUR_FORMAT);
+		expect(formatCurrency(1234.5)).toBe('1.234,50');
+		expect(formatCurrencyWithSymbol(1234.5)).toBe('1.234,50€');
+		expect(formatCurrencyWithSymbol(-1234.5)).toBe('-1.234,50€');
+	});
+
+	it('respects display_symbol: false and 0 decimal digits (JPY)', () => {
+		setCurrencyFormat({ ...USD_FORMAT, display_symbol: false });
+		expect(formatCurrencyWithSymbol(42.1)).toBe('42.10');
+		expect(formatCurrencyWithSymbol(-42.1)).toBe('-42.10');
+
+		setCurrencyFormat(JPY_FORMAT);
+		expect(formatCurrencyWithSymbol(1500)).toBe('¥1,500');
+		expect(formatCurrencyWithSymbol(-1500)).toBe('-¥1,500');
+		expect(formatCurrencyWithSymbol(-0.4)).toBe('¥0');
+	});
+});
+
+describe('month arithmetic and ranges', () => {
+	it('adjusts months across year boundaries while preserving YYYY-MM vs YYYY-MM-DD', () => {
+		expect(adjustMonthStr('2026-01-01', -1)).toBe('2025-12-01');
+		expect(adjustMonthStr('2026-12-01', 1)).toBe('2027-01-01');
+		expect(adjustMonthStr('2026-03-01', 14)).toBe('2027-05-01');
+		expect(adjustMonthStr('2026-03-01', -25)).toBe('2024-02-01');
+		expect(adjustMonthStr('2026-01', -1)).toBe('2025-12');
+		expect(adjustMonthStr('', 1)).toBe('');
+		expect(getPreviousMonthStr('2026-01-01')).toBe('2025-12-01');
+	});
+
+	it('generates continuous month lists and trailing 12 months', () => {
+		expect(generateContinuousMonths('2025-11-01', '2026-02-01')).toEqual([
+			'2025-11-01',
+			'2025-12-01',
+			'2026-01-01',
+			'2026-02-01'
+		]);
+		expect(generateContinuousMonths('2026-03', '2026-03')).toEqual(['2026-03']);
+		expect(generateContinuousMonths('2026-05-01', '2026-03-01')).toEqual([]);
+
+		const trailing = getTrailing12Months('2026-03-01');
+		expect(trailing).toHaveLength(12);
+		expect(trailing[0]).toBe('2026-02-01');
+		expect(trailing[11]).toBe('2025-03-01');
+	});
+});
+
+describe('group note settings parse, format, and status', () => {
+	it('round-trips user note, events, escaped multiline group note, and group target settings', () => {
+		const formatted = formatCategoryNote('Personal reminder', {
+			events: [
+				{ type: 'disabled', month: '2026-06' },
+				{ type: 'active', month: '2026-02', amount: 450.5 }
+			],
+			groupNote: 'Line 1\nLine 2 with \\ backslash',
+			groupTargetType: 'NEED',
+			groupTargetAmount: 1200,
+			groupTargetMonth: '2026-12-01',
+			groupTargetNeedsWholeAmount: true
+		});
+
+		const parsed = parseCategoryNote(formatted);
+		expect(parsed.userNote).toBe('Personal reminder');
+		expect(parsed.settings.events).toEqual([
+			{ type: 'active', month: '2026-02', amount: 450.5 },
+			{ type: 'disabled', month: '2026-06' }
+		]);
+		expect(parsed.settings.groupNote).toBe('Line 1\nLine 2 with \\ backslash');
+		expect(parsed.settings.groupTargetType).toBe('NEED');
+		expect(parsed.settings.groupTargetAmount).toBe(1200);
+		expect(parsed.settings.groupTargetMonth).toBe('2026-12-01');
+		expect(parsed.settings.groupTargetNeedsWholeAmount).toBe(true);
+	});
+
+	it('parses legacy companion settings marker and omits block when settings are empty', () => {
+		const legacy =
+			'User note\n\n--- YNAB Companion App Settings ---\nGroup Budget Active 2026-01: 300.00\n-----------------------------------';
+		const parsed = parseCategoryNote(legacy);
+		expect(parsed.userNote).toBe('User note');
+		expect(parsed.settings.events).toEqual([{ type: 'active', month: '2026-01', amount: 300 }]);
+
+		expect(formatCategoryNote('  Only user note  ', { events: [] })).toBe('Only user note');
+		expect(parseCategoryNote(null)).toEqual({ userNote: '', settings: { events: [] } });
+	});
+
+	it('evaluates group budget status across active, carried, disabled, and re-enabled months', () => {
+		const settings = {
+			events: [
+				{ type: 'active' as const, month: '2026-02', amount: 500 },
+				{ type: 'disabled' as const, month: '2026-05' },
+				{ type: 'active' as const, month: '2026-07', amount: 600 }
+			]
+		};
+
+		expect(getGroupBudgetStatus(settings, '2026-01-01')).toEqual({ active: false, amount: null });
+		expect(getGroupBudgetStatus(settings, '2026-02-01')).toEqual({ active: true, amount: 500 });
+		expect(getGroupBudgetStatus(settings, '2026-04-01')).toEqual({ active: true, amount: null });
+		expect(getGroupBudgetStatus(settings, '2026-05-01')).toEqual({ active: false, amount: null });
+		expect(getGroupBudgetStatus(settings, '2026-07-01')).toEqual({ active: true, amount: 600 });
+	});
+
+	it('aggregates group companion settings across categories in a group', () => {
+		const noteA = formatCategoryNote('', {
+			events: [],
+			groupNote: 'Household essentials'
+		});
+		const noteB = formatCategoryNote('', {
+			events: [],
+			groupTargetType: 'MF',
+			groupTargetAmount: 750,
+			groupTargetNeedsWholeAmount: false
+		});
+
+		expect(getGroupCompanionSettings([{ note: noteA }, { note: noteB }])).toEqual({
+			groupNote: 'Household essentials',
+			groupTargetType: 'MF',
+			groupTargetAmount: 750,
+			groupTargetMonth: null,
+			groupTargetNeedsWholeAmount: false
+		});
+	});
+});
+
+describe('cleanPayeeName', () => {
+	it('handles empty values and plain strings', () => {
+		expect(cleanPayeeName(null)).toBe('');
+		expect(cleanPayeeName(undefined)).toBe('');
+		expect(cleanPayeeName('')).toBe('');
+		expect(cleanPayeeName('Whole Foods Market')).toBe('Whole Foods Market');
+	});
+
+	it('extracts preferred payee fields from objects and JSON strings', () => {
+		expect(
+			cleanPayeeName({
+				userImportedPayee: 'Preferred Name',
+				importedPayee: 'Imported Name',
+				payeeName: 'Payee Name',
+				name: 'Fallback Name'
+			})
+		).toBe('Preferred Name');
+		expect(cleanPayeeName({ importedPayee: 'Imported Name', name: 'Fallback' })).toBe(
+			'Imported Name'
+		);
+		expect(cleanPayeeName({ payeeName: 'Payee Name' })).toBe('Payee Name');
+		expect(cleanPayeeName({ name: 'Fallback Name' })).toBe('Fallback Name');
+
+		expect(cleanPayeeName(JSON.stringify({ userImportedPayee: 'Coffee Shop' }))).toBe(
+			'Coffee Shop'
+		);
+		expect(cleanPayeeName(JSON.stringify({ importedPayee: 'Gas Station' }))).toBe('Gas Station');
+		expect(cleanPayeeName(JSON.stringify({ payeeName: 'Bookstore' }))).toBe('Bookstore');
+	});
+
+	it('returns malformed JSON-like strings unchanged', () => {
+		expect(cleanPayeeName('{not valid json}')).toBe('{not valid json}');
+	});
+});
