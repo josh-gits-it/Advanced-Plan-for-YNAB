@@ -431,18 +431,20 @@
 				<!-- Scrollable Content -->
 				<div id="js-recent-moves-day-sections">
 					{#if loading}
-						<div class="flex flex-col items-center justify-center gap-2 py-12 text-slate-400">
+						<div
+							class="flex flex-col items-center justify-center gap-2 py-12 text-[var(--ynab-color-text-secondary)]"
+						>
 							<div
-								class="h-5 w-5 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent"
+								class="h-5 w-5 animate-spin rounded-full border-2 border-[var(--ynab-color-accent)] border-t-transparent"
 							></div>
 							<div class="text-xs">Loading budget movements...</div>
 						</div>
 					{:else if error}
-						<div class="p-4 py-12 text-center text-xs text-red-400">
+						<div class="p-4 py-12 text-center text-xs text-[var(--ynab-color-negative)]">
 							{error}
 						</div>
 					{:else if groupedDays.length === 0}
-						<div class="py-16 text-center text-xs text-slate-500">
+						<div class="py-16 text-center text-xs text-[var(--ynab-color-text-secondary)]">
 							No recent money movements found matching filters.
 						</div>
 					{:else}
@@ -520,7 +522,7 @@
 														}}
 														class="recent-moves-revert-button ghost-button primary cursor-pointer"
 														type="button"
-														style="font-size: 10px; font-weight: 500; padding: 2px 6px; margin-right: 4px; border: 1px solid var(--separatorStrong, #cbd5e1); border-radius: 4px; line-height: 1.2;"
+														style="font-size: 10px; font-weight: 500; padding: 2px 6px; margin-right: 4px; border: 1px solid var(--ynab-border-default); border-radius: 4px; line-height: 1.2;"
 													>
 														Revert
 													</button>
@@ -557,8 +559,8 @@
 		z-index: 2000 !important;
 	}
 	.custom-modal {
-		background: var(--backgroundGroupedPrimary, #ffffff) !important;
-		border: 1px solid var(--separatorStrong, #cbd5e1) !important;
+		background: var(--backgroundGroupedPrimary, var(--ynab-color-surface)) !important;
+		border: 1px solid var(--separatorStrong, var(--ynab-border-default)) !important;
 		border-radius: 8px !important;
 		width: 460px;
 		max-height: 75vh;

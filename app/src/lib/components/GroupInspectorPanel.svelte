@@ -82,16 +82,18 @@
 </script>
 
 <!-- State C: Group Inspector -->
-<div class="flex flex-col space-y-1 border-b border-slate-800/80 pb-3">
+<div class="flex flex-col space-y-1 border-b border-[var(--ynab-border-default)] pb-3">
 	<div class="flex items-center justify-between">
-		<div class="text-[10px] font-bold text-indigo-400">Category Group Inspector</div>
+		<div class="text-[10px] font-bold text-[var(--ynab-color-accent)]">
+			Category Group Inspector
+		</div>
 		<button
 			type="button"
 			onclick={(e) => {
 				e.stopPropagation();
 				onCancelSelection();
 			}}
-			class="cursor-pointer rounded-lg border border-slate-850 p-1 text-slate-400 transition hover:bg-slate-850 hover:text-slate-200"
+			class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]"
 			title="Collapse Inspector"
 			aria-label="Collapse Inspector"
 		>
@@ -104,7 +106,7 @@
 		>
 			<div class="user-entered-text min-w-0 flex-1">
 				<h4
-					class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-slate-100"
+					class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-[var(--ynab-color-text-primary)]"
 				>
 					{#if currentGroup && currentGroup.group_id !== 'hidden_group_virtual'}
 						<button
@@ -131,7 +133,7 @@
 			</div>
 			{#if currentGroup && currentGroup.group_id !== 'hidden_group_virtual'}
 				<button
-					class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--labelSecondary,#a0a0a0)] transition hover:text-[var(--labelPrimary,#222222)]"
+					class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--ynab-color-text-secondary)] transition hover:text-[var(--ynab-color-text-primary)]"
 					aria-label="Edit category group: {currentGroup.name}"
 					type="button"
 					onclick={(e) => {
@@ -156,21 +158,24 @@
 
 <!-- Target Section (Mirrors single category) -->
 <div
-	class="flex flex-col space-y-3 rounded-xl border border-indigo-950/20 bg-indigo-500/[0.02] p-3.5 font-sans"
+	class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-3.5 font-sans"
 >
 	<button
 		type="button"
 		onclick={() => (isTargetSectionOpen = !isTargetSectionOpen)}
+		aria-expanded={isTargetSectionOpen}
 		class="flex w-full cursor-pointer items-center justify-between px-0.5 text-left transition duration-150 outline-none focus:outline-none"
 	>
-		<div class="flex items-center space-x-1.5 text-xs font-bold text-[var(--labelHeading,#0f172a)]">
-			<Target class="h-3.5 w-3.5 text-[var(--labelSecondary,#a0a0a0)]" />
+		<div
+			class="flex items-center space-x-1.5 text-xs font-bold text-[var(--ynab-color-text-primary)]"
+		>
+			<Target class="h-3.5 w-3.5 text-[var(--ynab-color-text-secondary)]" />
 			<span>Target Status</span>
 		</div>
 		{#if isTargetSectionOpen}
-			<ChevronDown class="h-3.5 w-3.5 text-slate-500" />
+			<ChevronDown class="h-3.5 w-3.5 text-[var(--ynab-color-text-secondary)]" />
 		{:else}
-			<ChevronRight class="h-3.5 w-3.5 text-slate-500" />
+			<ChevronRight class="h-3.5 w-3.5 text-[var(--ynab-color-text-secondary)]" />
 		{/if}
 	</button>
 
@@ -179,15 +184,17 @@
 			{#if !groupSettings.groupTargetType && !editingGroupTarget}
 				<div class="flex flex-col items-center justify-center space-y-2.5 px-2 py-3 text-center">
 					<div class="space-y-1">
-						<h5 class="text-xs font-bold text-slate-350">No Group Target</h5>
-						<p class="text-[11px] leading-normal font-medium text-slate-500">
+						<h5 class="text-xs font-bold text-[var(--ynab-color-text-primary)]">No Group Target</h5>
+						<p
+							class="text-[11px] leading-normal font-medium text-[var(--ynab-color-text-secondary)]"
+						>
 							Set a target to manage this entire group's funding goals together.
 						</p>
 					</div>
 					<button
 						type="button"
 						onclick={() => (editingGroupTarget = true)}
-						class="cursor-pointer rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-3 py-1.5 text-[10.5px] font-bold text-indigo-400 transition hover:bg-indigo-500/20"
+						class="cursor-pointer rounded-lg border border-[color-mix(in_srgb,var(--ynab-color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] px-3 py-1.5 text-[10.5px] font-bold text-[var(--ynab-color-accent)] transition hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_20%,transparent)]"
 					>
 						+ Set a Group Target
 					</button>
@@ -196,14 +203,16 @@
 				<!-- target input form -->
 				<div class="flex flex-col space-y-3 pt-2">
 					<div>
-						<label for="groupTargetType" class="mb-1 block text-[10px] font-bold text-slate-400"
+						<label
+							for="groupTargetType"
+							class="mb-1 block text-[10px] font-bold text-[var(--ynab-color-text-secondary)]"
 							>Target Type</label
 						>
 						<select
 							id="groupTargetType"
 							bind:value={groupTargetTypeInput}
 							disabled={isSavingTarget}
-							class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/50 disabled:opacity-60"
+							class="w-full rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-1.5 text-xs text-[var(--ynab-color-text-primary)] outline-none focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] disabled:opacity-60"
 						>
 							<option value="none">No Target</option>
 							<option value="NEED">Needed for Spending</option>
@@ -215,7 +224,9 @@
 
 					{#if groupTargetTypeInput !== 'none'}
 						<div>
-							<label for="groupTargetAmount" class="mb-1 block text-[10px] font-bold text-slate-400"
+							<label
+								for="groupTargetAmount"
+								class="mb-1 block text-[10px] font-bold text-[var(--ynab-color-text-secondary)]"
 								>Amount</label
 							>
 							<input
@@ -243,7 +254,7 @@
 										}
 									}
 								}}
-								class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 tabular-nums outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/50 disabled:opacity-60"
+								class="w-full rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-1.5 text-xs text-[var(--ynab-color-text-primary)] tabular-nums outline-none focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] disabled:opacity-60"
 								placeholder="0.00"
 							/>
 						</div>
@@ -270,7 +281,7 @@
 								}
 							}}
 							disabled={isSavingTarget}
-							class="flex cursor-pointer items-center space-x-1.5 rounded-lg bg-indigo-500 px-4 py-1.5 text-[11px] font-bold tracking-wide text-white shadow-sm transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
+							class="flex cursor-pointer items-center space-x-1.5 rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-[11px] font-bold tracking-wide text-white shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
 						>
 							{#if isSavingTarget}
 								<div
@@ -283,7 +294,7 @@
 							type="button"
 							onclick={() => (editingGroupTarget = false)}
 							disabled={isSavingTarget}
-							class="cursor-pointer rounded-lg bg-slate-800 px-4 py-1.5 text-[11px] font-bold tracking-wide text-slate-300 transition hover:bg-slate-700 disabled:opacity-50"
+							class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-4 py-1.5 text-[11px] font-bold tracking-wide text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:opacity-50"
 						>
 							Cancel
 						</button>
@@ -293,11 +304,12 @@
 				<div class="flex flex-col space-y-3 pt-2">
 					<!-- Simplified Target Info for now -->
 					<div
-						class="flex items-center justify-between rounded-lg border border-slate-800/60 bg-slate-900/50 px-3 py-2"
+						class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2"
 					>
-						<span class="text-xs font-semibold text-slate-400">{groupSettings.groupTargetType}</span
+						<span class="text-xs font-semibold text-[var(--ynab-color-text-secondary)]"
+							>{groupSettings.groupTargetType}</span
 						>
-						<span class="font-mono text-xs font-bold text-indigo-400 tabular-nums"
+						<span class="font-mono text-xs font-bold text-[var(--ynab-color-accent)] tabular-nums"
 							>{formatCurrencyWithSymbol(groupSettings.groupTargetAmount || 0)}</span
 						>
 					</div>
@@ -310,7 +322,7 @@
 								: '';
 							editingGroupTarget = true;
 						}}
-						class="w-full cursor-pointer rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-[10px] font-bold tracking-wide text-slate-300 transition hover:border-indigo-500/50 hover:bg-slate-700 hover:text-indigo-300"
+						class="w-full cursor-pointer rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-1.5 text-[10px] font-bold tracking-wide text-[var(--ynab-color-text-primary)] transition hover:border-[var(--ynab-color-accent)] hover:text-[var(--ynab-color-accent)]"
 					>
 						Edit Target
 					</button>
@@ -322,28 +334,29 @@
 
 <!-- Auto-Assign Section -->
 <div
-	class="flex flex-col space-y-3 rounded-xl border border-indigo-950/20 bg-indigo-500/[0.02] p-3.5 font-sans"
+	class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-3.5 font-sans"
 >
 	<button
 		type="button"
 		onclick={() => (isAutoAssignSectionOpen = !isAutoAssignSectionOpen)}
+		aria-expanded={isAutoAssignSectionOpen}
 		class="flex w-full cursor-pointer items-center justify-between px-0.5 text-left transition duration-150 outline-none focus:outline-none"
 	>
 		<div
-			class="flex items-center space-x-1.5 text-[9.5px] font-black tracking-widest text-indigo-400/90 uppercase"
+			class="flex items-center space-x-1.5 text-[9.5px] font-black tracking-widest text-[var(--ynab-color-accent)] uppercase"
 		>
 			{#if isAssigningInProgress}
-				<RefreshCw class="h-3.5 w-3.5 animate-spin text-indigo-400" />
+				<RefreshCw class="h-3.5 w-3.5 animate-spin text-[var(--ynab-color-accent)]" />
 				<span>Assigning...</span>
 			{:else}
-				<Sparkles class="h-3.5 w-3.5 animate-pulse text-indigo-400" />
+				<Sparkles class="h-3.5 w-3.5 animate-pulse text-[var(--ynab-color-accent)]" />
 				<span>Auto-Assign</span>
 			{/if}
 		</div>
 		{#if isAutoAssignSectionOpen}
-			<ChevronDown class="h-3.5 w-3.5 text-slate-500" />
+			<ChevronDown class="h-3.5 w-3.5 text-[var(--ynab-color-text-secondary)]" />
 		{:else}
-			<ChevronRight class="h-3.5 w-3.5 text-slate-500" />
+			<ChevronRight class="h-3.5 w-3.5 text-[var(--ynab-color-text-secondary)]" />
 		{/if}
 	</button>
 	{#if isAutoAssignSectionOpen}
@@ -355,10 +368,10 @@
 						type="button"
 						onclick={() => onRunGroupAutoAssign('underfunded')}
 						disabled={isAssigningInProgress}
-						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-indigo-500/35 bg-gradient-to-r from-indigo-500 to-violet-600 px-3.5 py-2.5 text-[11px] font-black tracking-wider text-slate-100 uppercase shadow-md shadow-indigo-950/35 transition duration-150 hover:scale-[1.01] hover:from-indigo-500 hover:to-violet-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
+						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] bg-[var(--ynab-color-accent)] px-3.5 py-2.5 text-[11px] font-black tracking-wider text-white uppercase shadow-sm transition duration-150 hover:scale-[1.01] hover:opacity-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
 					>
 						<span>Underfunded</span>
-						<span class="rounded-md bg-white/10 px-2 py-0.5 font-mono text-slate-100 tabular-nums"
+						<span class="rounded-md bg-white/15 px-2 py-0.5 font-mono text-white tabular-nums"
 							>{formatCurrencyWithSymbol(autoAssignOptionTotals.underfunded)}</span
 						>
 					</button>
@@ -372,10 +385,10 @@
 						type="button"
 						onclick={() => onRunGroupAutoAssign(opt.id)}
 						disabled={isAssigningInProgress}
-						class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
+						class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
 					>
 						<span>{opt.label}</span>
-						<span class="font-mono text-slate-200 tabular-nums"
+						<span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"
 							>{isCalculatingTotals
 								? '...'
 								: formatCurrencyWithSymbol(autoAssignOptionTotals[opt.id] || 0)}</span
@@ -391,11 +404,11 @@
 						type="button"
 						onclick={() => onRunGroupAutoAssign('reduce_overfunding')}
 						disabled={isAssigningInProgress}
-						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-left text-[11px] font-extrabold tracking-wider text-emerald-400 uppercase shadow-sm transition duration-150 hover:border-emerald-400/50 hover:bg-emerald-500/20 hover:text-emerald-300 hover:shadow-emerald-500/5 disabled:cursor-not-allowed disabled:opacity-50"
+						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-positive)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-positive)_12%,transparent)] px-3.5 py-2.5 text-left text-[11px] font-extrabold tracking-wider text-[var(--ynab-color-positive)] uppercase shadow-sm transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-positive)_55%,transparent)] hover:bg-[color-mix(in_srgb,var(--ynab-color-positive)_20%,transparent)] disabled:cursor-not-allowed disabled:opacity-50"
 					>
 						<span>Reduce Overfunding</span>
 						<span
-							class="rounded-md bg-emerald-500/10 px-2 py-0.5 font-mono text-emerald-300 tabular-nums"
+							class="rounded-md bg-[color-mix(in_srgb,var(--ynab-color-positive)_15%,transparent)] px-2 py-0.5 font-mono text-[var(--ynab-color-positive)] tabular-nums"
 							>{isCalculatingTotals
 								? '...'
 								: formatCurrencyWithSymbol(
@@ -408,10 +421,10 @@
 					type="button"
 					onclick={() => onRunGroupAutoAssign('reset_available')}
 					disabled={isAssigningInProgress}
-					class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
+					class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
 				>
 					<span>Reset Available Amount</span>
-					<span class="font-mono text-slate-200 tabular-nums"
+					<span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"
 						>{isCalculatingTotals
 							? '...'
 							: formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}</span
@@ -421,10 +434,12 @@
 					type="button"
 					onclick={() => onRunGroupAutoAssign('reset_assigned')}
 					disabled={isAssigningInProgress}
-					class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-left text-[11px] font-bold text-slate-400 transition duration-150 hover:border-slate-700/60 hover:bg-slate-900/20 hover:text-slate-350 disabled:cursor-not-allowed disabled:opacity-50"
+					class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
 				>
 					<span>Reset Assigned Amount</span>
-					<span class="font-mono text-slate-200 tabular-nums">{formatCurrencyWithSymbol(0)}</span>
+					<span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"
+						>{formatCurrencyWithSymbol(0)}</span
+					>
 				</button>
 			</div>
 		</div>
@@ -443,15 +458,17 @@
 			onkeydown={onGroupNoteKeyDown}
 			placeholder="Add a group note... (Press Enter to save, Shift+Enter for new line)"
 			rows="6"
-			class="w-full resize-none rounded-lg border border-slate-850 bg-slate-950/70 px-3 py-2 font-sans text-xs leading-relaxed font-medium text-slate-200 placeholder-slate-600 transition outline-none focus:border-indigo-500/50 focus:ring-2 focus:ring-indigo-500/10"
+			class="w-full resize-none rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] px-3 py-2 font-sans text-xs leading-relaxed font-medium text-[var(--ynab-color-text-primary)] transition outline-none placeholder:text-[var(--ynab-color-text-secondary)] focus:border-[var(--ynab-color-accent)] focus:ring-2 focus:ring-[color-mix(in_srgb,var(--ynab-color-accent)_15%,transparent)]"
 		></textarea>
 	</div>
 
-	<div class="flex items-center justify-end px-0.5 pt-1 text-[10px] font-semibold text-slate-500">
+	<div
+		class="flex items-center justify-end px-0.5 pt-1 text-[10px] font-semibold text-[var(--ynab-color-text-secondary)]"
+	>
 		<button
 			type="button"
 			onclick={() => onSaveGroupSettings(inspectorGroupId, { note: groupNoteText })}
-			class="cursor-pointer rounded border border-indigo-500/25 bg-indigo-500/10 px-2.5 py-1 font-bold text-indigo-400 transition select-none hover:bg-indigo-500/25 hover:text-indigo-300 active:scale-95"
+			class="cursor-pointer rounded border border-[color-mix(in_srgb,var(--ynab-color-accent)_30%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] px-2.5 py-1 font-bold text-[var(--ynab-color-accent)] transition select-none hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_22%,transparent)] active:scale-95"
 		>
 			Save Note
 		</button>

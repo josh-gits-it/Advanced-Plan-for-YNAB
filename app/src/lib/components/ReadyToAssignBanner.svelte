@@ -199,9 +199,11 @@
 							style="width: 50%; flex-shrink: 0; box-sizing: border-box;"
 						>
 							<div class="flex w-full flex-col space-y-3.5 text-left font-sans select-none">
-								<div class="flex items-center justify-between border-b border-slate-850 pb-2.5">
+								<div
+									class="flex items-center justify-between border-b border-[var(--ynab-border-default)] pb-2.5"
+								>
 									<span
-										class="font-sans text-[11px] font-extrabold tracking-wider text-indigo-400 uppercase"
+										class="font-sans text-[11px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase"
 										>RTA Breakdown & Rollover</span
 									>
 									<button
@@ -211,13 +213,15 @@
 											e.stopPropagation();
 											onClose();
 										}}
-										class="cursor-pointer rounded-lg border border-slate-850 p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+										class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]"
 									>
 										<X class="h-3.5 w-3.5" />
 									</button>
 								</div>
 
-								<div class="flex flex-col space-y-3 text-xs text-slate-350">
+								<div
+									class="flex flex-col space-y-3 text-xs text-[var(--ynab-color-text-secondary)]"
+								>
 									<div class="flex items-center justify-between">
 										<span class="relative pr-4 font-medium">
 											Left over from {breakdown.prevMonthStr}
@@ -228,21 +232,27 @@
 												></span>
 											{/if}
 										</span>
-										<span class="font-mono font-bold text-slate-200 tabular-nums">
+										<span
+											class="font-mono font-bold text-[var(--ynab-color-text-primary)] tabular-nums"
+										>
 											{formatCurrencyWithSymbol(breakdown.leftover)}
 										</span>
 									</div>
 									{#if breakdown.overspendingPrev > 0}
 										<div class="flex items-center justify-between">
 											<span class="font-medium">Overspending in {breakdown.prevMonthStr}</span>
-											<span class="font-mono font-bold text-rose-400 tabular-nums">
+											<span
+												class="font-mono font-bold text-[var(--ynab-color-negative)] tabular-nums"
+											>
 												{formatCurrencyWithSymbol(-Math.abs(breakdown.overspendingPrev))}
 											</span>
 										</div>
 									{/if}
 									<div class="flex items-center justify-between">
 										<span class="font-medium">Assigned this month</span>
-										<span class="font-mono font-bold text-slate-200 tabular-nums">
+										<span
+											class="font-mono font-bold text-[var(--ynab-color-text-primary)] tabular-nums"
+										>
 											{-breakdown.assignedThis > 0 ? '+' : ''}{formatCurrencyWithSymbol(
 												-breakdown.assignedThis
 											)}
@@ -252,16 +262,20 @@
 									<!-- Rollover RTA Highlight -->
 									{#if settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rollover-only'}
 										<div
-											class="flex items-center justify-between rounded-lg border border-indigo-500/10 bg-indigo-500/5 px-2 py-1.5"
+											class="flex items-center justify-between rounded-lg border border-[color-mix(in_srgb,var(--ynab-color-accent)_22%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_8%,transparent)] px-2 py-1.5"
 										>
-											<span class="font-bold text-indigo-300">Rollover RTA</span>
-											<span class="font-mono font-bold text-indigo-400 tabular-nums">
+											<span class="font-bold text-[var(--ynab-color-accent)]">Rollover RTA</span>
+											<span
+												class="font-mono font-bold text-[var(--ynab-color-accent)] tabular-nums"
+											>
 												{formatCurrencyWithSymbol(breakdown.rolloverRta)}
 											</span>
 										</div>
 									{/if}
 
-									<div class="flex items-center justify-between border-t border-slate-800/40 pt-1">
+									<div
+										class="flex items-center justify-between border-t border-[var(--ynab-border-default)] pt-1"
+									>
 										<span class="relative pr-4 font-medium">
 											Inflow this month
 											{#if breakdown.hasScheduledDot && (breakdown.scheduledInflow ?? 0) > 0}
@@ -278,14 +292,16 @@
 													e.stopPropagation();
 													onLoadInflowTransactions();
 												}}
-												class="cursor-pointer border-0 bg-transparent p-0 font-mono font-bold text-emerald-400 tabular-nums underline transition hover:text-emerald-300"
+												class="cursor-pointer border-0 bg-transparent p-0 font-mono font-bold text-[var(--ynab-color-positive)] tabular-nums underline transition hover:opacity-80"
 											>
 												{breakdown.inflow > 0 ? '+' : ''}{formatCurrencyWithSymbol(
 													breakdown.inflow
 												)}
 											</button>
 										{:else}
-											<span class="font-mono font-bold text-emerald-400 tabular-nums">
+											<span
+												class="font-mono font-bold text-[var(--ynab-color-positive)] tabular-nums"
+											>
 												{breakdown.inflow > 0 ? '+' : ''}{formatCurrencyWithSymbol(
 													breakdown.inflow
 												)}
@@ -294,7 +310,9 @@
 									</div>
 									<div class="flex items-center justify-between">
 										<span class="font-medium">Assigned in future months</span>
-										<span class="font-mono font-bold text-slate-200 tabular-nums">
+										<span
+											class="font-mono font-bold text-[var(--ynab-color-text-primary)] tabular-nums"
+										>
 											{-breakdown.assignedFuture > 0 ? '+' : ''}{formatCurrencyWithSymbol(
 												-breakdown.assignedFuture
 											)}
@@ -304,17 +322,18 @@
 
 								{#if settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rta-only'}
 									<div
-										class="flex items-center justify-between border-t border-slate-850 pt-3 select-text"
+										class="flex items-center justify-between border-t border-[var(--ynab-border-default)] pt-3 select-text"
 									>
-										<span class="font-sans text-[12.5px] font-extrabold text-slate-200"
+										<span
+											class="font-sans text-[12.5px] font-extrabold text-[var(--ynab-color-text-primary)]"
 											>Total RTA</span
 										>
 										<span
 											class="font-mono text-[14.5px] font-black tabular-nums {breakdown.total > 0
-												? 'text-emerald-400'
+												? 'text-[var(--ynab-color-positive)]'
 												: breakdown.total === 0
-													? 'text-slate-400'
-													: 'text-rose-400'}"
+													? 'text-[var(--ynab-color-text-secondary)]'
+													: 'text-[var(--ynab-color-negative)]'}"
 										>
 											{formatCurrencyWithSymbol(breakdown.total)}
 										</span>
@@ -336,7 +355,7 @@
 											e.stopPropagation();
 											onBackToBreakdown();
 										}}
-										class="flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-[11px] font-extrabold tracking-wider text-indigo-400 uppercase transition hover:text-indigo-300"
+										class="flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-[11px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase transition hover:opacity-80"
 									>
 										<ArrowLeft class="h-3.5 w-3.5" />
 										Back
@@ -348,7 +367,7 @@
 											e.stopPropagation();
 											onClose();
 										}}
-										class="cursor-pointer rounded-lg border border-slate-850 p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+										class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]"
 									>
 										<X class="h-3.5 w-3.5" />
 									</button>
@@ -363,15 +382,15 @@
 											class="flex animate-pulse flex-col items-center justify-center py-12 text-center"
 										>
 											<RefreshCw
-												class="mb-2 h-5 w-5 animate-spin text-[color:var(--labelSecondary)]"
+												class="mb-2 h-5 w-5 animate-spin text-[var(--ynab-color-text-secondary)]"
 											/>
-											<p class="text-[10px] font-semibold text-[color:var(--labelSecondary)]">
+											<p class="text-[10px] font-semibold text-[var(--ynab-color-text-secondary)]">
 												Loading transactions...
 											</p>
 										</div>
 									{:else if transactions.length === 0}
 										<div class="flex flex-col items-center justify-center py-12 text-center">
-											<p class="text-xs font-semibold text-[color:var(--labelSecondary)]">
+											<p class="text-xs font-semibold text-[var(--ynab-color-text-secondary)]">
 												No Inflow Transactions
 											</p>
 										</div>
