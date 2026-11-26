@@ -52,8 +52,44 @@ let capturedBudgetId = extractBudgetVersionFromPage();
 let capturedBudgetVersionId = '';
 let capturedSchemaVersion = 42;
 let capturedActiveUserId = extractActiveUserIdFromDOM();
-let hasCapturedAuthHeaders = false; // true once we have session/auth tokens
+let hasCapturedAuthHeaders = false; // true once capturedHeaders['x-session-token'] is populated
 let pendingFetchBudget = false; // FETCH_BUDGET arrived before headers captured
+let inFlightOrSeenNativeBootstrap = false; // true once a native bootstrap request starts
+
+function captureAuthHeaders(headers: Record<string, string>, isCatalog: boolean): boolean {
+	if (!headers['x-session-token']) return false;
+	const wasCaptured = hasCapturedAuthHeaders;
+	if (!hasCapturedAuthHeaders || isCatalog) {
+		capturedHeaders = {
+			...capturedHeaders,
+			...headers,
+			// YNAB uses form encoding for its bodies
+			'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+			accept: 'application/json, text/javascript, */*; q=0.01'
+		};
+		// Castle tokens are often one-time-use per request body signature. Remove it so we don't trigger 401s
+		delete capturedHeaders['x-castle-client-id'];
+		delete capturedHeaders['x-castle-signature'];
+		delete capturedHeaders['content-length'];
+		hasCapturedAuthHeaders = true;
+
+		if (!wasCaptured) {
+			bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
+		}
+
+		// If a FETCH_BUDGET or backfill was already requested before we had headers, serve it now
+		if (pendingFetchBudget) {
+			pendingFetchBudget = false;
+			// Redundant bootstrap removed. Interceptor handles native payloads.
+		}
+		if (pendingBackfill && !inFlightOrSeenNativeBootstrap) {
+			pendingBackfill = false;
+			triggerBackfill();
+		}
+		return true;
+	}
+	return false;
+}
 
 // ─── XMLHttpRequest interception ─────────────────────────────────────────────
 // We intercept ALL XHR calls to capture auth headers (X-Session-Token, etc.)
@@ -155,14 +191,10 @@ const OriginalXHR = window.XMLHttpRequest;
 					}
 
 					if (reqData.sync_type === 'bootstrap') {
-						if (!hasCapturedAuthHeaders) {
-							hasCapturedAuthHeaders = true;
-							capturedBudgetVersionId = reqData.budget_version_id;
-							capturedBudgetId = extractBudgetVersionFromPage();
-							// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Auth headers captured from:`, requestUrl);
-
-							bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
-						}
+						inFlightOrSeenNativeBootstrap = true;
+						pendingBackfill = false;
+						if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+						capturedBudgetId = extractBudgetVersionFromPage();
 					} else if (reqData.sync_type === 'backfill') {
 						isBackfillRequest = true;
 					} else if (
@@ -197,33 +229,15 @@ const OriginalXHR = window.XMLHttpRequest;
 			}
 		}
 
-		xhr.addEventListener('load', function () {
-			// Merge auth headers we collected for this request
-			// ALWAYS update if it's a catalog request to ensure we have the freshest tokens
-			if (Object.keys(pendingHeaders).length > 0 && pendingHeaders['x-session-token']) {
-				if (!hasCapturedAuthHeaders || isCatalogRequest) {
-					capturedHeaders = {
-						...pendingHeaders,
-						// YNAB uses form encoding for its bodies
-						'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-						accept: 'application/json, text/javascript, */*; q=0.01'
-					};
-					// Castle tokens are often one-time-use per request body signature. Remove it so we don't trigger 401s
-					delete capturedHeaders['x-castle-client-id'];
-					delete capturedHeaders['x-castle-signature'];
-					delete capturedHeaders['content-length'];
-					hasCapturedAuthHeaders = true;
+		// Capture auth headers directly in xhr.send (after setRequestHeader and bootstrap detection)
+		if (pendingHeaders['x-session-token']) {
+			captureAuthHeaders(pendingHeaders, isCatalogRequest);
+		}
 
-					// If a FETCH_BUDGET was already requested before we had headers, serve it now
-					if (pendingFetchBudget) {
-						pendingFetchBudget = false;
-						// Redundant bootstrap removed. Interceptor handles native payloads.
-					}
-					if (pendingBackfill) {
-						pendingBackfill = false;
-						triggerBackfill();
-					}
-				}
+		xhr.addEventListener('load', function () {
+			// Defensive header refresh on load if not yet captured
+			if (!hasCapturedAuthHeaders && pendingHeaders['x-session-token']) {
+				captureAuthHeaders(pendingHeaders, isCatalogRequest);
 			}
 
 			// Forward catalog response data regardless
@@ -351,11 +365,10 @@ const OriginalFetch = window.fetch;
 
 	const isExtensionRequest = getHeader('x-mm-client-request') === 'true';
 
-	// Capture auth headers from fetch requests if not already captured
+	// Collect auth headers from fetch requests; capture after parsing body so native bootstrap
+	// detection prevents firing a duplicate manual backfill.
+	const headersToCapture: Record<string, string> = {};
 	if (!isExtensionRequest) {
-		const headersToCapture: Record<string, string> = {};
-		let hasSessionToken = false;
-
 		const processHeader = (name: string, value: string) => {
 			const lower = name.toLowerCase();
 			const isAuth =
@@ -366,7 +379,6 @@ const OriginalFetch = window.fetch;
 				lower === 'authorization';
 			if (isAuth) {
 				headersToCapture[lower] = value;
-				if (lower === 'x-session-token') hasSessionToken = true;
 			}
 		};
 
@@ -381,32 +393,11 @@ const OriginalFetch = window.fetch;
 		} else if (input instanceof Request && input.headers) {
 			input.headers.forEach((value, name) => processHeader(name, value));
 		}
-
-		if (hasSessionToken && (!hasCapturedAuthHeaders || isCatalog)) {
-			capturedHeaders = {
-				...capturedHeaders,
-				...headersToCapture,
-				'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-				accept: 'application/json, text/javascript, */*; q=0.01'
-			};
-			delete capturedHeaders['x-castle-client-id'];
-			delete capturedHeaders['x-castle-signature'];
-			delete capturedHeaders['content-length'];
-			hasCapturedAuthHeaders = true;
-
-			if (pendingFetchBudget) {
-				pendingFetchBudget = false;
-				// We used to trigger a redundant bootstrap here.
-				// Now we just let the interceptor handle the incoming payload natively.
-			}
-			if (pendingBackfill) {
-				pendingBackfill = false;
-				triggerBackfill();
-			}
-		}
 	}
 
 	// Intercept outgoing catalog request changes (for client-side optimistic delta writes)
+	let fetchInput: RequestInfo | URL = input;
+	let fetchInit: RequestInit | undefined = init;
 	let requestBody = '';
 	let isBackfillRequest = false;
 	if (isBudgetData && !isExtensionRequest) {
@@ -437,7 +428,7 @@ const OriginalFetch = window.fetch;
 					// Auto-tombstone money movements for native Undo/Redo requests
 					const didMutate = autoTombstoneMoneyMovements(reqData);
 
-					// Re-serialize the body only when modified
+					// Re-serialize the body only when modified without mutating caller's init in-place
 					if (didMutate) {
 						if (trimmed.startsWith('{')) {
 							requestBody = JSON.stringify(reqData);
@@ -446,18 +437,20 @@ const OriginalFetch = window.fetch;
 							params.set('request_data', JSON.stringify(reqData));
 							requestBody = params.toString();
 						}
-						if (init) {
-							init.body = requestBody;
+						if (fetchInit !== undefined) {
+							fetchInit = { ...fetchInit, body: requestBody };
+						} else if (fetchInput instanceof Request) {
+							fetchInput = new Request(fetchInput, { body: requestBody });
+						} else {
+							fetchInit = { body: requestBody };
 						}
 					}
 
 					if (reqData.sync_type === 'bootstrap') {
-						if (!hasCapturedAuthHeaders) {
-							hasCapturedAuthHeaders = true;
-							capturedBudgetVersionId = reqData.budget_version_id;
-							capturedBudgetId = extractBudgetVersionFromPage();
-							bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
-						}
+						inFlightOrSeenNativeBootstrap = true;
+						pendingBackfill = false;
+						if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+						capturedBudgetId = extractBudgetVersionFromPage();
 					} else if (reqData.sync_type === 'backfill') {
 						isBackfillRequest = true;
 					} else if (reqData.changed_entities) {
@@ -480,8 +473,12 @@ const OriginalFetch = window.fetch;
 		}
 	}
 
+	if (!isExtensionRequest && headersToCapture['x-session-token']) {
+		captureAuthHeaders(headersToCapture, isCatalog);
+	}
+
 	// Execute original fetch
-	const response = await OriginalFetch(input, init);
+	const response = await OriginalFetch(fetchInput, fetchInit);
 
 	// Intercept incoming catalog response
 	if (isBudgetData && !isExtensionRequest && response.ok) {
@@ -1697,7 +1694,16 @@ let currentUrm: any = null;
 let notifyUndoRedoState: ((source: string) => void) | null = null;
 let undoRedoScrapeTimer: ReturnType<typeof setTimeout> | null = null;
 let isPerformingNativeUndo = false;
+let isInsideUrmUndo = false;
 let nativeUndoTimer: any = null;
+
+function clearNativeUndoState() {
+	isPerformingNativeUndo = false;
+	if (nativeUndoTimer) {
+		clearTimeout(nativeUndoTimer);
+		nativeUndoTimer = null;
+	}
+}
 
 function markNativeUndoStart() {
 	isPerformingNativeUndo = true;
@@ -1720,7 +1726,8 @@ function handleFetchBudget(requestedBudgetId?: string) {
 		capturedBudgetVersionId = activeBudget;
 	}
 
-	const hasNativeBootstrap = cachedPayloads.some((p) => p.syncType === 'bootstrap');
+	const hasNativeBootstrap =
+		inFlightOrSeenNativeBootstrap || cachedPayloads.some((p) => p.syncType === 'bootstrap');
 
 	// 1. Try Ember Store instantly if YNAB is fully booted.
 	// Ember's memory store contains the full active budget state (at least 3 months).
@@ -1825,7 +1832,7 @@ function handleFetchBudget(requestedBudgetId?: string) {
 			`[${getTimestamp()}] [Advanced Plan Bridge] No native bootstrap intercepted. Triggering manual backfill.`
 		);
 		pendingBackfill = true;
-		if (hasCapturedAuthHeaders) {
+		if (hasCapturedAuthHeaders && capturedHeaders['x-session-token']) {
 			pendingBackfill = false;
 			triggerBackfill();
 		}
@@ -1846,6 +1853,10 @@ function handleFetchBudget(requestedBudgetId?: string) {
 let activeBackfillBudgetId = '';
 
 async function triggerBackfill() {
+	if (!hasCapturedAuthHeaders || !capturedHeaders['x-session-token']) {
+		pendingBackfill = true;
+		return;
+	}
 	if (!capturedBudgetVersionId) {
 		capturedBudgetVersionId = extractBudgetVersionFromPage();
 	}
@@ -2016,17 +2027,33 @@ function hookUndoRedoManager(urm: any) {
 				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} called`);
 				if (methodName === 'undo') {
 					markNativeUndoStart();
+					isInsideUrmUndo = true;
+				} else if (
+					methodName === 'redo' ||
+					methodName === 'clearUndoRedoStacks' ||
+					methodName === 'initialize' ||
+					(methodName === 'closeChangeSet' && !isInsideUrmUndo)
+				) {
+					clearNativeUndoState();
 				}
-				const res = orig.apply(this, args);
+				let res: any;
+				try {
+					res = orig.apply(this, args);
+				} catch (err) {
+					if (methodName === 'undo') isInsideUrmUndo = false;
+					throw err;
+				}
 				if (res && typeof res.then === 'function') {
 					res.then(
 						() => {
+							if (methodName === 'undo') isInsideUrmUndo = false;
 							console.log(
 								`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} resolved successfully`
 							);
 							notify(methodName, this);
 						},
 						(err: any) => {
+							if (methodName === 'undo') isInsideUrmUndo = false;
 							console.error(
 								`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} rejected:`,
 								err.message,
@@ -2036,6 +2063,7 @@ function hookUndoRedoManager(urm: any) {
 						}
 					);
 				} else {
+					if (methodName === 'undo') isInsideUrmUndo = false;
 					notify(methodName, this);
 				}
 				return res;
@@ -2070,6 +2098,8 @@ function hookRouterTransitions() {
 					);
 					capturedBudgetId = currentBudget;
 					capturedBudgetVersionId = currentBudget;
+					inFlightOrSeenNativeBootstrap = false;
+					clearNativeUndoState();
 					cachedPayloads = [];
 					previousBudgetedValues.clear();
 					bridgePostMessage({
@@ -2336,6 +2366,9 @@ function handleApplyNativeBatchWrite(payload: any) {
 		let appliedCount = 0;
 		const itemErrors: string[] = [];
 		const failedItems: Array<{ index: number; error: string }> = [];
+
+		// Clear any pending native undo flag before executing a non-undo write changeset
+		clearNativeUndoState();
 
 		// Wrap all operations inside a single transactional changeset
 		em.performAsSingleChangeSet(() => {
@@ -3092,6 +3125,10 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 		});
 
 		const movementsToTombstone: any[] = [];
+		const existingMovements = reqData.changed_entities.be_money_movements || [];
+		const queuedMovementIds = new Set<string>(
+			existingMovements.map((m: any) => m?.id).filter((id: unknown): id is string => Boolean(id))
+		);
 		const now = Date.now();
 		const MAX_UNDO_RECENCY_MS = 120_000; // 2 minutes maximum recency to prevent matching old historical moves
 
@@ -3181,9 +3218,8 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 					move_accepted_at: serialized.moveAcceptedAt
 				};
 
-				const existingMovements = reqData.changed_entities.be_money_movements || [];
-				const alreadyAdded = existingMovements.some((m: any) => m.id === snakeObj.id);
-				if (!alreadyAdded) {
+				if (snakeObj.id && !queuedMovementIds.has(snakeObj.id)) {
+					queuedMovementIds.add(snakeObj.id);
 					movementsToTombstone.push(snakeObj);
 					console.log(
 						`[${getTimestamp()}] [Advanced Plan Bridge] Auto-tombstoning matching recent money movement for Undo:`,
@@ -3199,11 +3235,7 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 			}
 			reqData.changed_entities.be_money_movements.push(...movementsToTombstone);
 			// Reset undo flag once handled for this request
-			isPerformingNativeUndo = false;
-			if (nativeUndoTimer) {
-				clearTimeout(nativeUndoTimer);
-				nativeUndoTimer = null;
-			}
+			clearNativeUndoState();
 			return true;
 		}
 	} catch (e: any) {
@@ -3362,6 +3394,8 @@ window.addEventListener('message', (event) => {
 				capturedBudgetId = newBudgetId;
 				capturedBudgetVersionId = newBudgetId;
 				activeBackfillBudgetId = '';
+				inFlightOrSeenNativeBootstrap = false;
+				clearNativeUndoState();
 				cachedPayloads = [];
 				previousBudgetedValues.clear();
 				setTimeout(() => {
@@ -3417,6 +3451,7 @@ window.addEventListener('message', (event) => {
 		}
 	} else if (type === 'TRIGGER_NATIVE_REDO') {
 		tryHookUndoRedo();
+		clearNativeUndoState();
 		try {
 			if (document.activeElement && typeof (document.activeElement as any).blur === 'function') {
 				(document.activeElement as any).blur();
