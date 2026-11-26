@@ -213,14 +213,6 @@ function getEmberOwner() {
 		}
 		return null;
 	}
-	for (const key of Object.keys(window)) try {
-		const val = window[key];
-		const owner = getOwnerFromObject(val);
-		if (owner) {
-			cachedEmberOwner = owner;
-			return owner;
-		}
-	} catch {}
 	function checkElementForOwner(el) {
 		if (!el) return null;
 		const directOwner = getOwnerFromObject(el);
@@ -274,6 +266,14 @@ function getEmberOwner() {
 				cachedEmberOwner = ns.__container__;
 				return ns.__container__;
 			}
+		}
+	} catch {}
+	for (const key of Object.keys(window)) try {
+		const val = window[key];
+		const owner = getOwnerFromObject(val);
+		if (owner) {
+			cachedEmberOwner = owner;
+			return owner;
 		}
 	} catch {}
 	return null;
@@ -535,7 +535,6 @@ function transitionToNativeMonth(monthParam) {
 				const targetUrl = budgetVersionId ? `/${budgetVersionId}/budget/${monthParam}` : `/budget/${monthParam}`;
 				if (typeof router.transitionTo === "function") {
 					try {
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${targetUrl})...`);
 						router.transitionTo(targetUrl);
 						return true;
 					} catch (e1) {
@@ -551,11 +550,9 @@ function transitionToNativeMonth(monthParam) {
 					];
 					for (const routeName of routesToTry) try {
 						if (budgetVersion && routeName.startsWith(prefix)) {
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${budgetVersion}, ${monthParam})...`);
 							router.transitionTo(routeName, budgetVersion, monthParam);
 							return true;
 						} else {
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${monthParam})...`);
 							router.transitionTo(routeName, monthParam);
 							return true;
 						}
@@ -657,7 +654,6 @@ function applySelectionAndScroll(owner, transactionId) {
 		}
 		const el = findElementForTransaction(transactionId, owner);
 		if (el) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction DOM element, scrolling into view:`, el);
 			el.scrollIntoView({
 				behavior: "smooth",
 				block: "center"
@@ -679,10 +675,7 @@ function findTransactionRecord(transactionId, owner) {
 		const em = bvm?.getEntityManager?.() || bvm?.entityManager;
 		if (em) {
 			const record = em.getTransactionById?.(transactionId) || em.getSubTransactionById?.(transactionId) || em.getScheduledTransactionById?.(transactionId) || em.getScheduledSubTransactionById?.(transactionId);
-			if (record) {
-				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record in EntityManager:`, record);
-				return record;
-			}
+			if (record) return record;
 		}
 	} catch (e) {
 		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to peek in EntityManager:`, e);
@@ -690,15 +683,11 @@ function findTransactionRecord(transactionId, owner) {
 	const store = getStoreService(owner);
 	if (store) try {
 		const record = store.peekRecord("be_transaction", transactionId) || store.peekRecord("transaction", transactionId) || store.peekRecord("be_subtransaction", transactionId) || store.peekRecord("subtransaction", transactionId);
-		if (record) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record in Store:`, record);
-			return record;
-		}
+		if (record) return record;
 	} catch (e) {}
 	return null;
 }
 function navigateToTransaction(accountId, transactionId) {
-	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] navigateToTransaction called with accountId: "${accountId}", transactionId: "${transactionId}"`);
 	const owner = getEmberOwner();
 	if (!owner) return;
 	const accountsService = owner.lookup("service:accounts");
@@ -706,7 +695,6 @@ function navigateToTransaction(accountId, transactionId) {
 		if (accountsService && typeof accountsService.jumpToTransaction === "function") {
 			const txRecord = findTransactionRecord(transactionId, owner);
 			if (txRecord) {
-				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record, calling native accountsService.jumpToTransaction:`, txRecord);
 				accountsService.jumpToTransaction(txRecord);
 				const highlightIntervals = [
 					100,
@@ -740,12 +728,10 @@ function navigateToTransaction(accountId, transactionId) {
 		return false;
 	};
 	if (tryNativeJump()) return;
-	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Transaction not in store cache. Transitioning to account register first...`);
 	const router = owner.lookup("service:router") || owner.lookup("service:ynab-router") || owner.lookup("router:main");
 	if (!router) return;
 	const selectParam = accountId;
 	try {
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Attempting transition to accounts.select for account: ${selectParam}`);
 		router.transitionTo("accounts.select", selectParam);
 	} catch (err) {
 		const prefixedSelectRoute = `${(router.currentRouteName || "").split(".")[0] || "collab"}.accounts.select`;
@@ -777,11 +763,8 @@ function navigateToTransaction(accountId, transactionId) {
 	].forEach((delay) => {
 		setTimeout(() => {
 			if (jumpSuccessful) return;
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Staggered check (${delay}ms)...`);
-			if (tryNativeJump()) {
-				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Native jump succeeded at ${delay}ms!`);
-				jumpSuccessful = true;
-			} else if (delay === 3e3) {
+			if (tryNativeJump()) jumpSuccessful = true;
+			else if (delay === 3e3) {
 				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Native jump failed after 3000ms. Applying manual custom selection/scroll.`);
 				applySelectionAndScroll(owner, transactionId);
 			}
@@ -790,7 +773,6 @@ function navigateToTransaction(accountId, transactionId) {
 }
 //#endregion
 //#region src/extension/page_script.ts
-console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Page script injected and listening.`);
 generateUUID();
 var previousBudgetedValues = /* @__PURE__ */ new Map();
 function cacheBudgetedValues(mcbs, source) {
@@ -804,6 +786,34 @@ var capturedSchemaVersion = 42;
 var capturedActiveUserId = extractActiveUserIdFromDOM();
 var hasCapturedAuthHeaders = false;
 var pendingFetchBudget = false;
+var inFlightOrSeenNativeBootstrap = false;
+function captureAuthHeaders(headers, isCatalog) {
+	if (!headers["x-session-token"]) return false;
+	const wasCaptured = hasCapturedAuthHeaders;
+	if (!hasCapturedAuthHeaders || isCatalog) {
+		capturedHeaders = {
+			...capturedHeaders,
+			...headers,
+			"content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+			accept: "application/json, text/javascript, */*; q=0.01"
+		};
+		delete capturedHeaders["x-castle-client-id"];
+		delete capturedHeaders["x-castle-signature"];
+		delete capturedHeaders["content-length"];
+		hasCapturedAuthHeaders = true;
+		if (!wasCaptured) bridgePostMessage({
+			namespace: NAMESPACE,
+			type: "PAGE_SCRIPT_READY"
+		});
+		if (pendingFetchBudget) pendingFetchBudget = false;
+		if (pendingBackfill && !inFlightOrSeenNativeBootstrap) {
+			pendingBackfill = false;
+			triggerBackfill();
+		}
+		return true;
+	}
+	return false;
+}
 var OriginalXHR = window.XMLHttpRequest;
 window.XMLHttpRequest = function() {
 	const xhr = new OriginalXHR();
@@ -830,21 +840,16 @@ window.XMLHttpRequest = function() {
 			const bodyStr = body && typeof body === "string" ? body : "";
 			if (requestUrl.includes("syncCatalogData") || bodyStr.includes("syncCatalogData")) isCatalogRequest = false;
 		}
-		if (isCatalogRequest) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] XHR Send intercepted. URL:`, requestUrl, "Body type:", typeof body, "Body length:", body ? typeof body === "string" ? body.length : "unknown" : 0);
+		if (isCatalogRequest) {}
 		if (body && typeof body === "string" && isCatalogRequest) {
 			requestBody = body;
 			try {
 				let reqData = null;
 				const trimmed = body.trim();
-				if (trimmed.startsWith("{")) {
-					reqData = JSON.parse(trimmed);
-					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Parsed request body as JSON. Keys:`, Object.keys(reqData));
-				} else {
+				if (trimmed.startsWith("{")) reqData = JSON.parse(trimmed);
+				else {
 					const reqDataStr = new URLSearchParams(body).get("request_data");
-					if (reqDataStr) {
-						reqData = JSON.parse(reqDataStr);
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Parsed request body from form parameter. Keys:`, Object.keys(reqData));
-					}
+					if (reqDataStr) reqData = JSON.parse(reqDataStr);
 				}
 				if (reqData) {
 					if (autoTombstoneMoneyMovements(reqData)) {
@@ -857,15 +862,10 @@ window.XMLHttpRequest = function() {
 						requestBody = body;
 					}
 					if (reqData.sync_type === "bootstrap") {
-						if (!hasCapturedAuthHeaders) {
-							hasCapturedAuthHeaders = true;
-							capturedBudgetVersionId = reqData.budget_version_id;
-							capturedBudgetId = extractBudgetVersionFromPage();
-							bridgePostMessage({
-								namespace: NAMESPACE,
-								type: "PAGE_SCRIPT_READY"
-							});
-						}
+						inFlightOrSeenNativeBootstrap = true;
+						pendingBackfill = false;
+						if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+						capturedBudgetId = extractBudgetVersionFromPage();
 					} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
 					if (typeof reqData.schema_version === "number") capturedSchemaVersion = reqData.schema_version;
@@ -875,28 +875,11 @@ window.XMLHttpRequest = function() {
 				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse request body in send:`, e);
 			}
 		}
+		if (pendingHeaders["x-session-token"]) captureAuthHeaders(pendingHeaders, isCatalogRequest);
 		xhr.addEventListener("load", function() {
-			if (Object.keys(pendingHeaders).length > 0 && pendingHeaders["x-session-token"]) {
-				if (!hasCapturedAuthHeaders || isCatalogRequest) {
-					capturedHeaders = {
-						...pendingHeaders,
-						"content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-						accept: "application/json, text/javascript, */*; q=0.01"
-					};
-					delete capturedHeaders["x-castle-client-id"];
-					delete capturedHeaders["x-castle-signature"];
-					delete capturedHeaders["content-length"];
-					hasCapturedAuthHeaders = true;
-					if (pendingFetchBudget) pendingFetchBudget = false;
-					if (pendingBackfill) {
-						pendingBackfill = false;
-						triggerBackfill();
-					}
-				}
-			}
+			if (!hasCapturedAuthHeaders && pendingHeaders["x-session-token"]) captureAuthHeaders(pendingHeaders, isCatalogRequest);
 			if (isCatalogRequest) try {
 				if (isBackfillRequest || requestBody && requestBody.includes("backfill")) {
-					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill XHR completed (payload size: ${xhr.responseText ? xhr.responseText.length : 0} bytes). Scheduling direct Ember SOC reconciliation.`);
 					scheduleSocReconciliation(100, "backfill_xhr_completion");
 					return;
 				}
@@ -946,39 +929,20 @@ window.fetch = async function(input, init) {
 		return null;
 	};
 	const isExtensionRequest = getHeader("x-mm-client-request") === "true";
+	const headersToCapture = {};
 	if (!isExtensionRequest) {
-		const headersToCapture = {};
-		let hasSessionToken = false;
 		const processHeader = (name, value) => {
 			const lower = name.toLowerCase();
-			if (lower.includes("x-session") || lower.includes("x-castle") || lower.includes("x-ynab") || lower.includes("x-requested") || lower === "authorization") {
-				headersToCapture[lower] = value;
-				if (lower === "x-session-token") hasSessionToken = true;
-			}
+			if (lower.includes("x-session") || lower.includes("x-castle") || lower.includes("x-ynab") || lower.includes("x-requested") || lower === "authorization") headersToCapture[lower] = value;
 		};
 		if (init && init.headers) {
 			if (init.headers instanceof Headers) init.headers.forEach((value, name) => processHeader(name, value));
 			else if (Array.isArray(init.headers)) for (const [name, value] of init.headers) processHeader(name, value);
 			else if (typeof init.headers === "object") for (const [name, value] of Object.entries(init.headers)) processHeader(name, value);
 		} else if (input instanceof Request && input.headers) input.headers.forEach((value, name) => processHeader(name, value));
-		if (hasSessionToken && (!hasCapturedAuthHeaders || isCatalog)) {
-			capturedHeaders = {
-				...capturedHeaders,
-				...headersToCapture,
-				"content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-				accept: "application/json, text/javascript, */*; q=0.01"
-			};
-			delete capturedHeaders["x-castle-client-id"];
-			delete capturedHeaders["x-castle-signature"];
-			delete capturedHeaders["content-length"];
-			hasCapturedAuthHeaders = true;
-			if (pendingFetchBudget) pendingFetchBudget = false;
-			if (pendingBackfill) {
-				pendingBackfill = false;
-				triggerBackfill();
-			}
-		}
 	}
+	let fetchInput = input;
+	let fetchInit = init;
 	let requestBody = "";
 	let isBackfillRequest = false;
 	if (isBudgetData && !isExtensionRequest) {
@@ -1002,20 +966,20 @@ window.fetch = async function(input, init) {
 						params.set("request_data", JSON.stringify(reqData));
 						requestBody = params.toString();
 					}
-					if (init) init.body = requestBody;
+					if (fetchInit !== void 0) fetchInit = {
+						...fetchInit,
+						body: requestBody
+					};
+					else if (fetchInput instanceof Request) fetchInput = new Request(fetchInput, { body: requestBody });
+					else fetchInit = { body: requestBody };
 				}
 				if (reqData.sync_type === "bootstrap") {
-					if (!hasCapturedAuthHeaders) {
-						hasCapturedAuthHeaders = true;
-						capturedBudgetVersionId = reqData.budget_version_id;
-						capturedBudgetId = extractBudgetVersionFromPage();
-						bridgePostMessage({
-							namespace: NAMESPACE,
-							type: "PAGE_SCRIPT_READY"
-						});
-					}
+					inFlightOrSeenNativeBootstrap = true;
+					pendingBackfill = false;
+					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+					capturedBudgetId = extractBudgetVersionFromPage();
 				} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
-				else if (reqData.changed_entities) console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Outgoing changed_entities detected in fetch. Keys:`, Object.keys(reqData.changed_entities));
+				else if (reqData.changed_entities) {}
 				if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
 				if (typeof reqData.schema_version === "number") capturedSchemaVersion = reqData.schema_version;
 				capturedBudgetId = extractBudgetVersionFromPage();
@@ -1024,10 +988,10 @@ window.fetch = async function(input, init) {
 			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse fetch request body:`, e);
 		}
 	}
-	const response = await OriginalFetch(input, init);
+	if (!isExtensionRequest && headersToCapture["x-session-token"]) captureAuthHeaders(headersToCapture, isCatalog);
+	const response = await OriginalFetch(fetchInput, fetchInit);
 	if (isBudgetData && !isExtensionRequest && response.ok) try {
 		if (isBackfillRequest || requestBody && requestBody.includes("backfill")) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill fetch completed. Scheduling direct Ember SOC reconciliation.`);
 			scheduleSocReconciliation(100, "backfill_fetch_completion");
 			return response;
 		}
@@ -1045,50 +1009,6 @@ window.fetch = async function(input, init) {
 	} catch (e) {}
 	return response;
 };
-function openNativeRecentMoves() {
-	try {
-		for (const sel of [
-			"button.budget-toolbar-open-recent-moves",
-			".recent-moves-open-modal-container button",
-			".budget-header-item--recent-moves button",
-			"button.budget-header-recent-moves",
-			"button.recent-moves-button",
-			"button.recent-moves",
-			".js-recent-moves-button",
-			".budget-header-recent-moves button"
-		]) {
-			const btn = document.querySelector(sel);
-			if (btn) {
-				btn.click();
-				return true;
-			}
-		}
-		const buttons = Array.from(document.querySelectorAll("button"));
-		for (const btn of buttons) {
-			const text = (btn.textContent || "").trim().toLowerCase();
-			const aria = (btn.getAttribute("aria-label") || "").toLowerCase();
-			const title = (btn.getAttribute("title") || "").toLowerCase();
-			if (text.includes("recent moves") || aria.includes("recent moves") || title.includes("recent moves")) {
-				btn.click();
-				return true;
-			}
-		}
-		const useElems = Array.from(document.querySelectorAll("use"));
-		for (const use of useElems) {
-			const href = use.getAttribute("href") || "";
-			if (href.includes("recent_moves") || href.includes("history") || href.includes("clock") || href.includes("clock_arrow_back")) {
-				const btn = use.closest("button");
-				if (btn) {
-					btn.click();
-					return true;
-				}
-			}
-		}
-	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error clicking Recent Moves button:`, e.message);
-	}
-	return false;
-}
 function getPropertyValue(model, field) {
 	if (!model) return null;
 	const aliases = [
@@ -1209,11 +1129,7 @@ function getRecentMovesData() {
 				initial: activeUserInitial
 			};
 		} catch (e) {}
-		if (movementsList.length > 0) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Debug] Sample movement raw:`, movementsList[0]);
-			console.log(`[${getTimestamp()}] [Advanced Plan Debug] Sample movement serialized:`, serializedMovements[0]);
-		}
-		console.log(`[${getTimestamp()}] [Advanced Plan Debug] Member Map compiled:`, memberMap);
+		if (movementsList.length > 0) {}
 		return {
 			movements: serializedMovements,
 			groups: serializedGroups,
@@ -1495,15 +1411,6 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		});
 		return;
 	}
-	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] forwardCatalogResponse: syncType=${syncType}, source=${source}. Posting BUDGET_DATA_RESPONSE:`, {
-		masterCategories: masterCategories.length,
-		subcategories: subcategories.length,
-		mcbs: mcbs.length,
-		mcbcs: mcbcs.length,
-		transactions: transactions.length,
-		subtransactions: subtransactions.length,
-		serverKnowledge
-	});
 	const payload = {
 		masterCategories,
 		subcategories,
@@ -1785,7 +1692,6 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		lastSocReconciledFingerprint = socFingerprint;
 		lastSocTxFingerprint = txFingerprint;
 		lastSocReconciledTimestamp = Date.now();
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Dispatched SOC reconciliation (${payload.mcbs.length} mcbs, ${payload.mcbcs.length} mcbcs, ${payload.monthlyBudgets.length} monthlyBudgets, ${payload.transactions.length} txs). Reason: ${reason}`);
 		bridgePostMessage({
 			namespace: NAMESPACE,
 			type: "BUDGET_DATA_RESPONSE",
@@ -1802,7 +1708,15 @@ var currentUrm = null;
 var notifyUndoRedoState = null;
 var undoRedoScrapeTimer = null;
 var isPerformingNativeUndo = false;
+var isInsideUrmUndo = false;
 var nativeUndoTimer = null;
+function clearNativeUndoState() {
+	isPerformingNativeUndo = false;
+	if (nativeUndoTimer) {
+		clearTimeout(nativeUndoTimer);
+		nativeUndoTimer = null;
+	}
+}
 function markNativeUndoStart() {
 	isPerformingNativeUndo = true;
 	if (nativeUndoTimer) clearTimeout(nativeUndoTimer);
@@ -1819,7 +1733,7 @@ function handleFetchBudget(requestedBudgetId) {
 		capturedBudgetId = activeBudget;
 		capturedBudgetVersionId = activeBudget;
 	}
-	const hasNativeBootstrap = cachedPayloads.some((p) => p.syncType === "bootstrap");
+	const hasNativeBootstrap = inFlightOrSeenNativeBootstrap || cachedPayloads.some((p) => p.syncType === "bootstrap");
 	let emberScrapeSuccess = false;
 	try {
 		const owner = getEmberOwner();
@@ -1835,13 +1749,11 @@ function handleFetchBudget(requestedBudgetId) {
 						const socDict = (em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"])?.serverObjectCollection?.collectionById?.dictionaryObj;
 						const socCount = socDict ? Object.keys(socDict).length : 0;
 						if (socCount > 1e3 || socCount > 0 && activeBackfillBudgetId === "") {
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] SOC already populated (${socCount} records). Triggering instant SOC reconciliation.`);
 							triggerSocReconciliation("fetch_budget_soc_ready");
 							emberScrapeSuccess = true;
 						} else {
 							const extracted = scrapeEmberMemory(em);
 							if (extracted) {
-								console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Scraped Ember memory successfully for active months:`, activeBudget);
 								forwardCatalogResponse(extracted, "", "ember_memory_ingest");
 								emberScrapeSuccess = true;
 							} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] scrapeEmberMemory returned null.`);
@@ -1854,12 +1766,8 @@ function handleFetchBudget(requestedBudgetId) {
 		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error while trying to scrape Ember memory:`, e);
 	}
 	if (cachedPayloads.length > 0) {
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Delivering ${cachedPayloads.length} cached network payloads to Svelte.`);
 		for (const payload of cachedPayloads) {
-			if (emberScrapeSuccess && payload.syncType === "delta") {
-				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Discarding cached delta payload in favor of Ember memory.`);
-				continue;
-			}
+			if (emberScrapeSuccess && payload.syncType === "delta") continue;
 			bridgePostMessage({
 				namespace: NAMESPACE,
 				type: "BUDGET_DATA_RESPONSE",
@@ -1870,23 +1778,23 @@ function handleFetchBudget(requestedBudgetId) {
 	}
 	if (emberScrapeSuccess || cachedPayloads.length > 0) cachedPayloads = [];
 	if (!hasNativeBootstrap) {
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] No native bootstrap intercepted. Triggering manual backfill.`);
 		pendingBackfill = true;
-		if (hasCapturedAuthHeaders) {
+		if (hasCapturedAuthHeaders && capturedHeaders["x-session-token"]) {
 			pendingBackfill = false;
 			triggerBackfill();
 		}
-	} else console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Native bootstrap intercepted. Awaiting native backfill; skipping manual trigger.`);
+	}
 	if (!emberScrapeSuccess && !hasNativeBootstrap) pendingFetchBudget = true;
 }
 var activeBackfillBudgetId = "";
 async function triggerBackfill() {
-	if (!capturedBudgetVersionId) capturedBudgetVersionId = extractBudgetVersionFromPage();
-	if (!capturedBudgetVersionId) return;
-	if (activeBackfillBudgetId === capturedBudgetVersionId) {
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill already in-flight for ${capturedBudgetVersionId}, skipping duplicate trigger.`);
+	if (!hasCapturedAuthHeaders || !capturedHeaders["x-session-token"]) {
+		pendingBackfill = true;
 		return;
 	}
+	if (!capturedBudgetVersionId) capturedBudgetVersionId = extractBudgetVersionFromPage();
+	if (!capturedBudgetVersionId) return;
+	if (activeBackfillBudgetId === capturedBudgetVersionId) return;
 	activeBackfillBudgetId = capturedBudgetVersionId;
 	const requestData = JSON.stringify({
 		budget_version_id: capturedBudgetVersionId,
@@ -1942,7 +1850,6 @@ function hookUndoRedoManager(urm) {
 		return;
 	}
 	proto.__ap_hooked = true;
-	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hooking native UndoRedoManager prototype...`);
 	let lastCanUndo = false;
 	let lastCanRedo = false;
 	const notify = (source, instance) => {
@@ -1953,11 +1860,9 @@ function hookUndoRedoManager(urm) {
 				try {
 					const canUndo = (activeUrm._undoStack?.length || 0) > 0;
 					const canRedo = (activeUrm._redoStack?.length || 0) > 0;
-					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] notify [source=${source}] (async, delay=${delay}): canUndo=${canUndo} (len=${activeUrm._undoStack?.length}), canRedo=${canRedo} (len=${activeUrm._redoStack?.length}), lastCanUndo=${lastCanUndo}, lastCanRedo=${lastCanRedo}`);
 					if (canUndo !== lastCanUndo || canRedo !== lastCanRedo || source === "query" || source === "undo" || source === "redo" || source === "closeChangeSet" || source === "hook") {
 						lastCanUndo = canUndo;
 						lastCanRedo = canRedo;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Posting UNDO_REDO_STATE: canUndo=${canUndo}, canRedo=${canRedo}`);
 						bridgePostMessage({
 							namespace: NAMESPACE,
 							type: "UNDO_REDO_STATE",
@@ -1992,17 +1897,29 @@ function hookUndoRedoManager(urm) {
 	const wrap = (methodName) => {
 		const orig = proto[methodName];
 		if (typeof orig === "function") proto[methodName] = function(...args) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} called`);
-			if (methodName === "undo") markNativeUndoStart();
-			const res = orig.apply(this, args);
+			if (methodName === "undo") {
+				markNativeUndoStart();
+				isInsideUrmUndo = true;
+			} else if (methodName === "redo" || methodName === "clearUndoRedoStacks" || methodName === "initialize" || methodName === "closeChangeSet" && !isInsideUrmUndo) clearNativeUndoState();
+			let res;
+			try {
+				res = orig.apply(this, args);
+			} catch (err) {
+				if (methodName === "undo") isInsideUrmUndo = false;
+				throw err;
+			}
 			if (res && typeof res.then === "function") res.then(() => {
-				console.log(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} resolved successfully`);
+				if (methodName === "undo") isInsideUrmUndo = false;
 				notify(methodName, this);
 			}, (err) => {
+				if (methodName === "undo") isInsideUrmUndo = false;
 				console.error(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} rejected:`, err.message, err.stack);
 				notify(methodName, this);
 			});
-			else notify(methodName, this);
+			else {
+				if (methodName === "undo") isInsideUrmUndo = false;
+				notify(methodName, this);
+			}
 			return res;
 		};
 	};
@@ -2022,9 +1939,10 @@ function hookRouterTransitions() {
 			router.on("routeDidChange", () => {
 				const currentBudget = extractBudgetVersionFromPage();
 				if (currentBudget && capturedBudgetId && currentBudget !== capturedBudgetId) {
-					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] routeDidChange detected budget change: ${capturedBudgetId} -> ${currentBudget}`);
 					capturedBudgetId = currentBudget;
 					capturedBudgetVersionId = currentBudget;
+					inFlightOrSeenNativeBootstrap = false;
+					clearNativeUndoState();
 					cachedPayloads = [];
 					previousBudgetedValues.clear();
 					bridgePostMessage({
@@ -2057,7 +1975,6 @@ function hookRouterTransitions() {
 				}
 			});
 			routerHooked = true;
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hooked router routeDidChange event`);
 		}
 	} catch (e) {
 		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] hookRouterTransitions error:`, e.message);
@@ -2069,15 +1986,9 @@ function tryHookUndoRedo() {
 		if (!owner) return;
 		hookRouterTransitions();
 		const em = (owner.lookup("service:budget")?.budgetViewModel)?.getEntityManager();
-		if (!em) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo: em is not available yet`);
-			return;
-		}
+		if (!em) return;
 		const urm = em._sharedLibInstance?.getUndoRedoManager ? em._sharedLibInstance.getUndoRedoManager() : em._sharedLibInstance?.undoRedoManager;
-		if (!urm) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo: urm is not available yet`);
-			return;
-		}
+		if (!urm) return;
 		hookUndoRedoManager(urm);
 	} catch (e) {
 		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo error:`, e.message, e.stack);
@@ -2214,6 +2125,7 @@ function handleApplyNativeBatchWrite(payload) {
 		let appliedCount = 0;
 		const itemErrors = [];
 		const failedItems = [];
+		clearNativeUndoState();
 		em.performAsSingleChangeSet(() => {
 			for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
 				const payload = items[itemIndex];
@@ -2244,7 +2156,7 @@ function handleApplyNativeBatchWrite(payload) {
 						} catch (e) {
 							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`, e.message);
 						}
-						if (typeof target.set === "function") target.set("budgeted", targetBudgetedMilliunits);
+						if (target.budgeted !== targetBudgetedMilliunits) if (typeof target.set === "function") target.set("budgeted", targetBudgetedMilliunits);
 						else target.budgeted = targetBudgetedMilliunits;
 						appliedCount++;
 					} else if (type === "note") {
@@ -2299,23 +2211,29 @@ function handleApplyNativeBatchWrite(payload) {
 						};
 						const budgetMonthDate = toYnabDate(gCreatedOn);
 						const targetDateObj = toYnabDate(gTargetMonth);
+						let appliedViaEditor = false;
 						if (typeof cat.getCategoryEditor === "function") try {
 							const editor = cat.getCategoryEditor(budgetMonthDate);
 							if (editor) {
 								if (budgetMonthDate && "budgetMonth" in editor) editor.budgetMonth = budgetMonthDate;
 								if (gType === null) {
-									if (typeof editor.clearTarget === "function") editor.clearTarget();
+									if (typeof editor.clearTarget === "function") {
+										editor.clearTarget();
+										appliedViaEditor = true;
+									}
 								} else if (typeof editor.createOrUpdateTargetByType === "function") {
 									editor.createOrUpdateTargetByType(gType, gTarget, targetDateObj, gCadence, gCadenceFreq, gDay, budgetMonthDate);
 									if (typeof editor.setGoalNeedsWholeAmount === "function") editor.setGoalNeedsWholeAmount(gWholeAmount);
 									else if ("goalNeedsWholeAmount" in editor) editor.goalNeedsWholeAmount = gWholeAmount;
+									appliedViaEditor = true;
 								}
-								if (typeof editor.saveChanges === "function") editor.saveChanges();
+								if (appliedViaEditor && typeof editor.saveChanges === "function") editor.saveChanges();
 							}
 						} catch (editorErr) {
+							appliedViaEditor = false;
 							console.warn(`[${getTimestamp()}] [Advanced Plan] Category editor failed, falling back to direct setters:`, editorErr);
 						}
-						if (typeof cat.setGoalType === "function") {
+						if (!appliedViaEditor) if (typeof cat.setGoalType === "function") {
 							cat.setGoalType(gType);
 							cat.setGoalTargetAmount(gTarget);
 							cat.setGoalTargetDate(targetDateObj);
@@ -2358,21 +2276,18 @@ function handleApplyNativeBatchWrite(payload) {
 						if (mcb) {
 							const currentlySnoozed = !!(mcb.goal_snoozed_at || mcb.goalSnoozedAt || mcb.isGoalSnoozed || mcb.isSnoozed);
 							const targetSnoozed = !!isSnoozed;
-							if (currentlySnoozed !== targetSnoozed) {
-								if (typeof mcb.toggleGoalSnooze === "function") mcb.toggleGoalSnooze();
-								else if (typeof mcb.toggleSnooze === "function") mcb.toggleSnooze();
-								else if (typeof mcb.setGoalSnoozedAt === "function") mcb.setGoalSnoozedAt(targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null);
-								else {
-									const isoString = targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null;
-									if (typeof mcb.set === "function") {
-										mcb.set("goal_snoozed_at", isoString);
-										mcb.set("goalSnoozedAt", isoString);
-									} else {
-										mcb.goal_snoozed_at = isoString;
-										mcb.goalSnoozedAt = isoString;
-									}
+							if (currentlySnoozed !== targetSnoozed) if (typeof mcb.toggleGoalSnooze === "function") mcb.toggleGoalSnooze();
+							else if (typeof mcb.toggleSnooze === "function") mcb.toggleSnooze();
+							else if (typeof mcb.setGoalSnoozedAt === "function") mcb.setGoalSnoozedAt(targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null);
+							else {
+								const isoString = targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null;
+								if (typeof mcb.set === "function") {
+									mcb.set("goal_snoozed_at", isoString);
+									mcb.set("goalSnoozedAt", isoString);
+								} else {
+									mcb.goal_snoozed_at = isoString;
+									mcb.goalSnoozedAt = isoString;
 								}
-								console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Executed goal snooze toggle for ${mcbId} (targetSnoozed: ${targetSnoozed})`);
 							}
 							touchedCategoryIds.add(categoryId);
 							recordTouchedMonth(monthPrefix);
@@ -2408,17 +2323,13 @@ function handleApplyNativeBatchWrite(payload) {
 						touchedGroupIds.add(groupId);
 						hasTargetOrCategoryChange = true;
 						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Created category "${name}" in group ${groupId} via budgetService (realId: ${realCategoryId})`);
 					} else if (type === "rename_category") {
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (!cat) throw new Error(`Category not found for rename: ${categoryId}`);
 						const targetName = payload.name;
-						if (targetName && cat.name !== targetName) {
-							if (typeof cat.setName === "function") cat.setName(targetName);
-							else if (typeof cat.set === "function") cat.set("name", targetName);
-							else cat.name = targetName;
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Renamed category ${categoryId} to "${targetName}"`);
-						}
+						if (targetName && cat.name !== targetName) if (typeof cat.setName === "function") cat.setName(targetName);
+						else if (typeof cat.set === "function") cat.set("name", targetName);
+						else cat.name = targetName;
 						touchedCategoryIds.add(categoryId);
 						appliedCount++;
 					} else if (type === "hide_category") {
@@ -2435,7 +2346,6 @@ function handleApplyNativeBatchWrite(payload) {
 						}
 						touchedCategoryIds.add(categoryId);
 						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid category ${categoryId}`);
 					} else if (type === "unhide_category") {
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (!cat) throw new Error(`Category not found for unhide: ${categoryId}`);
@@ -2450,7 +2360,6 @@ function handleApplyNativeBatchWrite(payload) {
 						}
 						touchedCategoryIds.add(categoryId);
 						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Unhid category ${categoryId}`);
 					} else if (type === "delete_category") {
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (cat) {
@@ -2468,21 +2377,14 @@ function handleApplyNativeBatchWrite(payload) {
 							}
 							hasBudgetOrMonthChange = true;
 							appliedCount++;
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Deleted category ${categoryId}`);
-						} else {
-							appliedCount++;
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Category ${categoryId} already absent in Ember store (idempotent delete)`);
-						}
+						} else appliedCount++;
 					} else if (type === "rename_master_category") {
 						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
 						if (!group) throw new Error(`Category group not found for rename: ${categoryId}`);
 						const targetName = payload.name;
-						if (targetName && group.name !== targetName) {
-							if (typeof group.setName === "function") group.setName(targetName);
-							else if (typeof group.set === "function") group.set("name", targetName);
-							else group.name = targetName;
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Renamed master category group ${categoryId} to "${targetName}"`);
-						}
+						if (targetName && group.name !== targetName) if (typeof group.setName === "function") group.setName(targetName);
+						else if (typeof group.set === "function") group.set("name", targetName);
+						else group.name = targetName;
 						touchedGroupIds.add(categoryId);
 						appliedCount++;
 					} else if (type === "hide_master_category") {
@@ -2499,7 +2401,6 @@ function handleApplyNativeBatchWrite(payload) {
 						}
 						touchedGroupIds.add(categoryId);
 						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hid master category group ${categoryId}`);
 					} else if (type === "unhide_master_category") {
 						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
 						if (!group) throw new Error(`Category group not found for unhide: ${categoryId}`);
@@ -2514,7 +2415,6 @@ function handleApplyNativeBatchWrite(payload) {
 						}
 						touchedGroupIds.add(categoryId);
 						appliedCount++;
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Unhid master category group ${categoryId}`);
 					} else if (type === "delete_master_category") {
 						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
 						if (group) {
@@ -2532,11 +2432,7 @@ function handleApplyNativeBatchWrite(payload) {
 							}
 							hasBudgetOrMonthChange = true;
 							appliedCount++;
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Deleted master category group ${categoryId}`);
-						} else {
-							appliedCount++;
-							console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Category group ${categoryId} already absent in Ember store (idempotent delete)`);
-						}
+						} else appliedCount++;
 					}
 				} catch (itemErr) {
 					const errMsg = itemErr?.message || String(itemErr);
@@ -2551,7 +2447,6 @@ function handleApplyNativeBatchWrite(payload) {
 		});
 		if (appliedCount === 0 && items.length > 0) throw new Error(itemErrors.length > 0 ? itemErrors.join("; ") : "No operations applied in batch");
 		if (itemErrors.length > 0) console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Partial batch write succeeded (${appliedCount}/${items.length}); ${itemErrors.length} item(s) skipped:`, itemErrors);
-		console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Applied batch write for ${appliedCount}/${items.length} operations in single changeset.`);
 		if (batchId) bridgePostMessage({
 			namespace: NAMESPACE,
 			type: "APPLY_NATIVE_BATCH_WRITE_SUCCESS",
@@ -2656,18 +2551,16 @@ function autoTombstoneMoneyMovements(reqData) {
 		for (const mcb of mcbs) if (mcb && mcb.id && typeof mcb.budgeted === "number") previousBudgetedValues.set(mcb.id, mcb.budgeted);
 		return false;
 	}
-	console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements active during native Undo operation.`);
 	try {
 		const em = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
-		if (!em) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] autoTombstoneMoneyMovements: EntityManager is null/undefined!`);
-			return false;
-		}
+		if (!em) return false;
 		const movementsColl = em.budgetSourceCollections?.map?.moneyMovementsCollection;
 		const activeMovements = extractListFromCollection(movementsColl).filter((m) => {
 			return !(getPropertyValue(m, "isTombstone") === true || getPropertyValue(m, "is_tombstone") === true || m.isTombstone === true || m.isDeleted === true);
 		});
 		const movementsToTombstone = [];
+		const existingMovements = reqData.changed_entities.be_money_movements || [];
+		const queuedMovementIds = new Set(existingMovements.map((m) => m?.id).filter((id) => Boolean(id)));
 		const now = Date.now();
 		const MAX_UNDO_RECENCY_MS = 12e4;
 		for (const mcb of mcbs) {
@@ -2720,20 +2613,16 @@ function autoTombstoneMoneyMovements(reqData) {
 					move_started_at: serialized.moveStartedAt,
 					move_accepted_at: serialized.moveAcceptedAt
 				};
-				if (!(reqData.changed_entities.be_money_movements || []).some((m) => m.id === snakeObj.id)) {
+				if (snakeObj.id && !queuedMovementIds.has(snakeObj.id)) {
+					queuedMovementIds.add(snakeObj.id);
 					movementsToTombstone.push(snakeObj);
-					console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Auto-tombstoning matching recent money movement for Undo:`, snakeObj);
 				}
 			}
 		}
 		if (movementsToTombstone.length > 0) {
 			if (!reqData.changed_entities.be_money_movements) reqData.changed_entities.be_money_movements = [];
 			reqData.changed_entities.be_money_movements.push(...movementsToTombstone);
-			isPerformingNativeUndo = false;
-			if (nativeUndoTimer) {
-				clearTimeout(nativeUndoTimer);
-				nativeUndoTimer = null;
-			}
+			clearNativeUndoState();
 			return true;
 		}
 	} catch (e) {
@@ -2751,11 +2640,9 @@ var ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	"GET_UNDO_REDO_STATE",
 	"TRIGGER_NATIVE_UNDO",
 	"TRIGGER_NATIVE_REDO",
-	"TRIGGER_RECENT_MOVES",
 	"GET_RECENT_MOVES",
 	"TRIGGER_NATIVE_REFRESH",
-	"NAVIGATE_TO_TRANSACTION",
-	"NAVIGATE_TO_URL"
+	"NAVIGATE_TO_TRANSACTION"
 ]);
 var SAFE_ENTITY_ID_RE = /^[0-9a-z_-]{1,128}$/i;
 function isSafeEntityId(value) {
@@ -2793,10 +2680,11 @@ window.addEventListener("message", (event) => {
 	else if (type === "BUDGET_SWITCH_STARTING") {
 		const newBudgetId = payload?.budgetId || extractBudgetVersionFromPage();
 		if (newBudgetId) if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${capturedBudgetId} -> ${newBudgetId}. Resetting state and triggering scrape...`);
 			capturedBudgetId = newBudgetId;
 			capturedBudgetVersionId = newBudgetId;
 			activeBackfillBudgetId = "";
+			inFlightOrSeenNativeBootstrap = false;
+			clearNativeUndoState();
 			cachedPayloads = [];
 			previousBudgetedValues.clear();
 			setTimeout(() => {
@@ -2821,10 +2709,8 @@ window.addEventListener("message", (event) => {
 			if (urm && typeof urm.undo === "function") {
 				while (urm._undoStack && urm._undoStack.length > 0) {
 					const latest = urm._undoStack[urm._undoStack.length - 1];
-					if (!latest.changes || latest.changes.length === 0) {
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Popping empty changeset from undo stack:`, latest);
-						urm._undoStack.pop();
-					} else break;
+					if (!latest.changes || latest.changes.length === 0) urm._undoStack.pop();
+					else break;
 				}
 				urm.undo();
 			}
@@ -2833,6 +2719,7 @@ window.addEventListener("message", (event) => {
 		}
 	} else if (type === "TRIGGER_NATIVE_REDO") {
 		tryHookUndoRedo();
+		clearNativeUndoState();
 		try {
 			if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
 			const em = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
@@ -2840,23 +2727,23 @@ window.addEventListener("message", (event) => {
 			if (urm && typeof urm.redo === "function") {
 				while (urm._redoStack && urm._redoStack.length > 0) {
 					const latest = urm._redoStack[urm._redoStack.length - 1];
-					if (!latest.changes || latest.changes.length === 0) {
-						console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Popping empty changeset from redo stack:`, latest);
-						urm._redoStack.pop();
-					} else break;
+					if (!latest.changes || latest.changes.length === 0) urm._redoStack.pop();
+					else break;
 				}
 				urm.redo();
 			}
 		} catch (e) {
 			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native redo:`, e.message);
 		}
-	} else if (type === "TRIGGER_RECENT_MOVES") openNativeRecentMoves();
-	else if (type === "GET_RECENT_MOVES") bridgePostMessage({
-		namespace: NAMESPACE,
-		type: "GET_RECENT_MOVES_RESPONSE",
-		payload: getRecentMovesData()
-	});
-	else if (type === "TRIGGER_NATIVE_REFRESH") {
+	} else if (type === "GET_RECENT_MOVES") {
+		const data = getRecentMovesData();
+		bridgePostMessage({
+			namespace: NAMESPACE,
+			type: "GET_RECENT_MOVES_RESPONSE",
+			requestId: payload?.requestId,
+			payload: data
+		});
+	} else if (type === "TRIGGER_NATIVE_REFRESH") {
 		const { targetMonth, hasEdits } = payload || {};
 		let transitionSuccess = false;
 		if (targetMonth) transitionSuccess = transitionToNativeMonth(targetMonth);
@@ -2876,19 +2763,6 @@ window.addEventListener("message", (event) => {
 			return;
 		}
 		navigateToTransaction(accountId ?? "", transactionId);
-	} else if (type === "NAVIGATE_TO_URL") {
-		const { url } = payload || {};
-		if (typeof url === "string" && url.startsWith("/") && !url.startsWith("//")) {
-			const owner = getEmberOwner();
-			const router = owner?.lookup("service:router") || owner?.lookup("service:ynab-router") || owner?.lookup("router:main");
-			if (router && typeof router.transitionTo === "function") try {
-				router.transitionTo(url);
-			} catch (e) {
-				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] NAVIGATE_TO_URL transitionTo failed, falling back to replaceState:`, e);
-				window.history.replaceState(null, "", url);
-				window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
-			}
-		}
 	}
 });
 bridgePostMessage({
