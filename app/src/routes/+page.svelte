@@ -7,7 +7,7 @@
 		type Transaction
 	} from '$lib/db';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
-	import { historyManager, type HistorySubUpdate } from '$lib/services/history.svelte';
+	import { historyManager } from '$lib/services/history.svelte';
 	import { generateMockYnabResponse } from '$lib/services/ynabSync';
 	import {
 		formatCurrency,
@@ -2907,68 +2907,12 @@
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
 
-		// 1. Capture old states
-		const updates: HistorySubUpdate[] = [];
-		for (const cat of groupCats) {
-			const oldBudget = budgetLookupMap.get(`${cat.category_id}_${month}`)?.budgeted || 0;
-
-			updates.push({
-				category_id: cat.category_id,
-				month: 'note',
-				oldNote: cat.note,
-				categoryName: cat.name
-			});
-
-			updates.push({
-				category_id: cat.category_id,
-				month: month,
-				oldBudgeted: oldBudget,
-				categoryName: cat.name
-			});
-		}
-
 		await applyGroupBudgetAndDistribute(groupId, month, initialAmount, groupName);
-
-		// 2. Capture new states and push history action
-		for (const update of updates) {
-			if (update.month === 'note') {
-				const latestCat = await db.categories.get(update.category_id);
-				update.newNote = latestCat?.note;
-			} else {
-				const newBudget = budgetLookupMap.get(`${update.category_id}_${month}`)?.budgeted || 0;
-				update.newBudgeted = newBudget;
-			}
-		}
-
-		historyManager.pushAction({
-			description: `Activate group-level budgeting for "${groupName}" in ${formatMonthHeader(month)}: $${initialAmount.toFixed(2)}`,
-			updates
-		});
 	}
 
 	async function disableGroupBudget(groupId: string, month: string, groupName: string) {
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
-
-		// 1. Capture old states
-		const updates: HistorySubUpdate[] = [];
-		for (const cat of groupCats) {
-			const oldBudget = budgetLookupMap.get(`${cat.category_id}_${month}`)?.budgeted || 0;
-
-			updates.push({
-				category_id: cat.category_id,
-				month: 'note',
-				oldNote: cat.note,
-				categoryName: cat.name
-			});
-
-			updates.push({
-				category_id: cat.category_id,
-				month: month,
-				oldBudgeted: oldBudget,
-				categoryName: cat.name
-			});
-		}
 
 		syncManager.addLog(
 			`Deactivating group-level budgeting for group "${groupName}" in ${formatMonthHeader(month)}...`,
@@ -2993,22 +2937,6 @@
 		);
 
 		await syncManager.redistributeAllActiveGroupBudgets();
-
-		// 2. Capture new states and push history action
-		for (const update of updates) {
-			if (update.month === 'note') {
-				const latestCat = await db.categories.get(update.category_id);
-				update.newNote = latestCat?.note;
-			} else {
-				const newBudget = budgetLookupMap.get(`${update.category_id}_${month}`)?.budgeted || 0;
-				update.newBudgeted = newBudget;
-			}
-		}
-
-		historyManager.pushAction({
-			description: `Deactivate group-level budgeting for "${groupName}" in ${formatMonthHeader(month)}`,
-			updates
-		});
 	}
 
 	async function applyGroupBudgetAndDistribute(
@@ -3094,42 +3022,7 @@
 		input.value = newValue.toFixed(2);
 
 		if (Math.abs(newValue - oldValue) > 0.001) {
-			const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
-			const updates: HistorySubUpdate[] = [];
-			for (const cat of groupCats) {
-				const oldBudget = budgetLookupMap.get(`${cat.category_id}_${month}`)?.budgeted || 0;
-
-				updates.push({
-					category_id: cat.category_id,
-					month: 'note',
-					oldNote: cat.note,
-					categoryName: cat.name
-				});
-
-				updates.push({
-					category_id: cat.category_id,
-					month: month,
-					oldBudgeted: oldBudget,
-					categoryName: cat.name
-				});
-			}
-
 			await applyGroupBudgetAndDistribute(groupId, month, newValue, groupName);
-
-			for (const update of updates) {
-				if (update.month === 'note') {
-					const latestCat = await db.categories.get(update.category_id);
-					update.newNote = latestCat?.note;
-				} else {
-					const newBudget = budgetLookupMap.get(`${update.category_id}_${month}`)?.budgeted || 0;
-					update.newBudgeted = newBudget;
-				}
-			}
-
-			historyManager.pushAction({
-				description: `Update group budget for "${groupName}" in ${formatMonthHeader(month)}: $${oldValue.toFixed(2)} → $${newValue.toFixed(2)}`,
-				updates
-			});
 		}
 	}
 
@@ -3212,18 +3105,6 @@
 		}
 
 		if (Math.abs(resolvedValue - liveOldValue) > 0.001) {
-			historyManager.pushAction({
-				description: `Update "${categoryName}" budget for ${formatMonthHeader(month)}: $${liveOldValue.toFixed(2)} → $${resolvedValue.toFixed(2)}`,
-				updates: [
-					{
-						category_id: categoryId,
-						month: month,
-						oldBudgeted: liveOldValue,
-						newBudgeted: resolvedValue,
-						categoryName: categoryName
-					}
-				]
-			});
 			await syncManager.updateBudget(categoryId, month, resolvedValue, categoryName);
 		}
 	}
@@ -4285,8 +4166,6 @@
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
 
-		const historyUpdates: HistorySubUpdate[] = [];
-
 		for (const cat of groupCats) {
 			const parsed = parseCategoryNote(cat.note);
 			const oldNote = cat.note;
@@ -4319,32 +4198,8 @@
 			const finalNote = newNote || null;
 
 			if (finalNote !== oldNote) {
-				historyUpdates.push({
-					category_id: cat.category_id,
-					month: 'note',
-					oldNote: oldNote,
-					newNote: finalNote,
-					categoryName: cat.name
-				});
 				await syncManager.updateNote(cat.category_id, finalNote, cat.name);
 			}
-		}
-
-		if (historyUpdates.length > 0) {
-			let desc = 'Update Group Settings';
-			if (updates.note !== undefined) {
-				desc = `Edit Note for Group "${groups.find((g) => g.group_id === groupId)?.name || 'Group'}"`;
-			} else if (updates.targetType !== undefined) {
-				if (updates.targetType === null) {
-					desc = `Delete Target for Group "${groups.find((g) => g.group_id === groupId)?.name || 'Group'}"`;
-				} else {
-					desc = `Update Target for Group "${groups.find((g) => g.group_id === groupId)?.name || 'Group'}"`;
-				}
-			}
-			historyManager.pushAction({
-				description: desc,
-				updates: historyUpdates
-			});
 		}
 	}
 
@@ -4418,43 +4273,7 @@
 						const newTotalBudget = currentlyAssigned + amountNeeded;
 						const groupName = groups.find((g) => g.group_id === groupId)?.name || 'Group';
 
-						// 1. Capture old states
-						const updates: HistorySubUpdate[] = [];
-						for (const cat of groupCats) {
-							const oldBudget =
-								budgetLookupMap.get(`${cat.category_id}_${monthStr}`)?.budgeted || 0;
-							updates.push({
-								category_id: cat.category_id,
-								month: 'note',
-								oldNote: cat.note,
-								categoryName: cat.name
-							});
-							updates.push({
-								category_id: cat.category_id,
-								month: monthStr,
-								oldBudgeted: oldBudget,
-								categoryName: cat.name
-							});
-						}
-
 						await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, groupName);
-
-						// 2. Capture new states
-						for (const update of updates) {
-							if (update.month === 'note') {
-								const latestCat = await db.categories.get(update.category_id);
-								update.newNote = latestCat?.note;
-							} else {
-								const newBudget =
-									budgetLookupMap.get(`${update.category_id}_${monthStr}`)?.budgeted || 0;
-								update.newBudgeted = newBudget;
-							}
-						}
-
-						historyManager.pushAction({
-							description: `Group Target Auto-Assign "Underfunded" for "${groupName}" in ${formatMonthHeader(monthStr)}: +$${amountNeeded.toFixed(2)}`,
-							updates
-						});
 					}
 				}
 				return;
@@ -4474,50 +4293,13 @@
 						const newTotalBudget = currentlyAssigned - overfunding;
 						const groupName = groups.find((g) => g.group_id === groupId)?.name || 'Group';
 
-						// 1. Capture old states
-						const updates: HistorySubUpdate[] = [];
-						for (const cat of groupCats) {
-							const oldBudget =
-								budgetLookupMap.get(`${cat.category_id}_${monthStr}`)?.budgeted || 0;
-							updates.push({
-								category_id: cat.category_id,
-								month: 'note',
-								oldNote: cat.note,
-								categoryName: cat.name
-							});
-							updates.push({
-								category_id: cat.category_id,
-								month: monthStr,
-								oldBudgeted: oldBudget,
-								categoryName: cat.name
-							});
-						}
-
 						await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, groupName);
-
-						// 2. Capture new states
-						for (const update of updates) {
-							if (update.month === 'note') {
-								const latestCat = await db.categories.get(update.category_id);
-								update.newNote = latestCat?.note;
-							} else {
-								const newBudget =
-									budgetLookupMap.get(`${update.category_id}_${monthStr}`)?.budgeted || 0;
-								update.newBudgeted = newBudget;
-							}
-						}
-
-						historyManager.pushAction({
-							description: `Group Target Auto-Assign "Reduce Overfunding" for "${groupName}" in ${formatMonthHeader(monthStr)}: -$${overfunding.toFixed(2)}`,
-							updates
-						});
 					}
 				}
 				return;
 			}
 
 			// Otherwise, iterate through all sub-categories and apply standard auto-assign
-			const historyUpdates: HistorySubUpdate[] = [];
 			const updatesToApply: Array<{
 				categoryId: string;
 				month: string;
@@ -4543,14 +4325,6 @@
 				const oldValue = currBudget ? currBudget.budgeted : 0;
 
 				if (Math.abs(finalValue - oldValue) > 0.001) {
-					const update = {
-						category_id: catId,
-						month: monthStr,
-						oldBudgeted: oldValue,
-						newBudgeted: finalValue,
-						categoryName: cat.name
-					};
-					historyUpdates.push(update);
 					updatesToApply.push({
 						categoryId: catId,
 						month: monthStr,
@@ -4562,16 +4336,8 @@
 
 			if (updatesToApply.length > 0) {
 				await syncManager.bulkUpdateBudgets(updatesToApply);
-			}
-
-			if (historyUpdates.length > 0) {
-				const formattedOption = option.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-				historyManager.pushAction({
-					description: `Group Auto-Assign "${formattedOption}" for ${historyUpdates.length} categories in ${formatMonthHeader(monthStr)}`,
-					updates: historyUpdates
-				});
 				syncManager.addLog(
-					`Group Auto-Assign completed for ${historyUpdates.length} categories in ${formatMonthHeader(monthStr)}!`,
+					`Group Auto-Assign completed for ${updatesToApply.length} categories in ${formatMonthHeader(monthStr)}!`,
 					'success'
 				);
 			}
@@ -4624,13 +4390,6 @@
 
 		const monthStr = selectedMonth;
 		const catsToProcess = Array.from(selectedCategoryIds);
-		const historyUpdates: {
-			category_id: string;
-			month: string;
-			oldBudgeted: number;
-			newBudgeted: number;
-			categoryName: string;
-		}[] = [];
 		const updatesToApply: Array<{
 			categoryId: string;
 			month: string;
@@ -4668,13 +4427,6 @@
 				const oldValue = currBudget ? currBudget.budgeted : 0;
 
 				if (Math.abs(finalValue - oldValue) > 0.001) {
-					historyUpdates.push({
-						category_id: catId,
-						month: monthStr,
-						oldBudgeted: oldValue,
-						newBudgeted: finalValue,
-						categoryName: category.name
-					});
 					updatesToApply.push({
 						categoryId: catId,
 						month: monthStr,
@@ -4686,15 +4438,6 @@
 
 			if (updatesToApply.length > 0) {
 				await syncManager.bulkUpdateBudgets(updatesToApply);
-			}
-
-			if (historyUpdates.length > 0) {
-				const formattedOption = option.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-
-				historyManager.pushAction({
-					description: `Bulk Auto-Assign "${formattedOption}" for ${historyUpdates.length} categories in ${formatMonthHeader(monthStr)}`,
-					updates: historyUpdates
-				});
 			}
 
 			syncManager.addLog(
@@ -4725,13 +4468,6 @@
 		activeAssignModalMonth = null; // Close modal immediately
 
 		const catsToProcess = getVisibleCategories().map((c) => c.category_id);
-		const historyUpdates: {
-			category_id: string;
-			month: string;
-			oldBudgeted: number;
-			newBudgeted: number;
-			categoryName: string;
-		}[] = [];
 		const updatesToApply: Array<{
 			categoryId: string;
 			month: string;
@@ -4765,13 +4501,6 @@
 				const oldValue = currBudget ? currBudget.budgeted : 0;
 
 				if (Math.abs(finalValue - oldValue) > 0.001) {
-					historyUpdates.push({
-						category_id: catId,
-						month: monthStr,
-						oldBudgeted: oldValue,
-						newBudgeted: finalValue,
-						categoryName: category.name
-					});
 					updatesToApply.push({
 						categoryId: catId,
 						month: monthStr,
@@ -4783,15 +4512,6 @@
 
 			if (updatesToApply.length > 0) {
 				await syncManager.bulkUpdateBudgets(updatesToApply);
-			}
-
-			if (historyUpdates.length > 0) {
-				const formattedOption = option.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-
-				historyManager.pushAction({
-					description: `Header Auto-Assign "${formattedOption}" in ${formatMonthHeader(monthStr)}: ${historyUpdates.length} categories`,
-					updates: historyUpdates
-				});
 			}
 
 			syncManager.addLog(
