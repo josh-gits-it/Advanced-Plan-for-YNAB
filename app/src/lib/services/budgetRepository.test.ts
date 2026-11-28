@@ -1,0 +1,331 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MonthlyBudget } from '../db';
+
+const mockMonthlyBudgetsToArray = vi.fn<() => Promise<MonthlyBudget[]>>(async () => []);
+const mockMonthlyBudgetsEquals = vi.fn(() => ({ toArray: mockMonthlyBudgetsToArray }));
+const mockMonthlyBudgetsWhere = vi.fn(() => ({ equals: mockMonthlyBudgetsEquals }));
+
+const mockEmberSync = {
+	activeBudgetId: 'budget-A',
+	initPromise: null as Promise<void> | null,
+	extractBudgetIdFromUrl: vi.fn(() => 'budget-A'),
+	getActiveRecentEdits: vi.fn(() => []),
+	accountMeta: {} as Record<string, { onBudget: boolean }>
+};
+
+vi.mock('$app/environment', () => ({
+	browser: false
+}));
+
+vi.mock('../db', () => ({
+	db: {
+		monthly_budgets: {
+			where: mockMonthlyBudgetsWhere
+		}
+	},
+	isBudgetAssignmentItem: () => false
+}));
+
+vi.mock('./emberSync.svelte', () => ({
+	emberSync: mockEmberSync
+}));
+
+vi.mock('./settingsService.svelte', () => ({
+	settingsService: {
+		scheduledProjectionMonths: 6
+	}
+}));
+
+const {
+	advanceOccurrenceToDate,
+	budgetRepository,
+	generateScheduledOccurrences,
+	getNextOccurrence,
+	synthesizeFutureRolloverBudgets
+} = await import('./budgetRepository.svelte');
+
+describe('synthesizeFutureRolloverBudgets', () => {
+	const allMonths = [
+		'2026-04-01',
+		'2026-05-01',
+		'2026-06-01',
+		'2026-07-01',
+		'2026-08-01',
+		'2026-09-01',
+		'2026-10-01',
+		'2026-11-01',
+		'2026-12-01'
+	];
+
+	it('carries forward positive balances and clamps negative balances to 0 across future months', () => {
+		const existing: MonthlyBudget[] = [
+			{
+				category_id: 'cat-pos',
+				budget_id: 'budget-A',
+				month: '2026-06-01',
+				budgeted: 100,
+				activity: -40,
+				balance: 60
+			},
+			{
+				category_id: 'cat-neg',
+				budget_id: 'budget-A',
+				month: '2026-06-01',
+				budgeted: 0,
+				activity: -40,
+				balance: -40
+			}
+		];
+
+		const synthesized = synthesizeFutureRolloverBudgets(
+			existing,
+			allMonths,
+			'2026-05-01',
+			'budget-A',
+			['cat-pos', 'cat-neg']
+		);
+
+		const posFuture = synthesized.filter((b) => b.category_id === 'cat-pos');
+		expect(posFuture.map((b) => b.month)).toEqual([
+			'2026-07-01',
+			'2026-08-01',
+			'2026-09-01',
+			'2026-10-01',
+			'2026-11-01',
+			'2026-12-01'
+		]);
+		expect(posFuture.every((b) => b.balance === 60 && b.budgeted === 0 && b.activity === 0)).toBe(
+			true
+		);
+		expect(posFuture.every((b) => b.budget_id === 'budget-A' && b._syntheticFutureRollover)).toBe(
+			true
+		);
+
+		const negFuture = synthesized.filter((b) => b.category_id === 'cat-neg');
+		expect(negFuture).toHaveLength(6);
+		expect(negFuture.every((b) => b.balance === 0)).toBe(true);
+	});
+
+	it('seeds from pre-window balance when currentMonthStr is unmaterialized and preserves intermediate real rows', () => {
+		const existing: MonthlyBudget[] = [
+			{
+				category_id: 'cat-1',
+				budget_id: 'budget-A',
+				month: '2026-04-01',
+				budgeted: 80,
+				activity: 0,
+				balance: 80
+			},
+			// Gap in 2026-05-01 and 2026-06-01, then real budgeted row in 2026-07-01
+			{
+				category_id: 'cat-1',
+				budget_id: 'budget-A',
+				month: '2026-07-01',
+				budgeted: 50,
+				activity: 0,
+				balance: 130
+			}
+		];
+
+		const synthesized = synthesizeFutureRolloverBudgets(
+			existing,
+			allMonths,
+			'2026-05-01',
+			'budget-A',
+			['cat-1']
+		);
+
+		const byMonth = new Map(synthesized.map((b) => [b.month, b.balance]));
+		expect(byMonth.get('2026-05-01')).toBe(80);
+		expect(byMonth.get('2026-06-01')).toBe(80);
+		expect(byMonth.has('2026-07-01')).toBe(false); // real row preserved, not duplicated
+		expect(byMonth.get('2026-08-01')).toBe(130);
+		expect(byMonth.get('2026-12-01')).toBe(130);
+	});
+
+	it('skips categories excluded from activeCategoryIds (e.g. deleted categories)', () => {
+		const existing: MonthlyBudget[] = [
+			{
+				category_id: 'cat-deleted',
+				budget_id: 'budget-A',
+				month: '2026-05-01',
+				budgeted: 50,
+				activity: 0,
+				balance: 50
+			}
+		];
+
+		expect(
+			synthesizeFutureRolloverBudgets(existing, allMonths, '2026-05-01', 'budget-A', ['cat-active'])
+		).toEqual([]);
+		expect(synthesizeFutureRolloverBudgets([], allMonths, '2026-05-01', 'budget-A')).toEqual([]);
+	});
+});
+
+describe('scheduled transaction advancement and occurrence synthesis', () => {
+	it('advances fixed-day recurrences >500 days old in O(1) to the exact first occurrence >= targetDate', () => {
+		// >1,500 days old Daily template
+		expect(advanceOccurrenceToDate('2022-01-01', 'Daily', '2026-05-15')).toBe('2026-05-15');
+
+		// Weekly: 2020-01-01 is Wednesday; first Wednesday on/after 2026-05-15 (Friday) is 2026-05-20
+		expect(advanceOccurrenceToDate('2020-01-01', 'Weekly', '2026-05-15')).toBe('2026-05-20');
+
+		// Exact multiple hits target date directly
+		expect(advanceOccurrenceToDate('2020-01-01', 'Weekly', '2026-05-20')).toBe('2026-05-20');
+
+		// EveryOtherWeek (14d) & EveryFourWeeks (28d)
+		expect(advanceOccurrenceToDate('2024-01-01', 'EveryOtherWeek', '2026-05-15')).toBe(
+			'2026-05-18'
+		);
+		expect(advanceOccurrenceToDate('2024-01-01', 'EveryFourWeeks', '2026-05-15')).toBe(
+			'2026-06-01'
+		);
+	});
+
+	it('generates full Daily schedules across 6-month and 12-month horizons without truncating at 100 days', () => {
+		// 6 months: May 1 .. Oct 31, 2026 = 31 + 30 + 31 + 31 + 30 + 31 = 184 days
+		const sixMonthDaily = generateScheduledOccurrences(
+			'2022-01-01',
+			'Daily',
+			'2026-05-01',
+			'2026-05-01',
+			'2026-10-31'
+		);
+		expect(sixMonthDaily).toHaveLength(184);
+		expect(sixMonthDaily[0]).toBe('2026-05-01');
+		expect(sixMonthDaily[sixMonthDaily.length - 1]).toBe('2026-10-31');
+
+		// 12 months: Jan 1 .. Dec 31, 2026 = 365 days
+		const yearDaily = generateScheduledOccurrences(
+			'2020-06-15',
+			'Daily',
+			'2026-01-01',
+			'2026-01-01',
+			'2026-12-31'
+		);
+		expect(yearDaily).toHaveLength(365);
+		expect(yearDaily[0]).toBe('2026-01-01');
+		expect(yearDaily[yearDaily.length - 1]).toBe('2026-12-31');
+	});
+
+	it('advances calendar-month recurrences across multi-year spans while clamping end-of-month anchor days', () => {
+		expect(getNextOccurrence('2026-01-31', 'Monthly', '2026-01-31')).toBe('2026-02-28');
+		expect(getNextOccurrence('2026-02-28', 'Monthly', '2026-01-31')).toBe('2026-03-31');
+
+		const monthlyFrom2015 = generateScheduledOccurrences(
+			'2015-01-31',
+			'Monthly',
+			'2026-01-15',
+			'2026-01-01',
+			'2026-04-30'
+		);
+		expect(monthlyFrom2015).toEqual(['2026-01-31', '2026-02-28', '2026-03-31', '2026-04-30']);
+	});
+
+	it('handles single-instance (Once / Never) schedules without advancing past their date', () => {
+		expect(
+			generateScheduledOccurrences('2026-05-10', 'Once', '2026-05-15', '2026-05-01', '2026-08-31')
+		).toEqual(['2026-05-10']);
+
+		expect(
+			generateScheduledOccurrences('2026-04-10', 'Never', '2026-05-15', '2026-05-01', '2026-08-31')
+		).toEqual([]);
+	});
+});
+
+describe('budgetRepository.optimisticSnoozeUpdate and ensureMonthLoaded', () => {
+	beforeEach(() => {
+		budgetRepository.clearInMemoryState();
+		mockEmberSync.activeBudgetId = 'budget-A';
+		mockEmberSync.extractBudgetIdFromUrl.mockReturnValue('budget-A');
+		mockMonthlyBudgetsToArray.mockReset();
+		mockMonthlyBudgetsEquals.mockClear();
+		mockMonthlyBudgetsWhere.mockClear();
+	});
+
+	it('immutably updates existing rows and sets budget_id on newly created snooze rows', () => {
+		const originalRow: MonthlyBudget = {
+			category_id: 'cat-1',
+			budget_id: 'budget-A',
+			month: '2026-05-01',
+			budgeted: 100,
+			activity: 0,
+			balance: 100,
+			goal_snoozed_at: null
+		};
+		budgetRepository._monthlyBudgets = [originalRow];
+		const previousArrayRef = budgetRepository.monthlyBudgets;
+
+		budgetRepository.optimisticSnoozeUpdate('cat-1', '2026-05-01', true);
+
+		expect(budgetRepository.monthlyBudgets).not.toBe(previousArrayRef);
+		expect(originalRow.goal_snoozed_at).toBeNull();
+		expect(budgetRepository.monthlyBudgets[0]).not.toBe(originalRow);
+		expect(budgetRepository.monthlyBudgets[0].goal_snoozed_at).toBeTruthy();
+
+		// Creating a new row for a category/month not yet in memory attaches activeBudgetId
+		budgetRepository.optimisticSnoozeUpdate('cat-2', '2024-01-01', true);
+		const created = budgetRepository.monthlyBudgets.find(
+			(b) => b.category_id === 'cat-2' && b.month === '2024-01-01'
+		);
+		expect(created).toBeDefined();
+		expect(created?.budget_id).toBe('budget-A');
+		expect(created?.goal_snoozed_at).toBeTruthy();
+
+		// Unsnoozing clears goal_snoozed_at immutably
+		const beforeUnsnooze = budgetRepository.monthlyBudgets[0];
+		budgetRepository.optimisticSnoozeUpdate('cat-1', '2026-05-01', false);
+		expect(beforeUnsnooze.goal_snoozed_at).toBeTruthy();
+		expect(budgetRepository.monthlyBudgets[0].goal_snoozed_at).toBeNull();
+	});
+
+	it('loads a historical month even when one optimistic row already exists, then caches completion', async () => {
+		// Seed a single optimistic snooze row in an unloaded historical month
+		budgetRepository.optimisticSnoozeUpdate('cat-1', '2023-02-01', true);
+
+		mockMonthlyBudgetsToArray.mockResolvedValueOnce([
+			{
+				category_id: 'cat-1',
+				budget_id: 'budget-A',
+				month: '2023-02-01',
+				budgeted: 200,
+				activity: -50,
+				balance: 150
+			},
+			{
+				category_id: 'cat-2',
+				budget_id: 'budget-A',
+				month: '2023-02-01',
+				budgeted: 75,
+				activity: -25,
+				balance: 50
+			}
+		]);
+
+		await budgetRepository.ensureMonthLoaded('2023-02-01');
+
+		expect(mockMonthlyBudgetsEquals).toHaveBeenCalledTimes(1);
+		expect(mockMonthlyBudgetsEquals).toHaveBeenCalledWith(['budget-A', '2023-02-01']);
+		expect(
+			budgetRepository.monthlyBudgets.some(
+				(b) => b.category_id === 'cat-2' && b.month === '2023-02-01'
+			)
+		).toBe(true);
+
+		// Second call for the same loaded historical month should be a no-op
+		await budgetRepository.ensureMonthLoaded('2023-02-01');
+		expect(mockMonthlyBudgetsEquals).toHaveBeenCalledTimes(1);
+
+		// Empty historical month is also remembered after first DB check
+		mockMonthlyBudgetsToArray.mockResolvedValueOnce([]);
+		await budgetRepository.ensureMonthLoaded('2022-01-01');
+		await budgetRepository.ensureMonthLoaded('2022-01-01');
+		expect(mockMonthlyBudgetsEquals).toHaveBeenCalledTimes(2);
+
+		// clearInMemoryState resets loaded historical month tracking
+		budgetRepository.clearInMemoryState();
+		mockMonthlyBudgetsToArray.mockResolvedValueOnce([]);
+		await budgetRepository.ensureMonthLoaded('2023-02-01');
+		expect(mockMonthlyBudgetsEquals).toHaveBeenCalledTimes(3);
+	});
+});
