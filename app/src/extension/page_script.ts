@@ -61,7 +61,11 @@ function isIsoMonthStr(value: unknown): value is string {
 
 // ─── Captured state ───────────────────────────────────────────────────────────
 
+const pageSessionStartTime = Date.now();
 const previousBudgetedValues = new Map<string, number>();
+const sessionEditedMcbs = new Set<string>();
+const lastUndoChangesetMovementIds = new Set<string>();
+const lastUndoChangesetMcbIds = new Set<string>();
 
 function cacheBudgetedValues(mcbs: any[] | undefined, source?: string) {
 	if (!mcbs || isPerformingNativeUndo || source === 'undo') return;
@@ -829,6 +833,7 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 	let syncType = 'delta';
 	let bodyDeviceKnowledge: number | undefined = undefined;
 	let reqChangedEntities: any = null;
+	let reqBudgetVersionId = '';
 
 	if (requestBodyStr) {
 		try {
@@ -846,8 +851,11 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 			if (reqData) {
 				if (reqData.sync_type) syncType = reqData.sync_type;
 				if (reqData.changed_entities) reqChangedEntities = reqData.changed_entities;
-				if (!capturedBudgetVersionId && reqData.budget_version_id) {
-					capturedBudgetVersionId = reqData.budget_version_id;
+				if (typeof reqData.budget_version_id === 'string' && reqData.budget_version_id) {
+					reqBudgetVersionId = reqData.budget_version_id;
+				}
+				if (!capturedBudgetVersionId && reqBudgetVersionId) {
+					capturedBudgetVersionId = reqBudgetVersionId;
 				}
 				capturedBudgetId = extractBudgetVersionFromPage();
 				if (typeof reqData.ending_device_knowledge === 'number') {
@@ -862,6 +870,19 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 				e.message
 			);
 		}
+	}
+
+	const currentActiveBudgetBeforeIngest = extractBudgetVersionFromPage() || capturedBudgetVersionId;
+	if (
+		(source === 'extension_fetch' || syncType === 'backfill') &&
+		reqBudgetVersionId &&
+		currentActiveBudgetBeforeIngest &&
+		reqBudgetVersionId !== currentActiveBudgetBeforeIngest
+	) {
+		console.log(
+			`[${getTimestamp()}] [Advanced Plan Bridge] Discarding cross-budget ${source} (${syncType}) response for ${reqBudgetVersionId}; active budget is ${currentActiveBudgetBeforeIngest}.`
+		);
+		return;
 	}
 
 	const responseData = data?.data || data; // Fallback in case there is no "data" wrapper
@@ -1588,7 +1609,13 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			Object.keys(catColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length +
 			Object.keys(catColl?.collectionByEntityId?.dictionaryObj || {}).length;
 
-		if (socCount === 0 || catCount === 0 || (socCount < 1000 && activeBackfillBudgetId !== '')) {
+		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
+
+		if (
+			socCount === 0 ||
+			catCount === 0 ||
+			(currentBudget !== '' && activeBackfillBudgetId === currentBudget)
+		) {
 			if (socRetryCount < 25) {
 				socRetryCount++;
 				// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] SOC count (${socCount}) not fully populated yet. Retrying in 250ms (attempt ${socRetryCount}/25)...`);
@@ -1611,7 +1638,6 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
 		const deviceKnowledge =
 			em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
-		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
 		const txFingerprint = `${currentBudget}:${txSocCount}:${txLiveCount}:${subTxSocCount}:${subTxLiveCount}:${serverKnowledge}:${deviceKnowledge}`;
 		const socFingerprint = `${socCount}:${catCount}:${txFingerprint}`;
 
@@ -1720,7 +1746,7 @@ function handleFetchBudget(requestedBudgetId?: string) {
 						const socDict = mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj;
 						const socCount = socDict ? Object.keys(socDict).length : 0;
 
-						if (socCount > 1000 || (socCount > 0 && activeBackfillBudgetId === '')) {
+						if (socCount > 0 && (!activeBudget || activeBackfillBudgetId !== activeBudget)) {
 							console.log(
 								`[${getTimestamp()}] [Advanced Plan Bridge] SOC already populated (${socCount} records). Triggering instant SOC reconciliation.`
 							);
@@ -1819,6 +1845,24 @@ function handleFetchBudget(requestedBudgetId?: string) {
 
 let activeBackfillBudgetId = '';
 
+function resetBudgetPartitionBridgeState(nextBudgetId: string) {
+	capturedBudgetId = nextBudgetId;
+	capturedBudgetVersionId = nextBudgetId;
+	activeBackfillBudgetId = '';
+	inFlightOrSeenNativeBootstrap = false;
+	lastSocReconciledBudget = '';
+	lastSocReconciledFingerprint = '';
+	lastSocTxFingerprint = '';
+	lastSocReconciledTimestamp = 0;
+	socRetryCount = 0;
+	clearNativeUndoState();
+	cachedPayloads = [];
+	previousBudgetedValues.clear();
+	sessionEditedMcbs.clear();
+	lastUndoChangesetMovementIds.clear();
+	lastUndoChangesetMcbIds.clear();
+}
+
 async function triggerBackfill() {
 	if (!hasCapturedAuthHeaders || !capturedHeaders['x-session-token']) {
 		pendingBackfill = true;
@@ -1827,19 +1871,20 @@ async function triggerBackfill() {
 	if (!capturedBudgetVersionId) {
 		capturedBudgetVersionId = extractBudgetVersionFromPage();
 	}
-	if (!capturedBudgetVersionId) return;
-	if (activeBackfillBudgetId === capturedBudgetVersionId) {
+	const requestedVersionId = capturedBudgetVersionId;
+	if (!requestedVersionId || !isValidBudgetId(requestedVersionId)) return;
+	if (activeBackfillBudgetId === requestedVersionId) {
 		console.log(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Backfill already in-flight for ${capturedBudgetVersionId}, skipping duplicate trigger.`
+			`[${getTimestamp()}] [Advanced Plan Bridge] Backfill already in-flight for ${requestedVersionId}, skipping duplicate trigger.`
 		);
 		return;
 	}
-	activeBackfillBudgetId = capturedBudgetVersionId;
+	activeBackfillBudgetId = requestedVersionId;
 
-	// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Triggering backfill. budget_version_id=${capturedBudgetVersionId}`);
+	// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Triggering backfill. budget_version_id=${requestedVersionId}`);
 
 	const requestData = JSON.stringify({
-		budget_version_id: capturedBudgetVersionId,
+		budget_version_id: requestedVersionId,
 		sync_type: 'backfill',
 		starting_device_knowledge: 0,
 		ending_device_knowledge: 0,
@@ -1872,10 +1917,25 @@ async function triggerBackfill() {
 		credentials: 'same-origin'
 	})
 		.then(async (response) => {
+			// Guard against cross-budget contamination if user switched budgets while backfill was in flight
+			const activeVersionId = capturedBudgetVersionId || extractBudgetVersionFromPage();
+			if (activeVersionId && activeVersionId !== requestedVersionId) {
+				console.log(
+					`[${getTimestamp()}] [Advanced Plan Bridge] Discarding stale backfill response for ${requestedVersionId} (active budget is now ${activeVersionId}).`
+				);
+				return;
+			}
 			// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] backfill fetch resolved! ok=`, response.ok, 'status=', response.status);
 			if (response.ok) {
 				try {
 					const data = await response.json();
+					const postJsonActiveVersionId = capturedBudgetVersionId || extractBudgetVersionFromPage();
+					if (postJsonActiveVersionId && postJsonActiveVersionId !== requestedVersionId) {
+						console.log(
+							`[${getTimestamp()}] [Advanced Plan Bridge] Discarding stale backfill JSON for ${requestedVersionId} (active budget is now ${postJsonActiveVersionId}).`
+						);
+						return;
+					}
 					forwardCatalogResponse(data, backfillBody, 'extension_fetch');
 				} catch (e) {
 					console.error(
@@ -1896,7 +1956,7 @@ async function triggerBackfill() {
 			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill network error:`, err);
 		})
 		.finally(() => {
-			if (activeBackfillBudgetId === capturedBudgetVersionId) {
+			if (activeBackfillBudgetId === requestedVersionId) {
 				activeBackfillBudgetId = '';
 			}
 		});
@@ -1995,6 +2055,36 @@ function hookUndoRedoManager(urm: any) {
 				if (methodName === 'undo') {
 					markNativeUndoStart();
 					isInsideUrmUndo = true;
+					lastUndoChangesetMovementIds.clear();
+					lastUndoChangesetMcbIds.clear();
+					try {
+						const stack = (this as any)?._undoStack;
+						const topChangeSet = Array.isArray(stack) && stack.length > 0 ? stack[stack.length - 1] : null;
+						const changes = topChangeSet?.changes;
+						if (Array.isArray(changes)) {
+							for (const ch of changes) {
+								const entity = ch?.entity || ch?.newEntity || ch?.oldEntity || ch;
+								const eId =
+									getPropertyValue(entity, 'entityId') ||
+									getPropertyValue(entity, 'id') ||
+									(typeof ch?.entityId === 'string' ? ch.entityId : '');
+								const eType = String(
+									ch?.entityType ||
+										ch?.type ||
+										entity?.entityType ||
+										entity?.constructor?.name ||
+										''
+								).toLowerCase();
+								if (typeof eId === 'string' && eId) {
+									if (eType.includes('moneymovement') || eType.includes('money_movement')) {
+										lastUndoChangesetMovementIds.add(eId);
+									} else if (eId.startsWith('mcb/')) {
+										lastUndoChangesetMcbIds.add(eId);
+									}
+								}
+							}
+						}
+					} catch {}
 				} else if (
 					methodName === 'redo' ||
 					methodName === 'clearUndoRedoStacks' ||
@@ -2063,12 +2153,7 @@ function hookRouterTransitions() {
 					console.log(
 						`[${getTimestamp()}] [Advanced Plan Bridge] routeDidChange detected budget change: ${capturedBudgetId} -> ${currentBudget}`
 					);
-					capturedBudgetId = currentBudget;
-					capturedBudgetVersionId = currentBudget;
-					inFlightOrSeenNativeBootstrap = false;
-					clearNativeUndoState();
-					cachedPayloads = [];
-					previousBudgetedValues.clear();
+					resetBudgetPartitionBridgeState(currentBudget);
 					bridgePostMessage({
 						namespace: NAMESPACE,
 						type: 'BUDGET_SWITCH_STARTING',
@@ -2412,6 +2497,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 						touchedCategoryIds.add(categoryId);
 						recordTouchedMonth(monthPrefix);
 						hasBudgetOrMonthChange = true;
+						sessionEditedMcbs.add(mcbId);
 
 						const rawCurrentBudgeted = (target as any).budgeted;
 						const currentBudgetedMilliunits =
@@ -3155,6 +3241,7 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 		for (const mcb of mcbs) {
 			if (mcb && mcb.id && typeof mcb.budgeted === 'number') {
 				previousBudgetedValues.set(mcb.id, mcb.budgeted);
+				sessionEditedMcbs.add(mcb.id);
 			}
 		}
 		return false;
@@ -3217,38 +3304,79 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 
 			if (delta === 0) continue;
 
-			// Find matching active money movement in Ember's store created within the recency window
+			// Find matching active money movement in Ember's store:
+			// Tier 1: Exact movement ID from the undone changeset (no age limit).
+			// Tier 2: Matching amount + endpoint within the 2-minute recency window.
+			// Tier 3: Session-lifetime fallback for edits made earlier in this session (>2 min ago),
+			//         guarded by pageSessionStartTime, session/changeset MCB membership, and active user.
 			const targetAmount = Math.abs(delta);
-			const matchingMovement = activeMovements
-				.filter((m: any) => {
-					const amount = getPropertyValue(m, 'amount') || 0;
-					if (amount !== targetAmount) return false;
+			const matchesEndpointAndAmount = (m: any): boolean => {
+				const amount = getPropertyValue(m, 'amount') || 0;
+				if (amount !== targetAmount) return false;
+				if (delta < 0) {
+					const toId =
+						getPropertyValue(m, 'toMonthlySubcategoryBudgetId') ||
+						getPropertyValue(m, 'to_entities_monthly_subcategory_budget_id');
+					return toId === mcbId;
+				} else {
+					const fromId =
+						getPropertyValue(m, 'fromMonthlySubcategoryBudgetId') ||
+						getPropertyValue(m, 'from_entities_monthly_subcategory_budget_id');
+					return fromId === mcbId;
+				}
+			};
+			const getMoveTime = (m: any): number => {
+				const moveStartedAtStr =
+					getPropertyValue(m, 'moveStartedAt') || getPropertyValue(m, 'move_started_at');
+				return moveStartedAtStr ? new Date(moveStartedAtStr).getTime() : 0;
+			};
+			const sortNewestFirst = (a: any, b: any) => getMoveTime(b) - getMoveTime(a);
 
-					// Verify recency: must have started within the last 2 minutes
-					const moveStartedAtStr =
-						getPropertyValue(m, 'moveStartedAt') || getPropertyValue(m, 'move_started_at');
-					const moveTime = moveStartedAtStr ? new Date(moveStartedAtStr).getTime() : 0;
-					if (!moveTime || now - moveTime > MAX_UNDO_RECENCY_MS || now - moveTime < -5000) {
-						return false;
-					}
+			let matchingMovement =
+				lastUndoChangesetMovementIds.size > 0
+					? activeMovements
+							.filter((m: any) => {
+								const mId = getPropertyValue(m, 'entityId') || getPropertyValue(m, 'id');
+								return (
+									typeof mId === 'string' &&
+									lastUndoChangesetMovementIds.has(mId) &&
+									matchesEndpointAndAmount(m)
+								);
+							})
+							.sort(sortNewestFirst)[0]
+					: undefined;
 
-					if (delta < 0) {
-						const toId =
-							getPropertyValue(m, 'toMonthlySubcategoryBudgetId') ||
-							getPropertyValue(m, 'to_entities_monthly_subcategory_budget_id');
-						return toId === mcbId;
-					} else {
-						const fromId =
-							getPropertyValue(m, 'fromMonthlySubcategoryBudgetId') ||
-							getPropertyValue(m, 'from_entities_monthly_subcategory_budget_id');
-						return fromId === mcbId;
-					}
-				})
-				.sort((a: any, b: any) => {
-					const timeA = new Date(getPropertyValue(a, 'moveStartedAt') || 0).getTime();
-					const timeB = new Date(getPropertyValue(b, 'moveStartedAt') || 0).getTime();
-					return timeB - timeA;
-				})[0];
+			if (!matchingMovement) {
+				matchingMovement = activeMovements
+					.filter((m: any) => {
+						if (!matchesEndpointAndAmount(m)) return false;
+						const moveTime = getMoveTime(m);
+						return moveTime > 0 && now - moveTime <= MAX_UNDO_RECENCY_MS && now - moveTime >= -5000;
+					})
+					.sort(sortNewestFirst)[0];
+			}
+
+			if (
+				!matchingMovement &&
+				(sessionEditedMcbs.has(mcbId) || lastUndoChangesetMcbIds.has(mcbId))
+			) {
+				matchingMovement = activeMovements
+					.filter((m: any) => {
+						if (!matchesEndpointAndAmount(m)) return false;
+						const moveTime = getMoveTime(m);
+						if (!moveTime || moveTime < pageSessionStartTime - 5000 || now - moveTime < -5000) {
+							return false;
+						}
+						if (capturedActiveUserId) {
+							const performedBy = getPropertyValue(m, 'performedByUserId');
+							if (performedBy && performedBy !== capturedActiveUserId) {
+								return false;
+							}
+						}
+						return true;
+					})
+					.sort(sortNewestFirst)[0];
+			}
 
 			if (matchingMovement) {
 				const fields = [
@@ -3257,6 +3385,7 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 					'isTombstone',
 					'toMonthlySubcategoryBudgetId',
 					'fromMonthlySubcategoryBudgetId',
+					'moneyMovementGroupId',
 					'entitiesMoneyMovementGroupId',
 					'amount',
 					'performedByUserId',
@@ -3271,7 +3400,8 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 					is_tombstone: true,
 					to_entities_monthly_subcategory_budget_id: serialized.toMonthlySubcategoryBudgetId,
 					from_entities_monthly_subcategory_budget_id: serialized.fromMonthlySubcategoryBudgetId,
-					entities_money_movement_group_id: serialized.entitiesMoneyMovementGroupId,
+					entities_money_movement_group_id:
+						serialized.moneyMovementGroupId ?? serialized.entitiesMoneyMovementGroupId ?? null,
 					amount: serialized.amount,
 					performed_by_user_id: serialized.performedByUserId,
 					note: serialized.note,
@@ -3381,13 +3511,7 @@ window.addEventListener('message', (event) => {
 				console.log(
 					`[${getTimestamp()}] [Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${capturedBudgetId} -> ${newBudgetId}. Resetting state and triggering scrape...`
 				);
-				capturedBudgetId = newBudgetId;
-				capturedBudgetVersionId = newBudgetId;
-				activeBackfillBudgetId = '';
-				inFlightOrSeenNativeBootstrap = false;
-				clearNativeUndoState();
-				cachedPayloads = [];
-				previousBudgetedValues.clear();
+				resetBudgetPartitionBridgeState(newBudgetId);
 				setTimeout(() => {
 					handleFetchBudget(newBudgetId);
 				}, 150);
