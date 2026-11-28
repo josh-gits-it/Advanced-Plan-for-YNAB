@@ -30,7 +30,7 @@
 				/* Ensure our container fills the content area properly */
 				#ynab-advanced-plan-container {
 					background-color: var(--ynab-color-background, var(--backgroundPrimary));
-					font-family: 'Figtree', system-ui, sans-serif;
+					font-family: Figtree, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
 					overflow: hidden;
 				}
 			`;
@@ -51,8 +51,7 @@
 		height: 100%;
 		background-color: var(--ynab-color-background, var(--backgroundPrimary));
 		color: var(--ynab-color-text-primary, var(--labelPrimary));
-		font-family: 'Figtree', system-ui, sans-serif;
-		font-size: 14px;
+		font-family: Figtree, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif;
 		overflow: hidden;
 		display: flex;
 		flex-direction: column;

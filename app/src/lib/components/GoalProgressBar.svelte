@@ -1,9 +1,6 @@
 <script lang="ts">
 	import { formatMonthHeader, formatCurrencyWithSymbol } from '$lib/utils';
-	import {
-		getOrdinal,
-		getTargetInspectorTexts
-	} from '$lib/services/targetAndAutoAssignEngine';
+	import { getOrdinal, getTargetInspectorTexts } from '$lib/services/targetAndAutoAssignEngine';
 	import type { Category } from '$lib/db';
 
 	interface TargetStatus {
@@ -548,7 +545,7 @@
 	}
 </script>
 
-<!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_static_element_interactions -->
 <div
 	bind:this={barElement}
 	tabindex={shouldShowTooltip ? 0 : undefined}
@@ -591,8 +588,8 @@
 				{#if effectiveGoalType !== 'NONE'}
 					<span
 						class="{(tStatus.isOnTrack ?? tStatus.isMet)
-							? 'bg-emerald-500/10 text-[var(--ynab-color-positive)]'
-							: 'bg-amber-500/10 text-[var(--ynab-color-warning)]'} rounded px-1.5 py-0.5 font-extrabold tabular-nums"
+							? 'bg-[color-mix(in_srgb,var(--ynab-color-positive)_10%,transparent)] text-[var(--ynab-color-positive)]'
+							: 'bg-[color-mix(in_srgb,var(--ynab-color-warning)_10%,transparent)] text-[var(--ynab-color-warning)]'} rounded px-1.5 py-0.5 font-extrabold tabular-nums"
 						>{tStatus.percent}%</span
 					>
 				{/if}

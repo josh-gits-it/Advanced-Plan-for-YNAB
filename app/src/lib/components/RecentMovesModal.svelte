@@ -493,7 +493,9 @@
 												{#if row.fromCategoryId === null}
 													<!-- Assigned -->
 													{row.userName} assigned
-													<strong>{formatCurrencyWithSymbol(row.amount / 1000)}</strong>
+													<strong class="tabular-nums"
+														>{formatCurrencyWithSymbol(row.amount / 1000)}</strong
+													>
 													<br />
 													<span class="money-movement-direction-label">to</span>
 													<button
@@ -507,7 +509,9 @@
 												{:else}
 													<!-- Moved -->
 													{row.userName} moved
-													<strong>{formatCurrencyWithSymbol(row.amount / 1000)}</strong>
+													<strong class="tabular-nums"
+														>{formatCurrencyWithSymbol(row.amount / 1000)}</strong
+													>
 													<br />
 													<span class="money-movement-direction-label">from</span>
 													<button
@@ -575,7 +579,10 @@
 		left: 0 !important;
 		right: 0 !important;
 		bottom: 0 !important;
-		background-color: var(--scrimDefault, rgba(0, 0, 0, 0.45)) !important;
+		background-color: var(
+			--scrimDefault,
+			color-mix(in srgb, var(--ynab-color-background) 60%, transparent)
+		) !important;
 		z-index: 2000 !important;
 	}
 	.custom-modal {
@@ -587,8 +594,8 @@
 		display: flex;
 		flex-direction: column;
 		box-shadow:
-			0 10px 30px rgba(0, 0, 0, 0.15),
-			0 1px 3px rgba(0, 0, 0, 0.05) !important;
+			0 10px 30px color-mix(in srgb, var(--ynab-color-text-primary) 15%, transparent),
+			0 1px 3px color-mix(in srgb, var(--ynab-color-text-primary) 8%, transparent) !important;
 		overflow: hidden;
 		z-index: 2001 !important;
 	}

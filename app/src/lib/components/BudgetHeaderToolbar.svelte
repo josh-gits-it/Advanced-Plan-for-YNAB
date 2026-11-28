@@ -67,7 +67,7 @@
 	}: Props = $props();
 </script>
 
-<div class="flex flex-col border-b border-slate-800/80 bg-ynab-bg-header-bar">
+<div class="flex flex-col border-b border-[var(--ynab-border-default)] bg-ynab-bg-header-bar">
 	<!-- Unified Space-Efficient HUD Control Panel -->
 	<div
 		class="flex flex-col justify-between gap-5 p-4.5 px-6 select-none lg:flex-row lg:items-center"
@@ -225,8 +225,7 @@
 			<!-- Scroll Tracking Scrubber -->
 			<div
 				role="presentation"
-				class="relative hidden h-10 flex-1 items-center rounded-xl px-4 text-xs transition-all duration-150 select-none sm:flex"
-				style="background-color: var(--backgroundSecondary, rgba(0, 0, 0, 0.05)); border: 1px solid var(--separatorStandard, rgba(0, 0, 0, 0.1));"
+				class="relative hidden h-10 flex-1 items-center rounded-xl border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] px-4 text-xs transition-all duration-150 select-none sm:flex"
 				onmousedown={onScrubberStart}
 				onmouseenter={onSliderMouseEnter}
 				onmouseleave={onSliderMouseLeave}
@@ -235,7 +234,7 @@
 				{#if scrubberMax > 0}
 					<div class="flex w-full items-center gap-3">
 						<span
-							class="text-[12px] font-semibold whitespace-nowrap text-[color:var(--labelPrimary)] opacity-60 select-none"
+							class="text-[12px] font-semibold whitespace-nowrap text-[var(--ynab-color-text-primary)] opacity-60 select-none"
 						>
 							{formatMonthHeader(allMonths[0])}
 						</span>
@@ -256,7 +255,7 @@
 						</div>
 
 						<span
-							class="text-[12px] font-semibold whitespace-nowrap text-[color:var(--labelPrimary)] opacity-60 select-none"
+							class="text-[12px] font-semibold whitespace-nowrap text-[var(--ynab-color-text-primary)] opacity-60 select-none"
 						>
 							{formatMonthHeader(allMonths[allMonths.length - 1])}
 						</span>
@@ -266,10 +265,10 @@
 				<!-- Hover Month Tooltip -->
 				{#if isHoveringSlider && hoveredMonthVal}
 					<div
-						class="pointer-events-none absolute top-full z-50 mt-2 flex -translate-x-1/2 transform items-center gap-1.5 rounded-md border border-[color:var(--separatorStrong,#334155)] bg-[color:var(--backgroundPrimary,#0f172a)] px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap text-[color:var(--labelPrimary,#f1f5f9)] shadow-lg"
-						style="left: {hoverTooltipX}px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15), 0 2px 4px rgba(0, 0, 0, 0.1);"
+						class="pointer-events-none absolute top-full z-50 mt-2 flex -translate-x-1/2 transform items-center gap-1.5 rounded-md border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap text-[var(--ynab-color-text-primary)] shadow-lg"
+						style="left: {hoverTooltipX}px;"
 					>
-						<Calendar class="h-3.5 w-3.5 text-indigo-400" />
+						<Calendar class="h-3.5 w-3.5 text-[var(--ynab-color-accent)]" />
 						<span>{hoveredMonthVal}</span>
 					</div>
 				{/if}
