@@ -33,6 +33,32 @@ console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Page script injected and
 
 const _extDeviceId = generateUUID();
 
+// ─── Bridge payload validation helpers ───────────────────────────────────────
+
+// YNAB entity IDs are usually UUIDs, but materialized scheduled transactions carry
+// suffixes (e.g. `<uuid>_<uuid>_t_2025-06-08`, `<uuid>_2025-04-02`). Allow only
+// URL-path-safe characters so IDs can never inject `/`, `.` or other route segments.
+const SAFE_ENTITY_ID_RE = /^[0-9a-z_-]{1,128}$/i;
+const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_MONTH_PARAM_RE = /^\d{4}-\d{2}(-\d{2})?$|^\d{6}$/;
+const ISO_MONTH_RE = /^\d{4}-\d{2}(-\d{2})?$/;
+
+function isSafeEntityId(value: unknown): value is string {
+	return typeof value === 'string' && SAFE_ENTITY_ID_RE.test(value);
+}
+
+function isValidBudgetId(value: unknown): value is string {
+	return typeof value === 'string' && STRICT_UUID_RE.test(value);
+}
+
+function isSafeMonthParam(value: unknown): value is string {
+	return typeof value === 'string' && SAFE_MONTH_PARAM_RE.test(value);
+}
+
+function isIsoMonthStr(value: unknown): value is string {
+	return typeof value === 'string' && ISO_MONTH_RE.test(value);
+}
+
 // ─── Captured state ───────────────────────────────────────────────────────────
 
 const previousBudgetedValues = new Map<string, number>();
@@ -339,22 +365,21 @@ const OriginalFetch = window.fetch;
 		}
 	}
 
-	// Helper to extract headers from init or request object
+	// Helper to extract headers from init or request object (init takes precedence, falling back to input)
 	const getHeader = (name: string): string | null => {
 		const lowerName = name.toLowerCase();
 		if (init && init.headers) {
+			let val: string | null = null;
 			if (init.headers instanceof Headers) {
-				return init.headers.get(lowerName);
+				val = init.headers.get(lowerName);
 			} else if (Array.isArray(init.headers)) {
 				const found = init.headers.find(([n]) => n.toLowerCase() === lowerName);
-				return found ? found[1] : null;
+				val = found ? found[1] : null;
 			} else if (typeof init.headers === 'object') {
-				return (
-					(init.headers as Record<string, string>)[lowerName] ||
-					(init.headers as Record<string, string>)[name] ||
-					null
-				);
+				const record = init.headers as Record<string, string>;
+				val = record[lowerName] ?? record[name] ?? null;
 			}
+			if (val !== null) return val;
 		}
 		if (input instanceof Request && input.headers) {
 			return input.headers.get(lowerName);
@@ -381,6 +406,10 @@ const OriginalFetch = window.fetch;
 			}
 		};
 
+		// Merge headers from both input (Request) and init so init overrides input without dropping input headers
+		if (input instanceof Request && input.headers) {
+			input.headers.forEach((value, name) => processHeader(name, value));
+		}
 		if (init && init.headers) {
 			if (init.headers instanceof Headers) {
 				init.headers.forEach((value, name) => processHeader(name, value));
@@ -389,8 +418,6 @@ const OriginalFetch = window.fetch;
 			} else if (typeof init.headers === 'object') {
 				for (const [name, value] of Object.entries(init.headers)) processHeader(name, value);
 			}
-		} else if (input instanceof Request && input.headers) {
-			input.headers.forEach((value, name) => processHeader(name, value));
 		}
 	}
 
@@ -406,10 +433,14 @@ const OriginalFetch = window.fetch;
 			try {
 				const clone = input.clone();
 				requestBody = await clone.text();
-			} catch (e) {}
+			} catch {}
 		}
 
-		if (requestBody) {
+		if (requestBody && requestBody.includes('syncCatalogData')) {
+			isBudgetData = false;
+		}
+
+		if (isBudgetData && requestBody) {
 			try {
 				let reqData: any = null;
 				const trimmed = requestBody.trim();
@@ -2132,9 +2163,9 @@ function handleApplyNativeBatchWrite(payload: any) {
 	let batchId = '';
 	if (Array.isArray(payload)) {
 		items = payload;
-	} else if (payload && Array.isArray(payload.items)) {
+	} else if (payload && typeof payload === 'object' && Array.isArray(payload.items)) {
 		items = payload.items;
-		batchId = payload.batchId || '';
+		batchId = typeof payload.batchId === 'string' ? payload.batchId : '';
 	}
 	if (items.length === 0) return;
 	tryHookUndoRedo();
@@ -2311,6 +2342,9 @@ function handleApplyNativeBatchWrite(payload: any) {
 			for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
 				const payload = items[itemIndex];
 				try {
+					if (!payload || typeof payload !== 'object') {
+						throw new Error('Invalid batch write item payload');
+					}
 					const {
 						type,
 						categoryId: rawCategoryId,
@@ -2329,12 +2363,40 @@ function handleApplyNativeBatchWrite(payload: any) {
 						isSnoozed
 					} = payload;
 
+					if (typeof type !== 'string' || !type) {
+						throw new Error('Invalid batch write operation type');
+					}
+
+					if (type !== 'month_note' && type !== 'create_category') {
+						if (!isSafeEntityId(rawCategoryId)) {
+							throw new Error(`Invalid category/group entity ID for "${type}"`);
+						}
+					} else if (rawCategoryId !== undefined && rawCategoryId !== null && rawCategoryId !== '') {
+						if (!isSafeEntityId(rawCategoryId)) {
+							throw new Error(`Invalid entity ID for "${type}"`);
+						}
+					}
+
 					const categoryId =
 						rawCategoryId && tempToRealCategoryId.has(rawCategoryId)
 							? tempToRealCategoryId.get(rawCategoryId)!
 							: rawCategoryId;
 
 					if (type === 'budget') {
+						if (!isIsoMonthStr(month)) {
+							throw new Error(`Invalid month format for budget write: ${String(month)}`);
+						}
+						if (targetBudgeted !== undefined) {
+							if (typeof targetBudgeted !== 'number' || !Number.isFinite(targetBudgeted)) {
+								throw new Error(`Invalid targetBudgeted value: ${String(targetBudgeted)}`);
+							}
+						} else if (
+							movementAmount !== undefined &&
+							(typeof movementAmount !== 'number' || !Number.isFinite(movementAmount))
+						) {
+							throw new Error(`Invalid movementAmount value: ${String(movementAmount)}`);
+						}
+
 						const monthPrefix = month.slice(0, 7);
 						const mcbId = `mcb/${monthPrefix}/${categoryId}`;
 						const target = resolveMcbForWrite(categoryId, monthPrefix);
@@ -2351,11 +2413,18 @@ function handleApplyNativeBatchWrite(payload: any) {
 						recordTouchedMonth(monthPrefix);
 						hasBudgetOrMonthChange = true;
 
-						const currentBudgetedMilliunits = (target as any).budgeted || 0;
+						const rawCurrentBudgeted = (target as any).budgeted;
+						const currentBudgetedMilliunits =
+							typeof rawCurrentBudgeted === 'number' && Number.isFinite(rawCurrentBudgeted)
+								? rawCurrentBudgeted
+								: 0;
 						const targetBudgetedMilliunits =
 							targetBudgeted !== undefined
 								? Math.round(targetBudgeted * 1000)
 								: currentBudgetedMilliunits + Math.round((movementAmount || 0) * 1000);
+						if (!Number.isFinite(targetBudgetedMilliunits)) {
+							throw new Error('Computed non-finite targetBudgetedMilliunits');
+						}
 
 						const deltaMilliunits = targetBudgetedMilliunits - currentBudgetedMilliunits;
 						if (deltaMilliunits === 0) {
@@ -2404,6 +2473,9 @@ function handleApplyNativeBatchWrite(payload: any) {
 						touchedCategoryIds.add(categoryId);
 						appliedCount++;
 					} else if (type === 'month_note') {
+						if (!isIsoMonthStr(month)) {
+							throw new Error(`Invalid month format for month_note: ${String(month)}`);
+						}
 						const monthPrefix = month.slice(0, 7);
 						const mbId = `mb/${monthPrefix}/${activeBudgetVersionId}`;
 						let mb = em.getMonthlyBudgetById?.(mbId);
@@ -2441,6 +2513,50 @@ function handleApplyNativeBatchWrite(payload: any) {
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (!cat) {
 							throw new Error(`Category not found for target update: ${categoryId}`);
+						}
+						if (
+							goalTarget !== undefined &&
+							goalTarget !== null &&
+							(typeof goalTarget !== 'number' || !Number.isFinite(goalTarget))
+						) {
+							throw new Error(`Invalid goalTarget value: ${String(goalTarget)}`);
+						}
+						if (
+							goalCadence !== undefined &&
+							goalCadence !== null &&
+							(typeof goalCadence !== 'number' || !Number.isFinite(goalCadence))
+						) {
+							throw new Error(`Invalid goalCadence value: ${String(goalCadence)}`);
+						}
+						if (
+							goalCadenceFrequency !== undefined &&
+							goalCadenceFrequency !== null &&
+							(typeof goalCadenceFrequency !== 'number' || !Number.isFinite(goalCadenceFrequency))
+						) {
+							throw new Error(
+								`Invalid goalCadenceFrequency value: ${String(goalCadenceFrequency)}`
+							);
+						}
+						if (
+							goalDay !== undefined &&
+							goalDay !== null &&
+							(typeof goalDay !== 'number' || !Number.isFinite(goalDay))
+						) {
+							throw new Error(`Invalid goalDay value: ${String(goalDay)}`);
+						}
+						if (
+							goalCreatedOn !== undefined &&
+							goalCreatedOn !== null &&
+							!isIsoMonthStr(goalCreatedOn)
+						) {
+							throw new Error(`Invalid goalCreatedOn format: ${String(goalCreatedOn)}`);
+						}
+						if (
+							goalTargetMonth !== undefined &&
+							goalTargetMonth !== null &&
+							!isIsoMonthStr(goalTargetMonth)
+						) {
+							throw new Error(`Invalid goalTargetMonth format: ${String(goalTargetMonth)}`);
 						}
 						const gType = goalType || null;
 						const gTarget = gType && goalTarget ? Math.round(goalTarget * 1000) : 0;
@@ -2557,6 +2673,9 @@ function handleApplyNativeBatchWrite(payload: any) {
 						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === 'snooze') {
+						if (!isIsoMonthStr(month)) {
+							throw new Error(`Invalid month format for snooze: ${String(month)}`);
+						}
 						const monthPrefix = month.slice(0, 7);
 						const mcbId = `mcb/${monthPrefix}/${categoryId}`;
 						const mcb = resolveMcbForWrite(categoryId, monthPrefix);
@@ -2598,8 +2717,8 @@ function handleApplyNativeBatchWrite(payload: any) {
 					} else if (type === 'create_category') {
 						const groupId = payload.groupId || payload.categoryGroupId || categoryId;
 						const name = payload.name || payload.categoryName || 'New Category';
-						if (!groupId) {
-							throw new Error('Missing groupId for category creation');
+						if (!isSafeEntityId(groupId)) {
+							throw new Error(`Invalid groupId for category creation: ${String(groupId)}`);
 						}
 						if (!budgetSvc || typeof budgetSvc.createCategory !== 'function') {
 							throw new Error('budgetService.createCategory not available on Ember budget service');
@@ -3014,7 +3133,8 @@ function handleApplyNativeBatchWrite(payload: any) {
 	}
 }
 
-function handleApplyNativeWrite(payload: any) {
+function handleApplyNativeWrite(payload: unknown) {
+	if (!payload || typeof payload !== 'object') return;
 	handleApplyNativeBatchWrite([payload]);
 }
 
@@ -3206,15 +3326,6 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	'NAVIGATE_TO_TRANSACTION'
 ]);
 
-// YNAB entity IDs are usually UUIDs, but materialized scheduled transactions carry
-// suffixes (e.g. `<uuid>_<uuid>_t_2025-06-08`, `<uuid>_2025-04-02`). Allow only
-// URL-path-safe characters so IDs can never inject `/`, `.` or other route segments.
-const SAFE_ENTITY_ID_RE = /^[0-9a-z_-]{1,128}$/i;
-
-function isSafeEntityId(value: unknown): value is string {
-	return typeof value === 'string' && SAFE_ENTITY_ID_RE.test(value);
-}
-
 window.addEventListener('message', (event) => {
 	if (event.source !== window || event.origin !== window.location.origin) return;
 	if (!event.data || typeof event.data !== 'object' || event.data.namespace !== NAMESPACE) return;
@@ -3242,10 +3353,30 @@ window.addEventListener('message', (event) => {
 			});
 		}
 	} else if (type === 'FETCH_BUDGET') {
-		handleFetchBudget(payload?.budgetId);
+		const rawBudgetId = payload?.budgetId;
+		if (rawBudgetId !== undefined && rawBudgetId !== null && rawBudgetId !== '') {
+			if (!isValidBudgetId(rawBudgetId)) {
+				console.warn(
+					`[${getTimestamp()}] [Advanced Plan Bridge] FETCH_BUDGET rejected: invalid budgetId`
+				);
+				return;
+			}
+			handleFetchBudget(rawBudgetId);
+		} else {
+			handleFetchBudget();
+		}
 	} else if (type === 'BUDGET_SWITCH_STARTING') {
-		const newBudgetId = payload?.budgetId || extractBudgetVersionFromPage();
-		if (newBudgetId) {
+		const rawBudgetId = payload?.budgetId;
+		if (rawBudgetId !== undefined && rawBudgetId !== null && rawBudgetId !== '') {
+			if (!isValidBudgetId(rawBudgetId)) {
+				console.warn(
+					`[${getTimestamp()}] [Advanced Plan Bridge] BUDGET_SWITCH_STARTING rejected: invalid budgetId`
+				);
+				return;
+			}
+		}
+		const newBudgetId = (isValidBudgetId(rawBudgetId) ? rawBudgetId : '') || extractBudgetVersionFromPage();
+		if (newBudgetId && isValidBudgetId(newBudgetId)) {
 			if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
 				console.log(
 					`[${getTimestamp()}] [Advanced Plan Bridge] BUDGET_SWITCH_STARTING received in page_script: ${capturedBudgetId} -> ${newBudgetId}. Resetting state and triggering scrape...`
@@ -3352,20 +3483,29 @@ window.addEventListener('message', (event) => {
 		});
 	} else if (type === 'TRIGGER_NATIVE_REFRESH') {
 		const { targetMonth, hasEdits } = payload || {};
-		// console.log(`[${getTimestamp()}] [Advanced Plan Bridge] TRIGGER_NATIVE_REFRESH received. targetMonth:`, targetMonth, 'hasEdits:', hasEdits);
+		let safeTargetMonth = '';
+		if (targetMonth !== undefined && targetMonth !== null && targetMonth !== '') {
+			if (!isSafeMonthParam(targetMonth)) {
+				console.warn(
+					`[${getTimestamp()}] [Advanced Plan Bridge] TRIGGER_NATIVE_REFRESH rejected invalid targetMonth`
+				);
+			} else {
+				safeTargetMonth = targetMonth;
+			}
+		}
 
 		let transitionSuccess = false;
-		if (targetMonth) {
-			transitionSuccess = transitionToNativeMonth(targetMonth);
+		if (safeTargetMonth) {
+			transitionSuccess = transitionToNativeMonth(safeTargetMonth);
 		}
 
 		let syncResult = false;
-		if (hasEdits) {
+		if (hasEdits === true) {
 			syncResult = triggerNativeSync();
 		}
 
 		let routeResult = false;
-		if (targetMonth && !transitionSuccess) {
+		if (safeTargetMonth && !transitionSuccess) {
 			routeResult = refreshNativeRoute();
 		}
 		bridgePostMessage({

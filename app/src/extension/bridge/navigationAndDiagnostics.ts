@@ -53,8 +53,12 @@ export function triggerNativeSync(): boolean {
 	return false;
 }
 
+const SAFE_MONTH_PARAM_RE = /^\d{4}-\d{2}(-\d{2})?$|^\d{6}$/;
+
 export function transitionToNativeMonth(monthParam: string): boolean {
-	if (!monthParam) return false;
+	if (!monthParam || typeof monthParam !== 'string' || !SAFE_MONTH_PARAM_RE.test(monthParam)) {
+		return false;
+	}
 	try {
 		const owner = getEmberOwner();
 		if (owner) {

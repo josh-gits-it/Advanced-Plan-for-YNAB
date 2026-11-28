@@ -26,11 +26,21 @@ toggle.addEventListener('change', () => {
 });
 
 function updateUI(enabled) {
-  if (enabled) {
-    badge.className = 'status-badge enabled';
-    badge.innerHTML = '<span style="display:inline-block; width:6px; height:6px; background-color:currentColor; border-radius:50%"></span> <span>ACTIVE</span>';
+  if (!badge) return;
+  badge.className = enabled ? 'status-badge enabled' : 'status-badge disabled';
+  const spans = badge.querySelectorAll('span');
+  const labelSpan = spans.length >= 2 ? spans[1] : null;
+  if (labelSpan) {
+    labelSpan.textContent = enabled ? 'ACTIVE' : 'DISABLED';
   } else {
-    badge.className = 'status-badge disabled';
-    badge.innerHTML = '<span style="display:inline-block; width:6px; height:6px; background-color:currentColor; border-radius:50%"></span> <span>DISABLED</span>';
+    const dot = document.createElement('span');
+    dot.style.display = 'inline-block';
+    dot.style.width = '6px';
+    dot.style.height = '6px';
+    dot.style.backgroundColor = 'currentColor';
+    dot.style.borderRadius = '50%';
+    const label = document.createElement('span');
+    label.textContent = enabled ? 'ACTIVE' : 'DISABLED';
+    badge.replaceChildren(dot, label);
   }
 }
