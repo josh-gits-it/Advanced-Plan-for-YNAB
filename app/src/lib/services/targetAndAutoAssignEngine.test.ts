@@ -400,6 +400,90 @@ describe('computeUnifiedTargetStatus', () => {
 		expect(tbd.isMet).toBe(false);
 		expect(tbd.percent).toBe(60);
 	});
+
+	it('uses authoritative mcbc goal_under_funded for Credit Card Payoff by Date targets with goal_target === 0', () => {
+		const ccPayoffCat = makeCategory({
+			category_id: 'cat-cc',
+			name: 'Sapphire Visa',
+			type: 'creditCardPayment',
+			goal_type: 'TBD',
+			goal_target: 0,
+			goal_target_month: '2026-12-01'
+		});
+
+		const budgets = makeBudgetMap([
+			makeBudget('cat-cc', '2026-03-01', {
+				budgeted: 50,
+				activity: 0,
+				balance: 50,
+				goal_under_funded: 150,
+				goal_overall_funded: 200,
+				goal_overall_left: 600,
+				goal_percentage_complete: 25
+			}),
+			makeBudget('cat-cc', '2026-04-01', {
+				budgeted: 200,
+				activity: 0,
+				balance: 250,
+				goal_under_funded: 0,
+				goal_overall_funded: 400,
+				goal_overall_left: 400,
+				goal_percentage_complete: 50
+			}),
+			makeBudget('cat-cc', '2026-12-01', {
+				budgeted: 200,
+				activity: 0,
+				balance: 800,
+				goal_under_funded: 0,
+				goal_overall_funded: 800,
+				goal_overall_left: 0,
+				goal_percentage_complete: 100
+			})
+		]);
+
+		// Underfunded month: must read authoritative goal_under_funded (150) rather than evaluating as $0
+		const underfunded = computeUnifiedTargetStatus(ccPayoffCat, '2026-03-01', budgets);
+		expect(underfunded.hasTarget).toBe(true);
+		expect(underfunded.appliesThisMonth).toBe(true);
+		expect(underfunded.required).toBe(200);
+		expect(underfunded.monthlyNeedsMore).toBe(150);
+		expect(underfunded.overallFunded).toBe(200);
+		expect(underfunded.overallLeft).toBe(600);
+		expect(underfunded.overallNeedsMore).toBe(600);
+		expect(underfunded.isOnTrack).toBe(false);
+		expect(underfunded.isMet).toBe(false);
+		expect(underfunded.percent).toBe(25);
+		expect(getAvailablePillClass(50, underfunded, false)).toBe('cautious goal');
+		expect(
+			calculateAutoAssignEngine('cat-cc', '2026-03-01', 'underfunded', [ccPayoffCat], budgets, budgets)
+		).toBe(150);
+
+		// On-track month with remaining debt balance: on track but not fully paid off yet, and not overfunded
+		const onTrack = computeUnifiedTargetStatus(ccPayoffCat, '2026-04-01', budgets);
+		expect(onTrack.monthlyNeedsMore).toBe(0);
+		expect(onTrack.isOnTrack).toBe(true);
+		expect(onTrack.isMet).toBe(false);
+		expect(onTrack.overallNeedsMore).toBe(400);
+		expect(onTrack.percent).toBe(50);
+		expect(getAvailablePillClass(250, onTrack, false)).toBe('positive goal');
+		expect(
+			calculateAutoAssignEngine(
+				'cat-cc',
+				'2026-04-01',
+				'reduce_overfunding',
+				[ccPayoffCat],
+				budgets,
+				budgets
+			)
+		).toBe(0);
+
+		// Paid off completely
+		const paidOff = computeUnifiedTargetStatus(ccPayoffCat, '2026-12-01', budgets);
+		expect(paidOff.monthlyNeedsMore).toBe(0);
+		expect(paidOff.isOnTrack).toBe(true);
+		expect(paidOff.isMet).toBe(true);
+		expect(paidOff.percent).toBe(100);
+	});
 });
 
 describe('computeCellTargetStatusEngine and calculateAutoAssignEngine', () => {
@@ -593,5 +677,24 @@ describe('computeCellTargetStatusEngine and calculateAutoAssignEngine', () => {
 				budgetMap
 			)
 		).toBe(0);
+	});
+
+	it('excludes synthetic future rollover rows when calculating avg_assigned and avg_spent', () => {
+		const cat = makeCategory({ category_id: 'cat-avg' });
+		const syntheticFuture = {
+			...makeBudget('cat-avg', '2026-04-01', { budgeted: 0, activity: 0, balance: 100 }),
+			_syntheticFutureRollover: true
+		};
+		const map = makeBudgetMap([
+			makeBudget('cat-avg', '2026-03-01', { budgeted: 120, activity: -90, balance: 30 }),
+			syntheticFuture
+		]);
+
+		expect(
+			calculateAutoAssignEngine('cat-avg', '2026-05-01', 'avg_assigned', [cat], map, map)
+		).toBe(120);
+		expect(calculateAutoAssignEngine('cat-avg', '2026-05-01', 'avg_spent', [cat], map, map)).toBe(
+			90
+		);
 	});
 });

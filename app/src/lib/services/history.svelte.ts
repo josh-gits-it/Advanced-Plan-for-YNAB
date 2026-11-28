@@ -10,10 +10,6 @@ class HistoryManager {
 		return this._canRedo;
 	}
 
-	get isApplying() {
-		return false;
-	}
-
 	setUndoRedoState(canUndo: boolean, canRedo: boolean) {
 		this._canUndo = canUndo;
 		this._canRedo = canRedo;
