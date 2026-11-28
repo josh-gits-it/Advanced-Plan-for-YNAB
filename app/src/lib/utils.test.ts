@@ -113,6 +113,22 @@ describe('safeEvaluate and evaluateMathExpression', () => {
 		setCurrencyFormat(CHF_FORMAT);
 		expect(evaluateMathExpression("CHF 1'250.50 + 49.50")).toBeCloseTo(1300, 10);
 	});
+
+	it('defensively handles numeric, null, and undefined inputs without throwing', () => {
+		setCurrencyFormat(USD_FORMAT);
+		expect(evaluateMathExpression(0)).toBe(0);
+		expect(evaluateMathExpression(250)).toBe(250);
+		expect(evaluateMathExpression(150.75)).toBe(150.75);
+		expect(evaluateMathExpression(-42.5)).toBe(-42.5);
+		expect(evaluateMathExpression(NaN)).toBeNull();
+		expect(evaluateMathExpression(Infinity)).toBeNull();
+		expect(evaluateMathExpression(null)).toBeNull();
+		expect(evaluateMathExpression(undefined)).toBeNull();
+
+		// Numeric floats remain exact even under comma-decimal 0-digit locales
+		setCurrencyFormat({ ...EUR_FORMAT, decimal_digits: 0 });
+		expect(evaluateMathExpression(150.5)).toBe(150.5);
+	});
 });
 
 describe('currency formatting and sign placement', () => {
@@ -144,6 +160,40 @@ describe('currency formatting and sign placement', () => {
 		expect(formatCurrencyWithSymbol(1500)).toBe('¥1,500');
 		expect(formatCurrencyWithSymbol(-1500)).toBe('-¥1,500');
 		expect(formatCurrencyWithSymbol(-0.4)).toBe('¥0');
+	});
+
+	it('clamps out-of-range or NaN decimal_digits and coerces malformed format fields safely', () => {
+		setCurrencyFormat({ ...USD_FORMAT, decimal_digits: -5 });
+		expect(formatCurrency(1234.56)).toBe('1,235');
+
+		setCurrencyFormat({ ...USD_FORMAT, decimal_digits: 99 });
+		expect(formatCurrency(1.5)).toBe('1.50000000');
+
+		setCurrencyFormat({ ...USD_FORMAT, decimal_digits: 2.9 });
+		expect(formatCurrency(12.345)).toBe('12.35');
+
+		setCurrencyFormat({ ...USD_FORMAT, decimal_digits: NaN });
+		expect(formatCurrency(12.3)).toBe('12.30');
+
+		setCurrencyFormat({
+			...USD_FORMAT,
+			decimal_digits: Infinity,
+			currency_symbol: 99 as unknown as string,
+			decimal_separator: '' as string,
+			group_separator: null as unknown as string
+		});
+		expect(formatCurrency(1234.5)).toBe('1,234.50');
+		expect(formatCurrencyWithSymbol(1234.5)).toBe('991,234.50');
+
+		// Invalid JSON string falls back to default without throwing
+		setCurrencyFormat('{bad-json');
+		expect(formatCurrency(10)).toBe('10.00');
+
+		// Out-of-range maxDec argument is also clamped safely
+		setCurrencyFormat(USD_FORMAT);
+		expect(formatCurrency(10, undefined, 250)).toBe('10.00000000');
+		expect(formatCurrency(10, undefined, -4)).toBe('10');
+		expect(formatCurrency(10, undefined, NaN)).toBe('10.00');
 	});
 });
 
@@ -248,6 +298,21 @@ describe('group note settings parse, format, and status', () => {
 			groupTargetMonth: null,
 			groupTargetNeedsWholeAmount: false
 		});
+	});
+
+	it('does not mutate settings.events in place when sorting in formatCategoryNote', () => {
+		const events = [
+			{ type: 'disabled' as const, month: '2026-08' },
+			{ type: 'active' as const, month: '2026-02', amount: 100 },
+			{ type: 'active' as const, month: '2026-05', amount: 200 }
+		];
+		const originalOrder = events.map((e) => e.month);
+
+		const formatted = formatCategoryNote('Note', { events });
+		expect(events.map((e) => e.month)).toEqual(originalOrder);
+
+		const parsed = parseCategoryNote(formatted);
+		expect(parsed.settings.events.map((e) => e.month)).toEqual(['2026-02', '2026-05', '2026-08']);
 	});
 });
 
