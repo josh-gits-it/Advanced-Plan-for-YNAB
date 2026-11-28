@@ -21,7 +21,7 @@ toggle.addEventListener('change', () => {
   const enabled = toggle.checked;
   chrome.storage.local.set({ enabled }, () => {
     updateUI(enabled);
-    msg.style.display = 'block';
+    msg.style.display = 'flex';
   });
 });
 

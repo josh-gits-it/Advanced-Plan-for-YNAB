@@ -20,6 +20,13 @@
 					cursor: pointer;
 				}
 
+				.navlink-advanced-plan .ynab-new-icon {
+					width: 23px;
+					height: 16px;
+					flex-shrink: 0;
+					overflow: visible;
+				}
+
 				/* Ensure our container fills the content area properly */
 				#ynab-advanced-plan-container {
 					background-color: var(--ynab-color-background, var(--backgroundPrimary));

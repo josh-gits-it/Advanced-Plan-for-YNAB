@@ -1,4 +1,5 @@
 import { mount } from 'svelte';
+import { createBrandMarkSvgElement } from '$lib/branding/brandMark';
 import { getTimestamp } from '$lib/utils';
 import ExtensionApp from './ExtensionApp.svelte';
 
@@ -98,70 +99,13 @@ function injectNavLink() {
 	li.className = `navlink ${NAVLINK_CLASS}`;
 
 	const a = document.createElement('a');
-	// Use the Advanced Plan logo SVG icon matching the sidebar reference
-	const svgNS = 'http://www.w3.org/2000/svg';
-	const svg = document.createElementNS(svgNS, 'svg');
-	svg.setAttribute('class', 'ynab-new-icon');
-	svg.setAttribute('width', '24');
-	svg.setAttribute('height', '20');
-	svg.setAttribute('viewBox', '0 0 174 116');
-	svg.setAttribute('fill', 'none');
-	svg.setAttribute('aria-hidden', 'true');
-
-	const appendSvgEl = (tag: string, attrs: Record<string, string>) => {
-		const el = document.createElementNS(svgNS, tag);
-		for (const [k, v] of Object.entries(attrs)) {
-			el.setAttribute(k, v);
-		}
-		svg.appendChild(el);
-	};
-
-	appendSvgEl('rect', {
-		x: '38',
-		y: '12',
-		width: '78',
-		height: '16',
-		rx: '8',
-		stroke: 'currentColor',
-		'stroke-width': '5',
-		'stroke-linejoin': 'round'
-	});
-	appendSvgEl('path', {
-		d: 'M 16 52 H 98 C 101 52 102 54 101 56 L 93 64 C 92 66 90 68 87 68 H 16 C 11 68 8 64 8 60 C 8 56 11 52 16 52 Z',
-		stroke: 'currentColor',
-		'stroke-width': '5',
-		'stroke-linejoin': 'round'
-	});
-	appendSvgEl('line', {
-		x1: '56',
-		y1: '52',
-		x2: '56',
-		y2: '68',
-		stroke: 'currentColor',
-		'stroke-width': '5'
-	});
-	appendSvgEl('path', {
-		d: 'M 36 92 H 72 C 75 92 77 94 78 97 L 79 103 C 79 106 76 108 72 108 H 36 C 31 108 28 104 28 100 C 28 96 31 92 36 92 Z',
-		stroke: 'currentColor',
-		'stroke-width': '5',
-		'stroke-linejoin': 'round'
-	});
-	appendSvgEl('rect', {
-		x: '130',
-		y: '92',
-		width: '32',
-		height: '16',
-		rx: '8',
-		stroke: 'currentColor',
-		'stroke-width': '5',
-		'stroke-linejoin': 'round'
-	});
-	appendSvgEl('path', {
-		d: 'M 92 108 C 102 108 114 68 126 26 L 115 28 L 168 6 L 160 58 L 148 42 C 136 64 125 96 118 108 Z',
-		stroke: 'currentColor',
-		'stroke-width': '5',
-		'stroke-linejoin': 'round',
-		'stroke-linecap': 'round'
+	// Use the canonical solid monochrome Advanced Plan mark matching YNAB's filled sidebar icons
+	const svg = createBrandMarkSvgElement({
+		variant: 'monochrome-solid',
+		width: 24,
+		height: 16,
+		className: 'ynab-new-icon',
+		idPrefix: 'ynab-ap-sidebar'
 	});
 
 	const labelDiv = document.createElement('div');

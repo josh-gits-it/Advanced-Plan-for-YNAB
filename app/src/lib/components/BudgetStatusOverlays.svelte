@@ -2,6 +2,7 @@
 	import { fade } from 'svelte/transition';
 	import { AlertTriangle } from '@lucide/svelte';
 	import AdvancedPlanMark from '$lib/components/branding/AdvancedPlanMark.svelte';
+	import { BRAND_COLORS } from '$lib/branding/brandMark';
 
 	interface Props {
 		isInitialLoading: boolean;
@@ -26,6 +27,39 @@
 		switchingBudgetName = '',
 		onRetry
 	}: Props = $props();
+
+	const uid = $props.id();
+	const ringGradId = $derived(`ap-ring-grad-${uid}`);
+
+	const RING_CX = 60;
+	const RING_CY = 60;
+	const RING_R = 52;
+
+	function polarPoint(deg: number): { x: number; y: number } {
+		const rad = (deg * Math.PI) / 180;
+		return {
+			x: Number((RING_CX + RING_R * Math.cos(rad)).toFixed(2)),
+			y: Number((RING_CY + RING_R * Math.sin(rad)).toFixed(2))
+		};
+	}
+
+	function arcPath(startDeg: number, endDeg: number): string {
+		const start = polarPoint(startDeg);
+		const end = polarPoint(endDeg);
+		const largeArc = endDeg - startDeg > 180 ? 1 : 0;
+		return `M ${start.x} ${start.y} A ${RING_R} ${RING_R} 0 ${largeArc} 1 ${end.x} ${end.y}`;
+	}
+
+	const solidArcPath = arcPath(-90, 40);
+
+	const TRAIL_OPACITIES = [0.16, 0.28, 0.44, 0.64, 0.82, 0.9, 0.84, 0.68, 0.48, 0.3, 0.14];
+	const trailDashes = TRAIL_OPACITIES.map((opacity, idx) => {
+		const start = 56 + idx * 18.5;
+		return {
+			d: arcPath(start, start + 9),
+			opacity
+		};
+	});
 </script>
 
 {#if isInitialLoading || (isEmberSyncMode && syncStatus === 'error')}
@@ -72,30 +106,42 @@
 			>
 				<!-- Spinner ring container -->
 				<div class="relative mb-3 flex h-36 w-36 items-center justify-center">
-					<!-- Outer Segmented / Dashed Track -->
-					<svg class="absolute inset-0 h-full w-full" viewBox="0 0 100 100">
-						<circle
-							cx="50"
-							cy="50"
-							r="44"
-							stroke="var(--ynab-color-accent)"
-							stroke-width="2.2"
-							stroke-dasharray="6 6"
-							fill="none"
-							class="transition-all duration-300"
-							opacity={targetThemeColor === 'light' ? '0.45' : '0.35'}
-						/>
-					</svg>
-
-					<!-- Spinning Accent Arc -->
+					<!-- Mockup-accurate rotating gradient arc + graduated dashed trail -->
 					<svg
-						class="absolute inset-0 h-full w-full animate-[spin_1.3s_cubic-bezier(0.4,0,0.2,1)_infinite]"
-						viewBox="0 0 100 100"
+						class="absolute inset-0 h-full w-full animate-[spin_1.6s_linear_infinite]"
+						viewBox="0 0 120 120"
+						aria-hidden="true"
 					>
+						<defs>
+							<linearGradient
+								id={ringGradId}
+								x1="60"
+								y1="8"
+								x2="100"
+								y2="93"
+								gradientUnits="userSpaceOnUse"
+							>
+								<stop offset="0%" stop-color={BRAND_COLORS.ringAccent} stop-opacity="1" />
+								<stop offset="65%" stop-color={BRAND_COLORS.ringAccent} stop-opacity="0.72" />
+								<stop offset="100%" stop-color={BRAND_COLORS.ringAccent} stop-opacity="0" />
+							</linearGradient>
+						</defs>
+
+						{#each trailDashes as dash, idx (idx)}
+							<path
+								d={dash.d}
+								stroke={BRAND_COLORS.ringAccent}
+								stroke-width="3.4"
+								stroke-linecap="round"
+								opacity={dash.opacity}
+								fill="none"
+							/>
+						{/each}
+
 						<path
-							d="M 50 6 A 44 44 0 0 1 94 50"
-							stroke="var(--ynab-color-accent)"
-							stroke-width="3.2"
+							d={solidArcPath}
+							stroke={`url(#${ringGradId})`}
+							stroke-width="3.6"
 							stroke-linecap="round"
 							fill="none"
 						/>
@@ -103,7 +149,7 @@
 
 					<!-- Central Full-Color Advanced Plan Logo Mark -->
 					<div class="relative z-10 transition-transform duration-300 hover:scale-105">
-						<AdvancedPlanMark height={44} variant="full-color" />
+						<AdvancedPlanMark height={46} variant="full-color" />
 					</div>
 				</div>
 

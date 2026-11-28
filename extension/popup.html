@@ -8,8 +8,8 @@
       --card-bg: #1e293b;
       --text-main: #f8fafc;
       --text-sub: #94a3b8;
-      --primary: #40b5c4;
-      --primary-hover: #36a3b2;
+      --primary: #45b3c0;
+      --primary-hover: #389da9;
       --green: #10b981;
       --red: #f43f5e;
       --border: #334155;
@@ -31,8 +31,8 @@
       margin-bottom: 16px;
     }
     .header svg {
-      width: 36px;
-      height: 22px;
+      width: 44px;
+      height: 27px;
       flex-shrink: 0;
     }
     .title {
@@ -42,7 +42,7 @@
       line-height: 1.1;
       display: flex;
       align-items: baseline;
-      gap: 4px;
+      gap: 5px;
     }
     .subtitle {
       font-size: 9px;
@@ -136,11 +136,19 @@
     }
     .refresh-msg {
       display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
       font-size: 11px;
       color: #fbbf24;
       margin-top: 8px;
       text-align: center;
       animation: fadeIn 0.3s ease-out;
+    }
+    .refresh-msg svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
     }
     @keyframes fadeIn {
       from { opacity: 0; transform: translateY(-5px); }
@@ -150,17 +158,33 @@
 </head>
 <body>
   <div class="header">
-    <svg viewBox="0 0 165 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-      <rect x="49" y="16" width="56" height="16" rx="8" fill="#9cd1b3" stroke="#31597b" stroke-width="4.2" stroke-linejoin="round"/>
-      <path d="M 18 44 H 74 V 60 H 18 C 13.6 60 10 56.4 10 52 C 10 47.6 13.6 44 18 44 Z" fill="#84c6d3" stroke="#31597b" stroke-width="4.2" stroke-linejoin="round"/>
-      <path d="M 74 44 H 96 C 100.4 44 104 47.6 104 52 C 104 56.4 100.4 60 96 60 H 74 V 44 Z" fill="#84c6d3" stroke="#31597b" stroke-width="4.2" stroke-linejoin="round"/>
-      <path d="M 34 72 H 72 C 70 77 66 83 58 88 H 34 C 29.6 88 26 84.4 26 80 C 26 75.6 29.6 72 34 72 Z" fill="#4890bd" stroke="#31597b" stroke-width="4.2" stroke-linejoin="round"/>
-      <rect x="114" y="72" width="28" height="16" rx="8" fill="#4890bd" stroke="#31597b" stroke-width="4.2" stroke-linejoin="round"/>
-      <path d="M 58 88 C 78 88 98 68 111 43 L 101 48 L 146 16 L 138 62 L 126 53 C 116 71 99 88 81 88 Z" fill="#40b5c4" stroke="#31597b" stroke-width="4.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <!-- BRAND_MARK_SVG:START -->
+    <svg xmlns="http://www.w3.org/2000/svg" width="44" height="27" viewBox="0 0 176 108" fill="none" aria-hidden="true">
+    	<defs>
+    		<mask id="ap-popup-upper" maskUnits="userSpaceOnUse" x="0" y="0" width="176" height="108">
+    			<rect x="0" y="0" width="176" height="108" fill="white" />
+    			<path d="M 64 101.5 C 78 101.5 87 95 96 82 L 131 33 L 119 24.5 L 166 5 L 158 53 L 146 44 L 114 88.5 C 107 98 99 101.5 87 101.5 Z" fill="black" stroke="black" stroke-width="17.5" stroke-linejoin="round" stroke-linecap="round" />
+    		</mask>
+    		<mask id="ap-popup-lower" maskUnits="userSpaceOnUse" x="0" y="0" width="176" height="108">
+    			<rect x="0" y="0" width="176" height="108" fill="white" />
+    			<path d="M 64 101.5 C 78 101.5 87 95 96 82 L 131 33 L 119 24.5 L 166 5 L 158 53 L 146 44 L 114 88.5 C 107 98 99 101.5 87 101.5 Z" fill="black" />
+    			<path d="M 150 40 L 114 88.5 C 107 98 99 101.5 87 101.5 L 82 108" fill="none" stroke="black" stroke-width="17.5" stroke-linejoin="round" stroke-linecap="round" />
+    		</mask>
+    	</defs>
+    	<g mask="url(#ap-popup-upper)">
+    		<rect x="44" y="13" width="104" height="20.5" rx="4.5" fill="#9bd1b1" stroke="#335c7c" stroke-width="5.2" stroke-linejoin="round" />
+    		<rect x="5" y="47" width="124" height="20.5" rx="4.5" fill="#8ac9d2" stroke="#335c7c" stroke-width="5.2" stroke-linejoin="round" />
+    		<line x1="78" y1="47" x2="78" y2="67.5" stroke="#335c7c" stroke-width="5.2" stroke-linecap="butt" />
+    	</g>
+    	<g mask="url(#ap-popup-lower)">
+    		<rect x="23" y="81" width="128" height="20.5" rx="4.5" fill="#488fbb" stroke="#335c7c" stroke-width="5.2" stroke-linejoin="round" />
+    	</g>
+    	<path d="M 64 101.5 C 78 101.5 87 95 96 82 L 131 33 L 119 24.5 L 166 5 L 158 53 L 146 44 L 114 88.5 C 107 98 99 101.5 87 101.5 Z" fill="#45b3c0" stroke="#335c7c" stroke-width="5.2" stroke-linejoin="round" stroke-linecap="round" />
     </svg>
+    <!-- BRAND_MARK_SVG:END -->
     <div>
       <div class="title">
-        <span style="color: #f8fafc;">Advanced</span><span style="color: #40b5c4;">Plan</span>
+        <span style="color: #f8fafc;">Advanced</span><span style="color: #45b3c0;">Plan</span>
       </div>
       <div class="subtitle" style="display: flex; align-items: center; gap: 6px;">
         <span>FOR YNAB</span>
@@ -183,7 +207,14 @@
         <span class="slider"></span>
       </label>
     </div>
-    <div id="refreshMsg" class="refresh-msg">⚠️ Refresh YNAB tabs to apply changes.</div>
+    <div id="refreshMsg" class="refresh-msg">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+        <path d="M12 9v4" />
+        <path d="M12 17h.01" />
+      </svg>
+      <span>Refresh YNAB tabs to apply changes.</span>
+    </div>
   </div>
 
   <div class="footer">

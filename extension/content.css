@@ -923,8 +923,8 @@
     transform: var(--tw-rotate-x, ) var(--tw-rotate-y, ) var(--tw-rotate-z, ) var(--tw-skew-x, ) var(--tw-skew-y, );
   }
 
-  #ynab-advanced-plan-container .animate-\[spin_1\.3s_cubic-bezier\(0\.4\,0\,0\.2\,1\)_infinite\] {
-    animation: 1.3s cubic-bezier(.4, 0, .2, 1) infinite spin;
+  #ynab-advanced-plan-container .animate-\[spin_1\.6s_linear_infinite\] {
+    animation: 1.6s linear infinite spin;
   }
 
   #ynab-advanced-plan-container .animate-pulse {
