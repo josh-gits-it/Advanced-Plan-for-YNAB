@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { formatCurrencyWithSymbol, cleanPayeeName, formatDateDisplay } from '$lib/utils';
 	import { settingsService } from '$lib/services/settingsService.svelte';
+	import { handleModalTableWheel } from '$lib/components/modalWheel';
 	import { X, ArrowLeft, RefreshCw } from '@lucide/svelte';
 	import { fade } from 'svelte/transition';
 
@@ -55,33 +56,6 @@
 		onLoadInflowTransactions,
 		onTransactionClick
 	}: Props = $props();
-
-	function handleModalTableWheel(e: WheelEvent) {
-		e.stopPropagation();
-		if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-			e.preventDefault();
-			return;
-		}
-		const target = e.target as HTMLElement | null;
-		const scrollContainer = target?.closest('.ynab-table-wrapper') as HTMLElement | null;
-		if (!scrollContainer) {
-			e.preventDefault();
-			return;
-		}
-		const { scrollTop, scrollHeight, clientHeight } = scrollContainer;
-		const isScrollable = scrollHeight > clientHeight;
-		if (!isScrollable) {
-			e.preventDefault();
-			return;
-		}
-		const isScrollingDown = e.deltaY > 0;
-		const isScrollingUp = e.deltaY < 0;
-		const isAtTop = scrollTop <= 0.5;
-		const isAtBottom = Math.ceil(scrollTop + clientHeight) >= scrollHeight - 1;
-		if ((isScrollingDown && isAtBottom) || (isScrollingUp && isAtTop)) {
-			e.preventDefault();
-		}
-	}
 </script>
 
 <div class="relative flex w-full flex-col items-center px-2" data-rta-container>
@@ -98,6 +72,9 @@
 					onclick={(e) => onToggle(e)}
 					role="button"
 					tabindex="0"
+					aria-expanded={isOpen}
+					aria-controls="rta-popup-{mDate}"
+					aria-haspopup="dialog"
 					onkeydown={(e) => {
 						if (e.key === 'Enter' || e.key === ' ') {
 							e.preventDefault();
@@ -110,8 +87,8 @@
 						<span class="scheduled-indicator-dot"></span>
 					{/if}
 					<div class="to-be-budgeted-heading-wrapper">
-						<h1 id="rta-heading-total-{mDate}">
-							<div class="to-be-budgeted-amount select-none">
+						<div id="rta-heading-total-{mDate}" class="to-be-budgeted-heading">
+							<span class="to-be-budgeted-amount select-none">
 								<span
 									class="user-data currency {breakdown.total > 0
 										? 'positive'
@@ -124,9 +101,9 @@
 								<svg class="ynab-new-icon" width="10" height="10" aria-hidden="true">
 									<use href="#icon_sprite_info_circle_fill"></use>
 								</svg>
-							</div>
-							<div class="to-be-budgeted-label select-none">Ready to Assign</div>
-						</h1>
+							</span>
+							<span class="to-be-budgeted-label select-none">Ready to Assign</span>
+						</div>
 					</div>
 				</div>
 			{/if}
@@ -142,6 +119,9 @@
 					onclick={(e) => onToggle(e)}
 					role="button"
 					tabindex="0"
+					aria-expanded={isOpen}
+					aria-controls="rta-popup-{mDate}"
+					aria-haspopup="dialog"
 					onkeydown={(e) => {
 						if (e.key === 'Enter' || e.key === ' ') {
 							e.preventDefault();
@@ -154,8 +134,8 @@
 						<span class="scheduled-indicator-dot"></span>
 					{/if}
 					<div class="to-be-budgeted-heading-wrapper">
-						<h1 id="rta-heading-rollover-{mDate}">
-							<div class="to-be-budgeted-amount select-none">
+						<div id="rta-heading-rollover-{mDate}" class="to-be-budgeted-heading">
+							<span class="to-be-budgeted-amount select-none">
 								<span
 									class="user-data currency {breakdown.rolloverRta > 0
 										? 'positive'
@@ -168,9 +148,9 @@
 								<svg class="ynab-new-icon" width="10" height="10" aria-hidden="true">
 									<use href="#icon_sprite_info_circle_fill"></use>
 								</svg>
-							</div>
-							<div class="to-be-budgeted-label select-none">Rollover RTA</div>
-						</h1>
+							</span>
+							<span class="to-be-budgeted-label select-none">Rollover RTA</span>
+						</div>
 					</div>
 				</div>
 			{/if}
@@ -179,6 +159,8 @@
 		{#if isOpen}
 			<div
 				id="rta-popup-{mDate}"
+				role="dialog"
+				aria-label="Ready to Assign breakdown"
 				transition:fade={{ duration: 100 }}
 				class="ynab-multimonth-note-popover absolute {showTransactions
 					? 'showing-transactions'

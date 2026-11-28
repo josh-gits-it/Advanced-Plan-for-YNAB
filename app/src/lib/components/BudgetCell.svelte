@@ -16,8 +16,8 @@
 		hoverClass: string;
 
 		// Selection states
-		selectedMonth: string | null;
-		selectedCategoryIds: Set<string>;
+		selectedMonth?: string | null;
+		selectedCategoryIds?: Set<string>;
 		isCurrentlyChecked: boolean;
 
 		// Global input editing state references
@@ -45,8 +45,8 @@
 		disabled = false,
 		bgClass,
 		hoverClass,
-		selectedMonth,
-		selectedCategoryIds,
+		selectedMonth: _selectedMonth,
+		selectedCategoryIds: _selectedCategoryIds,
 		isCurrentlyChecked,
 
 		activeEditingCell = $bindable(),
@@ -78,7 +78,7 @@
 	let isEditingThis = $derived(
 		activeEditingCell?.categoryId === categoryId && activeEditingCell?.month === month
 	);
-	let isSelected = $derived(selectedMonth === month && selectedCategoryIds.has(categoryId));
+	let isSelected = $derived(isCurrentlyChecked);
 	let displayVal = $derived(
 		optimisticValue !== null ? (evaluateMathExpression(optimisticValue) ?? 0) : budgeted
 	);
@@ -111,10 +111,12 @@
 		<div class="budget-table-cell-checkbox mr-1.5 flex-shrink-0">
 			{#if disabled}
 				<div class="flex h-[13px] w-[13px] items-center justify-center">
-					<Lock
-						class="h-3 w-3 text-[color:var(--labelTertiary)]"
+					<span
+						class="inline-flex items-center justify-center"
 						title="This category is managed at the group level."
-					/>
+					>
+						<Lock class="h-3 w-3 text-[var(--ynab-color-text-secondary)]" aria-hidden="true" />
+					</span>
 				</div>
 			{:else}
 				<button
@@ -227,7 +229,7 @@
 				</div>
 
 				<!-- Interactive Popup Calculator -->
-				{#if isMathModeActive && isEditingThis}
+				{#if isEditingThis && isMathModeActive}
 					<div
 						class="animate-in fade-in slide-in-from-bottom-2 pointer-events-auto absolute bottom-full left-1/2 z-30 mb-3.5 flex w-64 -translate-x-1/2 flex-col space-y-2 rounded-xl p-4 font-sans shadow-[0_10px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)] transition-all duration-150 select-none"
 						style="background-color: var(--backgroundPrimary, #ffffff); border: 1px solid var(--ynab-separator-standard, #e2e8f0); color: var(--labelPrimary, #0f172a);"

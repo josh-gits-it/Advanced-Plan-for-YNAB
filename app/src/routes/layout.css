@@ -380,6 +380,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) {
 	width: 100% !important;
 }
 
+.ynab-advanced-plan-root .to-be-budgeted-heading-wrapper .to-be-budgeted-heading,
 .ynab-advanced-plan-root .to-be-budgeted-heading-wrapper h1 {
 	margin: 0 !important;
 	padding: 0 !important;

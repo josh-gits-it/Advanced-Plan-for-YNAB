@@ -208,6 +208,7 @@
 		class="modal"
 		role="dialog"
 		aria-modal="true"
+		aria-label={isGroup ? `Edit category group ${categoryName}` : `Edit category ${categoryName}`}
 		tabindex="-1"
 		style="top: {position.top}px; left: {position.left}px;"
 		onclick={(e) => e.stopPropagation()}
@@ -239,6 +240,7 @@
 						<input
 							bind:this={inputRef}
 							bind:value={nameInput}
+							aria-label={isGroup ? 'Category group name' : 'Category name'}
 							placeholder={isGroup ? 'Enter category group name' : 'Enter category name'}
 							class="modal-budget-edit-category-name user-data js-focus-on-start"
 							onkeydown={handleKeyDown}

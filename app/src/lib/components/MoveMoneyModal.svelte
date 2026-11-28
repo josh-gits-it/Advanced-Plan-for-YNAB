@@ -373,6 +373,7 @@
 		class="modal"
 		role="dialog"
 		aria-modal="true"
+		aria-label="Move money for {sourceCategoryName}"
 		tabindex="-1"
 		style="top: {position.top}px; left: {position.left}px;"
 		onclick={(e) => {
@@ -449,6 +450,11 @@
 						role="combobox"
 						aria-expanded={isDropdownOpen}
 						aria-controls="move-money-categories-menu"
+						aria-activedescendant={isDropdownOpen &&
+						highlightedIndex >= 0 &&
+						flatOptions[highlightedIndex]
+							? `move-money-option-${flatOptions[highlightedIndex].id}`
+							: undefined}
 						type="text"
 						placeholder=""
 						onfocus={() => {
@@ -500,19 +506,26 @@
 								{#if readyToAssignMatches}
 									<li class="user-data section-item" role="presentation">Inflow:</li>
 									<li
+										id="move-money-option-ready_to_assign"
 										class="user-data"
 										role="option"
 										aria-selected={selectedTargetId === 'ready_to_assign'}
+										onmousedown={(e) => e.preventDefault()}
+										onclick={() => selectTarget('ready_to_assign', 'Ready to Assign')}
+										onkeydown={(e) => {
+											if (e.key === 'Enter' || e.key === ' ') {
+												e.preventDefault();
+												selectTarget('ready_to_assign', 'Ready to Assign');
+											}
+										}}
 									>
-										<button
-											type="button"
+										<div
 											class="dropdown-list-button {selectedTargetId === 'ready_to_assign'
 												? 'is-selected'
 												: ''} {highlightedIndex >= 0 &&
 											flatOptions[highlightedIndex]?.id === 'ready_to_assign'
 												? 'is-highlighted'
 												: ''}"
-											onclick={() => selectTarget('ready_to_assign', 'Ready to Assign')}
 										>
 											<div class="category-item-container">
 												<div class="category-name truncate" title="Ready to Assign">
@@ -530,7 +543,7 @@
 													</span>
 												</div>
 											</div>
-										</button>
+										</div>
 									</li>
 								{/if}
 
@@ -539,19 +552,26 @@
 									{#each group.categories as cat (cat.category_id)}
 										{@const bal = getCategoryBalance(cat.category_id)}
 										<li
+											id="move-money-option-{cat.category_id}"
 											class="user-data"
 											role="option"
 											aria-selected={selectedTargetId === cat.category_id}
+											onmousedown={(e) => e.preventDefault()}
+											onclick={() => selectTarget(cat.category_id, cat.name)}
+											onkeydown={(e) => {
+												if (e.key === 'Enter' || e.key === ' ') {
+													e.preventDefault();
+													selectTarget(cat.category_id, cat.name);
+												}
+											}}
 										>
-											<button
-												type="button"
+											<div
 												class="dropdown-list-button {selectedTargetId === cat.category_id
 													? 'is-selected'
 													: ''} {highlightedIndex >= 0 &&
 												flatOptions[highlightedIndex]?.id === cat.category_id
 													? 'is-highlighted'
 													: ''}"
-												onclick={() => selectTarget(cat.category_id, cat.name)}
 											>
 												<div class="category-item-container">
 													<div class="category-name truncate" title={cat.name}>{cat.name}</div>
@@ -567,7 +587,7 @@
 														</span>
 													</div>
 												</div>
-											</button>
+											</div>
 										</li>
 									{/each}
 								{/each}

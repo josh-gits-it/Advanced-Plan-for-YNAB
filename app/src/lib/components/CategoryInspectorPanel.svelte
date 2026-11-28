@@ -274,7 +274,7 @@
 			<div class="card-roll-up flex w-full items-center justify-between gap-2">
 				<h2 class="min-w-0 flex-1">
 					<button
-						class="flex w-full cursor-pointer items-center border-0 bg-transparent p-0 text-left outline-none focus:outline-none"
+						class="flex w-full cursor-pointer items-center rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 						style="font: inherit; color: inherit;"
 						type="button"
 						onclick={() => (isAvailableBalanceSectionOpen = !isAvailableBalanceSectionOpen)}
@@ -510,47 +510,52 @@
 		<!-- Target Card -->
 		<section class="card target-inspector-card">
 			<div class="ynab-new-inspector-goals">
-				<button
-					class="card-roll-up w-full cursor-pointer text-left outline-none focus:outline-none"
-					type="button"
-					onclick={() => (isTargetSectionOpen = !isTargetSectionOpen)}
-					aria-expanded={isTargetSectionOpen}
-				>
-					<h2 class="flex w-full items-center justify-between">
-						<span class="flex items-center">
-							{#if status.hasTarget && status.appliesThisMonth}
+				<div class="card-roll-up flex w-full items-center justify-between">
+					<h2 class="min-w-0 flex-1">
+						<button
+							class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
+							style="font: inherit; color: inherit;"
+							type="button"
+							onclick={() => (isTargetSectionOpen = !isTargetSectionOpen)}
+							aria-expanded={isTargetSectionOpen}
+							aria-controls="controls-target"
+						>
+							<span class="flex items-center">
+								{#if status.hasTarget && status.appliesThisMonth}
+									<svg
+										width="16"
+										height="16"
+										viewBox="-1 -1 2 2"
+										class="icon-circle-progress complete mr-1.5 inline-block fill-current align-middle {status.isMet ||
+										status.isOnTrack
+											? 'positive'
+											: 'warning'}"
+										xmlns="http://www.w3.org/2000/svg"
+									>
+										<circle r=".9" cx="0" cy="0" stroke-width=".2" fill="none" class="outer"
+										></circle>
+										<circle r=".65" cx="0" cy="0" class="inner"></circle>
+									</svg>
+								{:else}
+									<!-- Fallback target icon -->
+									<Target
+										class="mr-1.5 inline-block h-4 w-4 align-middle text-[var(--labelSecondary,#a0a0a0)]"
+									/>
+								{/if}
+								<span class="align-middle">Target</span>
 								<svg
-									width="16"
-									height="16"
-									viewBox="-1 -1 2 2"
-									class="icon-circle-progress complete mr-1.5 inline-block fill-current align-middle {status.isMet ||
-									status.isOnTrack
-										? 'positive'
-										: 'warning'}"
-									xmlns="http://www.w3.org/2000/svg"
+									class="ynab-new-icon card-chevron ml-1 transition-transform {isTargetSectionOpen
+										? 'rotate-0'
+										: '-rotate-90'}"
+									width="12"
+									height="12"
 								>
-									<circle r=".9" cx="0" cy="0" stroke-width=".2" fill="none" class="outer"></circle>
-									<circle r=".65" cx="0" cy="0" class="inner"></circle>
+									<use href="#icon_sprite_chevron_down"></use>
 								</svg>
-							{:else}
-								<!-- Fallback target icon -->
-								<Target
-									class="mr-1.5 inline-block h-4 w-4 align-middle text-[var(--labelSecondary,#a0a0a0)]"
-								/>
-							{/if}
-							<span class="align-middle">Target</span>
-							<svg
-								class="ynab-new-icon card-chevron ml-1 transition-transform {isTargetSectionOpen
-									? 'rotate-0'
-									: '-rotate-90'}"
-								width="12"
-								height="12"
-							>
-								<use href="#icon_sprite_chevron_down"></use>
-							</svg>
-						</span>
+							</span>
+						</button>
 					</h2>
-				</button>
+				</div>
 
 				{#if isTargetSectionOpen}
 					<div transition:slide={{ duration: 150 }} class="card-body" id="controls-target">
@@ -566,7 +571,6 @@
 													<div
 														class="segmented-control textOnlyOption frequency-group"
 														role="tablist"
-														tabindex="0"
 													>
 														<button
 															class="segmented-control-button frequency-group-button {targetFrequency ===
@@ -1273,30 +1277,34 @@
 
 		<!-- Auto-Assign Section -->
 		<section class="card budget-breakdown-auto-assign">
-			<button
-				class="card-roll-up w-full cursor-pointer text-left outline-none focus:outline-none"
-				type="button"
-				onclick={() => (isAutoAssignSectionOpen = !isAutoAssignSectionOpen)}
-				aria-expanded={isAutoAssignSectionOpen}
-			>
-				<h2 class="flex w-full items-center justify-between">
-					<span class="flex items-center">
-						<svg class="ynab-new-icon mr-1.5 align-middle" width="16" height="16">
-							<use href="#icon_sprite_lightning"></use>
-						</svg>
-						<span class="align-middle">Auto-Assign</span>
-						<svg
-							class="ynab-new-icon card-chevron ml-1 transition-transform {isAutoAssignSectionOpen
-								? 'rotate-0'
-								: '-rotate-90'}"
-							width="12"
-							height="12"
-						>
-							<use href="#icon_sprite_chevron_down"></use>
-						</svg>
-					</span>
+			<div class="card-roll-up flex w-full items-center justify-between">
+				<h2 class="min-w-0 flex-1">
+					<button
+						class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
+						style="font: inherit; color: inherit;"
+						type="button"
+						onclick={() => (isAutoAssignSectionOpen = !isAutoAssignSectionOpen)}
+						aria-expanded={isAutoAssignSectionOpen}
+						aria-controls="controls-auto-assign"
+					>
+						<span class="flex items-center">
+							<svg class="ynab-new-icon mr-1.5 align-middle" width="16" height="16">
+								<use href="#icon_sprite_lightning"></use>
+							</svg>
+							<span class="align-middle">Auto-Assign</span>
+							<svg
+								class="ynab-new-icon card-chevron ml-1 transition-transform {isAutoAssignSectionOpen
+									? 'rotate-0'
+									: '-rotate-90'}"
+								width="12"
+								height="12"
+							>
+								<use href="#icon_sprite_chevron_down"></use>
+							</svg>
+						</span>
+					</button>
 				</h2>
-			</button>
+			</div>
 
 			{#if isAutoAssignSectionOpen}
 				<div transition:slide={{ duration: 150 }} class="card-body" id="controls-auto-assign">

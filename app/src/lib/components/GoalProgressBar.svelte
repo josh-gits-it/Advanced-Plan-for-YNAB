@@ -525,7 +525,7 @@
 
 	let isHovered = $state(false);
 
-	function handleMouseEnter() {
+	function showTooltip() {
 		isHovered = true;
 		if (!barElement) return;
 		const rect = barElement.getBoundingClientRect();
@@ -538,15 +538,28 @@
 
 		opensDown = spaceAbove < 160 && spaceBelow > spaceAbove;
 	}
+
+	function handleKeyDown(e: KeyboardEvent) {
+		if (e.key === 'Escape' && isHovered) {
+			e.preventDefault();
+			e.stopPropagation();
+			isHovered = false;
+		}
+	}
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
 <div
 	bind:this={barElement}
-	onmouseenter={handleMouseEnter}
+	tabindex={shouldShowTooltip ? 0 : undefined}
+	aria-label={shouldShowTooltip ? 'Category target progress' : undefined}
+	onmouseenter={showTooltip}
 	onmouseleave={() => (isHovered = false)}
+	onfocusin={showTooltip}
+	onfocusout={() => (isHovered = false)}
+	onkeydown={handleKeyDown}
 	style="width: {width}px;"
-	class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px]"
+	class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px] focus-visible:z-50 focus-visible:h-[5.5px] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 >
 	<!-- Multi-section YNAB-native progress bar -->
 	<figure class="ynab-new-budget-bar-v2 is-visuals-refresh h-full" role="group">
@@ -562,11 +575,12 @@
 		{/each}
 	</figure>
 
-	<!-- Tooltip popup expanding on hover -->
+	<!-- Tooltip popup expanding on hover or keyboard focus -->
 	{#if isHovered && shouldShowTooltip}
 		{@const statusParts = getGoalStatusParts()}
 		<div
-			class="goal-tooltip-popover pointer-events-none absolute left-1/2 z-[500] w-60 -translate-x-1/2 scale-95 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-0 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none group-hover/tbar:scale-100 group-hover/tbar:opacity-100 {opensDown
+			role="tooltip"
+			class="goal-tooltip-popover pointer-events-none absolute left-1/2 z-[500] w-60 -translate-x-1/2 scale-100 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-100 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none {opensDown
 				? 'top-full mt-2.5'
 				: 'bottom-full mb-2.5'}"
 		>
