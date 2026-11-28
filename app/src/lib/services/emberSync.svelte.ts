@@ -10,6 +10,7 @@ import {
 	isBudgetAssignmentItem
 } from '../db';
 import { type Table } from 'dexie';
+import { subscribeBridgeMessage, type BridgeMessageDetail } from './bridgeBus';
 import { historyManager } from './history.svelte';
 import { budgetRepository, getNextOccurrence } from './budgetRepository.svelte';
 import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
@@ -21,6 +22,13 @@ export { cleanPayeeName } from '../utils';
 const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 
 export type EmberSyncStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+export interface SwitchActiveBudgetOptions {
+	/** Whether to request fresh budget data from page_script after switching (default: true). */
+	requestFreshData?: boolean;
+	/** Whether to set sync status to 'loading' during switch (default: true). */
+	setLoadingStatus?: boolean;
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type RawBridgeEntity = Record<string, any>;
@@ -50,6 +58,8 @@ export class EmberSyncManager {
 	>();
 	private recentMovesSeq = 0;
 	private pendingOrphanPruneBudgetId: string | null = null;
+	private activeSwitchPromise: { budgetId: string; promise: Promise<boolean> } | null = null;
+	private unsubscribeBridge: (() => void) | null = null;
 
 	// Reactive state for the UI
 	status: EmberSyncStatus = 'idle';
@@ -69,6 +79,9 @@ export class EmberSyncManager {
 
 	// Callback to notify sync queue when a budget switch occurs or queue length refresh is needed
 	onBudgetSwitched?: () => void;
+
+	// Callback to notify sync queue when emberSync mutates db.sync_queue (e.g. native undo/redo)
+	onQueueChanged?: () => void;
 
 	// In-memory anti-revert TTL shield for recently edited budgets
 	private recentlyEditedBudgets = new SvelteMap<string, { budgeted: number; timestamp: number }>();
@@ -157,8 +170,8 @@ export class EmberSyncManager {
 
 	constructor() {
 		if (typeof window !== 'undefined') {
-			this.activeBudgetId = this.extractBudgetIdFromUrl();
-			this.loadSessionState(this.activeBudgetId);
+			this._activeBudgetId = this.extractBudgetIdFromUrl();
+			this.loadSessionState(this._activeBudgetId);
 		}
 	}
 
@@ -171,7 +184,110 @@ export class EmberSyncManager {
 	}
 
 	// Session state for delta writes — populated from intercepted catalog responses
-	activeBudgetId = '';
+	private _activeBudgetId = '';
+
+	public get activeBudgetId(): string {
+		return this._activeBudgetId;
+	}
+
+	/**
+	 * @deprecated Wave 1 compatibility shim for callers still assigning `activeBudgetId` directly.
+	 * Wave 2 will remove direct writes and lock `activeBudgetId` to getter-only.
+	 * Prefer `switchActiveBudget(budgetId, options)`.
+	 */
+	public set activeBudgetId(value: string) {
+		const nextId = typeof value === 'string' ? value.trim() : '';
+		if (!nextId) {
+			this._activeBudgetId = '';
+			return;
+		}
+		if (!this._activeBudgetId) {
+			this._activeBudgetId = nextId;
+			return;
+		}
+		if (this._activeBudgetId !== nextId) {
+			void this.switchActiveBudget(nextId);
+		}
+	}
+
+	/**
+	 * Idempotently switches the active budget partition, tearing down in-memory state,
+	 * loading persisted session metadata for the target budget, refreshing Dexie caches,
+	 * and optionally requesting fresh data from `page_script`.
+	 *
+	 * Returns `true` if a partition switch was performed (or joined in-flight),
+	 * or `false` if `budgetId` was empty or already active.
+	 */
+	public async switchActiveBudget(
+		budgetId: string,
+		options: SwitchActiveBudgetOptions = {}
+	): Promise<boolean> {
+		const targetId = typeof budgetId === 'string' ? budgetId.trim() : '';
+		if (!targetId) return false;
+
+		if (this.activeSwitchPromise?.budgetId === targetId) {
+			return this.activeSwitchPromise.promise;
+		}
+
+		if (this._activeBudgetId === targetId) {
+			return false;
+		}
+
+		const { requestFreshData = true, setLoadingStatus = true } = options;
+		const previousId = this._activeBudgetId;
+
+		// Synchronously claim the target budget partition before any await to prevent listener races
+		this._activeBudgetId = targetId;
+		this.accounts = {};
+		this.accountMeta = {};
+		this.payees = {};
+		this.scheduledTransactions = [];
+		this.hasIngestedRealData = false;
+		this.isInitialBackfillComplete = false;
+		this.recentlyEditedBudgets.clear();
+		this.pendingOrphanPruneBudgetId = targetId;
+		if (this.backfillTimeout) {
+			clearTimeout(this.backfillTimeout);
+			this.backfillTimeout = null;
+		}
+
+		console.debug(
+			`[${getTimestamp()}] [Advanced Plan] switchActiveBudget: ${previousId || '(none)'} -> ${targetId}`
+		);
+
+		const switchWork = (async () => {
+			try {
+				await this.loadSessionState(targetId);
+				if (this._activeBudgetId !== targetId) return false;
+
+				this.saveSessionState(targetId);
+				if (setLoadingStatus) {
+					this.setStatus('loading');
+				}
+
+				// 1. Immediately clear in-memory state and refresh UI from Dexie for target budget (0ms if already cached)
+				budgetRepository.clearInMemoryState();
+				await budgetRepository.refreshAllFromDB();
+				if (this._activeBudgetId !== targetId) return false;
+
+				this.onBudgetSwitched?.();
+
+				// 2. Request fresh data from page_script for this new budget
+				if (requestFreshData) {
+					this.requestBudget(targetId);
+				}
+				return true;
+			} finally {
+				if (this.activeSwitchPromise?.budgetId === targetId) {
+					this.activeSwitchPromise = null;
+				}
+			}
+		})();
+
+		this.activeSwitchPromise = { budgetId: targetId, promise: switchWork };
+		return switchWork;
+	}
+
 	activeBudgetVersionId = '';
 	activeUserId = '';
 	accounts = $state<Record<string, string>>({});
@@ -222,13 +338,13 @@ export class EmberSyncManager {
 
 	loadSessionState(targetBudgetId?: string): Promise<void> {
 		const urlBudgetId = this.extractBudgetIdFromUrl();
-		const bId = targetBudgetId || urlBudgetId || this.activeBudgetId;
-		if (bId && this.activeBudgetId !== bId) {
-			this.activeBudgetId = bId;
+		const bId = targetBudgetId || urlBudgetId || this._activeBudgetId;
+		if (bId && this._activeBudgetId !== bId) {
+			this._activeBudgetId = bId;
 		}
 
 		this.initPromise = (async () => {
-			const currentId = this.activeBudgetId || bId;
+			const currentId = targetBudgetId || this._activeBudgetId || bId;
 			const accountsKey = currentId ? `ynab_accounts_${currentId}` : 'ynab_accounts';
 			const accountMetaKey = currentId ? `ynab_account_meta_${currentId}` : 'ynab_account_meta';
 			const payeesKey = currentId ? `ynab_payees_${currentId}` : 'ynab_payees';
@@ -254,8 +370,13 @@ export class EmberSyncManager {
 					'ynab_last_visited_budget_id'
 				]);
 
-				if (!this.activeBudgetId && data.ynab_last_visited_budget_id) {
-					this.activeBudgetId = data.ynab_last_visited_budget_id;
+				// Abort stale session load if another budget switch claimed activeBudgetId mid-flight
+				if (currentId && this._activeBudgetId && this._activeBudgetId !== currentId) {
+					return;
+				}
+
+				if (!this._activeBudgetId && data.ynab_last_visited_budget_id) {
+					this._activeBudgetId = data.ynab_last_visited_budget_id;
 				}
 
 				this.accounts = currentId
@@ -273,11 +394,11 @@ export class EmberSyncManager {
 					: (data[backfillKey] ?? data.ynab_initial_backfill_complete));
 
 				console.log(
-					`[${getTimestamp()}] [Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
+					`[${getTimestamp()}] [Advanced Plan] Loaded session state for budget="${this._activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
 				);
 			} else if (typeof localStorage !== 'undefined') {
-				if (!this.activeBudgetId) {
-					this.activeBudgetId = localStorage.getItem('ynab_last_visited_budget_id') || '';
+				if (!this._activeBudgetId) {
+					this._activeBudgetId = localStorage.getItem('ynab_last_visited_budget_id') || '';
 				}
 				this.hasIngestedRealData =
 					(currentId
@@ -328,10 +449,9 @@ export class EmberSyncManager {
 
 		this.loadSessionState();
 
-		window.addEventListener(
-			'YNAB_EXT_MESSAGE',
-			this.handleExtensionMessage.bind(this) as unknown as EventListener
-		);
+		this.unsubscribeBridge = subscribeBridgeMessage((detail) => {
+			void this.handleExtensionMessage(detail);
+		});
 
 		// Two-way handshake:
 		// - If page_script.js loads AFTER us:  it fires PAGE_SCRIPT_READY → we send FETCH_BUDGET
@@ -341,6 +461,16 @@ export class EmberSyncManager {
 		console.log(
 			`[${getTimestamp()}] [Advanced Plan] emberSync initialized, sent PING to page_script.`
 		);
+	}
+
+	destroy() {
+		this.unsubscribeBridge?.();
+		this.unsubscribeBridge = null;
+		if (this.backfillTimeout) {
+			clearTimeout(this.backfillTimeout);
+			this.backfillTimeout = null;
+		}
+		this.isInitialized = false;
 	}
 
 	/** Called by budgetRepository after page_script signals it is ready */
@@ -397,12 +527,53 @@ export class EmberSyncManager {
 
 	private hasSentFetchBudget = false;
 
-	private async handleExtensionMessage(e: CustomEvent) {
+	private async handleExtensionMessage(detail: BridgeMessageDetail) {
+		// Synchronously capture message fields before any await to avoid races across initPromise
+		const type = detail?.type;
+		const payload = detail?.payload as RawBridgeEntity | undefined;
+		const error = typeof detail?.error === 'string' ? detail.error : '';
+		const requestId = typeof detail?.requestId === 'string' ? detail.requestId : undefined;
+
 		try {
+			// Handle budget switch immediately without awaiting an earlier budget's initPromise,
+			// so _activeBudgetId is claimed synchronously before any other listener can race.
+			if (type === 'BUDGET_SWITCH_STARTING') {
+				const budgetId = typeof payload?.budgetId === 'string' ? payload.budgetId : '';
+				if (budgetId) {
+					await this.switchActiveBudget(budgetId, {
+						requestFreshData: true,
+						setLoadingStatus: true
+					});
+				}
+				return;
+			}
+
+			if (type === 'INITIAL_USER_DATA') {
+				const budgetVersion = payload?.budget_version as RawBridgeEntity | undefined;
+				const incomingBudgetId =
+					typeof budgetVersion?.id === 'string' && budgetVersion.id
+						? budgetVersion.id
+						: typeof budgetVersion?.budget_id === 'string'
+							? budgetVersion.budget_id
+							: '';
+				if (incomingBudgetId) {
+					if (this._activeBudgetId && this._activeBudgetId !== incomingBudgetId) {
+						await this.switchActiveBudget(incomingBudgetId, {
+							requestFreshData: false,
+							setLoadingStatus: false
+						});
+					} else if (!this._activeBudgetId) {
+						this._activeBudgetId = incomingBudgetId;
+						this.saveSessionState(incomingBudgetId);
+					}
+				}
+				return;
+			}
+
 			if (this.initPromise) {
 				await this.initPromise;
 			}
-			const { type, payload, error, requestId } = e.detail;
+
 			console.log(
 				`[${getTimestamp()}] [Advanced Plan] Received extension message:`,
 				type,
@@ -418,39 +589,13 @@ export class EmberSyncManager {
 				}
 			} else if (type === 'ACTIVATED') {
 				this.requestUndoRedoState();
-			} else if (type === 'BUDGET_SWITCH_STARTING') {
-				const { budgetId } = payload || {};
-				if (budgetId && this.activeBudgetId !== budgetId) {
-					console.debug(
-						`[${getTimestamp()}] [Advanced Plan] BUDGET_SWITCH_STARTING detected: ${this.activeBudgetId} -> ${budgetId}. Performing partition switch...`
-					);
-					this.activeBudgetId = budgetId;
-					this.accounts = {};
-					this.accountMeta = {};
-					this.payees = {};
-					this.scheduledTransactions = [];
-					this.hasIngestedRealData = false;
-					this.isInitialBackfillComplete = false;
-					this.recentlyEditedBudgets.clear();
-					this.pendingOrphanPruneBudgetId = budgetId;
-					await this.loadSessionState(budgetId);
-					this.saveSessionState(budgetId);
-					this.setStatus('loading');
-
-					// 1. Immediately clear in-memory state and refresh UI from Dexie for target budget (0ms if already cached)
-					budgetRepository.clearInMemoryState();
-					await budgetRepository.refreshAllFromDB();
-					this.onBudgetSwitched?.();
-
-					// 2. Request fresh data from page_script for this new budget
-					this.requestBudget(budgetId);
-				}
 			} else if (type === 'BUDGET_DATA_RESPONSE') {
+				if (!payload) return;
 				const syncType = payload.syncType || 'delta';
 				await this.ingestCatalogData(payload);
 
 				if (syncType === 'bootstrap') {
-					const activeId = this.activeBudgetId || payload?.budgetVersionId || payload?.budgetId;
+					const activeId = this._activeBudgetId || payload?.budgetVersionId || payload?.budgetId;
 					const categoriesCount = activeId
 						? await db.categories.where('budget_id').equals(activeId).count()
 						: await db.categories.count();
@@ -489,16 +634,18 @@ export class EmberSyncManager {
 					const entry = this.recentMovesPending.get(requestId)!;
 					clearTimeout(entry.timer);
 					this.recentMovesPending.delete(requestId);
-					entry.resolve(payload);
+					entry.resolve(payload || {});
 				} else if (!requestId && this.recentMovesPending.size > 0) {
 					for (const [id, entry] of Array.from(this.recentMovesPending.entries())) {
 						clearTimeout(entry.timer);
 						this.recentMovesPending.delete(id);
-						entry.resolve(payload);
+						entry.resolve(payload || {});
 					}
 				}
 			} else if (type === 'UNDO_REDO_STATE') {
-				historyManager.setUndoRedoState(payload.canUndo, payload.canRedo);
+				if (payload) {
+					historyManager.setUndoRedoState(Boolean(payload.canUndo), Boolean(payload.canRedo));
+				}
 			} else if (type === 'APPLY_NATIVE_BATCH_WRITE_SUCCESS') {
 				const { batchId, createdCategories, failedItems } = payload || {};
 				if (batchId && this.onBatchAcknowledged) {
@@ -515,8 +662,8 @@ export class EmberSyncManager {
 			console.error(`[${getTimestamp()}] [Advanced Plan] Extension message handler failed:`, err);
 			if (
 				this.status === 'loading' ||
-				e?.detail?.type === 'BUDGET_DATA_RESPONSE' ||
-				e?.detail?.type === 'BUDGET_SWITCH_STARTING'
+				type === 'BUDGET_DATA_RESPONSE' ||
+				type === 'BUDGET_SWITCH_STARTING'
 			) {
 				this.setStatus('error', this.friendlyError(errMsg));
 			}
@@ -607,16 +754,19 @@ export class EmberSyncManager {
 		// (where both fields use the budget VERSION UUID). Comparing with budgetId alone caused a
 		// false "budget switch" on every page load, wiping the DB unnecessarily.
 		const incomingId = budgetVersionId || budgetId;
+		if (incomingId && this.activeSwitchPromise?.budgetId === incomingId) {
+			await this.activeSwitchPromise.promise;
+		}
 		const isBudgetSwitch = !!(
-			this.activeBudgetId &&
+			this._activeBudgetId &&
 			incomingId &&
-			this.activeBudgetId !== incomingId
+			this._activeBudgetId !== incomingId
 		);
 
 		console.debug(
 			`[${getTimestamp()}] [Advanced Plan Ingest] Switch Check: ` +
 				JSON.stringify({
-					activeBudgetId: this.activeBudgetId,
+					activeBudgetId: this._activeBudgetId,
 					incomingBudgetId: budgetId,
 					isBudgetSwitch,
 					hasIngestedRealData: this.hasIngestedRealData
@@ -624,33 +774,19 @@ export class EmberSyncManager {
 		);
 
 		if (isBudgetSwitch) {
-			console.debug(
-				`[${getTimestamp()}] [Advanced Plan] Budget switch detected: ${this.activeBudgetId} -> ${incomingId}. Partitioned switch.`
-			);
-
-			this.activeBudgetId = incomingId;
-			this.accounts = {};
-			this.accountMeta = {};
-			this.payees = {};
-			this.scheduledTransactions = [];
-			this.hasIngestedRealData = false;
-			this.isInitialBackfillComplete = false;
-			this.recentlyEditedBudgets.clear();
-			this.pendingOrphanPruneBudgetId = incomingId;
-			await this.loadSessionState(incomingId);
-			this.saveSessionState(incomingId);
-
-			// Render immediately from Dexie cache if this budget was previously loaded
-			budgetRepository.clearInMemoryState();
-			await budgetRepository.refreshAllFromDB();
-			this.onBudgetSwitched?.();
+			await this.switchActiveBudget(incomingId, {
+				requestFreshData: false,
+				setLoadingStatus: false
+			});
 		}
 
 		// Update session state — prefer budgetVersionId as the canonical stored ID so it always
 		// matches what extractBudgetVersionFromPage() returns (the URL/version UUID).
 		const idToStore = budgetVersionId || budgetId;
 		if (idToStore) {
-			this.activeBudgetId = idToStore;
+			if (this._activeBudgetId !== idToStore) {
+				this._activeBudgetId = idToStore;
+			}
 			this.saveSessionState(idToStore);
 		}
 		if (budgetVersionId) this.activeBudgetVersionId = budgetVersionId;
@@ -828,7 +964,9 @@ export class EmberSyncManager {
 			if (!t?.id) continue;
 			const isPending = t.source === 'Pending';
 			if (t.is_tombstone || isPending) {
-				txsToDelete.push(t.id);
+				if (existingTxsMap.has(t.id)) {
+					txsToDelete.push(t.id);
+				}
 				continue;
 			}
 
@@ -959,7 +1097,9 @@ export class EmberSyncManager {
 		for (const st of subtransactions) {
 			if (!st?.id) continue;
 			if (st.is_tombstone) {
-				subTxsToDelete.push(st.id);
+				if (existingSubTxsMap.has(st.id)) {
+					subTxsToDelete.push(st.id);
+				}
 				continue;
 			}
 
@@ -1015,6 +1155,7 @@ export class EmberSyncManager {
 			isFullSnapshot &&
 			(isBudgetSwitch || (Boolean(incomingId) && this.pendingOrphanPruneBudgetId === incomingId));
 		let hasDBChanges = false;
+		let clearedUndoQueueItems = false;
 
 		// Pre-load and diff scheduled transactions & subtransactions outside the 'rw' transaction
 		// so unchanged snapshots (e.g. ACTIVATED) skip write locks and redundant puts entirely.
@@ -1514,15 +1655,15 @@ export class EmberSyncManager {
 				}
 			}
 			if (isUndoRedo && pendingQueueItems.length > 0) {
-				const budgetItemIds = pendingQueueItems
-					.filter(
-						(item) =>
-							(!item.budget_id || item.budget_id === incomingId) && isBudgetAssignmentItem(item)
-					)
+				// Clear ALL pending/failed sync_queue items for the active budget (assignments, targets,
+				// snoozes, notes, renames, hides, deletes) so stale mutations never overwrite undone state.
+				const undoClearIds = pendingQueueItems
+					.filter((item) => !item.budget_id || item.budget_id === incomingId)
 					.map((item) => item.id)
 					.filter((id): id is number => id !== undefined);
-				if (budgetItemIds.length > 0) {
-					await db.sync_queue.bulkDelete(budgetItemIds);
+				if (undoClearIds.length > 0) {
+					await db.sync_queue.bulkDelete(undoClearIds);
+					clearedUndoQueueItems = true;
 				}
 			}
 
@@ -1629,11 +1770,11 @@ export class EmberSyncManager {
 					if (isDelta) tombstonedGroupIds.push(group.id);
 					continue;
 				}
-				if (group.internal_name) continue; // skip YNAB system groups
+				if (group.internal_name) continue; // skip YNAB system groups (including MasterCategory/__DebtPayment__)
 
-				const pendingName = pendingGroupRenameMap.get(group.id);
-				const pendingHidden = pendingGroupHiddenMap.get(group.id);
-				const isPendingDelete = pendingGroupDeletedSet.has(group.id);
+				const pendingName = !isUndoRedo ? pendingGroupRenameMap.get(group.id) : undefined;
+				const pendingHidden = !isUndoRedo ? pendingGroupHiddenMap.get(group.id) : undefined;
+				const isPendingDelete = !isUndoRedo && pendingGroupDeletedSet.has(group.id);
 
 				groupsToPut.push({
 					group_id: group.id,
@@ -1646,8 +1787,13 @@ export class EmberSyncManager {
 			}
 
 			if (tombstonedGroupIds.length > 0) {
-				await db.category_groups.bulkDelete(tombstonedGroupIds);
-				hasDBChanges = true;
+				const scopedGroupIds = (await db.category_groups.bulkGet(tombstonedGroupIds))
+					.filter((g): g is CategoryGroup => !!g && (!g.budget_id || g.budget_id === incomingId))
+					.map((g) => g.group_id);
+				if (scopedGroupIds.length > 0) {
+					await db.category_groups.bulkDelete(scopedGroupIds);
+					hasDBChanges = true;
+				}
 			}
 
 			// ── 2. Categories (be_subcategories) ──────────────────────────────
@@ -1684,11 +1830,18 @@ export class EmberSyncManager {
 					continue;
 				}
 
+				const rawCatType = typeof cat.type === 'string' ? cat.type : '';
+				const resolvedCatType =
+					rawCatType === 'DEBT' || rawCatType === 'creditCardPayment' || Boolean(cat.entities_account_id)
+						? 'creditCardPayment'
+						: rawCatType || undefined;
+
 				const catRecord: Category = {
 					category_id: cat.id,
 					budget_id: incomingId,
 					name: cat.name || 'Unnamed Category',
 					group_id: cat.entities_master_category_id,
+					...(resolvedCatType ? { type: resolvedCatType } : {}),
 					hidden: !!cat.is_hidden,
 					deleted: false,
 					goal_type: cat.goal_type || null,
@@ -1708,25 +1861,27 @@ export class EmberSyncManager {
 					sort_order: cat.sortable_index ?? null
 				};
 
-				const pendingName = pendingCatRenameMap.get(cat.id);
-				if (pendingName !== undefined) catRecord.name = pendingName;
-				const pendingHidden = pendingCatHiddenMap.get(cat.id);
-				if (pendingHidden !== undefined) catRecord.hidden = pendingHidden;
-				if (pendingCatDeletedSet.has(cat.id)) catRecord.deleted = true;
-				if (pendingCatNoteMap.has(cat.id)) catRecord.note = pendingCatNoteMap.get(cat.id) ?? null;
+				if (!isUndoRedo) {
+					const pendingName = pendingCatRenameMap.get(cat.id);
+					if (pendingName !== undefined) catRecord.name = pendingName;
+					const pendingHidden = pendingCatHiddenMap.get(cat.id);
+					if (pendingHidden !== undefined) catRecord.hidden = pendingHidden;
+					if (pendingCatDeletedSet.has(cat.id)) catRecord.deleted = true;
+					if (pendingCatNoteMap.has(cat.id)) catRecord.note = pendingCatNoteMap.get(cat.id) ?? null;
 
-				const pendingTarget = pendingTargetMap.get(cat.id);
-				if (pendingTarget) {
-					catRecord.goal_type = pendingTarget.goal_type ?? null;
-					catRecord.goal_target = pendingTarget.goal_target ?? null;
-					catRecord.goal_target_month = pendingTarget.goal_target_month ?? null;
-					catRecord.goal_needs_whole_amount = pendingTarget.goal_needs_whole_amount ?? null;
-					catRecord.goal_cadence = pendingTarget.goal_cadence ?? null;
-					catRecord.goal_cadence_frequency = pendingTarget.goal_cadence_frequency ?? null;
-					catRecord.goal_day = pendingTarget.goal_day ?? null;
-					if (pendingTarget.goal_created_on !== undefined) {
-						catRecord.goal_created_on = pendingTarget.goal_created_on;
-						catRecord.goal_creation_month = pendingTarget.goal_created_on;
+					const pendingTarget = pendingTargetMap.get(cat.id);
+					if (pendingTarget) {
+						catRecord.goal_type = pendingTarget.goal_type ?? null;
+						catRecord.goal_target = pendingTarget.goal_target ?? null;
+						catRecord.goal_target_month = pendingTarget.goal_target_month ?? null;
+						catRecord.goal_needs_whole_amount = pendingTarget.goal_needs_whole_amount ?? null;
+						catRecord.goal_cadence = pendingTarget.goal_cadence ?? null;
+						catRecord.goal_cadence_frequency = pendingTarget.goal_cadence_frequency ?? null;
+						catRecord.goal_day = pendingTarget.goal_day ?? null;
+						if (pendingTarget.goal_created_on !== undefined) {
+							catRecord.goal_created_on = pendingTarget.goal_created_on;
+							catRecord.goal_creation_month = pendingTarget.goal_created_on;
+						}
 					}
 				}
 
@@ -1734,8 +1889,13 @@ export class EmberSyncManager {
 			}
 
 			if (tombstonedCatIds.length > 0) {
-				await db.categories.bulkDelete(tombstonedCatIds);
-				hasDBChanges = true;
+				const scopedCatIds = (await db.categories.bulkGet(tombstonedCatIds))
+					.filter((c): c is Category => !!c && (!c.budget_id || c.budget_id === incomingId))
+					.map((c) => c.category_id);
+				if (scopedCatIds.length > 0) {
+					await db.categories.bulkDelete(scopedCatIds);
+					hasDBChanges = true;
+				}
 			}
 
 			if (groupsToPut.length > 0) {
@@ -2206,7 +2366,11 @@ export class EmberSyncManager {
 			if (txsToDelete.length > 0) {
 				await Promise.all([
 					db.transactions.bulkDelete(txsToDelete),
-					db.subtransactions.where('transaction_id').anyOf(txsToDelete).delete()
+					db.subtransactions
+						.where('transaction_id')
+						.anyOf(txsToDelete)
+						.filter((st) => !st.budget_id || st.budget_id === incomingId)
+						.delete()
 				]);
 				hasDBChanges = true;
 			}
@@ -2281,8 +2445,10 @@ export class EmberSyncManager {
 			);
 		}
 
-		// Refresh sync manager queue length if budget switch occurred
-		if (isBudgetSwitch) {
+		// Refresh sync manager queue length if budget switch occurred or undo/redo cleared queued items
+		if (clearedUndoQueueItems) {
+			(this.onQueueChanged ?? this.onBudgetSwitched)?.();
+		} else if (isBudgetSwitch) {
 			this.onBudgetSwitched?.();
 		}
 
