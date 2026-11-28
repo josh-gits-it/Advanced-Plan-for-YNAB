@@ -754,8 +754,9 @@ export class EmberSyncManager {
 		// (where both fields use the budget VERSION UUID). Comparing with budgetId alone caused a
 		// false "budget switch" on every page load, wiping the DB unnecessarily.
 		const incomingId = budgetVersionId || budgetId;
-		if (incomingId && this.activeSwitchPromise?.budgetId === incomingId) {
-			await this.activeSwitchPromise.promise;
+		const pendingSwitch = this.activeSwitchPromise;
+		if (incomingId && pendingSwitch && pendingSwitch.budgetId === incomingId) {
+			await pendingSwitch.promise;
 		}
 		const isBudgetSwitch = !!(
 			this._activeBudgetId &&
@@ -1832,7 +1833,9 @@ export class EmberSyncManager {
 
 				const rawCatType = typeof cat.type === 'string' ? cat.type : '';
 				const resolvedCatType =
-					rawCatType === 'DEBT' || rawCatType === 'creditCardPayment' || Boolean(cat.entities_account_id)
+					rawCatType === 'DEBT' ||
+					rawCatType === 'creditCardPayment' ||
+					Boolean(cat.entities_account_id)
 						? 'creditCardPayment'
 						: rawCatType || undefined;
 

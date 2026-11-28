@@ -1,8 +1,11 @@
 // app/src/extension/bridge/navigationAndDiagnostics.ts
 
 import {
+	type EmberOwner,
 	extractBudgetVersionFromPage,
 	getEmberOwner,
+	getErrorMessage,
+	getErrorStack,
 	getStoreService,
 	getTimestamp,
 	safeGet
@@ -157,7 +160,10 @@ export function refreshNativeRoute(): boolean {
 	return false;
 }
 
-export function findElementForTransaction(transactionId: string, owner: any): HTMLElement | null {
+export function findElementForTransaction(
+	transactionId: string,
+	owner: EmberOwner
+): HTMLElement | null {
 	const rows = document.querySelectorAll('.ynab-grid-body-row, .ynab-grid-row, tr');
 	const viewRegistry =
 		owner.lookup('-view-registry:main') || owner.lookup('service:-view-registry');
@@ -197,7 +203,7 @@ export function findElementForTransaction(transactionId: string, owner: any): HT
 	return null;
 }
 
-export function applySelectionAndScroll(owner: any, transactionId: string) {
+export function applySelectionAndScroll(owner: EmberOwner, transactionId: string) {
 	try {
 		const store = owner.lookup('service:store');
 		let txRecord: any = null;
@@ -285,7 +291,7 @@ export function applySelectionAndScroll(owner: any, transactionId: string) {
 	}
 }
 
-export function findTransactionRecord(transactionId: string, owner: any): any {
+export function findTransactionRecord(transactionId: string, owner: EmberOwner): unknown {
 	// 1. Try YNAB's native database/EntityManager (from budget service)
 	try {
 		const budgetService = owner.lookup('service:budget');
@@ -331,11 +337,22 @@ export function findTransactionRecord(transactionId: string, owner: any): any {
 	return null;
 }
 
-export function wrapTransactionForNativeJump(txRecord: any): any {
+export function wrapTransactionForNativeJump<T>(txRecord: T): T {
 	return txRecord;
 }
 
+let activeNavCheckTimers: Array<ReturnType<typeof setTimeout>> = [];
+let activeNavHighlightTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+function clearPendingNavigationTimers() {
+	for (const id of activeNavCheckTimers) clearTimeout(id);
+	activeNavCheckTimers = [];
+	for (const id of activeNavHighlightTimers) clearTimeout(id);
+	activeNavHighlightTimers = [];
+}
+
 export function navigateToTransaction(accountId: string, transactionId: string) {
+	clearPendingNavigationTimers();
 	console.log(
 		`[${getTimestamp()}] [Advanced Plan Bridge] navigateToTransaction called with accountId: "${accountId}", transactionId: "${transactionId}"`
 	);
@@ -361,20 +378,24 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 				const highlightTimers: Array<ReturnType<typeof setTimeout>> = [];
 				highlightIntervals.forEach((delay) => {
 					const timerId = setTimeout(() => {
-						const el = findElementForTransaction(transactionId, owner);
-						if (el && !(el as any).__highlighted) {
+						const el = findElementForTransaction(transactionId, owner) as
+							| (HTMLElement & { __highlighted?: boolean })
+							| null;
+						if (el && !el.__highlighted) {
 							highlightTimers.forEach((id) => clearTimeout(id));
-							(el as any).__highlighted = true;
+							activeNavHighlightTimers = [];
+							el.__highlighted = true;
 							const originalBg = el.style.backgroundColor;
 							el.style.transition = 'background-color 0.5s ease';
 							el.style.backgroundColor = TRANSACTION_HIGHLIGHT_BG;
 							setTimeout(() => {
 								el.style.backgroundColor = originalBg;
-								delete (el as any).__highlighted;
+								delete el.__highlighted;
 							}, 1500);
 						}
 					}, delay);
 					highlightTimers.push(timerId);
+					activeNavHighlightTimers.push(timerId);
 				});
 				return true;
 			}
@@ -437,9 +458,10 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 	// or fallback to custom selection if it never loads.
 	let jumpSuccessful = false;
 	const checkIntervals = [50, 150, 300, 450, 600, 800, 1000, 1500, 2000, 3000];
+	const checkTimers: Array<ReturnType<typeof setTimeout>> = [];
 
 	checkIntervals.forEach((delay) => {
-		setTimeout(() => {
+		const timerId = setTimeout(() => {
 			if (jumpSuccessful) return;
 
 			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Staggered check (${delay}ms)...`);
@@ -448,7 +470,10 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 					`[${getTimestamp()}] [Advanced Plan Bridge] Native jump succeeded at ${delay}ms!`
 				);
 				jumpSuccessful = true;
+				checkTimers.forEach((id) => clearTimeout(id));
+				activeNavCheckTimers = [];
 			} else if (delay === 3000) {
+				activeNavCheckTimers = [];
 				// Last resort fallback
 				console.warn(
 					`[${getTimestamp()}] [Advanced Plan Bridge] Native jump failed after 3000ms. Applying manual custom selection/scroll.`
@@ -456,6 +481,8 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 				applySelectionAndScroll(owner, transactionId);
 			}
 		}, delay);
+		checkTimers.push(timerId);
+		activeNavCheckTimers.push(timerId);
 	});
 }
 
@@ -537,10 +564,10 @@ export function runUndoRedoDiagnostic() {
 					}
 				} catch {}
 			});
-		} catch (registryErr: any) {
+		} catch (registryErr: unknown) {
 			console.log(
 				`[${getTimestamp()}] [Advanced Plan Diagnostic] Registry scan failed:`,
-				registryErr.message
+				getErrorMessage(registryErr)
 			);
 		}
 
@@ -572,17 +599,20 @@ export function runUndoRedoDiagnostic() {
 					title: btn.getAttribute('title'),
 					aria: btn.getAttribute('aria-label'),
 					disabledAttribute: btn.hasAttribute('disabled'),
-					disabledProperty: (btn as any).disabled
+					disabledProperty: (btn as HTMLButtonElement).disabled
 				}))
 			);
-		} catch (domErr: any) {
+		} catch (domErr: unknown) {
 			console.log(
 				`[${getTimestamp()}] [Advanced Plan Diagnostic] DOM button scan failed:`,
-				domErr.message
+				getErrorMessage(domErr)
 			);
 		}
-	} catch (err: any) {
-		console.error(`[${getTimestamp()}] [Advanced Plan Diagnostic] Diagnostic error:`, err.message);
+	} catch (err: unknown) {
+		console.error(
+			`[${getTimestamp()}] [Advanced Plan Diagnostic] Diagnostic error:`,
+			getErrorMessage(err)
+		);
 	}
 }
 
@@ -770,15 +800,15 @@ export function registerDevtoolsDiagnostics() {
 										break;
 									}
 								}
-							} catch (peekErr: any) {
-								console.log(`  - Failed to peek "${name}":`, peekErr.message);
+							} catch (peekErr: unknown) {
+								console.log(`  - Failed to peek "${name}":`, getErrorMessage(peekErr));
 							}
 						}
 					} else {
 						console.log('[DEBUG] Store service not found.');
 					}
-				} catch (e: any) {
-					console.error('[DEBUG] Read test failed:', e.message, e.stack);
+				} catch (e: unknown) {
+					console.error('[DEBUG] Read test failed:', getErrorMessage(e), getErrorStack(e));
 				}
 			}
 		}
@@ -1025,7 +1055,7 @@ export function registerDevtoolsDiagnostics() {
 			return;
 		}
 
-		const wrappedRecord = wrapTransactionForNativeJump(txRecord);
+		const wrappedRecord = wrapTransactionForNativeJump(txRecord) as Record<string, unknown>;
 		console.log('[TEST] wrappedRecord:', wrappedRecord);
 		console.log('[TEST] wrappedRecord.entityId:', wrappedRecord.entityId);
 		console.log('[TEST] wrappedRecord.accountId:', wrappedRecord.accountId);

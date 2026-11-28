@@ -14,6 +14,8 @@ import {
 	getDateWithoutTime,
 	getEmberOwner,
 	getEntitiesFromCollection,
+	getErrorMessage,
+	getErrorStack,
 	getRecordFromEm,
 	getStoreService,
 	getTimestamp,
@@ -66,8 +68,26 @@ const previousBudgetedValues = new Map<string, number>();
 const sessionEditedMcbs = new Set<string>();
 const lastUndoChangesetMovementIds = new Set<string>();
 const lastUndoChangesetMcbIds = new Set<string>();
+let txDeltaSeq = 0;
 
-function cacheBudgetedValues(mcbs: any[] | undefined, source?: string) {
+function hasTransactionDeltaEntities(
+	changedEntities: Record<string, unknown> | null | undefined
+): boolean {
+	if (!changedEntities || typeof changedEntities !== 'object') return false;
+	const txs = changedEntities.be_transactions;
+	const subtxs = changedEntities.be_subtransactions;
+	const groups = changedEntities.be_transaction_groups;
+	return (
+		(Array.isArray(txs) && txs.length > 0) ||
+		(Array.isArray(subtxs) && subtxs.length > 0) ||
+		(Array.isArray(groups) && groups.length > 0)
+	);
+}
+
+function cacheBudgetedValues(
+	mcbs: Array<{ id?: string; budgeted?: unknown }> | undefined,
+	source?: string
+) {
 	if (!mcbs || isPerformingNativeUndo || source === 'undo') return;
 	for (const mcb of mcbs) {
 		if (mcb && mcb.id && typeof mcb.budgeted === 'number') {
@@ -204,6 +224,9 @@ const OriginalXHR = window.XMLHttpRequest;
 				}
 
 				if (reqData) {
+					if (hasTransactionDeltaEntities(reqData.changed_entities)) {
+						txDeltaSeq++;
+					}
 					// Auto-tombstone money movements for native Undo/Redo requests
 					const didMutate = autoTombstoneMoneyMovements(reqData);
 
@@ -286,10 +309,10 @@ const OriginalXHR = window.XMLHttpRequest;
 									JSON.stringify(bk)
 								);
 							}
-						} catch (bkErr: any) {
+						} catch (bkErr: unknown) {
 							console.warn(
 								`[${getTimestamp()}] [Advanced Plan Bridge] Failed to log _budgetKnowledge on XHR load:`,
-								bkErr.message
+								getErrorMessage(bkErr)
 							);
 						}
 					}
@@ -459,6 +482,9 @@ const OriginalFetch = window.fetch;
 				}
 
 				if (reqData) {
+					if (hasTransactionDeltaEntities(reqData.changed_entities)) {
+						txDeltaSeq++;
+					}
 					// Auto-tombstone money movements for native Undo/Redo requests
 					const didMutate = autoTombstoneMoneyMovements(reqData);
 
@@ -712,9 +738,9 @@ function getRecentMovesData(): any {
 		let activeUserId = null;
 		try {
 			const userSvc =
-				owner.lookup('service:user') ||
-				owner.lookup('service:ynab-user') ||
-				owner.lookup('service:session');
+				owner?.lookup('service:user') ||
+				owner?.lookup('service:ynab-user') ||
+				owner?.lookup('service:session');
 			const activeUser = userSvc?.user || userSvc?.currentUser;
 			const activeUserName = getPropertyValue(activeUser, 'name') || activeUser?.userName;
 			const activeUserIdVal = getPropertyValue(activeUser, 'id');
@@ -747,16 +773,14 @@ function getRecentMovesData(): any {
 			members: memberMap,
 			activeUserId: activeUserId
 		};
-	} catch (e: any) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Error in getRecentMovesData:`,
-			e.message
-		);
-		return { error: e.message };
+	} catch (e: unknown) {
+		const msg = getErrorMessage(e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in getRecentMovesData:`, msg);
+		return { error: msg };
 	}
 }
 
-function serializeEmberModel(model: any, fields: string[]): any {
+function serializeEmberModel(model: unknown, fields: string[]): Record<string, any> {
 	const obj: Record<string, any> = {};
 	fields.forEach((field) => {
 		try {
@@ -864,10 +888,10 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 					bodyDeviceKnowledge = reqData.starting_device_knowledge;
 				}
 			}
-		} catch (e: any) {
+		} catch (e: unknown) {
 			console.warn(
 				`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse request body for sync type:`,
-				e.message
+				getErrorMessage(e)
 			);
 		}
 	}
@@ -1015,6 +1039,9 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 		}
 		transactions = mergeEntityArrays(transactions, reqTxs);
 		subtransactions = mergeEntityArrays(subtransactions, reqSubtxs);
+	}
+	if (transactions.length > 0 || subtransactions.length > 0) {
+		txDeltaSeq++;
 	}
 
 	const payees = entities.be_payees || [];
@@ -1452,7 +1479,7 @@ function scrapeEmberMemory(em: any, includeTransactions = true): any {
 
 // ─── Server Object Collection (SOC) Reconciliation ────────────────────────────
 
-let socReconcileTimer: any = null;
+let socReconcileTimer: ReturnType<typeof setTimeout> | null = null;
 let socRetryCount = 0;
 let lastSocReconciledBudget = '';
 let lastSocReconciledFingerprint = '';
@@ -1570,7 +1597,7 @@ function scrapeServerObjectCollections(em: any, includeTransactions = true): any
 			syncType: 'backfill',
 			source: 'ember_soc_reconcile'
 		};
-	} catch (e: any) {
+	} catch (e: unknown) {
 		console.warn(
 			`[${getTimestamp()}] [Advanced Plan Bridge] scrapeServerObjectCollections failed:`,
 			e
@@ -1638,8 +1665,8 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
 		const deviceKnowledge =
 			em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
-		const txFingerprint = `${currentBudget}:${txSocCount}:${txLiveCount}:${subTxSocCount}:${subTxLiveCount}:${serverKnowledge}:${deviceKnowledge}`;
-		const socFingerprint = `${socCount}:${catCount}:${txFingerprint}`;
+		const txFingerprint = `${currentBudget}:${txSocCount}:${txLiveCount}:${subTxSocCount}:${subTxLiveCount}:${txDeltaSeq}`;
+		const socFingerprint = `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}:${deviceKnowledge}`;
 
 		socRetryCount = 0;
 
@@ -1669,10 +1696,10 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			type: 'BUDGET_DATA_RESPONSE',
 			payload
 		});
-	} catch (e: any) {
+	} catch (e: unknown) {
 		console.warn(
 			`[${getTimestamp()}] [Advanced Plan Bridge] triggerSocReconciliation error:`,
-			e.message
+			getErrorMessage(e)
 		);
 	}
 }
@@ -1690,7 +1717,7 @@ let notifyUndoRedoState: ((source: string) => void) | null = null;
 let undoRedoScrapeTimer: ReturnType<typeof setTimeout> | null = null;
 let isPerformingNativeUndo = false;
 let isInsideUrmUndo = false;
-let nativeUndoTimer: any = null;
+let nativeUndoTimer: ReturnType<typeof setTimeout> | null = null;
 
 function clearNativeUndoState() {
 	isPerformingNativeUndo = false;
@@ -1861,6 +1888,7 @@ function resetBudgetPartitionBridgeState(nextBudgetId: string) {
 	sessionEditedMcbs.clear();
 	lastUndoChangesetMovementIds.clear();
 	lastUndoChangesetMcbIds.clear();
+	txDeltaSeq = 0;
 }
 
 async function triggerBackfill() {
@@ -2013,10 +2041,10 @@ function hookUndoRedoManager(urm: any) {
 							payload: { canUndo, canRedo }
 						});
 					}
-				} catch (e: any) {
+				} catch (e: unknown) {
 					console.warn(
 						`[${getTimestamp()}] [Advanced Plan Bridge] notify async handler failed:`,
-						e.message
+						getErrorMessage(e)
 					);
 				}
 			}, delay);
@@ -2036,10 +2064,10 @@ function hookUndoRedoManager(urm: any) {
 							forwardCatalogResponse(extracted, '', source);
 						}
 					}
-				} catch (e: any) {
+				} catch (e: unknown) {
 					console.warn(
 						`[${getTimestamp()}] [Advanced Plan Bridge] Undo/Redo Ember scrape failed:`,
-						e.message
+						getErrorMessage(e)
 					);
 				}
 			}, 150);
@@ -2059,7 +2087,8 @@ function hookUndoRedoManager(urm: any) {
 					lastUndoChangesetMcbIds.clear();
 					try {
 						const stack = (this as any)?._undoStack;
-						const topChangeSet = Array.isArray(stack) && stack.length > 0 ? stack[stack.length - 1] : null;
+						const topChangeSet =
+							Array.isArray(stack) && stack.length > 0 ? stack[stack.length - 1] : null;
 						const changes = topChangeSet?.changes;
 						if (Array.isArray(changes)) {
 							for (const ch of changes) {
@@ -2081,6 +2110,9 @@ function hookUndoRedoManager(urm: any) {
 									} else if (eId.startsWith('mcb/')) {
 										lastUndoChangesetMcbIds.add(eId);
 									}
+									if (eType.includes('transaction')) {
+										txDeltaSeq++;
+									}
 								}
 							}
 						}
@@ -2091,6 +2123,32 @@ function hookUndoRedoManager(urm: any) {
 					methodName === 'initialize' ||
 					(methodName === 'closeChangeSet' && !isInsideUrmUndo)
 				) {
+					if (methodName === 'redo') {
+						try {
+							const redoStack = (this as any)?._redoStack;
+							const topRedo =
+								Array.isArray(redoStack) && redoStack.length > 0
+									? redoStack[redoStack.length - 1]
+									: null;
+							const changes = topRedo?.changes;
+							if (Array.isArray(changes)) {
+								for (const ch of changes) {
+									const entity = ch?.entity || ch?.newEntity || ch?.oldEntity || ch;
+									const eType = String(
+										ch?.entityType ||
+											ch?.type ||
+											entity?.entityType ||
+											entity?.constructor?.name ||
+											''
+									).toLowerCase();
+									if (eType.includes('transaction')) {
+										txDeltaSeq++;
+										break;
+									}
+								}
+							}
+						} catch {}
+					}
 					clearNativeUndoState();
 				}
 				let res: any;
@@ -2109,12 +2167,12 @@ function hookUndoRedoManager(urm: any) {
 							);
 							notify(methodName, this);
 						},
-						(err: any) => {
+						(err: unknown) => {
 							if (methodName === 'undo') isInsideUrmUndo = false;
 							console.error(
 								`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} rejected:`,
-								err.message,
-								err.stack
+								getErrorMessage(err),
+								getErrorStack(err)
 							);
 							notify(methodName, this);
 						}
@@ -2197,10 +2255,10 @@ function hookRouterTransitions() {
 			routerHooked = true;
 			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Hooked router routeDidChange event`);
 		}
-	} catch (e: any) {
+	} catch (e: unknown) {
 		console.error(
 			`[${getTimestamp()}] [Advanced Plan Bridge] hookRouterTransitions error:`,
-			e.message
+			getErrorMessage(e)
 		);
 	}
 }
@@ -2232,11 +2290,11 @@ function tryHookUndoRedo() {
 			return;
 		}
 		hookUndoRedoManager(urm);
-	} catch (e: any) {
+	} catch (e: unknown) {
 		console.error(
 			`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo error:`,
-			e.message,
-			e.stack
+			getErrorMessage(e),
+			getErrorStack(e)
 		);
 	}
 }
@@ -2456,7 +2514,11 @@ function handleApplyNativeBatchWrite(payload: any) {
 						if (!isSafeEntityId(rawCategoryId)) {
 							throw new Error(`Invalid category/group entity ID for "${type}"`);
 						}
-					} else if (rawCategoryId !== undefined && rawCategoryId !== null && rawCategoryId !== '') {
+					} else if (
+						rawCategoryId !== undefined &&
+						rawCategoryId !== null &&
+						rawCategoryId !== ''
+					) {
 						if (!isSafeEntityId(rawCategoryId)) {
 							throw new Error(`Invalid entity ID for "${type}"`);
 						}
@@ -2525,10 +2587,10 @@ function handleApplyNativeBatchWrite(payload: any) {
 								} else {
 									bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
 								}
-							} catch (e: any) {
+							} catch (e: unknown) {
 								console.warn(
 									`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`,
-									e.message
+									getErrorMessage(e)
 								);
 							}
 						}
@@ -2918,7 +2980,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							if (budgetSvc && typeof budgetSvc.deleteCategory === 'function') {
 								try {
 									budgetSvc.deleteCategory(cat);
-								} catch (e: any) {
+								} catch (e: unknown) {
 									console.warn(
 										`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed, marking tombstone:`,
 										e
@@ -3013,7 +3075,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							if (budgetSvc && typeof budgetSvc.deleteCategory === 'function') {
 								try {
 									budgetSvc.deleteCategory(group);
-								} catch (e: any) {
+								} catch (e: unknown) {
 									console.warn(
 										`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed for group, marking tombstone:`,
 										e
@@ -3039,13 +3101,13 @@ function handleApplyNativeBatchWrite(payload: any) {
 							);
 						}
 					}
-				} catch (itemErr: any) {
-					const errMsg = itemErr?.message || String(itemErr);
+				} catch (itemErr: unknown) {
+					const errMsg = getErrorMessage(itemErr);
 					itemErrors.push(errMsg);
 					failedItems.push({ index: itemIndex, error: errMsg });
 					console.warn(
 						`[${getTimestamp()}] [Advanced Plan Bridge] Item write error in batch (${payload?.type}):`,
-						itemErr?.message || itemErr
+						errMsg
 					);
 				}
 			}
@@ -3197,23 +3259,24 @@ function handleApplyNativeBatchWrite(payload: any) {
 					}
 				});
 			}
-		} catch (ackErr: any) {
+		} catch (ackErr: unknown) {
 			console.warn(
 				`[${getTimestamp()}] [Advanced Plan Bridge] Non-fatal post-write readback warning:`,
-				ackErr?.message || ackErr
+				getErrorMessage(ackErr)
 			);
 		}
-	} catch (e: any) {
+	} catch (e: unknown) {
+		const errMsg = getErrorMessage(e);
 		console.error(
 			`[${getTimestamp()}] [Advanced Plan Bridge] Error in handleApplyNativeBatchWrite:`,
-			e.message,
-			e.stack
+			errMsg,
+			getErrorStack(e)
 		);
 		if (batchId) {
 			bridgePostMessage({
 				namespace: NAMESPACE,
 				type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
-				payload: { batchId, error: e.message }
+				payload: { batchId, error: errMsg }
 			});
 		}
 	}
@@ -3430,10 +3493,10 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 			clearNativeUndoState();
 			return true;
 		}
-	} catch (e: any) {
+	} catch (e: unknown) {
 		console.warn(
 			`[${getTimestamp()}] [Advanced Plan Bridge] Error in autoTombstoneMoneyMovements:`,
-			e.message
+			getErrorMessage(e)
 		);
 	}
 	return false;
@@ -3505,7 +3568,8 @@ window.addEventListener('message', (event) => {
 				return;
 			}
 		}
-		const newBudgetId = (isValidBudgetId(rawBudgetId) ? rawBudgetId : '') || extractBudgetVersionFromPage();
+		const newBudgetId =
+			(isValidBudgetId(rawBudgetId) ? rawBudgetId : '') || extractBudgetVersionFromPage();
 		if (newBudgetId && isValidBudgetId(newBudgetId)) {
 			if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
 				console.log(
@@ -3557,10 +3621,10 @@ window.addEventListener('message', (event) => {
 				}
 				urm.undo();
 			}
-		} catch (e: any) {
+		} catch (e: unknown) {
 			console.error(
 				`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native undo:`,
-				e.message
+				getErrorMessage(e)
 			);
 		}
 	} else if (type === 'TRIGGER_NATIVE_REDO') {
@@ -3591,10 +3655,10 @@ window.addEventListener('message', (event) => {
 				}
 				urm.redo();
 			}
-		} catch (e: any) {
+		} catch (e: unknown) {
 			console.error(
 				`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native redo:`,
-				e.message
+				getErrorMessage(e)
 			);
 		}
 	} else if (type === 'GET_RECENT_MOVES') {
