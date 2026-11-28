@@ -455,7 +455,14 @@ describe('computeUnifiedTargetStatus', () => {
 		expect(underfunded.percent).toBe(25);
 		expect(getAvailablePillClass(50, underfunded, false)).toBe('cautious goal');
 		expect(
-			calculateAutoAssignEngine('cat-cc', '2026-03-01', 'underfunded', [ccPayoffCat], budgets, budgets)
+			calculateAutoAssignEngine(
+				'cat-cc',
+				'2026-03-01',
+				'underfunded',
+				[ccPayoffCat],
+				budgets,
+				budgets
+			)
 		).toBe(150);
 
 		// On-track month with remaining debt balance: on track but not fully paid off yet, and not overfunded
