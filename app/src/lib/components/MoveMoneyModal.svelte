@@ -59,7 +59,9 @@
 	}
 
 	let parsedAmount = $derived(parseAmount(amountInput));
-	let isValid = $derived(parsedAmount !== null && parsedAmount > 0 && !!selectedTargetId);
+	let isValid = $derived(
+		parsedAmount !== null && roundToCent(parsedAmount) > 0 && !!selectedTargetId
+	);
 
 	// Get available balance for a category in sourceMonth
 	function getCategoryBalance(catId: string): number {
@@ -177,10 +179,11 @@
 	// Submit money movement
 	async function handleMoveSubmit() {
 		if (!isValid || !parsedAmount || !selectedTargetId || isSubmitting) return;
+		const amountToMove = roundToCent(parsedAmount);
+		if (amountToMove <= 0) return;
 
 		try {
 			isSubmitting = true;
-			const amountToMove = parsedAmount;
 
 			const currentSourceBudgeted =
 				budgetLookupMap.get(`${sourceCategoryId}_${sourceMonth}`)?.budgeted ?? 0;
@@ -282,6 +285,7 @@
 	function handleComboboxKeyDown(e: KeyboardEvent) {
 		if (e.key === 'Escape') {
 			e.preventDefault();
+			e.stopPropagation();
 			if (isDropdownOpen) {
 				isDropdownOpen = false;
 			} else {

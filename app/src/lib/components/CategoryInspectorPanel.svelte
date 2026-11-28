@@ -2,10 +2,16 @@
 	import { slide } from 'svelte/transition';
 	import { ArrowRight, Calendar, Target, X } from '@lucide/svelte';
 	import { type Category } from '$lib/db';
-	import { formatCurrencyWithSymbol, formatMonthHeader, parseCategoryNote } from '$lib/utils';
+	import {
+		formatCurrencyWithSymbol,
+		formatMonthHeader,
+		getCurrencyFormat,
+		parseCategoryNote
+	} from '$lib/utils';
 	import {
 		autoResize,
 		getAvailablePillClass,
+		getOrdinal,
 		getProgressPiePath,
 		getTargetInspectorTexts as getTargetInspectorTextsEngine,
 		parseTargetAmount,
@@ -626,7 +632,7 @@
 																<div class="input-wrapper">
 																	<span
 																		class="currency-symbol mr-1 font-medium text-[var(--labelSecondary,#94a3b8)] select-none"
-																		>$</span
+																		>{getCurrencyFormat().currency_symbol}</span
 																	>
 																	<input
 																		class="ember-text-field ember-view tabular-nums"
@@ -710,15 +716,7 @@
 																	>
 																		<option value={null}>Last Day of Month</option>
 																		{#each Array.from({ length: 31 }, (_, i) => 31 - i) as d (d)}
-																			<option value={d}
-																				>{d}{d === 1
-																					? 'st'
-																					: d === 2
-																						? 'nd'
-																						: d === 3
-																							? 'rd'
-																							: 'th'}</option
-																			>
+																			<option value={d}>{getOrdinal(d)}</option>
 																		{/each}
 																	</select>
 																</div>

@@ -231,8 +231,8 @@
 							>
 							<input
 								id="groupTargetAmount"
-								type="number"
-								step="0.01"
+								type="text"
+								inputmode="decimal"
 								bind:value={groupTargetAmountInput}
 								disabled={isSavingTarget}
 								onkeydown={async (e) => {
@@ -245,7 +245,7 @@
 												targetAmount:
 													groupTargetTypeInput === 'none'
 														? null
-														: evaluateMathExpression(groupTargetAmountInput) || 0
+														: evaluateMathExpression(String(groupTargetAmountInput ?? '')) || 0
 											});
 											await new Promise((resolve) => setTimeout(resolve, 150));
 											editingGroupTarget = false;
@@ -272,7 +272,7 @@
 										targetAmount:
 											groupTargetTypeInput === 'none'
 												? null
-												: evaluateMathExpression(groupTargetAmountInput) || 0
+												: evaluateMathExpression(String(groupTargetAmountInput ?? '')) || 0
 									});
 									await new Promise((resolve) => setTimeout(resolve, 150));
 									editingGroupTarget = false;
