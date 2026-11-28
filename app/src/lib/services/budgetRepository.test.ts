@@ -173,11 +173,15 @@ describe('scheduled transaction advancement and occurrence synthesis', () => {
 		// Exact multiple hits target date directly
 		expect(advanceOccurrenceToDate('2020-01-01', 'Weekly', '2026-05-20')).toBe('2026-05-20');
 
-		// EveryOtherWeek (14d) & EveryFourWeeks (28d)
+		// EveryOtherWeek (14d) & EveryFourWeeks (28d): 2024 is a leap year (865 days from 2024-01-01 to 2026-05-15)
+		// 62 * 14 = 31 * 28 = 868 days -> 2026-05-18; shifted by 14 days (2024-01-15) -> 2026-06-01
 		expect(advanceOccurrenceToDate('2024-01-01', 'EveryOtherWeek', '2026-05-15')).toBe(
 			'2026-05-18'
 		);
 		expect(advanceOccurrenceToDate('2024-01-01', 'EveryFourWeeks', '2026-05-15')).toBe(
+			'2026-05-18'
+		);
+		expect(advanceOccurrenceToDate('2024-01-15', 'EveryFourWeeks', '2026-05-15')).toBe(
 			'2026-06-01'
 		);
 	});
