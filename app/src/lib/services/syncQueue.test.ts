@@ -53,7 +53,9 @@ vi.mock('../db', () => ({
 			}),
 			bulkDelete: vi.fn(async (ids: number[]) => {
 				const idSet = new Set(ids);
-				mockState.syncQueue = mockState.syncQueue.filter((i) => i.id === undefined || !idSet.has(i.id));
+				mockState.syncQueue = mockState.syncQueue.filter(
+					(i) => i.id === undefined || !idSet.has(i.id)
+				);
 			})
 		}
 	},
