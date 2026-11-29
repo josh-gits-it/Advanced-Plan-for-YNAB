@@ -828,6 +828,67 @@ class SyncManager {
 	}
 
 	/**
+	 * Batches multiple category note mutations into a single atomic Dexie transaction
+	 * and sync queue pass to avoid N+1 transactions during group operations.
+	 */
+	async bulkUpdateNotes(
+		updates: Array<{ categoryId: string; note: string | null; categoryName: string }>
+	): Promise<void> {
+		if (updates.length === 0) return;
+
+		this.addLog(`Local write: Queueing ${updates.length} category note updates to YNAB`, 'info');
+		const currentBudgetId = emberSync.activeBudgetId || undefined;
+
+		// 1. Optimistic in-memory updates
+		for (const u of updates) {
+			budgetRepository.optimisticUpdateCategoryNote(u.categoryId, u.note);
+		}
+
+		// 2. Persist all category notes and sync_queue items inside a single atomic transaction
+		await db.transaction('rw', [db.sync_queue, db.categories], async () => {
+			const existingCats = await db.categories.bulkGet(updates.map((u) => u.categoryId));
+			const catsToPut: Category[] = [];
+			for (let i = 0; i < updates.length; i++) {
+				const cat = existingCats[i];
+				if (cat && (!currentBudgetId || !cat.budget_id || cat.budget_id === currentBudgetId)) {
+					cat.note = updates[i].note;
+					catsToPut.push(cat);
+				}
+			}
+			if (catsToPut.length > 0) {
+				await db.categories.bulkPut(catsToPut);
+			}
+
+			for (const u of updates) {
+				await this.upsertPendingQueueItem(
+					u.categoryId,
+					'note',
+					currentBudgetId,
+					(existingItem) => {
+						existingItem.note = u.note;
+						existingItem.operation_type = 'note';
+					},
+					() => ({
+						budget_id: currentBudgetId,
+						category_id: u.categoryId,
+						month: 'note',
+						operation_type: 'note',
+						note: u.note,
+						status: 'pending',
+						timestamp: Date.now()
+					})
+				);
+			}
+		});
+
+		await this.updateQueueLength();
+
+		if (this._isOnline) {
+			this.startSyncWorker();
+		}
+	}
+
+	/**
 	 * Instantly queues a month note mutation in the sync queue.
 	 * Collapses/overwrites existing pending month notes for the month.
 	 */

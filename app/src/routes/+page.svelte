@@ -21,7 +21,8 @@
 		type CompanionSettings,
 		type GroupCompanionSettings,
 		evaluateMathExpression,
-		getTodayDateStr
+		getTodayDateStr,
+		getTrailing12Months
 	} from '$lib/utils';
 
 	import { emberSync } from '$lib/services/emberSync.svelte';
@@ -341,10 +342,33 @@
 		}
 
 		const map = new Map<string, MonthlyBudget>(rawMonthlyBudgetsMap);
-		// Sort visible months chronologically for balance rollover propagation
-		const sortedMonths = [...allMonths].sort((a, b) => a.localeCompare(b));
+		// Start propagation at the earliest month present in scheduled sums and only scan
+		// categories that actually have scheduled transactions.
+		let earliestSchedMonth = '';
+		const scheduledCatIds = new Set<string>();
+		for (const key of scheduledCategoryMonthSums.keys()) {
+			const sepIdx = key.lastIndexOf('_');
+			if (sepIdx <= 0) continue;
+			const catId = key.slice(0, sepIdx);
+			const month = key.slice(sepIdx + 1);
+			scheduledCatIds.add(catId);
+			if (!earliestSchedMonth || month < earliestSchedMonth) {
+				earliestSchedMonth = month;
+			}
+		}
+		if (!earliestSchedMonth || scheduledCatIds.size === 0) {
+			return map;
+		}
+
+		const sortedMonths = allMonths
+			.filter((m) => m >= earliestSchedMonth)
+			.sort((a, b) => a.localeCompare(b));
+		if (sortedMonths.length === 0) {
+			return map;
+		}
 
 		for (const c of categories) {
+			if (!scheduledCatIds.has(c.category_id)) continue;
 			let prevRawBalance = 0;
 			let prevAdj = 0;
 			let isFirstMonth = true;
@@ -1547,15 +1571,6 @@
 		return evaluateMathExpression(currentExpression);
 	});
 
-	let liveCalculationError = $derived.by(() => {
-		if (!currentExpression) return false;
-		if (/[+\-*/]/.test(currentExpression)) {
-			const res = evaluateMathExpression(currentExpression);
-			return res === null || isNaN(res);
-		}
-		return false;
-	});
-
 	let isMathModeActive = $derived.by(() => {
 		if (!activeEditingCell || !currentExpression) return false;
 		// Ignore simple positive/negative numbers
@@ -2235,6 +2250,57 @@
 		}
 
 		return mappedVisible;
+	});
+
+	let groupTotalsMap = $derived.by(() => {
+		const map = new Map<
+			string,
+			{
+				budgeted: number;
+				activity: number;
+				balance: number;
+				hasSchedActivity: boolean;
+				hasSchedAvailable: boolean;
+			}
+		>();
+		const schedEnabled = settingsService.enableScheduledInActivity;
+		for (const group of gridData) {
+			for (const mStr of visibleMonths) {
+				let budgeted = 0;
+				let activity = 0;
+				let balance = 0;
+				let hasSchedActivity = false;
+				let hasSchedAvailable = false;
+				for (const r of group.summaryRows) {
+					const b = r.budgets[mStr];
+					if (b) {
+						budgeted += b.budgeted;
+						activity += b.activity;
+						balance += b.balance;
+
+						if (schedEnabled) {
+							const key = `${r.category.category_id}_${mStr}`;
+							if ((scheduledCategoryMonthSums.get(key) || 0) !== 0) {
+								hasSchedActivity = true;
+							}
+							const rawB = rawMonthlyBudgetsMap.get(key);
+							const rawBalance = rawB ? rawB.balance : 0;
+							if (Math.abs(b.balance - rawBalance) > 0.001) {
+								hasSchedAvailable = true;
+							}
+						}
+					}
+				}
+				map.set(`${group.group.group_id}_${mStr}`, {
+					budgeted,
+					activity,
+					balance,
+					hasSchedActivity,
+					hasSchedAvailable
+				});
+			}
+		}
+		return map;
 	});
 
 	let visibleCategoryIds = $derived.by(() => {
@@ -2934,6 +3000,22 @@
 		await applyGroupBudgetAndDistribute(groupId, month, initialAmount, groupName);
 	}
 
+	function getInMemoryAverageSpending(categoryId: string, month: string): number {
+		const trailingMonths = getTrailing12Months(month);
+		let sum = 0;
+		let count = 0;
+		for (const m of trailingMonths) {
+			const b = rawMonthlyBudgetsMap.get(`${categoryId}_${m}`) as
+				| (MonthlyBudget & { _syntheticFutureRollover?: boolean })
+				| undefined;
+			if (b && !b._syntheticFutureRollover) {
+				sum += typeof b.activity === 'number' ? Math.max(0, -b.activity) : 0;
+				count++;
+			}
+		}
+		return count === 0 ? 0 : roundToCent(sum / count);
+	}
+
 	async function disableGroupBudget(groupId: string, month: string, groupName: string) {
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
@@ -2944,6 +3026,8 @@
 		);
 
 		const searchMonth = month.slice(0, 7); // YYYY-MM
+		const noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }> =
+			[];
 
 		for (const cat of groupCats) {
 			const parsed = parseCategoryNote(cat.note);
@@ -2951,8 +3035,18 @@
 			parsed.settings.events = parsed.settings.events.filter((e) => e.month !== searchMonth);
 			parsed.settings.events.push({ type: 'disabled', month: searchMonth });
 
-			const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings);
-			await syncManager.updateNote(cat.category_id, combinedNote || null, cat.name);
+			const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings) || null;
+			if (combinedNote !== (cat.note ?? null)) {
+				noteUpdates.push({
+					categoryId: cat.category_id,
+					note: combinedNote,
+					categoryName: cat.name
+				});
+			}
+		}
+
+		if (noteUpdates.length > 0) {
+			await syncManager.bulkUpdateNotes(noteUpdates);
 		}
 
 		syncManager.addLog(
@@ -2972,7 +3066,7 @@
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
 
-		// Fetch current assignments, balances, and average spendings
+		// Compute current assignments, balances, and trailing average spendings from in-memory maps
 		const oldAssignments: number[] = [];
 		const balances: number[] = [];
 		const averageSpendings: number[] = [];
@@ -2981,9 +3075,7 @@
 			const budget = budgetLookupMap.get(`${cat.category_id}_${month}`);
 			oldAssignments.push(budget ? budget.budgeted : 0);
 			balances.push(budget ? budget.balance : 0);
-
-			const avg = await syncManager.getAverageSpending(cat.category_id, month);
-			averageSpendings.push(avg);
+			averageSpendings.push(getInMemoryAverageSpending(cat.category_id, month));
 		}
 
 		const oldTotal = oldAssignments.reduce((sum, a) => sum + a, 0);
@@ -2999,25 +3091,51 @@
 		}
 
 		const searchMonth = month.slice(0, 7); // YYYY-MM
+		const noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }> =
+			[];
 		for (const cat of groupCats) {
 			const parsed = parseCategoryNote(cat.note);
 
 			parsed.settings.events = parsed.settings.events.filter((e) => e.month !== searchMonth);
 			parsed.settings.events.push({ type: 'active', month: searchMonth, amount: totalGroupBudget });
 
-			const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings);
-			await syncManager.updateNote(cat.category_id, combinedNote || null, cat.name);
+			const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings) || null;
+			if (combinedNote !== (cat.note ?? null)) {
+				noteUpdates.push({
+					categoryId: cat.category_id,
+					note: combinedNote,
+					categoryName: cat.name
+				});
+			}
 		}
 
+		if (noteUpdates.length > 0) {
+			await syncManager.bulkUpdateNotes(noteUpdates);
+		}
+
+		const budgetUpdates: Array<{
+			categoryId: string;
+			month: string;
+			newBudgeted: number;
+			categoryName: string;
+		}> = [];
 		for (let i = 0; i < groupCats.length; i++) {
 			const cat = groupCats[i];
 			const newBudgeted = assignments[i];
-			const oldBudget = budgetLookupMap.get(`${cat.category_id}_${month}`);
-			const oldBudgeted = oldBudget ? oldBudget.budgeted : 0;
+			const oldBudgeted = oldAssignments[i];
 
 			if (Math.abs(newBudgeted - oldBudgeted) > 0.001) {
-				await syncManager.updateBudget(cat.category_id, month, newBudgeted, cat.name);
+				budgetUpdates.push({
+					categoryId: cat.category_id,
+					month,
+					newBudgeted,
+					categoryName: cat.name
+				});
 			}
+		}
+
+		if (budgetUpdates.length > 0) {
+			await syncManager.bulkUpdateBudgets(budgetUpdates);
 		}
 
 		syncManager.addLog(
@@ -3854,22 +3972,33 @@
 		return settingsMap;
 	});
 
-	let cellTargetStatusCache = $derived.by(() => {
-		void emberSync.activeBudgetId;
-		void categories;
-		void budgetLookupMap;
-		void groupCompanionSettingsMap;
-		return new Map<string, ReturnType<typeof computeCellTargetStatusEngine>>();
+	let cellTargetStatusMap = $derived.by(() => {
+		const map = new Map<string, ReturnType<typeof computeCellTargetStatusEngine>>();
+		for (const group of gridData) {
+			for (const row of group.rows) {
+				for (const mStr of visibleMonths) {
+					map.set(
+						`${row.category.category_id}_${mStr}`,
+						computeCellTargetStatusEngine(
+							row.category,
+							mStr,
+							categories,
+							budgetLookupMap,
+							groupCompanionSettingsMap
+						)
+					);
+				}
+			}
+		}
+		return map;
 	});
 
 	function getCellTargetStatus(category: Category, monthStr: string) {
 		const key = `${category.category_id}_${monthStr}`;
-		if (cellTargetStatusCache.has(key)) {
-			return cellTargetStatusCache.get(key) ?? null;
+		if (cellTargetStatusMap.has(key)) {
+			return cellTargetStatusMap.get(key) ?? null;
 		}
-		const result = computeCellTargetStatus(category, monthStr);
-		cellTargetStatusCache.set(key, result);
-		return result;
+		return computeCellTargetStatus(category, monthStr);
 	}
 
 	function computeCellTargetStatus(category: Category, monthStr: string) {
@@ -4178,9 +4307,12 @@
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
 
+		const noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }> =
+			[];
+
 		for (const cat of groupCats) {
 			const parsed = parseCategoryNote(cat.note);
-			const oldNote = cat.note;
+			const oldNote = cat.note ?? null;
 
 			if (updates.note !== undefined) {
 				if (updates.note === null || updates.note === '') {
@@ -4210,8 +4342,16 @@
 			const finalNote = newNote || null;
 
 			if (finalNote !== oldNote) {
-				await syncManager.updateNote(cat.category_id, finalNote, cat.name);
+				noteUpdates.push({
+					categoryId: cat.category_id,
+					note: finalNote,
+					categoryName: cat.name
+				});
 			}
+		}
+
+		if (noteUpdates.length > 0) {
+			await syncManager.bulkUpdateNotes(noteUpdates);
 		}
 	}
 
@@ -4365,8 +4505,15 @@
 				});
 				const newTotalBudget = roundToCent(currentlyAssigned);
 				const searchMonth = monthStr.slice(0, 7);
-				for (const cat of groupCats) {
-					const latestCat = (await db.categories.get(cat.category_id)) || cat;
+				const latestCats = await db.categories.bulkGet(groupCats.map((c) => c.category_id));
+				const noteUpdates: Array<{
+					categoryId: string;
+					note: string | null;
+					categoryName: string;
+				}> = [];
+				for (let i = 0; i < groupCats.length; i++) {
+					const cat = groupCats[i];
+					const latestCat = latestCats[i] || cat;
 					const parsed = parseCategoryNote(latestCat.note);
 					parsed.settings.events = parsed.settings.events.filter((e) => e.month !== searchMonth);
 					parsed.settings.events.push({
@@ -4374,10 +4521,17 @@
 						month: searchMonth,
 						amount: newTotalBudget
 					});
-					const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings);
-					if ((combinedNote || null) !== (latestCat.note ?? null)) {
-						await syncManager.updateNote(cat.category_id, combinedNote || null, cat.name);
+					const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings) || null;
+					if (combinedNote !== (latestCat.note ?? null)) {
+						noteUpdates.push({
+							categoryId: cat.category_id,
+							note: combinedNote,
+							categoryName: cat.name
+						});
 					}
+				}
+				if (noteUpdates.length > 0) {
+					await syncManager.bulkUpdateNotes(noteUpdates);
 				}
 			}
 		} finally {
@@ -5734,34 +5888,13 @@
 											: 'bg-ynab-group-even'}
 									{@const hoverClass = 'group-hover:bg-ynab-sticky-group-cat-hover'}
 
-									{@const groupTotals = (() => {
-										let budgeted = 0;
-										let activity = 0;
-										let balance = 0;
-										let hasSchedActivity = false;
-										let hasSchedAvailable = false;
-										group.summaryRows.forEach((r) => {
-											const b = r.budgets[mStr];
-											if (b) {
-												budgeted += b.budgeted;
-												activity += b.activity;
-												balance += b.balance;
-
-												if (settingsService.enableScheduledInActivity) {
-													const key = `${r.category.category_id}_${mStr}`;
-													if ((scheduledCategoryMonthSums.get(key) || 0) !== 0) {
-														hasSchedActivity = true;
-													}
-													const rawB = rawMonthlyBudgetsMap.get(key);
-													const rawBalance = rawB ? rawB.balance : 0;
-													if (Math.abs(b.balance - rawBalance) > 0.001) {
-														hasSchedAvailable = true;
-													}
-												}
-											}
-										});
-										return { budgeted, activity, balance, hasSchedActivity, hasSchedAvailable };
-									})()}
+									{@const groupTotals = groupTotalsMap.get(`${group.group.group_id}_${mStr}`) ?? {
+										budgeted: 0,
+										activity: 0,
+										balance: 0,
+										hasSchedActivity: false,
+										hasSchedAvailable: false
+									}}
 
 									<!-- Group Assigned Sum -->
 									<td
@@ -6075,6 +6208,9 @@
 														: 'bg-transparent'}
 												{@const hoverClass = 'group-hover:bg-ynab-row-hover'}
 												{@const tStatus = getCellTargetStatus(row.category, mStr)}
+												{@const isEditingThisCell =
+													activeEditingCell?.categoryId === row.category.category_id &&
+													activeEditingCell?.month === mStr}
 												<!-- Column 1: Assigned (Editable Input) -->
 												<BudgetCell
 													categoryId={row.category.category_id}
@@ -6084,15 +6220,20 @@
 													disabled={isGroupBudgeted(row.category.group_id, mStr)}
 													{bgClass}
 													{hoverClass}
-													{selectedMonth}
-													{selectedCategoryIds}
 													isCurrentlyChecked={selectedMonth === mStr &&
 														selectedCategoryIds.has(row.category.category_id)}
-													bind:activeEditingCell
-													bind:currentExpression
-													bind:isMathModeActive
-													bind:liveCalculationResult
-													{liveCalculationError}
+													isEditing={isEditingThisCell}
+													currentExpression={isEditingThisCell ? currentExpression : ''}
+													isMathModeActive={isEditingThisCell && isMathModeActive}
+													liveCalculationResult={isEditingThisCell ? liveCalculationResult : null}
+													onCancelEdit={() => {
+														if (
+															activeEditingCell?.categoryId === row.category.category_id &&
+															activeEditingCell?.month === mStr
+														) {
+															activeEditingCell = null;
+														}
+													}}
 													onSelectCellRowClick={(e) => {
 														if (isGroupBudgeted(row.category.group_id, mStr)) {
 															handleSelectCellRowClick(row.category.category_id, mStr);

@@ -16,16 +16,13 @@
 		hoverClass: string;
 
 		// Selection states
-		selectedMonth?: string | null;
-		selectedCategoryIds?: Set<string>;
 		isCurrentlyChecked: boolean;
 
-		// Global input editing state references
-		activeEditingCell: { categoryId: string; month: string } | null;
-		currentExpression: string;
-		isMathModeActive: boolean;
-		liveCalculationResult: number | null;
-		liveCalculationError: boolean;
+		// Active cell editing state (only populated for the single active cell)
+		isEditing: boolean;
+		currentExpression?: string;
+		isMathModeActive?: boolean;
+		liveCalculationResult?: number | null;
 
 		// Event actions
 		onSelectCellRowClick: (e: MouseEvent) => void;
@@ -34,6 +31,7 @@
 		onInput: (val: string) => void;
 		onBlur: (e: FocusEvent) => void;
 		onKeyDown: (e: KeyboardEvent) => void;
+		onCancelEdit: () => void;
 		children?: import('svelte').Snippet;
 	}
 
@@ -45,15 +43,12 @@
 		disabled = false,
 		bgClass,
 		hoverClass,
-		selectedMonth: _selectedMonth,
-		selectedCategoryIds: _selectedCategoryIds,
 		isCurrentlyChecked,
 
-		activeEditingCell = $bindable(),
-		currentExpression = $bindable(),
-		isMathModeActive = $bindable(),
-		liveCalculationResult = $bindable(),
-		liveCalculationError: _liveCalculationError,
+		isEditing,
+		currentExpression = '',
+		isMathModeActive = false,
+		liveCalculationResult = null,
 
 		onSelectCellRowClick,
 		onSelectCell,
@@ -61,6 +56,7 @@
 		onInput,
 		onBlur,
 		onKeyDown,
+		onCancelEdit,
 		children
 	}: Props = $props();
 
@@ -75,9 +71,7 @@
 
 	// Computed cell selectors
 	let inputElement: HTMLInputElement;
-	let isEditingThis = $derived(
-		activeEditingCell?.categoryId === categoryId && activeEditingCell?.month === month
-	);
+	let isEditingThis = $derived(isEditing);
 	let isSelected = $derived(isCurrentlyChecked);
 	let displayVal = $derived(
 		optimisticValue !== null ? (evaluateMathExpression(optimisticValue) ?? 0) : budgeted
@@ -170,11 +164,8 @@
 							if (isCancelling) {
 								optimisticValue = null;
 								e.currentTarget.value = budgeted.toFixed(2);
-								if (
-									activeEditingCell?.categoryId === categoryId &&
-									activeEditingCell?.month === month
-								) {
-									activeEditingCell = null;
+								if (isEditingThis) {
+									onCancelEdit();
 								}
 								isCancelling = false;
 								return;
@@ -276,7 +267,7 @@
 									e.stopPropagation();
 									e.preventDefault();
 									inputElement.value = budgeted.toFixed(2);
-									activeEditingCell = null;
+									onCancelEdit();
 									isCancelling = false;
 								}}
 							>
