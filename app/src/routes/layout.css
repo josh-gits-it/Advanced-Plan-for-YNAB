@@ -7,7 +7,7 @@
 	@import 'tailwindcss/utilities' layer(utilities);
 }
 
-@theme {
+@theme inline {
 	--font-size-xs: 12px;
 	--font-size-sm: 14px;
 	--font-size-base: 16px;
@@ -380,6 +380,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) {
 	width: 100% !important;
 }
 
+.ynab-advanced-plan-root .to-be-budgeted-heading-wrapper .to-be-budgeted-heading,
 .ynab-advanced-plan-root .to-be-budgeted-heading-wrapper h1 {
 	margin: 0 !important;
 	padding: 0 !important;
@@ -528,8 +529,8 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 }
 
 /* Force consistent styling and alignment on editable budget input fields and read-only display values */
-.ynab-advanced-plan-root input.ember-text-field,
-.ynab-advanced-plan-root input.ember-text-field:focus,
+.ynab-advanced-plan-root input.ember-text-field:not([type='date']),
+.ynab-advanced-plan-root input.ember-text-field:not([type='date']):focus,
 .ynab-advanced-plan-root .ynab-new-currency-input input,
 .ynab-advanced-plan-root .ynab-new-currency-input input:focus,
 .ynab-advanced-plan-root .ynab-multimonth-display-val {
@@ -784,13 +785,6 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	justify-content: flex-end;
 	margin-top: auto;
 	padding-top: 0.75rem;
-}
-
-/* Maintain border-bottom on th cells during click/active states */
-.ynab-advanced-plan-root .modal-budget-activity th.ynab-table-col:active,
-.ynab-advanced-plan-root .modal-budget-activity th.ynab-table-col:focus,
-.ynab-advanced-plan-root .modal-budget-activity tr.ynab-table-row:active th.ynab-table-col,
-.ynab-advanced-plan-root .modal-budget-activity tr.ynab-table-row:focus th.ynab-table-col {
 }
 
 /* YNAB native-style Move Money Modal styles */
@@ -1261,7 +1255,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	top: calc(100% - 1px);
 	bottom: auto;
 	transform: rotate(180deg);
-	filter: drop-shadow(0px -1px 0px var(--separatorStrong, #acaaa5));
+	filter: drop-shadow(0px -1px 0px var(--separatorStrong, var(--ynab-border-default)));
 }
 
 .ynab-advanced-plan-root .modal-budget-move-money .modal-arrow path {
@@ -1432,14 +1426,14 @@ body.theme-light
 	transition: all 0.15s ease !important;
 
 	/* Stroke color more gray/transparent until hover */
-	color: rgba(255, 255, 255, 0.24) !important;
+	color: color-mix(in srgb, var(--ynab-color-text-primary) 24%, transparent) !important;
 }
 
 /* Light mode button stroke color overrides */
 .ynab-advanced-plan-root.light .header-icon-button,
 #ynab-advanced-plan-container.light .ynab-advanced-plan-root .header-icon-button,
 body.theme-light .ynab-advanced-plan-root:not(.dark) .header-icon-button {
-	color: rgba(0, 0, 0, 0.24) !important;
+	color: color-mix(in srgb, var(--ynab-color-text-primary) 24%, transparent) !important;
 }
 
 /* Hover color: change stroke color to var(--ynab-color-accent) */
@@ -1610,7 +1604,10 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .settings-modal-card {
 
 .ynab-advanced-plan-root .icon-circle-progress .outer {
 	fill: none !important;
-	stroke: var(--ynab-separator-strong, rgba(255, 255, 255, 0.15)) !important;
+	stroke: var(
+		--ynab-separator-strong,
+		color-mix(in srgb, var(--ynab-color-text-primary) 15%, transparent)
+	) !important;
 }
 
 .ynab-advanced-plan-root .icon-circle-progress .inner {
@@ -1625,7 +1622,10 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .settings-modal-card {
 .ynab-advanced-plan-root.light .icon-circle-progress .outer,
 #ynab-advanced-plan-container.light .ynab-advanced-plan-root .icon-circle-progress .outer,
 body.theme-light .ynab-advanced-plan-root:not(.dark) .icon-circle-progress .outer {
-	stroke: rgba(0, 0, 0, 0.12) !important;
+	stroke: var(
+		--ynab-separator-strong,
+		color-mix(in srgb, var(--ynab-color-text-primary) 12%, transparent)
+	) !important;
 }
 
 .ynab-advanced-plan-root .icon-snooze {
@@ -1646,7 +1646,11 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .icon-circle-progress .oute
 	border: none !important;
 	list-style: none !important;
 	overflow: hidden !important; /* prevent section gaps from bleeding past column edge */
-	background: rgba(15, 23, 42, 0.35) !important; /* unfilled track */
+	background: color-mix(
+		in srgb,
+		var(--ynab-color-text-primary) 12%,
+		transparent
+	) !important; /* unfilled track */
 }
 
 .ynab-advanced-plan-root .ynab-new-budget-bar-v2-section {
@@ -1659,7 +1663,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .icon-circle-progress .oute
 
 /* Thin 1px separator between sections (right border only, not last child) */
 .ynab-advanced-plan-root .ynab-new-budget-bar-v2-section:not(:last-child) {
-	border-right: 1px solid rgba(15, 23, 42, 0.5) !important;
+	border-right: 1px solid color-mix(in srgb, var(--ynab-color-background) 80%, transparent) !important;
 	box-sizing: content-box !important;
 }
 
@@ -1688,7 +1692,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .icon-circle-progress .oute
 .ynab-advanced-plan-root.light .ynab-new-budget-bar-v2,
 #ynab-advanced-plan-container.light .ynab-advanced-plan-root .ynab-new-budget-bar-v2,
 body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-new-budget-bar-v2 {
-	background: rgba(0, 0, 0, 0.08) !important;
+	background: color-mix(in srgb, var(--ynab-color-text-primary) 8%, transparent) !important;
 }
 
 .ynab-advanced-plan-root.light .ynab-new-budget-bar-v2-section:not(:last-child),
@@ -1698,7 +1702,11 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-new-budget-bar-v2 {
 body.theme-light
 	.ynab-advanced-plan-root:not(.dark)
 	.ynab-new-budget-bar-v2-section:not(:last-child) {
-	border-right-color: rgba(0, 0, 0, 0.15) !important;
+	border-right-color: color-mix(
+		in srgb,
+		var(--ynab-color-text-primary) 15%,
+		transparent
+	) !important;
 }
 
 .ynab-advanced-plan-root .highlighted-message-part {

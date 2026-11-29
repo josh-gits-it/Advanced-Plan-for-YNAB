@@ -134,6 +134,7 @@
 		class="modal"
 		role="dialog"
 		aria-modal="true"
+		aria-label="Add category"
 		tabindex="-1"
 		style="top: {position.top}px; left: {position.left}px;"
 		onclick={(e) => e.stopPropagation()}
@@ -161,6 +162,7 @@
 						<input
 							bind:this={inputRef}
 							bind:value={nameInput}
+							aria-label="Category name"
 							placeholder="New Category"
 							class="modal-budget-edit-category-name user-data js-focus-on-start"
 							onkeydown={handleKeyDown}

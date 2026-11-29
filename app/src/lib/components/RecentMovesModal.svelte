@@ -38,6 +38,7 @@
 	let selectedMemberId = $state('');
 	let activeFilter = $state<'all' | 'moved' | 'assigned'>('all');
 	let activeUserId = $state('');
+	let isReverting = $state(false);
 
 	let modalStyle = $state('display: none;');
 
@@ -93,6 +94,9 @@
 	}
 
 	onMount(() => {
+		let isMounted = true;
+		let positionTimer: ReturnType<typeof setTimeout> | null = null;
+
 		const handleResize = () => calculatePosition();
 		const handleWindowKeyDown = (e: KeyboardEvent) => {
 			if (e.key === 'Escape') {
@@ -107,11 +111,13 @@
 
 		(async () => {
 			await loadCategoryNames();
+			if (!isMounted) return;
 			calculatePosition();
 
 			try {
 				loading = true;
 				const payload = await emberSync.fetchRecentMoves();
+				if (!isMounted) return;
 				if (payload.error) {
 					error = payload.error;
 				} else {
@@ -120,14 +126,25 @@
 					activeUserId = payload.activeUserId || '';
 				}
 			} catch (e: unknown) {
+				if (!isMounted) return;
 				error = e instanceof Error ? e.message : 'Failed to fetch movements';
 			} finally {
-				loading = false;
-				setTimeout(calculatePosition, 50);
+				if (isMounted) {
+					loading = false;
+					positionTimer = setTimeout(() => {
+						positionTimer = null;
+						if (isMounted) calculatePosition();
+					}, 50);
+				}
 			}
 		})();
 
 		return () => {
+			isMounted = false;
+			if (positionTimer !== null) {
+				clearTimeout(positionTimer);
+				positionTimer = null;
+			}
 			window.removeEventListener('resize', handleResize);
 			window.removeEventListener('scroll', handleResize);
 			window.removeEventListener('keydown', handleWindowKeyDown);
@@ -175,7 +192,7 @@
 		const diffTime = today.getTime() - moveDate.getTime();
 		const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
 
-		if (diffDays === 0) return 'Today';
+		if (!Number.isFinite(diffDays) || diffDays <= 0) return 'Today';
 		if (diffDays === 1) return 'Yesterday';
 		return `${diffDays} days ago`;
 	}
@@ -298,9 +315,9 @@
 	}
 
 	async function handleRevertClick(row: ProcessedMovement) {
+		if (isReverting || !row.toCategoryId || !row.toMonth) return;
+		isReverting = true;
 		try {
-			if (!row.toCategoryId || !row.toMonth) return;
-
 			if (row.fromCategoryId === null) {
 				// Revert Assignment
 				const budgetRecord = await getScopedMonthlyBudget(row.toCategoryId, row.toMonth);
@@ -346,6 +363,8 @@
 			onClose();
 		} catch (e: unknown) {
 			console.error('[RecentMovesModal] Error reverting money movement:', e);
+		} finally {
+			isReverting = false;
 		}
 	}
 </script>
@@ -474,7 +493,9 @@
 												{#if row.fromCategoryId === null}
 													<!-- Assigned -->
 													{row.userName} assigned
-													<strong>{formatCurrencyWithSymbol(row.amount / 1000)}</strong>
+													<strong class="tabular-nums"
+														>{formatCurrencyWithSymbol(row.amount / 1000)}</strong
+													>
 													<br />
 													<span class="money-movement-direction-label">to</span>
 													<button
@@ -488,7 +509,9 @@
 												{:else}
 													<!-- Moved -->
 													{row.userName} moved
-													<strong>{formatCurrencyWithSymbol(row.amount / 1000)}</strong>
+													<strong class="tabular-nums"
+														>{formatCurrencyWithSymbol(row.amount / 1000)}</strong
+													>
 													<br />
 													<span class="money-movement-direction-label">from</span>
 													<button
@@ -520,7 +543,8 @@
 															e.stopPropagation();
 															handleRevertClick(row);
 														}}
-														class="recent-moves-revert-button ghost-button primary cursor-pointer"
+														disabled={isReverting}
+														class="recent-moves-revert-button ghost-button primary cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
 														type="button"
 														style="font-size: 10px; font-weight: 500; padding: 2px 6px; margin-right: 4px; border: 1px solid var(--ynab-border-default); border-radius: 4px; line-height: 1.2;"
 													>
@@ -555,7 +579,10 @@
 		left: 0 !important;
 		right: 0 !important;
 		bottom: 0 !important;
-		background-color: var(--scrimDefault, rgba(0, 0, 0, 0.45)) !important;
+		background-color: var(
+			--scrimDefault,
+			color-mix(in srgb, var(--ynab-color-background) 60%, transparent)
+		) !important;
 		z-index: 2000 !important;
 	}
 	.custom-modal {
@@ -567,8 +594,8 @@
 		display: flex;
 		flex-direction: column;
 		box-shadow:
-			0 10px 30px rgba(0, 0, 0, 0.15),
-			0 1px 3px rgba(0, 0, 0, 0.05) !important;
+			0 10px 30px color-mix(in srgb, var(--ynab-color-text-primary) 15%, transparent),
+			0 1px 3px color-mix(in srgb, var(--ynab-color-text-primary) 8%, transparent) !important;
 		overflow: hidden;
 		z-index: 2001 !important;
 	}
