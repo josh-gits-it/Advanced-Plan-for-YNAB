@@ -3207,7 +3207,7 @@
 						(((idx + delta * step) % visibleCategoryIds.length) + visibleCategoryIds.length) %
 						visibleCategoryIds.length;
 					const nextCatId = visibleCategoryIds[nextIdx];
-					const selector = `input[data-category-id="${nextCatId}"][data-month="${month}"]`;
+					const selector = `input[data-category-id="${CSS.escape(nextCatId)}"][data-month="${CSS.escape(month)}"]`;
 					const nextInput = document.querySelector(selector) as HTMLInputElement | null;
 					if (nextInput && !nextInput.disabled) {
 						nextInput.focus();
@@ -3748,8 +3748,7 @@
 
 			if (settingsService.enableScheduledInActivity || includeScheduled) {
 				const matches = budgetRepository.scheduledTransactions.filter(
-					(tx) =>
-						!tx.deleted && categoryIdSet.has(tx.category_id) && tx.date.startsWith(yearMonth)
+					(tx) => !tx.deleted && categoryIdSet.has(tx.category_id) && tx.date.startsWith(yearMonth)
 				);
 
 				mappedSchedTxs = matches.map((t) => {
@@ -4763,7 +4762,7 @@
 />
 
 <div
-	class="ynab-advanced-plan-root {targetThemeColor} absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-slate-100 {isEditingNote
+	class="ynab-advanced-plan-root {targetThemeColor} absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-[var(--ynab-color-text-primary)] {isEditingNote
 		? 'is-editing-note'
 		: ''}"
 	data-theme={targetThemeColor}
@@ -4900,21 +4899,25 @@
 										>Categories</span
 									>
 									<!-- Filter Categories Search Bar -->
-									<div class="relative w-full font-normal text-slate-200 normal-case select-text">
-										<Search class="absolute top-2.5 left-2.5 h-3.5 w-3.5 text-slate-400" />
+									<div
+										class="relative w-full font-normal text-[var(--ynab-color-text-primary)] normal-case select-text"
+									>
+										<Search
+											class="absolute top-2.5 left-2.5 h-3.5 w-3.5 text-[var(--ynab-color-text-secondary)]"
+										/>
 										<input
 											type="text"
 											placeholder="Filter categories..."
 											bind:value={searchQuery}
-											style="border-color: var(--color-indigo-400, #818cf8);"
-											class="w-full rounded-lg border bg-slate-900/50 py-1.5 pr-7 pl-8 text-[12px] placeholder-slate-500 transition focus:border-indigo-400 focus:outline-none"
+											style="border-color: var(--ynab-color-accent);"
+											class="w-full rounded-lg border bg-[color-mix(in_srgb,var(--ynab-color-surface)_65%,transparent)] py-1.5 pr-7 pl-8 text-[12px] text-[var(--ynab-color-text-primary)] transition placeholder:text-[var(--ynab-color-text-secondary)] focus:border-[var(--ynab-color-accent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 										/>
 										{#if searchQuery}
 											<button
 												type="button"
 												aria-label="Clear search"
 												onclick={() => (searchQuery = '')}
-												class="absolute top-2.5 right-2 text-slate-400 hover:text-slate-200"
+												class="absolute top-2.5 right-2 text-[var(--ynab-color-text-secondary)] hover:text-[var(--ynab-color-text-primary)]"
 											>
 												<X class="h-3.5 w-3.5" />
 											</button>
@@ -4945,12 +4948,13 @@
 										<div class="flex items-center justify-center space-x-1.5">
 											<span
 												class="text-[18px] tracking-wide {isCurrent
-													? 'text-indigo-400'
-													: 'text-slate-100'}">{formatMonthHeader(mDate)}</span
+													? 'text-[var(--ynab-color-accent)]'
+													: 'text-[var(--ynab-color-text-primary)]'}"
+												>{formatMonthHeader(mDate)}</span
 											>
 											{#if isCurrent}
 												<span
-													class="py-0.2 rounded border border-indigo-500/30 bg-indigo-500/20 px-1.5 text-[9px] font-extrabold tracking-wider text-indigo-300 uppercase shadow-sm shadow-indigo-500/10"
+													class="py-0.2 rounded border border-[color-mix(in_srgb,var(--ynab-color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_18%,transparent)] px-1.5 text-[9px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase shadow-sm"
 													>Current</span
 												>
 											{/if}
@@ -5000,6 +5004,7 @@
 															class="modal ynab-assign-modal centered-popover absolute top-full z-30 mt-3.5 w-80 text-left font-sans select-none"
 															role="dialog"
 															aria-modal="true"
+															aria-label="Auto-Assign for {formatMonthHeader(mDate)}"
 															style="display: block !important; position: absolute !important;"
 															onwheel={(e) => {
 																e.stopPropagation();
@@ -5284,15 +5289,16 @@
 														<div
 															id="month-note-popup-{mDate}"
 															transition:fade={{ duration: 100 }}
-															class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-slate-800 bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none"
+															class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none"
 															role="dialog"
 															aria-modal="true"
+															aria-label="Month note for {formatMonthHeader(mDate)}"
 															style="display: block !important; position: absolute !important;"
 															onwheel={handleNotePopupWheel}
 														>
 															<div class="modal-content">
 																<textarea
-																	class="ember-text-area ember-view user-data h-24 w-full resize-none rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-slate-100 transition-colors outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
+																	class="ember-text-area ember-view user-data h-24 w-full resize-none rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] p-2.5 text-xs text-[var(--ynab-color-text-primary)] transition-colors focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[var(--ynab-color-accent)] focus-visible:outline-none"
 																	placeholder="Enter a note..."
 																	bind:value={editingNoteText}
 																	onkeydown={(e) => {
@@ -5306,7 +5312,7 @@
 
 															<div class="modal-actions flex justify-end">
 																<button
-																	class="ynab-button primary rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-500"
+																	class="ynab-button primary rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90"
 																	type="button"
 																	onclick={() => saveMonthNote(mDate)}
 																>
@@ -5334,7 +5340,7 @@
 
 						<!-- Row 2: Assigned, Activity, Available Column Labels & Aggregates -->
 						<tr
-							class="border-b border-slate-800 bg-ynab-bg-even-header text-[9px] font-bold text-slate-400 uppercase select-none"
+							class="border-b border-[var(--ynab-border-default)] bg-ynab-bg-even-header text-[9px] font-bold text-[var(--ynab-color-text-secondary)] uppercase select-none"
 						>
 							{#each visibleMonths as mDate (mDate)}
 								{@const isCurrent = mDate === currentMonthStr}
@@ -5375,7 +5381,7 @@
 											</button>
 										</div>
 										<span
-											class="block pr-2 text-xs font-medium tracking-wider text-slate-455 uppercase select-none"
+											class="block pr-2 text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase select-none"
 											>Assigned</span
 										>
 									</div>
@@ -5402,7 +5408,7 @@
 										<span class="scheduled-indicator-dot"></span>
 									{/if}
 									<span
-										class="mb-1 block pr-[2px] text-right text-xs font-medium tracking-wider text-slate-455 uppercase"
+										class="mb-1 block pr-[2px] text-right text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase"
 										>Activity</span
 									>
 									{#if monthStats[mDate]}
@@ -5430,7 +5436,7 @@
 										<span class="scheduled-indicator-dot"></span>
 									{/if}
 									<span
-										class="mb-1 block pr-3 text-right text-xs font-medium tracking-wider text-slate-455 uppercase"
+										class="mb-1 block pr-3 text-right text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase"
 										>Available</span
 									>
 									{#if monthStats[mDate]}
@@ -5452,8 +5458,8 @@
 
 								{@const isInspectorVisible = inspectorMonth === mDate}
 								<th
-									class="ynab-inspector-cell sticky border-slate-800 text-left {solidBg} relative align-middle select-text {isInspectorVisible
-										? 'z-20 overflow-visible border-r-4 border-r-slate-800'
+									class="ynab-inspector-cell sticky border-[var(--ynab-border-default)] text-left {solidBg} relative align-middle select-text {isInspectorVisible
+										? 'z-20 overflow-visible border-r-4 border-r-[var(--ynab-border-default)]'
 										: 'z-20 overflow-hidden'}"
 									style="top: {monthHeaderRowHeight}px; transition: {isMobileMode
 										? 'none'
@@ -5472,7 +5478,7 @@
 									<!-- Vertically Fixed Side panel -->
 									{#if isInspectorVisible}
 										<aside
-											class="budget-inspector absolute top-full left-0 z-20 flex flex-col space-y-4 overflow-y-auto border-r-4 border-b border-slate-800 p-4.5 font-sans text-xs leading-normal font-normal text-slate-350 !normal-case shadow-2xl select-text"
+											class="budget-inspector absolute top-full left-0 z-20 flex flex-col space-y-4 overflow-y-auto border-r-4 border-b border-[var(--ynab-border-default)] p-4.5 font-sans text-xs leading-normal font-normal text-[var(--ynab-color-text-primary)] !normal-case shadow-2xl select-text"
 											style="width: {maxInspectorWidth}px; max-width: {maxInspectorWidth}px; height: {tableWrapperHeight -
 												tableHeaderHeight}px; max-height: {tableWrapperHeight -
 												tableHeaderHeight}px; opacity: {activeInspectorWidth /
@@ -5482,7 +5488,7 @@
 												: 'none'}; clip-path: inset(0px {Math.max(
 												0,
 												maxInspectorWidth - activeInspectorWidth
-											)}px 0px 0px); will-change: opacity, clip-path; background-color: var(--backgroundGroupedPrimary, var(--bg-inspector, #f6f7f8));"
+											)}px 0px 0px); will-change: opacity, clip-path; background-color: var(--backgroundGroupedPrimary, var(--ynab-color-surface));"
 										>
 											{#if inspectorGroupId}
 												<!-- State C: Group Inspector -->
@@ -5580,12 +5586,14 @@
 						</tr>
 					</thead>
 					<!-- Table Body -->
-					<tbody class="divide-y divide-slate-900/40">
+					<tbody
+						class="divide-y divide-[color-mix(in_srgb,var(--ynab-border-default)_45%,transparent)]"
+					>
 						{#if showUncategorizedRow}
 							<tr class="group is-sub-category transition-colors duration-150">
 								<!-- Sticky Category Title Column -->
 								<td
-									class="sticky-border-r-b sticky left-0 z-[30] cursor-pointer bg-ynab-sticky-cat px-4 py-1.5 pl-8 text-sm font-normal text-[color:var(--labelPrimary)] transition-colors duration-150 group-hover:bg-ynab-sticky-cat-hover"
+									class="sticky-border-r-b sticky left-0 z-[30] bg-ynab-sticky-cat px-4 py-1.5 pl-8 text-sm font-normal text-[color:var(--labelPrimary)] transition-colors duration-150 group-hover:bg-ynab-sticky-cat-hover"
 									title="Uncategorized Transactions"
 								>
 									<div class="flex w-full min-w-0 items-center overflow-hidden">
@@ -5594,8 +5602,8 @@
 												class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"
 											>
 												<div class="budget-table-cell-edit-category-label">
-													<button type="button" title="Uncategorized Transactions" class="truncate"
-														>Uncategorized Transactions</button
+													<span title="Uncategorized Transactions" class="block truncate"
+														>Uncategorized Transactions</span
 													>
 												</div>
 											</div>
@@ -5609,7 +5617,7 @@
 									{@const isCurrent = mStr === currentMonthStr}
 									{@const isOdd = parseInt(mStr.split('-')[1]) % 2 === 1}
 									{@const bgClass = isCurrent
-										? 'bg-indigo-500/[0.02]'
+										? 'bg-[color-mix(in_srgb,var(--ynab-color-accent)_2%,transparent)]'
 										: isOdd
 											? 'bg-ynab-cell-odd'
 											: 'bg-transparent'}
@@ -5617,7 +5625,7 @@
 
 									<!-- Column 1: Assigned (Static non-editable `-` label) -->
 									<td
-										class="border-standard-b relative px-1.5 py-1.5 align-middle transition-colors duration-150 {bgClass} {hoverClass} text-center font-medium text-slate-500 select-none"
+										class="border-standard-b relative px-1.5 py-1.5 align-middle transition-colors duration-150 {bgClass} {hoverClass} text-center font-medium text-[var(--ynab-color-text-secondary)] select-none"
 									>
 										-
 									</td>
@@ -5689,8 +5697,8 @@
 
 									{@const isInspectorVisible = inspectorMonth === mStr}
 									<td
-										class="overflow-hidden bg-slate-950/15 align-middle {bgClass} {hoverClass} border-slate-800 {isInspectorVisible
-											? 'border-r-4 border-r-slate-800'
+										class="overflow-hidden bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle {bgClass} {hoverClass} border-[var(--ynab-border-default)] {isInspectorVisible
+											? 'border-r-4 border-r-[var(--ynab-border-default)]'
 											: ''}"
 										style="padding: 0;"
 									>
@@ -5725,7 +5733,7 @@
 										{:else}
 											<button
 												type="button"
-												class="flex h-3.5 w-3.5 items-center justify-center rounded transition-colors hover:bg-slate-700/50 focus:outline-none"
+												class="flex h-3.5 w-3.5 items-center justify-center rounded transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_20%,transparent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 												onclick={(e) => {
 													e.stopPropagation();
 													toggleGroupCollapse(group.group.group_id);
@@ -5785,7 +5793,7 @@
 													}}
 												>
 													<svg
-														class="ynab-new-icon fill-current text-[var(--actionPrimary,#3b82f6)] hover:text-[var(--actionPrimaryActive,#2563eb)]"
+														class="ynab-new-icon fill-current text-[var(--ynab-color-accent)] hover:opacity-80"
 														width="14"
 														height="14"
 														viewBox="0 0 16 16"
@@ -5886,7 +5894,7 @@
 														e.stopPropagation();
 														handleUnlockGroup(group.group.group_id, mStr, group.group.name);
 													}}
-													class="flex-shrink-0 cursor-pointer rounded p-1 text-amber-400 transition-colors hover:bg-slate-800/60 hover:text-amber-300"
+													class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-warning)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:opacity-85"
 													title="Deactivate group budget (unlink category edits)"
 												>
 													<Link class="h-3.5 w-3.5" />
@@ -5945,7 +5953,7 @@
 														);
 														handleSelectGroupInspector(group.group.group_id, mStr);
 													}}
-													class="flex-shrink-0 cursor-pointer rounded p-1 text-slate-500 transition-colors hover:bg-slate-800/40 hover:text-indigo-400"
+													class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-text-secondary)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:text-[var(--ynab-color-accent)]"
 													title="Activate group-level budgeting (link category edits)"
 												>
 													<Unlink class="h-3.5 w-3.5" />
@@ -6045,8 +6053,8 @@
 
 									{@const isInspectorVisible = inspectorMonth === mStr}
 									<td
-										class="overflow-hidden bg-slate-950/15 align-middle {bgClass} {hoverClass} border-slate-800 {isInspectorVisible
-											? 'border-r-4 border-r-slate-800'
+										class="overflow-hidden bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle {bgClass} {hoverClass} border-[var(--ynab-border-default)] {isInspectorVisible
+											? 'border-r-4 border-r-[var(--ynab-border-default)]'
 											: ''}"
 										style="padding: 0;"
 									>
@@ -6058,16 +6066,19 @@
 							{#if !isGroupCollapsed(group.group.group_id)}
 								{#if group.group.group_id === 'hidden_group_virtual' && isHiddenGroupLoading}
 									<!-- Loading Row with pulsed spinner overlay -->
-									<tr class="border-b border-slate-900/30 bg-slate-900/10">
+									<tr
+										class="border-b border-[color-mix(in_srgb,var(--ynab-border-default)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-surface)_20%,transparent)]"
+									>
 										<td
 											colspan={1 + visibleMonths.length * 4}
-											class="px-5 py-6 text-center font-medium text-slate-400"
+											class="px-5 py-6 text-center font-medium text-[var(--ynab-color-text-secondary)]"
 										>
 											<div class="flex items-center justify-center space-x-3 select-none">
 												<div
-													class="h-4.5 w-4.5 animate-spin rounded-full border-2 border-indigo-500 border-t-transparent"
+													class="h-4.5 w-4.5 animate-spin rounded-full border-2 border-[var(--ynab-color-accent)] border-t-transparent"
 												></div>
-												<span class="text-[13px] font-bold tracking-wide text-indigo-400"
+												<span
+													class="text-[13px] font-bold tracking-wide text-[var(--ynab-color-accent)]"
 													>Loading Hidden Categories from database...</span
 												>
 											</div>
@@ -6081,7 +6092,7 @@
 											<!-- Sticky Category Title Column -->
 											<td
 												class="sticky left-0 z-[30] px-4 py-1.5 pl-8 {isRowSelected
-													? 'bg-ynab-sticky-cat-selected font-bold text-indigo-400 group-hover:bg-ynab-sticky-cat-selected-hover'
+													? 'bg-ynab-sticky-cat-selected font-bold text-[var(--ynab-color-accent)] group-hover:bg-ynab-sticky-cat-selected-hover'
 													: 'bg-ynab-sticky-cat text-[color:var(--labelPrimary)] group-hover:bg-ynab-sticky-cat-hover'} sticky-border-r-b cursor-pointer text-sm font-normal transition-colors duration-150"
 												onclick={() =>
 													handleSelectCellRowClick(row.category.category_id, anchorMonthStr)}
@@ -6127,7 +6138,7 @@
 												{@const isCurrent = mStr === currentMonthStr}
 												{@const isOdd = parseInt(mStr.split('-')[1]) % 2 === 1}
 												{@const bgClass = isCurrent
-													? 'bg-indigo-500/[0.02]'
+													? 'bg-[color-mix(in_srgb,var(--ynab-color-accent)_2%,transparent)]'
 													: isOdd
 														? 'bg-ynab-cell-odd'
 														: 'bg-transparent'}
@@ -6221,7 +6232,7 @@
 												<td
 													class="border-standard-b relative px-1.5 py-1.5 text-right align-middle {selectedMonth ===
 														mStr && selectedCategoryIds.has(row.category.category_id)
-														? 'bg-indigo-500/[0.04]'
+														? 'bg-[color-mix(in_srgb,var(--ynab-color-accent)_4%,transparent)]'
 														: bgClass} {hoverClass} cursor-pointer transition-colors duration-150"
 													onclick={() => handleSelectCellRowClick(row.category.category_id, mStr)}
 													title={hasSchedActivity
@@ -6285,7 +6296,7 @@
 												<td
 													class="border-standard-b border-standard-r relative px-1.5 py-1.5 text-right align-middle {selectedMonth ===
 														mStr && selectedCategoryIds.has(row.category.category_id)
-														? 'bg-indigo-500/[0.04]'
+														? 'bg-[color-mix(in_srgb,var(--ynab-color-accent)_4%,transparent)]'
 														: bgClass} {hoverClass} cursor-pointer transition-colors duration-150"
 													onclick={() => handleSelectCellRowClick(row.category.category_id, mStr)}
 													title={hasSchedAvailable
@@ -6393,8 +6404,8 @@
 
 												{@const isInspectorVisible = inspectorMonth === mStr}
 												<td
-													class="overflow-hidden border-slate-800 bg-slate-950/15 align-middle {isInspectorVisible
-														? 'border-r-4 border-r-slate-800'
+													class="overflow-hidden border-[var(--ynab-border-default)] bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle {isInspectorVisible
+														? 'border-r-4 border-r-[var(--ynab-border-default)]'
 														: ''}"
 													style="padding: 0;"
 												>
@@ -6413,7 +6424,7 @@
 		<!-- Full-height Column Resizer Handle -->
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
-			class="group/resize absolute top-0 bottom-0 z-40 flex w-2.5 cursor-col-resize items-center justify-center transition-all duration-150 select-none hover:bg-indigo-500/10 active:bg-indigo-500/30"
+			class="group/resize absolute top-0 bottom-0 z-40 flex w-2.5 cursor-col-resize items-center justify-center transition-all duration-150 select-none hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] active:bg-[color-mix(in_srgb,var(--ynab-color-accent)_30%,transparent)]"
 			style="left: {categoryColumnWidth - 5}px;"
 			onmousedown={handleCategoryResizeStart}
 			ontouchstart={handleCategoryResizeTouchStart}
@@ -6424,7 +6435,7 @@
 			title="Double-click to reset to default (260px)"
 		>
 			<div
-				class="h-full w-[1px] bg-slate-800/80 transition-colors group-hover/resize:bg-indigo-400/80 group-active/resize:bg-indigo-300"
+				class="h-full w-[1px] bg-[color-mix(in_srgb,var(--ynab-border-default)_80%,transparent)] transition-colors group-hover/resize:bg-[var(--ynab-color-accent)] group-active/resize:bg-[var(--ynab-color-accent)]"
 			></div>
 		</div>
 	</div>
@@ -6484,7 +6495,7 @@
 				clearRecentMovesScrollInterval();
 				let attempts = 0;
 				recentMovesScrollInterval = setInterval(() => {
-					const el = document.querySelector(`[data-category-id="${categoryId}"]`);
+					const el = document.querySelector(`[data-category-id="${CSS.escape(categoryId)}"]`);
 					const rowEl = el?.closest('tr');
 					if (rowEl && tableScrollContainer) {
 						clearRecentMovesScrollInterval();
