@@ -592,7 +592,10 @@ class SyncManager {
 		await db.transaction('rw', [db.sync_queue, db.categories, db.monthly_budgets], async () => {
 			// 2. Update local category model in Dexie (scoped to active budget)
 			const category = await db.categories.get(categoryId);
-			if (category && (!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)) {
+			if (
+				category &&
+				(!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)
+			) {
 				category.goal_type = goalType;
 				category.goal_target = roundedGoalTarget;
 				category.goal_target_month = goalTargetMonth;
