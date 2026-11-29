@@ -2,26 +2,69 @@
 
 export const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 
-export function bridgePostMessage(message: any) {
+export interface BridgeOutboundMessage {
+	namespace: string;
+	type: string;
+	payload?: unknown;
+	requestId?: string;
+	success?: boolean;
+}
+
+export interface EmberOwner {
+	lookup(key: string): any;
+	__container__?: EmberOwner;
+	container?: EmberOwner;
+	cache?: Record<string, any>;
+	factoryCache?: Record<string, unknown>;
+	__registry__?: Record<string, any>;
+	registry?: Record<string, any>;
+	base?: Record<string, any>;
+	application?: Record<string, any>;
+}
+
+export interface EmberStoreCollection<T = Record<string, unknown>> {
+	length: number;
+	toArray(): T[];
+	map?<U>(cb: (item: T, index: number, array: T[]) => U): U[];
+	filter?(cb: (item: T, index: number, array: T[]) => unknown): T[];
+}
+
+export interface EmberStoreAdapter {
+	peekAll(modelName: string): EmberStoreCollection<any>;
+	peekRecord(modelName: string, id: string): any;
+	_isAdapter?: boolean;
+	_underlyingEntityManager?: any;
+}
+
+export function getErrorMessage(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
+
+export function getErrorStack(err: unknown): string | undefined {
+	return err instanceof Error ? err.stack : undefined;
+}
+
+export function bridgePostMessage(message: BridgeOutboundMessage): void {
 	if (!window.location.origin || window.location.origin === 'null') return;
 	window.postMessage(message, window.location.origin);
 }
 
-export function safeGet(record: any, prop: string): any {
-	if (!record) return undefined;
+export function safeGet(record: unknown, prop: string): any {
+	if (!record || typeof record !== 'object') return undefined;
+	const rec = record as Record<string, unknown>;
 	try {
-		const direct = record[prop];
+		const direct = rec[prop];
 		if (direct !== undefined) return direct;
-	} catch (e) {}
+	} catch {}
 	try {
-		if (typeof record.get === 'function') {
-			return record.get(prop);
+		if (typeof rec.get === 'function') {
+			return (rec.get as (key: string) => unknown)(prop);
 		}
-	} catch (e) {}
+	} catch {}
 	return undefined;
 }
 
-export function safeGetDateString(record: any, prop: string): string {
+export function safeGetDateString(record: unknown, prop: string): string {
 	const val = safeGet(record, prop);
 	if (!val) return '';
 	if (typeof val === 'string') return val;
@@ -65,7 +108,7 @@ export function extractActiveUserIdFromDOM(): string {
 	return '';
 }
 
-export function extractDateStr(val: any): string | null {
+export function extractDateStr(val: unknown): string | null {
 	if (!val) return null;
 	if (typeof val === 'string') {
 		const trimmed = val.trim();
@@ -84,7 +127,7 @@ export function extractDateStr(val: any): string | null {
 	return null;
 }
 
-export function serializeEntities(entities: any[]): any[] {
+export function serializeEntities(entities: any[]): Record<string, any>[] {
 	if (!entities || !Array.isArray(entities)) return [];
 	return entities.map((e) => {
 		let obj = e;
@@ -213,9 +256,9 @@ export function getDateWithoutTime(cat?: any, bvm?: any): any {
 	return cachedDateWithoutTime;
 }
 
-let cachedEmberOwner: any = null;
+let cachedEmberOwner: EmberOwner | null = null;
 
-export function getEmberOwner(): any {
+export function getEmberOwner(): EmberOwner | null {
 	if (cachedEmberOwner) return cachedEmberOwner;
 
 	// 1. Try YNAB namespaces (fast-path, independent of other extensions)
@@ -480,7 +523,7 @@ export function getRecordFromEm(em: any, entityType: string, id: string): any {
 	return null;
 }
 
-export function getStoreService(owner: any): any {
+export function getStoreService(owner: EmberOwner | null): EmberStoreAdapter | null {
 	const container = owner?.__container__ || owner;
 	if (!container) return null;
 
@@ -720,15 +763,15 @@ export function getStoreService(owner: any): any {
 	return null;
 }
 
-export function safePeekAll(store: any, modelName: string): any[] {
+export function safePeekAll(store: EmberStoreAdapter | null, modelName: string): any[] {
 	if (!store) return [];
 	try {
 		const res = store.peekAll(modelName);
 		if (res) {
 			if (typeof res.toArray === 'function') return res.toArray() || [];
 			if (Array.isArray(res)) return res;
-			if (res.length !== undefined) return Array.from(res);
+			if (res.length !== undefined) return Array.from(res as unknown as ArrayLike<any>);
 		}
-	} catch (e) {}
+	} catch {}
 	return [];
 }

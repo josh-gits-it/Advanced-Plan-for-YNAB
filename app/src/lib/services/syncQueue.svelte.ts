@@ -110,7 +110,11 @@ class SyncManager {
 			};
 
 			emberSync.onBudgetSwitched = () => {
-				this.updateQueueLength();
+				void this.updateQueueLength();
+			};
+
+			emberSync.onQueueChanged = () => {
+				void this.updateQueueLength();
 			};
 
 			// Automatically tag newly created queue items with the active budget ID
@@ -586,9 +590,9 @@ class SyncManager {
 		);
 
 		await db.transaction('rw', [db.sync_queue, db.categories, db.monthly_budgets], async () => {
-			// 2. Update local category model in Dexie
+			// 2. Update local category model in Dexie (scoped to active budget)
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (category && (!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)) {
 				category.goal_type = goalType;
 				category.goal_target = roundedGoalTarget;
 				category.goal_target_month = goalTargetMonth;
@@ -604,14 +608,17 @@ class SyncManager {
 				await db.categories.put(category);
 			}
 
-			// 2b. Clear cached native goal calculation fields on all monthly_budgets of this category
-			// so computeUnifiedTargetStatus immediately evaluates the updated target cleanly
+			// 2b. Clear cached native goal calculation fields on monthly_budgets of this category
+			// strictly scoped to the active budget so Fresh Start / shared category IDs cannot cross-mutate
 			const existingBudgets = await db.monthly_budgets
 				.where('category_id')
 				.equals(categoryId)
 				.toArray();
 			const budgetsToUpdate: MonthlyBudget[] = [];
 			for (const mb of existingBudgets) {
+				if (currentBudgetId && mb.budget_id && mb.budget_id !== currentBudgetId) {
+					continue;
+				}
 				if (
 					mb.goal_target !== null ||
 					mb.goal_under_funded !== null ||
@@ -2352,9 +2359,14 @@ class SyncManager {
 	}
 
 	async getAverageSpending(categoryId: string, month: string): Promise<number> {
+		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl?.() || '';
 		const trailingMonths = getTrailing12Months(month);
 		const budgets = await db.monthly_budgets.where('category_id').equals(categoryId).toArray();
-		const matched = budgets.filter((b) => trailingMonths.includes(b.month));
+		const matched = budgets.filter(
+			(b) =>
+				(!activeBudgetId || !b.budget_id || b.budget_id === activeBudgetId) &&
+				trailingMonths.includes(b.month)
+		);
 		if (matched.length === 0) return 0;
 		const sum = matched.reduce(
 			(acc, curr) =>
