@@ -191,26 +191,6 @@ export class EmberSyncManager {
 	}
 
 	/**
-	 * @deprecated Wave 1 compatibility shim for callers still assigning `activeBudgetId` directly.
-	 * Wave 2 will remove direct writes and lock `activeBudgetId` to getter-only.
-	 * Prefer `switchActiveBudget(budgetId, options)`.
-	 */
-	public set activeBudgetId(value: string) {
-		const nextId = typeof value === 'string' ? value.trim() : '';
-		if (!nextId) {
-			this._activeBudgetId = '';
-			return;
-		}
-		if (!this._activeBudgetId) {
-			this._activeBudgetId = nextId;
-			return;
-		}
-		if (this._activeBudgetId !== nextId) {
-			void this.switchActiveBudget(nextId);
-		}
-	}
-
-	/**
 	 * Idempotently switches the active budget partition, tearing down in-memory state,
 	 * loading persisted session metadata for the target budget, refreshing Dexie caches,
 	 * and optionally requesting fresh data from `page_script`.

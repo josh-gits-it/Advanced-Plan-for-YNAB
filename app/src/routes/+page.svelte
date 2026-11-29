@@ -25,6 +25,7 @@
 	} from '$lib/utils';
 
 	import { emberSync } from '$lib/services/emberSync.svelte';
+	import { subscribeBridgeMessage, type BridgeMessageDetail } from '$lib/services/bridgeBus';
 	import GoalProgressBar from '$lib/components/GoalProgressBar.svelte';
 	import BudgetCell from '$lib/components/BudgetCell.svelte';
 	import RecentMovesModal from '$lib/components/RecentMovesModal.svelte';
@@ -2535,24 +2536,35 @@
 		}
 	});
 
-	// Sync active month from native YNAB URL when Multi-Month view is activated
+	// Sync active month and user metadata from isolated-world bridge bus
 	$effect(() => {
-		const handleExtMessage = async (e: CustomEvent) => {
-			const { type, payload } = e.detail || {};
+		const handleExtMessage = async (detail: BridgeMessageDetail) => {
+			const { type, payload } = detail || {};
 			if (type === 'ACTIVATED') {
-				// console.log('[Advanced Plan] View activated event received. Checking YNAB URL for active month...');
 				const targetMonthStr = getInitialMonthFromUrl();
 				if (targetMonthStr && allMonths.includes(targetMonthStr)) {
-					// console.log(`[Advanced Plan] Auto-aligning advanced plan view to native YNAB active month: ${targetMonthStr}`);
 					anchorMonthStr = targetMonthStr;
 					scrollToMonth(targetMonthStr, 'auto');
 				}
 			} else if (type === 'INITIAL_USER_DATA') {
-				const { budget_version, user_budget } = payload || {};
+				const data = payload as
+					| {
+							budget_version?: {
+								id?: string;
+								budget_id?: string;
+								currency_format?: Parameters<typeof setCurrencyFormat>[0] | string;
+								date_format?: unknown;
+							};
+							user_budget?: unknown;
+					  }
+					| undefined;
+				const { budget_version, user_budget } = data || {};
 				if (budget_version && user_budget) {
 					// 1. Store currency and date formats
 					if (budget_version.currency_format) {
-						setCurrencyFormat(budget_version.currency_format);
+						setCurrencyFormat(
+							budget_version.currency_format as Parameters<typeof setCurrencyFormat>[0]
+						);
 						localStorage.setItem(
 							'ynab_currency_format',
 							typeof budget_version.currency_format === 'string'
@@ -2575,36 +2587,26 @@
 						console.warn(
 							`[Advanced Plan] Budget switch detected in getInitialUserData: ${emberSync.activeBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`
 						);
-						emberSync.activeBudgetId = incomingBudgetId;
-						budgetRepository.clearInMemoryState();
-						await budgetRepository.refreshAllFromDB();
-					} else if (!emberSync.activeBudgetId && incomingBudgetId) {
-						emberSync.activeBudgetId = incomingBudgetId;
+						await emberSync.switchActiveBudget(incomingBudgetId, {
+							requestFreshData: false,
+							setLoadingStatus: false
+						});
 					}
 				}
 			} else if (type === 'BUDGET_SWITCH_STARTING') {
-				const { budgetId } = payload || {};
+				const data = payload as { budgetId?: string } | undefined;
+				const budgetId = data?.budgetId;
 				if (budgetId && emberSync.activeBudgetId !== budgetId) {
 					console.warn(
 						`[Advanced Plan] BUDGET_SWITCH_STARTING in +page.svelte: switching to ${budgetId}`
 					);
-					emberSync.activeBudgetId = budgetId;
-					budgetRepository.clearInMemoryState();
-					await budgetRepository.refreshAllFromDB();
+					await emberSync.switchActiveBudget(budgetId);
 				}
 			}
 		};
-		if (typeof window !== 'undefined') {
-			window.addEventListener('YNAB_EXT_MESSAGE', handleExtMessage as unknown as EventListener);
-		}
-		return () => {
-			if (typeof window !== 'undefined') {
-				window.removeEventListener(
-					'YNAB_EXT_MESSAGE',
-					handleExtMessage as unknown as EventListener
-				);
-			}
-		};
+		return subscribeBridgeMessage((detail) => {
+			void handleExtMessage(detail);
+		});
 	});
 
 	// Update the native YNAB "Plan" nav sidebar link to point to our active advanced plan view month
@@ -2671,6 +2673,8 @@
 		}
 
 		try {
+			const curBudgetId = emberSync.activeBudgetId;
+			const incomeCategoryIdSet = new Set(incomeCategoryIds);
 			const scheduledTxIds = new Set(
 				budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean)
 			);
@@ -2678,22 +2682,40 @@
 				budgetRepository.scheduledTransactions.map((tx) => tx.transaction_id).filter(Boolean)
 			);
 
-			// Query regular transactions
-			const regularTxs = await db.transactions
-				.where('category_id')
-				.anyOf(incomeCategoryIds)
-				.filter(
-					(t) =>
-						!t.deleted &&
-						!t.is_pending &&
-						t.source !== 'matched_pending' &&
-						t.source !== 'matched_import' && // Skip shadow half of matched pairs
-						!scheduledTxIds.has(t.id) &&
-						!scheduledParentTxIds.has(t.id) &&
-						t.date.startsWith(yearMonth)
-				)
-				.toArray();
+			// Query month transactions strictly scoped to the active budget via [budget_id+date]
+			const txsInMonth = curBudgetId
+				? await db.transactions
+						.where('[budget_id+date]')
+						.between(
+							[curBudgetId, `${yearMonth}-01`],
+							[curBudgetId, `${yearMonth}-31T23:59:59.999Z`]
+						)
+						.toArray()
+				: await db.transactions
+						.where('date')
+						.between(`${yearMonth}-01`, `${yearMonth}-31T23:59:59.999Z`)
+						.toArray();
 			if (requestSeq !== rtaInflowRequestSeq) return;
+
+			const validParentMap = new Map<string, Transaction>();
+			const regularTxs: Transaction[] = [];
+			for (const t of txsInMonth) {
+				if (
+					t.deleted ||
+					t.is_pending ||
+					t.source === 'matched_pending' ||
+					t.source === 'matched_import' || // Skip shadow half of matched pairs
+					scheduledTxIds.has(t.id) ||
+					scheduledParentTxIds.has(t.id) ||
+					!t.date.startsWith(yearMonth)
+				) {
+					continue;
+				}
+				validParentMap.set(t.id, t);
+				if (incomeCategoryIdSet.has(t.category_id)) {
+					regularTxs.push(t);
+				}
+			}
 
 			// Deduplicate matched transaction pairs: when a pending import is matched to a
 			// manually-entered transaction, both records can end up cleared (neither
@@ -2708,15 +2730,23 @@
 			);
 			const dedupedRegularTxs = regularTxs.filter((t) => !matchedImportIds.has(t.id));
 
-			// Query subtransactions
-			const subTxs = await db.subtransactions
-				.where('category_id')
-				.anyOf(incomeCategoryIds)
-				.filter(
-					(st) =>
-						!st.deleted && !scheduledTxIds.has(st.id) && !scheduledTxIds.has(st.transaction_id)
-				)
-				.toArray();
+			// Query subtransactions scoped to this month's valid parent transactions and active budget
+			const parentIds = Array.from(validParentMap.keys());
+			const subTxs =
+				parentIds.length > 0
+					? await db.subtransactions
+							.where('transaction_id')
+							.anyOf(parentIds)
+							.filter(
+								(st) =>
+									!st.deleted &&
+									(!curBudgetId || !st.budget_id || st.budget_id === curBudgetId) &&
+									incomeCategoryIdSet.has(st.category_id) &&
+									!scheduledTxIds.has(st.id) &&
+									!scheduledTxIds.has(st.transaction_id)
+							)
+							.toArray()
+					: [];
 			if (requestSeq !== rtaInflowRequestSeq) return;
 
 			let matchedSubTxs: Array<{
@@ -2731,26 +2761,10 @@
 				isScheduled?: boolean;
 			}> = [];
 			if (subTxs.length > 0) {
-				const parentIds = [...new Set(subTxs.map((st) => st.transaction_id))];
-				const parents = await db.transactions.bulkGet(parentIds);
-				if (requestSeq !== rtaInflowRequestSeq) return;
-				const parentMap = new Map(
-					parents.filter((p): p is Transaction => p !== undefined).map((p) => [p.id, p])
-				);
-
 				matchedSubTxs = subTxs
 					.map((st) => {
-						const parent = parentMap.get(st.transaction_id);
-						if (
-							!parent ||
-							!parent.date.startsWith(yearMonth) ||
-							parent.is_pending ||
-							parent.source === 'matched_pending' ||
-							parent.deleted ||
-							scheduledTxIds.has(parent.id) ||
-							scheduledParentTxIds.has(parent.id)
-						)
-							return null;
+						const parent = validParentMap.get(st.transaction_id);
+						if (!parent) return null;
 						const accountName =
 							parent.accountName ||
 							parent.account_name ||
@@ -3532,9 +3546,10 @@
 		} else {
 			targetCategories = categories.filter((c) => c.category_id === id);
 		}
-		const categoryIds = targetCategories.map((c) => c.category_id);
+		const categoryIdSet = new Set(targetCategories.map((c) => c.category_id));
 
 		try {
+			const curBudgetId = emberSync.activeBudgetId;
 			const scheduledTxIds = new Set(
 				budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean)
 			);
@@ -3542,22 +3557,40 @@
 				budgetRepository.scheduledTransactions.map((tx) => tx.transaction_id).filter(Boolean)
 			);
 
-			// A. Query regular transactions from Dexie
-			const regularTxs = await db.transactions
-				.where('category_id')
-				.anyOf(categoryIds)
-				.filter(
-					(t) =>
-						!t.deleted &&
-						!t.is_pending &&
-						t.source !== 'matched_pending' &&
-						t.source !== 'matched_import' && // Skip shadow half of matched pairs
-						!scheduledTxIds.has(t.id) &&
-						!scheduledParentTxIds.has(t.id) &&
-						t.date.startsWith(yearMonth)
-				)
-				.toArray();
+			// A. Query month transactions strictly scoped to active budget via [budget_id+date]
+			const txsInMonth = curBudgetId
+				? await db.transactions
+						.where('[budget_id+date]')
+						.between(
+							[curBudgetId, `${yearMonth}-01`],
+							[curBudgetId, `${yearMonth}-31T23:59:59.999Z`]
+						)
+						.toArray()
+				: await db.transactions
+						.where('date')
+						.between(`${yearMonth}-01`, `${yearMonth}-31T23:59:59.999Z`)
+						.toArray();
 			if (requestSeq !== txModalRequestSeq) return;
+
+			const validParentMap = new Map<string, Transaction>();
+			const regularTxs: Transaction[] = [];
+			for (const t of txsInMonth) {
+				if (
+					t.deleted ||
+					t.is_pending ||
+					t.source === 'matched_pending' ||
+					t.source === 'matched_import' || // Skip shadow half of matched pairs
+					scheduledTxIds.has(t.id) ||
+					scheduledParentTxIds.has(t.id) ||
+					!t.date.startsWith(yearMonth)
+				) {
+					continue;
+				}
+				validParentMap.set(t.id, t);
+				if (categoryIdSet.has(t.category_id)) {
+					regularTxs.push(t);
+				}
+			}
 
 			// Deduplicate matched transaction pairs
 			const matchedImportIds = new Set<string>(
@@ -3567,15 +3600,23 @@
 			);
 			const dedupedRegularTxs = regularTxs.filter((t) => !matchedImportIds.has(t.id));
 
-			// B. Query subtransactions from Dexie
-			const subTxs = await db.subtransactions
-				.where('category_id')
-				.anyOf(categoryIds)
-				.filter(
-					(st) =>
-						!st.deleted && !scheduledTxIds.has(st.id) && !scheduledTxIds.has(st.transaction_id)
-				)
-				.toArray();
+			// B. Query subtransactions scoped to this month's valid parents and active budget
+			const parentIds = Array.from(validParentMap.keys());
+			const subTxs =
+				parentIds.length > 0
+					? await db.subtransactions
+							.where('transaction_id')
+							.anyOf(parentIds)
+							.filter(
+								(st) =>
+									!st.deleted &&
+									(!curBudgetId || !st.budget_id || st.budget_id === curBudgetId) &&
+									categoryIdSet.has(st.category_id) &&
+									!scheduledTxIds.has(st.id) &&
+									!scheduledTxIds.has(st.transaction_id)
+							)
+							.toArray()
+					: [];
 			if (requestSeq !== txModalRequestSeq) return;
 
 			let matchedSubTxs: Array<{
@@ -3590,26 +3631,10 @@
 				isScheduled?: boolean;
 			}> = [];
 			if (subTxs.length > 0) {
-				const parentIds = [...new Set(subTxs.map((st) => st.transaction_id))];
-				const parentsRaw = await db.transactions.bulkGet(parentIds);
-				if (requestSeq !== txModalRequestSeq) return;
-				const parents = parentsRaw.filter((p): p is Transaction => p !== undefined);
-				const parentMap = new Map(parents.map((p) => [p.id, p]));
-
 				matchedSubTxs = subTxs
 					.map((st) => {
-						const parent = parentMap.get(st.transaction_id);
-						if (
-							!parent ||
-							parent.deleted ||
-							parent.is_pending ||
-							!parent.date.startsWith(yearMonth) ||
-							parent.source === 'matched_pending' ||
-							parent.source === 'matched_import' ||
-							scheduledTxIds.has(parent.id) ||
-							scheduledParentTxIds.has(parent.id)
-						)
-							return null;
+						const parent = validParentMap.get(st.transaction_id);
+						if (!parent) return null;
 
 						let payeeName = parent.payee || 'Split Transaction';
 						if (isGroup) {
@@ -3669,7 +3694,7 @@
 			if (settingsService.enableScheduledInActivity || includeScheduled) {
 				const matches = budgetRepository.scheduledTransactions.filter(
 					(tx) =>
-						!tx.deleted && categoryIds.includes(tx.category_id) && tx.date.startsWith(yearMonth)
+						!tx.deleted && categoryIdSet.has(tx.category_id) && tx.date.startsWith(yearMonth)
 				);
 
 				mappedSchedTxs = matches.map((t) => {
