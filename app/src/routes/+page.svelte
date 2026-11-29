@@ -57,7 +57,7 @@
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { fade } from 'svelte/transition';
-	import { tweened } from 'svelte/motion';
+	import { Tween } from 'svelte/motion';
 	import { cubicOut, cubicInOut } from 'svelte/easing';
 	import { onMount, tick, untrack } from 'svelte';
 
@@ -88,9 +88,19 @@
 		Zap
 	} from '@lucide/svelte';
 
-	let scrollTimeout: ReturnType<typeof setTimeout> | null = null;
 	let lastProgrammaticScrollLeft = -1;
 	let scrollAnimationId: number | null = null;
+	let inspectorOpenTimeout: ReturnType<typeof setTimeout> | null = null;
+	let autoAlignTimeout: ReturnType<typeof setTimeout> | null = null;
+	let deferredScrollTimeout: ReturnType<typeof setTimeout> | null = null;
+
+	function scheduleDeferredScroll(callback: () => void, delayMs = 50) {
+		if (deferredScrollTimeout) clearTimeout(deferredScrollTimeout);
+		deferredScrollTimeout = setTimeout(() => {
+			deferredScrollTimeout = null;
+			callback();
+		}, delayMs);
+	}
 
 	function cancelScrollAnimation() {
 		if (scrollAnimationId !== null) {
@@ -154,7 +164,7 @@
 		const inspectorIdx = activeInspectorMonth ? allMonths.indexOf(activeInspectorMonth) : -1;
 		const left =
 			categoryColumnWidth +
-			idx * $animatedMonthWidth +
+			idx * animatedMonthWidth.current +
 			(inspectorIdx !== -1 && inspectorIdx < idx ? currentInspectorWidth : 0);
 
 		const visibleWidth = tableScrollContainer.clientWidth - categoryColumnWidth;
@@ -163,25 +173,25 @@
 
 		let targetScroll: number;
 
-		if (hasInspector && $animatedMonthWidth + activeMonthInspectorWidth > visibleWidth) {
+		if (hasInspector && animatedMonthWidth.current + activeMonthInspectorWidth > visibleWidth) {
 			// Combined width is wider than visible screen: split 50/50 centered
-			const combinedWidth = $animatedMonthWidth + activeMonthInspectorWidth;
+			const combinedWidth = animatedMonthWidth.current + activeMonthInspectorWidth;
 			targetScroll =
 				left + combinedWidth / 2 - tableScrollContainer.clientWidth / 2 - categoryColumnWidth / 2;
 		} else if (!hasInspector && viewMonthsCount === 2) {
 			// Special breakpoint: when exactly 2 months fit, align selected month to the right, previous month to the left
-			targetScroll = left - $animatedMonthWidth - categoryColumnWidth;
+			targetScroll = left - animatedMonthWidth.current - categoryColumnWidth;
 		} else {
 			// Center the month's budget fields only, and let the inspector expand to the right
 			targetScroll =
 				left +
-				$animatedMonthWidth / 2 -
+				animatedMonthWidth.current / 2 -
 				tableScrollContainer.clientWidth / 2 -
 				categoryColumnWidth / 2;
 
 			if (hasInspector) {
 				// Constrain the inspector's right edge within the right side of the window viewport
-				const rightEdgeOfInspector = left + $animatedMonthWidth + activeMonthInspectorWidth;
+				const rightEdgeOfInspector = left + animatedMonthWidth.current + activeMonthInspectorWidth;
 				const minScrollNeeded = rightEdgeOfInspector - tableScrollContainer.clientWidth;
 				if (targetScroll < minScrollNeeded) {
 					targetScroll = minScrollNeeded;
@@ -203,7 +213,6 @@
 			return;
 		}
 		isTransitioningView = true;
-		if (scrollTimeout) clearTimeout(scrollTimeout);
 
 		// Instantly update the debounced anchor month to force loadedMonths to update and render DOM
 		debouncedAnchorMonthStr = monthStr;
@@ -212,7 +221,7 @@
 		const targetInspectorWidth = hasInspectorSelection ? maxInspectorWidth : 0;
 		const targetInspectorMonth = hasInspectorSelection ? selectedMonth : null;
 		const finalScrollWidth =
-			allMonths.length * $animatedMonthWidth +
+			allMonths.length * animatedMonthWidth.current +
 			categoryColumnWidth +
 			(targetInspectorMonth ? maxInspectorWidth : 0);
 		const maxScroll = finalScrollWidth - tableScrollContainer.clientWidth;
@@ -235,7 +244,7 @@
 					const freshTargetInspectorWidth = hasInspectorSelection ? maxInspectorWidth : 0;
 					const freshTargetInspectorMonth = hasInspectorSelection ? selectedMonth : null;
 					const freshFinalScrollWidth =
-						allMonths.length * $animatedMonthWidth +
+						allMonths.length * animatedMonthWidth.current +
 						categoryColumnWidth +
 						(freshTargetInspectorMonth ? maxInspectorWidth : 0);
 					const freshMaxScroll = freshFinalScrollWidth - tableScrollContainer.clientWidth;
@@ -739,6 +748,31 @@
 		}
 
 		return () => {
+			cancelScrollAnimation();
+			if (scrollDebounceTimeout) {
+				clearTimeout(scrollDebounceTimeout);
+				scrollDebounceTimeout = null;
+			}
+			if (snapTimeout) {
+				clearTimeout(snapTimeout);
+				snapTimeout = null;
+			}
+			if (hiddenGroupTimeout) {
+				clearTimeout(hiddenGroupTimeout);
+				hiddenGroupTimeout = null;
+			}
+			if (inspectorOpenTimeout) {
+				clearTimeout(inspectorOpenTimeout);
+				inspectorOpenTimeout = null;
+			}
+			if (autoAlignTimeout) {
+				clearTimeout(autoAlignTimeout);
+				autoAlignTimeout = null;
+			}
+			if (deferredScrollTimeout) {
+				clearTimeout(deferredScrollTimeout);
+				deferredScrollTimeout = null;
+			}
 			clearRecentMovesScrollInterval();
 			cleanupCategoryResize?.();
 			if (emberSync.onStatusChange === handleEmberSyncStatusChange) {
@@ -1317,14 +1351,14 @@
 		}
 	}
 
-	// Create a tweened store for the inspector column width
-	const animatedInspectorWidth = tweened(0, {
+	// Create a Svelte 5 Tween for the inspector column width
+	const animatedInspectorWidth = new Tween(0, {
 		duration: 1000,
 		easing: cubicOut
 	});
 
-	// Create a tweened store for the month column width (resizes smoothly between 3M and 6M+)
-	const animatedMonthWidth = tweened(350, {
+	// Create a Svelte 5 Tween for the month column width (resizes smoothly between 3M and 6M+)
+	const animatedMonthWidth = new Tween(350, {
 		duration: 300,
 		easing: cubicInOut
 	});
@@ -1337,11 +1371,11 @@
 
 	let isMobileMode = $derived(
 		(viewMonthsCount === 1 || tableWrapperWidth < 1280) &&
-			(hasInspectorSelection || $animatedInspectorWidth > 0)
+			(hasInspectorSelection || animatedInspectorWidth.current > 0)
 	);
 
 	let activeInspectorWidth = $derived(
-		isMobileMode ? targetInspectorWidth : $animatedInspectorWidth
+		isMobileMode ? targetInspectorWidth : animatedInspectorWidth.current
 	);
 
 	let targetMonthWidth = $derived(
@@ -1376,12 +1410,8 @@
 		}
 	});
 
-	let isSlidingClosed = $state(false);
-	let scrollDirection = $state<'left' | 'right'>('right');
-	let startScrollLeft = $state(0);
 	let lastKnownScrollLeft = $state(0);
 	let lastKnownScrollTop = 0;
-	let accumulatedDeltaX = $state(0);
 	let lastKnownClientWidth = 0;
 	let lastKnownClientHeight = 0;
 	let lastActiveInspectorMonth = $state<string | null>(null);
@@ -1401,17 +1431,13 @@
 		const currentAnchor = anchorMonthStr;
 		if (!currentAnchor) return;
 
-		if (
-			isTransitioningView ||
-			isSlidingClosed ||
-			lastProgrammaticScrollLeft !== -1 ||
-			viewMonthsCount === 1
-		) {
+		if (isTransitioningView || lastProgrammaticScrollLeft !== -1 || viewMonthsCount === 1) {
 			if (scrollDebounceTimeout) clearTimeout(scrollDebounceTimeout);
 			debouncedAnchorMonthStr = currentAnchor;
 		} else {
 			if (scrollDebounceTimeout) clearTimeout(scrollDebounceTimeout);
 			scrollDebounceTimeout = setTimeout(() => {
+				scrollDebounceTimeout = null;
 				untrack(() => {
 					debouncedAnchorMonthStr = currentAnchor;
 				});
@@ -1421,7 +1447,7 @@
 
 	function snapToClosestMonth() {
 		if (viewMonthsCount === 1 || !tableScrollContainer) return;
-		if (isUserScrolling || isTransitioningView || isSlidingClosed) {
+		if (isUserScrolling || isTransitioningView) {
 			return;
 		}
 
@@ -1455,6 +1481,7 @@
 
 		if (snapTimeout) clearTimeout(snapTimeout);
 		snapTimeout = setTimeout(() => {
+			snapTimeout = null;
 			snapToClosestMonth();
 		}, 500);
 	}
@@ -1472,17 +1499,11 @@
 
 	$effect(() => {
 		// Run this effect ONLY when the animated column width changes (resizing columns)
-		void $animatedMonthWidth;
+		void animatedMonthWidth.current;
 
 		untrack(() => {
 			const activeMonth = anchorMonthStr;
-			if (
-				activeMonth &&
-				tableScrollContainer &&
-				!isTransitioningView &&
-				!isSlidingClosed &&
-				!isMobileMode
-			) {
+			if (activeMonth && tableScrollContainer && !isTransitioningView && !isMobileMode) {
 				tableScrollContainer.scrollLeft = getScrollLeftForMonth(activeMonth);
 			}
 		});
@@ -1497,23 +1518,13 @@
 	});
 
 	$effect(() => {
-		if (isSlidingClosed && tableScrollContainer) {
-			const w = $animatedInspectorWidth;
-			if (scrollDirection === 'left') {
-				const target = startScrollLeft - (maxInspectorWidth - w);
-				lastProgrammaticScrollLeft = target;
-				tableScrollContainer.scrollLeft = target;
-			} else {
-				lastProgrammaticScrollLeft = startScrollLeft;
-				tableScrollContainer.scrollLeft = startScrollLeft;
-			}
-		}
-	});
-
-	$effect(() => {
 		const isVisible =
 			(selectedCategoryIds.size > 0 || selectedGroupId !== null) && selectedMonth !== null;
 		untrack(() => {
+			if (inspectorOpenTimeout) {
+				clearTimeout(inspectorOpenTimeout);
+				inspectorOpenTimeout = null;
+			}
 			if (isVisible) {
 				inspectorMonth = selectedMonth;
 				inspectorCategoryIds = new Set(selectedCategoryIds);
@@ -1525,17 +1536,16 @@
 					animatedInspectorWidth.set(maxInspectorWidth, { duration: 0 });
 				} else {
 					// Defer start of open width tween to allow Svelte DOM updates and browser layout to settle
-					setTimeout(() => {
+					inspectorOpenTimeout = setTimeout(() => {
+						inspectorOpenTimeout = null;
 						if ((selectedCategoryIds.size > 0 || selectedGroupId !== null) && selectedMonth) {
 							animatedInspectorWidth.set(maxInspectorWidth, { duration });
 						}
 					}, 50);
 				}
-				isSlidingClosed = false;
 			} else {
 				const duration = isMobileMode ? 0 : 1000;
 				isTransitioningView = true;
-				isSlidingClosed = false;
 
 				// Smoothly scroll to keep the anchor month centered as the inspector closes
 				if (anchorMonthStr && tableScrollContainer && !isMobileMode) {
@@ -1548,16 +1558,14 @@
 						inspectorMonth = null;
 						inspectorCategoryIds = new Set();
 						inspectorGroupId = null;
-						isSlidingClosed = false;
 						isTransitioningView = false;
 					});
 				} else {
 					animatedInspectorWidth.set(0, { duration }).then(() => {
-						if ($animatedInspectorWidth === 0) {
+						if (animatedInspectorWidth.current === 0) {
 							inspectorMonth = null;
 							inspectorCategoryIds = new Set();
 							inspectorGroupId = null;
-							isSlidingClosed = false;
 						}
 						isTransitioningView = false;
 					});
@@ -1682,7 +1690,7 @@
 		if (viewMonthsCount === 1 || isMobileMode) return 0;
 		if (allMonths.length === 0 || loadedMonths.length === 0) return 0;
 		const startIdx = allMonths.indexOf(loadedMonths[0]);
-		return startIdx > 0 ? startIdx * $animatedMonthWidth : 0;
+		return startIdx > 0 ? startIdx * animatedMonthWidth.current : 0;
 	});
 
 	let rightSpacerWidth = $derived.by(() => {
@@ -1690,7 +1698,7 @@
 		if (allMonths.length === 0 || loadedMonths.length === 0) return 0;
 		const startIdx = allMonths.indexOf(loadedMonths[0]);
 		const remaining = allMonths.length - startIdx - loadedMonths.length;
-		return remaining > 0 ? remaining * $animatedMonthWidth : 0;
+		return remaining > 0 ? remaining * animatedMonthWidth.current : 0;
 	});
 
 	// Auto-populate mock data on initial load if database is empty (dev preview only)
@@ -1819,7 +1827,6 @@
 			showMonthPicker = false;
 		}
 	}
-	function handleScrubberStart() {}
 	let scrubberMax = $derived(allMonths.length > 0 ? allMonths.length - 1 : 0);
 	const sessionStartTime = Date.now();
 
@@ -1995,90 +2002,7 @@
 
 		isUserScrolling = true;
 
-		// Handle fluid sliding closed of Category Inspector driven by scroll position (mobile only)
-		if (
-			isMobileMode &&
-			selectedCategoryIds.size > 0 &&
-			selectedMonth &&
-			lastProgrammaticScrollLeft === -1
-		) {
-			// Check if we need to initialize sliding closed
-			if (!isSlidingClosed) {
-				const scrollDiff = currentScroll - lastKnownScrollLeft;
-				if (Math.abs(scrollDiff) > 2) {
-					isSlidingClosed = true;
-					startScrollLeft = lastKnownScrollLeft;
-					scrollDirection = scrollDiff > 0 ? 'right' : 'left';
-					accumulatedDeltaX = 0;
-				}
-			}
-
-			if (isSlidingClosed) {
-				let targetWidth: number;
-				if (scrollDirection === 'right') {
-					const incrementalDelta = currentScroll - startScrollLeft;
-					accumulatedDeltaX = Math.max(
-						0,
-						Math.min(maxInspectorWidth, accumulatedDeltaX + incrementalDelta)
-					);
-					targetWidth = maxInspectorWidth - accumulatedDeltaX;
-				} else {
-					accumulatedDeltaX = Math.max(
-						0,
-						Math.min(maxInspectorWidth, startScrollLeft - currentScroll)
-					);
-					targetWidth = maxInspectorWidth - accumulatedDeltaX;
-				}
-
-				if (targetWidth <= 0) {
-					if (scrollTimeout) clearTimeout(scrollTimeout);
-					handleCancelSelection();
-					isSlidingClosed = false;
-					accumulatedDeltaX = 0;
-					lastKnownScrollLeft = currentScroll;
-					return;
-				}
-
-				if (targetWidth >= maxInspectorWidth) {
-					isSlidingClosed = false;
-					accumulatedDeltaX = 0;
-					animatedInspectorWidth.set(maxInspectorWidth, { duration: 0 });
-				} else {
-					animatedInspectorWidth.set(targetWidth, { duration: 0 });
-				}
-
-				// Debounce timer for snapping when scroll stops
-				if (scrollTimeout) clearTimeout(scrollTimeout);
-				scrollTimeout = setTimeout(() => {
-					if (
-						isSlidingClosed &&
-						(selectedCategoryIds.size > 0 || selectedGroupId !== null) &&
-						selectedMonth
-					) {
-						const finalWidth = $animatedInspectorWidth;
-						if (finalWidth < maxInspectorWidth / 2) {
-							animatedInspectorWidth.set(0, { duration: 200 }).then(() => {
-								if ($animatedInspectorWidth === 0) {
-									handleCancelSelection();
-									isSlidingClosed = false;
-									accumulatedDeltaX = 0;
-								}
-							});
-						} else {
-							animatedInspectorWidth.set(maxInspectorWidth, { duration: 200 }).then(() => {
-								isSlidingClosed = false;
-								accumulatedDeltaX = 0;
-							});
-						}
-					}
-				}, 150);
-
-				lastKnownScrollLeft = currentScroll;
-				return;
-			}
-		}
-
-		// Standard scroll handler (only when not sliding closed)
+		// Standard scroll handler
 		const viewportWidth = container.clientWidth;
 		const scrollCenter = currentScroll + viewportWidth / 2;
 		const startX = categoryColumnWidth;
@@ -2087,7 +2011,8 @@
 		let foundMonth = '';
 
 		for (const mDate of allMonths) {
-			const colWidth = $animatedMonthWidth + (inspectorMonth === mDate ? activeInspectorWidth : 0);
+			const colWidth =
+				animatedMonthWidth.current + (inspectorMonth === mDate ? activeInspectorWidth : 0);
 			if (scrollCenter >= currentX && scrollCenter < currentX + colWidth) {
 				foundMonth = mDate;
 				break;
@@ -2118,7 +2043,9 @@
 			anchorMonthStr = targetMonth;
 
 			// Wait for DOM layout, then center scroll area
-			setTimeout(() => {
+			if (autoAlignTimeout) clearTimeout(autoAlignTimeout);
+			autoAlignTimeout = setTimeout(() => {
+				autoAlignTimeout = null;
 				scrollToMonth(targetMonth, 'auto');
 			}, 100);
 		}
@@ -2132,7 +2059,7 @@
 		if (allMonths.length > 0 && previousFirstMonth && allMonths[0] !== previousFirstMonth) {
 			const prependedCount = allMonths.indexOf(previousFirstMonth);
 			if (prependedCount > 0 && tableScrollContainer) {
-				const shiftPx = prependedCount * $animatedMonthWidth;
+				const shiftPx = prependedCount * animatedMonthWidth.current;
 				tableScrollContainer.scrollLeft += shiftPx;
 				lastProgrammaticScrollLeft += shiftPx;
 			}
@@ -3204,11 +3131,11 @@
 		anchorMonthStr = month;
 		targetInput.select();
 		// Defer scrolling to match the deferred width tween and avoid initial render lag
-		setTimeout(() => {
+		scheduleDeferredScroll(() => {
 			if (selectedCategoryIds.size > 0 && selectedMonth === month) {
 				scrollToMonth(month, 'smooth');
 			}
-		}, 50);
+		});
 	}
 
 	function handleCellInput(val: string) {
@@ -4145,11 +4072,11 @@
 		selectedGroupId = null;
 		anchorMonthStr = monthStr;
 		// Defer scrolling to match the deferred width tween and avoid initial render lag
-		setTimeout(() => {
+		scheduleDeferredScroll(() => {
 			if (selectedCategoryIds.size > 0 && selectedMonth === monthStr) {
 				scrollToMonth(monthStr, 'smooth');
 			}
-		}, 50);
+		});
 	}
 
 	function handleSelectCell(catId: string, monthStr: string, checked: boolean) {
@@ -4166,11 +4093,11 @@
 			}
 			anchorMonthStr = monthStr;
 			// Defer scrolling to match the deferred width tween and avoid initial render lag
-			setTimeout(() => {
+			scheduleDeferredScroll(() => {
 				if (selectedCategoryIds.size > 0 && selectedMonth === monthStr) {
 					scrollToMonth(monthStr, 'smooth');
 				}
-			}, 50);
+			});
 		} else {
 			if (selectedMonth === monthStr) {
 				selectedCategoryIds.delete(catId);
@@ -4250,11 +4177,11 @@
 			selectedGroupId = null;
 			anchorMonthStr = monthStr;
 			// Defer scrolling to match the deferred width tween and avoid initial render lag
-			setTimeout(() => {
+			scheduleDeferredScroll(() => {
 				if (selectedCategoryIds.size > 0 && selectedMonth === monthStr) {
 					scrollToMonth(monthStr, 'smooth');
 				}
-			}, 50);
+			});
 		} else {
 			if (selectedMonth === monthStr) {
 				selectedCategoryIds = new Set();
@@ -4364,18 +4291,17 @@
 		selectedGroupId = groupId;
 		anchorMonthStr = monthStr;
 		// Defer scrolling to match the deferred width tween and avoid initial render lag
-		setTimeout(() => {
+		scheduleDeferredScroll(() => {
 			if (selectedGroupId === groupId && selectedMonth === monthStr) {
 				scrollToMonth(monthStr, 'smooth');
 			}
-		}, 50);
+		});
 	}
 
 	function handleCancelSelection() {
 		selectedCategoryIds = new Set();
 		selectedGroupId = null;
 		selectedMonth = null;
-		isSlidingClosed = false;
 	}
 
 	function isGroupChecked(groupId: string, monthStr: string): boolean {
@@ -4896,7 +4822,6 @@
 		onNextPickerYear={nextPickerYear}
 		onSelectMonth={(mStr) => selectMonth(mStr)}
 		onJumpToToday={jumpToCurrentMonth}
-		onScrubberStart={handleScrubberStart}
 		onSliderMouseMove={handleSliderMouseMove}
 		onSliderMouseEnter={() => (isHoveringSlider = true)}
 		onSliderMouseLeave={() => {
@@ -4939,16 +4864,16 @@
 			>
 				<table
 					class="w-full table-fixed border-separate border-spacing-0 text-left"
-					style="min-width: {visibleMonths.length * $animatedMonthWidth +
+					style="min-width: {visibleMonths.length * animatedMonthWidth.current +
 						categoryColumnWidth +
 						(inspectorMonth ? activeInspectorWidth : 0)}px;"
 				>
 					<colgroup>
 						<col style="width: {categoryColumnWidth}px;" />
 						{#each visibleMonths as mDate (mDate)}
-							<col style="width: {($animatedMonthWidth * 135) / 350}px;" />
-							<col style="width: {($animatedMonthWidth * 95) / 350}px;" />
-							<col style="width: {($animatedMonthWidth * 120) / 350}px;" />
+							<col style="width: {(animatedMonthWidth.current * 135) / 350}px;" />
+							<col style="width: {(animatedMonthWidth.current * 95) / 350}px;" />
+							<col style="width: {(animatedMonthWidth.current * 120) / 350}px;" />
 							<col style="width: {inspectorMonth === mDate ? activeInspectorWidth : 0}px;" />
 						{/each}
 					</colgroup>
@@ -6276,7 +6201,7 @@
 															{tStatus}
 															{budget}
 															isSnoozed={!!budget?.goal_snoozed_at}
-															width={$animatedMonthWidth}
+															width={animatedMonthWidth.current}
 															category={row.category}
 														/>
 													{/if}
@@ -6510,7 +6435,6 @@
 		syncStatus={emberSyncStatus}
 		errorMessage={emberSyncError || emberSync.errorMessage}
 		{targetThemeColor}
-		isChangingTheme={false}
 		onRetry={() => {
 			emberSync.requestBudget();
 			isInitialLoading = true;

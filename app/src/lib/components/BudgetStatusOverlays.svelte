@@ -10,7 +10,6 @@
 		syncStatus: string;
 		errorMessage?: string | null;
 		targetThemeColor: 'light' | 'dark';
-		isChangingTheme?: boolean;
 		isSwitchingBudget?: boolean;
 		switchingBudgetName?: string;
 		onRetry: () => void;
@@ -22,7 +21,6 @@
 		syncStatus,
 		errorMessage = '',
 		targetThemeColor,
-		isChangingTheme: _isChangingTheme = false,
 		isSwitchingBudget = false,
 		switchingBudgetName = '',
 		onRetry
