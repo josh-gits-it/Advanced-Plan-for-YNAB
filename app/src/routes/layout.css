@@ -1276,7 +1276,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	margin-top: 14px !important;
 	width: 288px !important;
 	z-index: 50 !important;
-	background-color: var(--color-ynab-bg-popover, var(--ynab-color-surface)) !important;
+	background-color: var(--bg-popover, var(--ynab-color-surface)) !important;
 	border: 1px solid var(--ynab-border-default) !important;
 	border-radius: 12px !important;
 	padding: 16px !important;
@@ -1310,7 +1310,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 }
 
 .ynab-advanced-plan-root .ynab-multimonth-note-popover th.ynab-table-col {
-	background-color: var(--color-ynab-bg-popover, var(--ynab-color-surface)) !important;
+	background-color: var(--bg-popover, var(--ynab-color-surface)) !important;
 	border-top: 1px solid var(--ynab-border-default) !important;
 }
 
@@ -1322,7 +1322,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	right: auto !important;
 	transform: translateX(-50%) !important;
 	bottom: calc(100% - 1px) !important;
-	fill: var(--color-ynab-bg-popover, var(--ynab-color-surface)) !important;
+	fill: var(--bg-popover, var(--ynab-color-surface)) !important;
 	filter: drop-shadow(0 -1px 0 var(--ynab-border-default)) !important;
 }
 
@@ -1508,7 +1508,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .header-icon-button:hover {
 .ynab-advanced-plan-root .settings-modal-card {
 	width: 100% !important;
 	max-width: 440px !important;
-	background-color: var(--color-ynab-bg-modal, var(--ynab-color-background)) !important;
+	background-color: var(--bg-modal, var(--ynab-color-background)) !important;
 	border: 1px solid var(--ynab-border-default) !important;
 	border-radius: 16px !important;
 	box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5) !important;
