@@ -444,6 +444,7 @@ function invoke() {
 					const switchMessage = {
 						namespace: NAMESPACE,
 						type: 'BUDGET_SWITCH_STARTING',
+						originator: 'content',
 						payload: { budgetId: pathMatch[1] }
 					};
 					window.postMessage(switchMessage, window.location.origin);
@@ -572,6 +573,8 @@ if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
 	runInit();
 }
 
+const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 let bridgeListenerAttached = false;
 
 function handleBridgeWindowMessage(event: MessageEvent) {
@@ -582,9 +585,26 @@ function handleBridgeWindowMessage(event: MessageEvent) {
 	if (!event.data || typeof event.data !== 'object' || event.data.namespace !== NAMESPACE) {
 		return;
 	}
-	const { type } = event.data as { type?: unknown };
+	// Never self-reflect messages originated by content.ts (already emitted directly to bridgeBus)
+	if ((event.data as { originator?: unknown }).originator === 'content') {
+		return;
+	}
+	const { type, payload } = event.data as { type?: unknown; payload?: unknown };
 	if (typeof type !== 'string' || !ALLOWED_BRIDGE_MESSAGE_TYPES.has(type)) {
 		return;
+	}
+	if (type === 'BUDGET_SWITCH_STARTING') {
+		const budgetId =
+			payload && typeof payload === 'object'
+				? (payload as { budgetId?: unknown }).budgetId
+				: undefined;
+		if (typeof budgetId !== 'string' || !STRICT_UUID_RE.test(budgetId)) {
+			return;
+		}
+		// Sync the DOM attribute immediately so the 500ms invoke() poll does not redundantly re-post
+		if (document.documentElement.getAttribute('data-ynab-active-budget-id') !== budgetId) {
+			document.documentElement.setAttribute('data-ynab-active-budget-id', budgetId);
+		}
 	}
 	if (type === 'APPLY_NATIVE_BATCH_WRITE_SUCCESS' || type === 'SYNC_DELTA_SUCCESS') {
 		hasEditsInSession = true;
@@ -620,10 +640,12 @@ function runInit() {
 }
 
 // ─── 8. Secure postMessage bridge (page_script.js → content script) ──────────
-// Inbound message types from page_script.ts only; content.ts-originated events
-// (ACTIVATED, BUDGET_SWITCH_STARTING) are emitted directly to bridgeBus.
+// Inbound message types from page_script.ts (ACTIVATED is outbound-only and emitted directly
+// to bridgeBus; BUDGET_SWITCH_STARTING is bidirectional and guarded against self-reflection
+// via originator: 'content' plus strict UUID validation).
 const ALLOWED_BRIDGE_MESSAGE_TYPES = new Set([
 	'PAGE_SCRIPT_READY',
+	'BUDGET_SWITCH_STARTING',
 	'BUDGET_DATA_RESPONSE',
 	'BUDGET_DATA_ERROR',
 	'GET_RECENT_MOVES_RESPONSE',
