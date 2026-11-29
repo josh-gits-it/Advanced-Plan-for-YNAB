@@ -1,18 +1,25 @@
 //#region src/extension/bridge/emberOwnerAndStore.ts
 var NAMESPACE = "YNAB_EXT_DELTA_SYNC";
+function getErrorMessage(err) {
+	return err instanceof Error ? err.message : String(err);
+}
+function getErrorStack(err) {
+	return err instanceof Error ? err.stack : void 0;
+}
 function bridgePostMessage(message) {
 	if (!window.location.origin || window.location.origin === "null") return;
 	window.postMessage(message, window.location.origin);
 }
 function safeGet(record, prop) {
-	if (!record) return void 0;
+	if (!record || typeof record !== "object") return void 0;
+	const rec = record;
 	try {
-		const direct = record[prop];
+		const direct = rec[prop];
 		if (direct !== void 0) return direct;
-	} catch (e) {}
+	} catch {}
 	try {
-		if (typeof record.get === "function") return record.get(prop);
-	} catch (e) {}
+		if (typeof rec.get === "function") return rec.get(prop);
+	} catch {}
 }
 function safeGetDateString(record, prop) {
 	const val = safeGet(record, prop);
@@ -524,8 +531,9 @@ function triggerNativeSync() {
 	}
 	return false;
 }
+var SAFE_MONTH_PARAM_RE$1 = /^\d{4}-\d{2}(-\d{2})?$|^\d{6}$/;
 function transitionToNativeMonth(monthParam) {
-	if (!monthParam) return false;
+	if (!monthParam || typeof monthParam !== "string" || !SAFE_MONTH_PARAM_RE$1.test(monthParam)) return false;
 	try {
 		const owner = getEmberOwner();
 		if (owner) {
@@ -687,7 +695,16 @@ function findTransactionRecord(transactionId, owner) {
 	} catch (e) {}
 	return null;
 }
+var activeNavCheckTimers = [];
+var activeNavHighlightTimers = [];
+function clearPendingNavigationTimers() {
+	for (const id of activeNavCheckTimers) clearTimeout(id);
+	activeNavCheckTimers = [];
+	for (const id of activeNavHighlightTimers) clearTimeout(id);
+	activeNavHighlightTimers = [];
+}
 function navigateToTransaction(accountId, transactionId) {
+	clearPendingNavigationTimers();
 	const owner = getEmberOwner();
 	if (!owner) return;
 	const accountsService = owner.lookup("service:accounts");
@@ -710,6 +727,7 @@ function navigateToTransaction(accountId, transactionId) {
 						const el = findElementForTransaction(transactionId, owner);
 						if (el && !el.__highlighted) {
 							highlightTimers.forEach((id) => clearTimeout(id));
+							activeNavHighlightTimers = [];
 							el.__highlighted = true;
 							const originalBg = el.style.backgroundColor;
 							el.style.transition = "background-color 0.5s ease";
@@ -721,6 +739,7 @@ function navigateToTransaction(accountId, transactionId) {
 						}
 					}, delay);
 					highlightTimers.push(timerId);
+					activeNavHighlightTimers.push(timerId);
 				});
 				return true;
 			}
@@ -749,7 +768,7 @@ function navigateToTransaction(accountId, transactionId) {
 		}
 	}
 	let jumpSuccessful = false;
-	[
+	const checkIntervals = [
 		50,
 		150,
 		300,
@@ -760,21 +779,57 @@ function navigateToTransaction(accountId, transactionId) {
 		1500,
 		2e3,
 		3e3
-	].forEach((delay) => {
-		setTimeout(() => {
+	];
+	const checkTimers = [];
+	checkIntervals.forEach((delay) => {
+		const timerId = setTimeout(() => {
 			if (jumpSuccessful) return;
-			if (tryNativeJump()) jumpSuccessful = true;
-			else if (delay === 3e3) {
+			if (tryNativeJump()) {
+				jumpSuccessful = true;
+				checkTimers.forEach((id) => clearTimeout(id));
+				activeNavCheckTimers = [];
+			} else if (delay === 3e3) {
+				activeNavCheckTimers = [];
 				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Native jump failed after 3000ms. Applying manual custom selection/scroll.`);
 				applySelectionAndScroll(owner, transactionId);
 			}
 		}, delay);
+		checkTimers.push(timerId);
+		activeNavCheckTimers.push(timerId);
 	});
 }
 //#endregion
 //#region src/extension/page_script.ts
 generateUUID();
+var SAFE_ENTITY_ID_RE = /^[0-9a-z_-]{1,128}$/i;
+var STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var SAFE_MONTH_PARAM_RE = /^\d{4}-\d{2}(-\d{2})?$|^\d{6}$/;
+var ISO_MONTH_RE = /^\d{4}-\d{2}(-\d{2})?$/;
+function isSafeEntityId(value) {
+	return typeof value === "string" && SAFE_ENTITY_ID_RE.test(value);
+}
+function isValidBudgetId(value) {
+	return typeof value === "string" && STRICT_UUID_RE.test(value);
+}
+function isSafeMonthParam(value) {
+	return typeof value === "string" && SAFE_MONTH_PARAM_RE.test(value);
+}
+function isIsoMonthStr(value) {
+	return typeof value === "string" && ISO_MONTH_RE.test(value);
+}
+var pageSessionStartTime = Date.now();
 var previousBudgetedValues = /* @__PURE__ */ new Map();
+var sessionEditedMcbs = /* @__PURE__ */ new Set();
+var lastUndoChangesetMovementIds = /* @__PURE__ */ new Set();
+var lastUndoChangesetMcbIds = /* @__PURE__ */ new Set();
+var txDeltaSeq = 0;
+function hasTransactionDeltaEntities(changedEntities) {
+	if (!changedEntities || typeof changedEntities !== "object") return false;
+	const txs = changedEntities.be_transactions;
+	const subtxs = changedEntities.be_subtransactions;
+	const groups = changedEntities.be_transaction_groups;
+	return Array.isArray(txs) && txs.length > 0 || Array.isArray(subtxs) && subtxs.length > 0 || Array.isArray(groups) && groups.length > 0;
+}
 function cacheBudgetedValues(mcbs, source) {
 	if (!mcbs || isPerformingNativeUndo || source === "undo") return;
 	for (const mcb of mcbs) if (mcb && mcb.id && typeof mcb.budgeted === "number") previousBudgetedValues.set(mcb.id, mcb.budgeted);
@@ -852,6 +907,7 @@ window.XMLHttpRequest = function() {
 					if (reqDataStr) reqData = JSON.parse(reqDataStr);
 				}
 				if (reqData) {
+					if (hasTransactionDeltaEntities(reqData.changed_entities)) txDeltaSeq++;
 					if (autoTombstoneMoneyMovements(reqData)) {
 						if (trimmed.startsWith("{")) body = JSON.stringify(reqData);
 						else {
@@ -919,11 +975,16 @@ window.fetch = async function(input, init) {
 	const getHeader = (name) => {
 		const lowerName = name.toLowerCase();
 		if (init && init.headers) {
-			if (init.headers instanceof Headers) return init.headers.get(lowerName);
+			let val = null;
+			if (init.headers instanceof Headers) val = init.headers.get(lowerName);
 			else if (Array.isArray(init.headers)) {
 				const found = init.headers.find(([n]) => n.toLowerCase() === lowerName);
-				return found ? found[1] : null;
-			} else if (typeof init.headers === "object") return init.headers[lowerName] || init.headers[name] || null;
+				val = found ? found[1] : null;
+			} else if (typeof init.headers === "object") {
+				const record = init.headers;
+				val = record[lowerName] ?? record[name] ?? null;
+			}
+			if (val !== null) return val;
 		}
 		if (input instanceof Request && input.headers) return input.headers.get(lowerName);
 		return null;
@@ -935,11 +996,12 @@ window.fetch = async function(input, init) {
 			const lower = name.toLowerCase();
 			if (lower.includes("x-session") || lower.includes("x-castle") || lower.includes("x-ynab") || lower.includes("x-requested") || lower === "authorization") headersToCapture[lower] = value;
 		};
+		if (input instanceof Request && input.headers) input.headers.forEach((value, name) => processHeader(name, value));
 		if (init && init.headers) {
 			if (init.headers instanceof Headers) init.headers.forEach((value, name) => processHeader(name, value));
 			else if (Array.isArray(init.headers)) for (const [name, value] of init.headers) processHeader(name, value);
 			else if (typeof init.headers === "object") for (const [name, value] of Object.entries(init.headers)) processHeader(name, value);
-		} else if (input instanceof Request && input.headers) input.headers.forEach((value, name) => processHeader(name, value));
+		}
 	}
 	let fetchInput = input;
 	let fetchInit = init;
@@ -949,8 +1011,9 @@ window.fetch = async function(input, init) {
 		if (init && init.body && typeof init.body === "string") requestBody = init.body;
 		else if (input instanceof Request) try {
 			requestBody = await input.clone().text();
-		} catch (e) {}
-		if (requestBody) try {
+		} catch {}
+		if (requestBody && requestBody.includes("syncCatalogData")) isBudgetData = false;
+		if (isBudgetData && requestBody) try {
 			let reqData = null;
 			const trimmed = requestBody.trim();
 			if (trimmed.startsWith("{")) reqData = JSON.parse(trimmed);
@@ -959,6 +1022,7 @@ window.fetch = async function(input, init) {
 				if (reqDataStr) reqData = JSON.parse(reqDataStr);
 			}
 			if (reqData) {
+				if (hasTransactionDeltaEntities(reqData.changed_entities)) txDeltaSeq++;
 				if (autoTombstoneMoneyMovements(reqData)) {
 					if (trimmed.startsWith("{")) requestBody = JSON.stringify(reqData);
 					else {
@@ -1118,7 +1182,7 @@ function getRecentMovesData() {
 		});
 		let activeUserId = null;
 		try {
-			const userSvc = owner.lookup("service:user") || owner.lookup("service:ynab-user") || owner.lookup("service:session");
+			const userSvc = owner?.lookup("service:user") || owner?.lookup("service:ynab-user") || owner?.lookup("service:session");
 			const activeUser = userSvc?.user || userSvc?.currentUser;
 			const activeUserName = getPropertyValue(activeUser, "name") || activeUser?.userName;
 			const activeUserIdVal = getPropertyValue(activeUser, "id");
@@ -1137,8 +1201,9 @@ function getRecentMovesData() {
 			activeUserId
 		};
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in getRecentMovesData:`, e.message);
-		return { error: e.message };
+		const msg = getErrorMessage(e);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in getRecentMovesData:`, msg);
+		return { error: msg };
 	}
 }
 function serializeEmberModel(model, fields) {
@@ -1194,6 +1259,7 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 	let syncType = "delta";
 	let bodyDeviceKnowledge = void 0;
 	let reqChangedEntities = null;
+	let reqBudgetVersionId = "";
 	if (requestBodyStr) try {
 		let reqData = null;
 		const trimmed = requestBodyStr.trim();
@@ -1205,14 +1271,17 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		if (reqData) {
 			if (reqData.sync_type) syncType = reqData.sync_type;
 			if (reqData.changed_entities) reqChangedEntities = reqData.changed_entities;
-			if (!capturedBudgetVersionId && reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+			if (typeof reqData.budget_version_id === "string" && reqData.budget_version_id) reqBudgetVersionId = reqData.budget_version_id;
+			if (!capturedBudgetVersionId && reqBudgetVersionId) capturedBudgetVersionId = reqBudgetVersionId;
 			capturedBudgetId = extractBudgetVersionFromPage();
 			if (typeof reqData.ending_device_knowledge === "number") bodyDeviceKnowledge = reqData.ending_device_knowledge;
 			else if (typeof reqData.starting_device_knowledge === "number") bodyDeviceKnowledge = reqData.starting_device_knowledge;
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse request body for sync type:`, e.message);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse request body for sync type:`, getErrorMessage(e));
 	}
+	const currentActiveBudgetBeforeIngest = extractBudgetVersionFromPage() || capturedBudgetVersionId;
+	if ((source === "extension_fetch" || syncType === "backfill") && reqBudgetVersionId && currentActiveBudgetBeforeIngest && reqBudgetVersionId !== currentActiveBudgetBeforeIngest) return;
 	const responseData = data?.data || data;
 	if (!responseData) {
 		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] No responseData found in payload!`);
@@ -1331,6 +1400,7 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		transactions = mergeEntityArrays(transactions, reqTxs);
 		subtransactions = mergeEntityArrays(subtransactions, reqSubtxs);
 	}
+	if (transactions.length > 0 || subtransactions.length > 0) txDeltaSeq++;
 	const payees = entities.be_payees || [];
 	const accounts = entities.be_accounts || [];
 	let scheduledTransactions = entities.be_scheduled_transactions || [];
@@ -1666,7 +1736,8 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		const socCount = socDict ? Object.keys(socDict).length : 0;
 		const catColl = em.budgetSourceCollections?.map?.["subCategoriesCollection"];
 		const catCount = Object.keys(catColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length + Object.keys(catColl?.collectionByEntityId?.dictionaryObj || {}).length;
-		if (socCount === 0 || catCount === 0 || socCount < 1e3 && activeBackfillBudgetId !== "") {
+		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
+		if (socCount === 0 || catCount === 0 || currentBudget !== "" && activeBackfillBudgetId === currentBudget) {
 			if (socRetryCount < 25) {
 				socRetryCount++;
 				scheduleSocReconciliation(250, reason);
@@ -1681,9 +1752,8 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		const subTxLiveCount = Object.keys(subTxColl?.collectionByEntityId?.dictionaryObj || {}).length;
 		const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
 		const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
-		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
-		const txFingerprint = `${currentBudget}:${txSocCount}:${txLiveCount}:${subTxSocCount}:${subTxLiveCount}:${serverKnowledge}:${deviceKnowledge}`;
-		const socFingerprint = `${socCount}:${catCount}:${txFingerprint}`;
+		const txFingerprint = `${currentBudget}:${txSocCount}:${txLiveCount}:${subTxSocCount}:${subTxLiveCount}:${txDeltaSeq}`;
+		const socFingerprint = `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}:${deviceKnowledge}`;
 		socRetryCount = 0;
 		if (lastSocReconciledBudget === currentBudget && lastSocReconciledFingerprint === socFingerprint && (reason === "periodic_watchdog" || Date.now() - lastSocReconciledTimestamp < 5e3)) return;
 		const payload = scrapeServerObjectCollections(em, txFingerprint !== lastSocTxFingerprint);
@@ -1698,7 +1768,7 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			payload
 		});
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] triggerSocReconciliation error:`, e.message);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] triggerSocReconciliation error:`, getErrorMessage(e));
 	}
 }
 var pendingBackfill = false;
@@ -1747,8 +1817,7 @@ function handleFetchBudget(requestedBudgetId) {
 					const em = bvm.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager || budgetService?.entityManager;
 					if (em) {
 						const socDict = (em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"])?.serverObjectCollection?.collectionById?.dictionaryObj;
-						const socCount = socDict ? Object.keys(socDict).length : 0;
-						if (socCount > 1e3 || socCount > 0 && activeBackfillBudgetId === "") {
+						if ((socDict ? Object.keys(socDict).length : 0) > 0 && (!activeBudget || activeBackfillBudgetId !== activeBudget)) {
 							triggerSocReconciliation("fetch_budget_soc_ready");
 							emberScrapeSuccess = true;
 						} else {
@@ -1787,17 +1856,36 @@ function handleFetchBudget(requestedBudgetId) {
 	if (!emberScrapeSuccess && !hasNativeBootstrap) pendingFetchBudget = true;
 }
 var activeBackfillBudgetId = "";
+function resetBudgetPartitionBridgeState(nextBudgetId) {
+	capturedBudgetId = nextBudgetId;
+	capturedBudgetVersionId = nextBudgetId;
+	activeBackfillBudgetId = "";
+	inFlightOrSeenNativeBootstrap = false;
+	lastSocReconciledBudget = "";
+	lastSocReconciledFingerprint = "";
+	lastSocTxFingerprint = "";
+	lastSocReconciledTimestamp = 0;
+	socRetryCount = 0;
+	clearNativeUndoState();
+	cachedPayloads = [];
+	previousBudgetedValues.clear();
+	sessionEditedMcbs.clear();
+	lastUndoChangesetMovementIds.clear();
+	lastUndoChangesetMcbIds.clear();
+	txDeltaSeq = 0;
+}
 async function triggerBackfill() {
 	if (!hasCapturedAuthHeaders || !capturedHeaders["x-session-token"]) {
 		pendingBackfill = true;
 		return;
 	}
 	if (!capturedBudgetVersionId) capturedBudgetVersionId = extractBudgetVersionFromPage();
-	if (!capturedBudgetVersionId) return;
-	if (activeBackfillBudgetId === capturedBudgetVersionId) return;
-	activeBackfillBudgetId = capturedBudgetVersionId;
+	const requestedVersionId = capturedBudgetVersionId;
+	if (!requestedVersionId || !isValidBudgetId(requestedVersionId)) return;
+	if (activeBackfillBudgetId === requestedVersionId) return;
+	activeBackfillBudgetId = requestedVersionId;
 	const requestData = JSON.stringify({
-		budget_version_id: capturedBudgetVersionId,
+		budget_version_id: requestedVersionId,
 		sync_type: "backfill",
 		starting_device_knowledge: 0,
 		ending_device_knowledge: 0,
@@ -1826,8 +1914,13 @@ async function triggerBackfill() {
 		body: backfillBody,
 		credentials: "same-origin"
 	}).then(async (response) => {
+		const activeVersionId = capturedBudgetVersionId || extractBudgetVersionFromPage();
+		if (activeVersionId && activeVersionId !== requestedVersionId) return;
 		if (response.ok) try {
-			forwardCatalogResponse(await response.json(), backfillBody, "extension_fetch");
+			const data = await response.json();
+			const postJsonActiveVersionId = capturedBudgetVersionId || extractBudgetVersionFromPage();
+			if (postJsonActiveVersionId && postJsonActiveVersionId !== requestedVersionId) return;
+			forwardCatalogResponse(data, backfillBody, "extension_fetch");
 		} catch (e) {
 			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse backfill response:`, e);
 		}
@@ -1838,7 +1931,7 @@ async function triggerBackfill() {
 	}).catch((err) => {
 		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill network error:`, err);
 	}).finally(() => {
-		if (activeBackfillBudgetId === capturedBudgetVersionId) activeBackfillBudgetId = "";
+		if (activeBackfillBudgetId === requestedVersionId) activeBackfillBudgetId = "";
 	});
 }
 function hookUndoRedoManager(urm) {
@@ -1873,7 +1966,7 @@ function hookUndoRedoManager(urm) {
 						});
 					}
 				} catch (e) {
-					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] notify async handler failed:`, e.message);
+					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] notify async handler failed:`, getErrorMessage(e));
 				}
 			}, delay);
 		});
@@ -1888,7 +1981,7 @@ function hookUndoRedoManager(urm) {
 						if (extracted) forwardCatalogResponse(extracted, "", source);
 					}
 				} catch (e) {
-					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Undo/Redo Ember scrape failed:`, e.message);
+					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Undo/Redo Ember scrape failed:`, getErrorMessage(e));
 				}
 			}, 150);
 		}
@@ -1900,7 +1993,36 @@ function hookUndoRedoManager(urm) {
 			if (methodName === "undo") {
 				markNativeUndoStart();
 				isInsideUrmUndo = true;
-			} else if (methodName === "redo" || methodName === "clearUndoRedoStacks" || methodName === "initialize" || methodName === "closeChangeSet" && !isInsideUrmUndo) clearNativeUndoState();
+				lastUndoChangesetMovementIds.clear();
+				lastUndoChangesetMcbIds.clear();
+				try {
+					const stack = this?._undoStack;
+					const changes = (Array.isArray(stack) && stack.length > 0 ? stack[stack.length - 1] : null)?.changes;
+					if (Array.isArray(changes)) for (const ch of changes) {
+						const entity = ch?.entity || ch?.newEntity || ch?.oldEntity || ch;
+						const eId = getPropertyValue(entity, "entityId") || getPropertyValue(entity, "id") || (typeof ch?.entityId === "string" ? ch.entityId : "");
+						const eType = String(ch?.entityType || ch?.type || entity?.entityType || entity?.constructor?.name || "").toLowerCase();
+						if (typeof eId === "string" && eId) {
+							if (eType.includes("moneymovement") || eType.includes("money_movement")) lastUndoChangesetMovementIds.add(eId);
+							else if (eId.startsWith("mcb/")) lastUndoChangesetMcbIds.add(eId);
+							if (eType.includes("transaction")) txDeltaSeq++;
+						}
+					}
+				} catch {}
+			} else if (methodName === "redo" || methodName === "clearUndoRedoStacks" || methodName === "initialize" || methodName === "closeChangeSet" && !isInsideUrmUndo) {
+				if (methodName === "redo") try {
+					const redoStack = this?._redoStack;
+					const changes = (Array.isArray(redoStack) && redoStack.length > 0 ? redoStack[redoStack.length - 1] : null)?.changes;
+					if (Array.isArray(changes)) for (const ch of changes) {
+						const entity = ch?.entity || ch?.newEntity || ch?.oldEntity || ch;
+						if (String(ch?.entityType || ch?.type || entity?.entityType || entity?.constructor?.name || "").toLowerCase().includes("transaction")) {
+							txDeltaSeq++;
+							break;
+						}
+					}
+				} catch {}
+				clearNativeUndoState();
+			}
 			let res;
 			try {
 				res = orig.apply(this, args);
@@ -1913,7 +2035,7 @@ function hookUndoRedoManager(urm) {
 				notify(methodName, this);
 			}, (err) => {
 				if (methodName === "undo") isInsideUrmUndo = false;
-				console.error(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} rejected:`, err.message, err.stack);
+				console.error(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} rejected:`, getErrorMessage(err), getErrorStack(err));
 				notify(methodName, this);
 			});
 			else {
@@ -1939,12 +2061,7 @@ function hookRouterTransitions() {
 			router.on("routeDidChange", () => {
 				const currentBudget = extractBudgetVersionFromPage();
 				if (currentBudget && capturedBudgetId && currentBudget !== capturedBudgetId) {
-					capturedBudgetId = currentBudget;
-					capturedBudgetVersionId = currentBudget;
-					inFlightOrSeenNativeBootstrap = false;
-					clearNativeUndoState();
-					cachedPayloads = [];
-					previousBudgetedValues.clear();
+					resetBudgetPartitionBridgeState(currentBudget);
 					bridgePostMessage({
 						namespace: NAMESPACE,
 						type: "BUDGET_SWITCH_STARTING",
@@ -1977,7 +2094,7 @@ function hookRouterTransitions() {
 			routerHooked = true;
 		}
 	} catch (e) {
-		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] hookRouterTransitions error:`, e.message);
+		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] hookRouterTransitions error:`, getErrorMessage(e));
 	}
 }
 function tryHookUndoRedo() {
@@ -1991,16 +2108,16 @@ function tryHookUndoRedo() {
 		if (!urm) return;
 		hookUndoRedoManager(urm);
 	} catch (e) {
-		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo error:`, e.message, e.stack);
+		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo error:`, getErrorMessage(e), getErrorStack(e));
 	}
 }
 function handleApplyNativeBatchWrite(payload) {
 	let items = [];
 	let batchId = "";
 	if (Array.isArray(payload)) items = payload;
-	else if (payload && Array.isArray(payload.items)) {
+	else if (payload && typeof payload === "object" && Array.isArray(payload.items)) {
 		items = payload.items;
-		batchId = payload.batchId || "";
+		batchId = typeof payload.batchId === "string" ? payload.batchId : "";
 	}
 	if (items.length === 0) return;
 	tryHookUndoRedo();
@@ -2130,9 +2247,20 @@ function handleApplyNativeBatchWrite(payload) {
 			for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
 				const payload = items[itemIndex];
 				try {
+					if (!payload || typeof payload !== "object") throw new Error("Invalid batch write item payload");
 					const { type, categoryId: rawCategoryId, month, movementAmount, targetBudgeted, note, goalType, goalTarget, goalCreatedOn, goalTargetMonth, goalNeedsWholeAmount, goalCadence, goalCadenceFrequency, goalDay, isSnoozed } = payload;
+					if (typeof type !== "string" || !type) throw new Error("Invalid batch write operation type");
+					if (type !== "month_note" && type !== "create_category") {
+						if (!isSafeEntityId(rawCategoryId)) throw new Error(`Invalid category/group entity ID for "${type}"`);
+					} else if (rawCategoryId !== void 0 && rawCategoryId !== null && rawCategoryId !== "") {
+						if (!isSafeEntityId(rawCategoryId)) throw new Error(`Invalid entity ID for "${type}"`);
+					}
 					const categoryId = rawCategoryId && tempToRealCategoryId.has(rawCategoryId) ? tempToRealCategoryId.get(rawCategoryId) : rawCategoryId;
 					if (type === "budget") {
+						if (!isIsoMonthStr(month)) throw new Error(`Invalid month format for budget write: ${String(month)}`);
+						if (targetBudgeted !== void 0) {
+							if (typeof targetBudgeted !== "number" || !Number.isFinite(targetBudgeted)) throw new Error(`Invalid targetBudgeted value: ${String(targetBudgeted)}`);
+						} else if (movementAmount !== void 0 && (typeof movementAmount !== "number" || !Number.isFinite(movementAmount))) throw new Error(`Invalid movementAmount value: ${String(movementAmount)}`);
 						const monthPrefix = month.slice(0, 7);
 						const mcbId = `mcb/${monthPrefix}/${categoryId}`;
 						const target = resolveMcbForWrite(categoryId, monthPrefix);
@@ -2143,8 +2271,11 @@ function handleApplyNativeBatchWrite(payload) {
 						touchedCategoryIds.add(categoryId);
 						recordTouchedMonth(monthPrefix);
 						hasBudgetOrMonthChange = true;
-						const currentBudgetedMilliunits = target.budgeted || 0;
+						sessionEditedMcbs.add(mcbId);
+						const rawCurrentBudgeted = target.budgeted;
+						const currentBudgetedMilliunits = typeof rawCurrentBudgeted === "number" && Number.isFinite(rawCurrentBudgeted) ? rawCurrentBudgeted : 0;
 						const targetBudgetedMilliunits = targetBudgeted !== void 0 ? Math.round(targetBudgeted * 1e3) : currentBudgetedMilliunits + Math.round((movementAmount || 0) * 1e3);
+						if (!Number.isFinite(targetBudgetedMilliunits)) throw new Error("Computed non-finite targetBudgetedMilliunits");
 						const deltaMilliunits = targetBudgetedMilliunits - currentBudgetedMilliunits;
 						if (deltaMilliunits === 0) {
 							appliedCount++;
@@ -2154,7 +2285,7 @@ function handleApplyNativeBatchWrite(payload) {
 							if (deltaMilliunits > 0) bvm.moveMoneyBetweenMonthlySubCategoryBudgets(null, target, deltaMilliunits);
 							else bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
 						} catch (e) {
-							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`, e.message);
+							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`, getErrorMessage(e));
 						}
 						if (target.budgeted !== targetBudgetedMilliunits) if (typeof target.set === "function") target.set("budgeted", targetBudgetedMilliunits);
 						else target.budgeted = targetBudgetedMilliunits;
@@ -2169,6 +2300,7 @@ function handleApplyNativeBatchWrite(payload) {
 						touchedCategoryIds.add(categoryId);
 						appliedCount++;
 					} else if (type === "month_note") {
+						if (!isIsoMonthStr(month)) throw new Error(`Invalid month format for month_note: ${String(month)}`);
 						const monthPrefix = month.slice(0, 7);
 						const mbId = `mb/${monthPrefix}/${activeBudgetVersionId}`;
 						let mb = em.getMonthlyBudgetById?.(mbId);
@@ -2196,6 +2328,12 @@ function handleApplyNativeBatchWrite(payload) {
 					} else if (type === "target") {
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (!cat) throw new Error(`Category not found for target update: ${categoryId}`);
+						if (goalTarget !== void 0 && goalTarget !== null && (typeof goalTarget !== "number" || !Number.isFinite(goalTarget))) throw new Error(`Invalid goalTarget value: ${String(goalTarget)}`);
+						if (goalCadence !== void 0 && goalCadence !== null && (typeof goalCadence !== "number" || !Number.isFinite(goalCadence))) throw new Error(`Invalid goalCadence value: ${String(goalCadence)}`);
+						if (goalCadenceFrequency !== void 0 && goalCadenceFrequency !== null && (typeof goalCadenceFrequency !== "number" || !Number.isFinite(goalCadenceFrequency))) throw new Error(`Invalid goalCadenceFrequency value: ${String(goalCadenceFrequency)}`);
+						if (goalDay !== void 0 && goalDay !== null && (typeof goalDay !== "number" || !Number.isFinite(goalDay))) throw new Error(`Invalid goalDay value: ${String(goalDay)}`);
+						if (goalCreatedOn !== void 0 && goalCreatedOn !== null && !isIsoMonthStr(goalCreatedOn)) throw new Error(`Invalid goalCreatedOn format: ${String(goalCreatedOn)}`);
+						if (goalTargetMonth !== void 0 && goalTargetMonth !== null && !isIsoMonthStr(goalTargetMonth)) throw new Error(`Invalid goalTargetMonth format: ${String(goalTargetMonth)}`);
 						const gType = goalType || null;
 						const gTarget = gType && goalTarget ? Math.round(goalTarget * 1e3) : 0;
 						const gTargetMonth = gType ? goalTargetMonth || null : null;
@@ -2270,6 +2408,7 @@ function handleApplyNativeBatchWrite(payload) {
 						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === "snooze") {
+						if (!isIsoMonthStr(month)) throw new Error(`Invalid month format for snooze: ${String(month)}`);
 						const monthPrefix = month.slice(0, 7);
 						const mcbId = `mcb/${monthPrefix}/${categoryId}`;
 						const mcb = resolveMcbForWrite(categoryId, monthPrefix);
@@ -2296,7 +2435,7 @@ function handleApplyNativeBatchWrite(payload) {
 					} else if (type === "create_category") {
 						const groupId = payload.groupId || payload.categoryGroupId || categoryId;
 						const name = payload.name || payload.categoryName || "New Category";
-						if (!groupId) throw new Error("Missing groupId for category creation");
+						if (!isSafeEntityId(groupId)) throw new Error(`Invalid groupId for category creation: ${String(groupId)}`);
 						if (!budgetSvc || typeof budgetSvc.createCategory !== "function") throw new Error("budgetService.createCategory not available on Ember budget service");
 						const group = em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
 						if (!group) throw new Error(`Master category group not found for creation: ${groupId}`);
@@ -2435,13 +2574,13 @@ function handleApplyNativeBatchWrite(payload) {
 						} else appliedCount++;
 					}
 				} catch (itemErr) {
-					const errMsg = itemErr?.message || String(itemErr);
+					const errMsg = getErrorMessage(itemErr);
 					itemErrors.push(errMsg);
 					failedItems.push({
 						index: itemIndex,
 						error: errMsg
 					});
-					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Item write error in batch (${payload?.type}):`, itemErr?.message || itemErr);
+					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Item write error in batch (${payload?.type}):`, errMsg);
 				}
 			}
 		});
@@ -2526,21 +2665,23 @@ function handleApplyNativeBatchWrite(payload) {
 				});
 			}
 		} catch (ackErr) {
-			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Non-fatal post-write readback warning:`, ackErr?.message || ackErr);
+			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Non-fatal post-write readback warning:`, getErrorMessage(ackErr));
 		}
 	} catch (e) {
-		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error in handleApplyNativeBatchWrite:`, e.message, e.stack);
+		const errMsg = getErrorMessage(e);
+		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error in handleApplyNativeBatchWrite:`, errMsg, getErrorStack(e));
 		if (batchId) bridgePostMessage({
 			namespace: NAMESPACE,
 			type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
 			payload: {
 				batchId,
-				error: e.message
+				error: errMsg
 			}
 		});
 	}
 }
 function handleApplyNativeWrite(payload) {
+	if (!payload || typeof payload !== "object") return;
 	handleApplyNativeBatchWrite([payload]);
 }
 function autoTombstoneMoneyMovements(reqData) {
@@ -2548,7 +2689,10 @@ function autoTombstoneMoneyMovements(reqData) {
 	const mcbs = reqData.changed_entities.be_monthly_subcategory_budgets;
 	if (!Array.isArray(mcbs) || mcbs.length === 0) return false;
 	if (!isPerformingNativeUndo) {
-		for (const mcb of mcbs) if (mcb && mcb.id && typeof mcb.budgeted === "number") previousBudgetedValues.set(mcb.id, mcb.budgeted);
+		for (const mcb of mcbs) if (mcb && mcb.id && typeof mcb.budgeted === "number") {
+			previousBudgetedValues.set(mcb.id, mcb.budgeted);
+			sessionEditedMcbs.add(mcb.id);
+		}
 		return false;
 	}
 	try {
@@ -2574,17 +2718,35 @@ function autoTombstoneMoneyMovements(reqData) {
 			previousBudgetedValues.set(mcbId, budgetedNew);
 			if (delta === 0) continue;
 			const targetAmount = Math.abs(delta);
-			const matchingMovement = activeMovements.filter((m) => {
+			const matchesEndpointAndAmount = (m) => {
 				if ((getPropertyValue(m, "amount") || 0) !== targetAmount) return false;
-				const moveStartedAtStr = getPropertyValue(m, "moveStartedAt") || getPropertyValue(m, "move_started_at");
-				const moveTime = moveStartedAtStr ? new Date(moveStartedAtStr).getTime() : 0;
-				if (!moveTime || now - moveTime > MAX_UNDO_RECENCY_MS || now - moveTime < -5e3) return false;
 				if (delta < 0) return (getPropertyValue(m, "toMonthlySubcategoryBudgetId") || getPropertyValue(m, "to_entities_monthly_subcategory_budget_id")) === mcbId;
 				else return (getPropertyValue(m, "fromMonthlySubcategoryBudgetId") || getPropertyValue(m, "from_entities_monthly_subcategory_budget_id")) === mcbId;
-			}).sort((a, b) => {
-				const timeA = new Date(getPropertyValue(a, "moveStartedAt") || 0).getTime();
-				return new Date(getPropertyValue(b, "moveStartedAt") || 0).getTime() - timeA;
-			})[0];
+			};
+			const getMoveTime = (m) => {
+				const moveStartedAtStr = getPropertyValue(m, "moveStartedAt") || getPropertyValue(m, "move_started_at");
+				return moveStartedAtStr ? new Date(moveStartedAtStr).getTime() : 0;
+			};
+			const sortNewestFirst = (a, b) => getMoveTime(b) - getMoveTime(a);
+			let matchingMovement = lastUndoChangesetMovementIds.size > 0 ? activeMovements.filter((m) => {
+				const mId = getPropertyValue(m, "entityId") || getPropertyValue(m, "id");
+				return typeof mId === "string" && lastUndoChangesetMovementIds.has(mId) && matchesEndpointAndAmount(m);
+			}).sort(sortNewestFirst)[0] : void 0;
+			if (!matchingMovement) matchingMovement = activeMovements.filter((m) => {
+				if (!matchesEndpointAndAmount(m)) return false;
+				const moveTime = getMoveTime(m);
+				return moveTime > 0 && now - moveTime <= MAX_UNDO_RECENCY_MS && now - moveTime >= -5e3;
+			}).sort(sortNewestFirst)[0];
+			if (!matchingMovement && (sessionEditedMcbs.has(mcbId) || lastUndoChangesetMcbIds.has(mcbId))) matchingMovement = activeMovements.filter((m) => {
+				if (!matchesEndpointAndAmount(m)) return false;
+				const moveTime = getMoveTime(m);
+				if (!moveTime || moveTime < pageSessionStartTime - 5e3 || now - moveTime < -5e3) return false;
+				if (capturedActiveUserId) {
+					const performedBy = getPropertyValue(m, "performedByUserId");
+					if (performedBy && performedBy !== capturedActiveUserId) return false;
+				}
+				return true;
+			}).sort(sortNewestFirst)[0];
 			if (matchingMovement) {
 				const serialized = serializeEmberModel(matchingMovement, [
 					"id",
@@ -2592,6 +2754,7 @@ function autoTombstoneMoneyMovements(reqData) {
 					"isTombstone",
 					"toMonthlySubcategoryBudgetId",
 					"fromMonthlySubcategoryBudgetId",
+					"moneyMovementGroupId",
 					"entitiesMoneyMovementGroupId",
 					"amount",
 					"performedByUserId",
@@ -2605,7 +2768,7 @@ function autoTombstoneMoneyMovements(reqData) {
 					is_tombstone: true,
 					to_entities_monthly_subcategory_budget_id: serialized.toMonthlySubcategoryBudgetId,
 					from_entities_monthly_subcategory_budget_id: serialized.fromMonthlySubcategoryBudgetId,
-					entities_money_movement_group_id: serialized.entitiesMoneyMovementGroupId,
+					entities_money_movement_group_id: serialized.moneyMovementGroupId ?? serialized.entitiesMoneyMovementGroupId ?? null,
 					amount: serialized.amount,
 					performed_by_user_id: serialized.performedByUserId,
 					note: serialized.note,
@@ -2626,7 +2789,7 @@ function autoTombstoneMoneyMovements(reqData) {
 			return true;
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in autoTombstoneMoneyMovements:`, e.message);
+		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in autoTombstoneMoneyMovements:`, getErrorMessage(e));
 	}
 	return false;
 }
@@ -2644,10 +2807,6 @@ var ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	"TRIGGER_NATIVE_REFRESH",
 	"NAVIGATE_TO_TRANSACTION"
 ]);
-var SAFE_ENTITY_ID_RE = /^[0-9a-z_-]{1,128}$/i;
-function isSafeEntityId(value) {
-	return typeof value === "string" && SAFE_ENTITY_ID_RE.test(value);
-}
 window.addEventListener("message", (event) => {
 	if (event.source !== window || event.origin !== window.location.origin) return;
 	if (!event.data || typeof event.data !== "object" || event.data.namespace !== "YNAB_EXT_DELTA_SYNC") return;
@@ -2676,17 +2835,26 @@ window.addEventListener("message", (event) => {
 				}
 			});
 		}
-	} else if (type === "FETCH_BUDGET") handleFetchBudget(payload?.budgetId);
-	else if (type === "BUDGET_SWITCH_STARTING") {
-		const newBudgetId = payload?.budgetId || extractBudgetVersionFromPage();
-		if (newBudgetId) if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
-			capturedBudgetId = newBudgetId;
-			capturedBudgetVersionId = newBudgetId;
-			activeBackfillBudgetId = "";
-			inFlightOrSeenNativeBootstrap = false;
-			clearNativeUndoState();
-			cachedPayloads = [];
-			previousBudgetedValues.clear();
+	} else if (type === "FETCH_BUDGET") {
+		const rawBudgetId = payload?.budgetId;
+		if (rawBudgetId !== void 0 && rawBudgetId !== null && rawBudgetId !== "") {
+			if (!isValidBudgetId(rawBudgetId)) {
+				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] FETCH_BUDGET rejected: invalid budgetId`);
+				return;
+			}
+			handleFetchBudget(rawBudgetId);
+		} else handleFetchBudget();
+	} else if (type === "BUDGET_SWITCH_STARTING") {
+		const rawBudgetId = payload?.budgetId;
+		if (rawBudgetId !== void 0 && rawBudgetId !== null && rawBudgetId !== "") {
+			if (!isValidBudgetId(rawBudgetId)) {
+				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] BUDGET_SWITCH_STARTING rejected: invalid budgetId`);
+				return;
+			}
+		}
+		const newBudgetId = (isValidBudgetId(rawBudgetId) ? rawBudgetId : "") || extractBudgetVersionFromPage();
+		if (newBudgetId && isValidBudgetId(newBudgetId)) if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
+			resetBudgetPartitionBridgeState(newBudgetId);
 			setTimeout(() => {
 				handleFetchBudget(newBudgetId);
 			}, 150);
@@ -2715,7 +2883,7 @@ window.addEventListener("message", (event) => {
 				urm.undo();
 			}
 		} catch (e) {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native undo:`, e.message);
+			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native undo:`, getErrorMessage(e));
 		}
 	} else if (type === "TRIGGER_NATIVE_REDO") {
 		tryHookUndoRedo();
@@ -2733,7 +2901,7 @@ window.addEventListener("message", (event) => {
 				urm.redo();
 			}
 		} catch (e) {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native redo:`, e.message);
+			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native redo:`, getErrorMessage(e));
 		}
 	} else if (type === "GET_RECENT_MOVES") {
 		const data = getRecentMovesData();
@@ -2745,12 +2913,15 @@ window.addEventListener("message", (event) => {
 		});
 	} else if (type === "TRIGGER_NATIVE_REFRESH") {
 		const { targetMonth, hasEdits } = payload || {};
+		let safeTargetMonth = "";
+		if (targetMonth !== void 0 && targetMonth !== null && targetMonth !== "") if (!isSafeMonthParam(targetMonth)) console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] TRIGGER_NATIVE_REFRESH rejected invalid targetMonth`);
+		else safeTargetMonth = targetMonth;
 		let transitionSuccess = false;
-		if (targetMonth) transitionSuccess = transitionToNativeMonth(targetMonth);
+		if (safeTargetMonth) transitionSuccess = transitionToNativeMonth(safeTargetMonth);
 		let syncResult = false;
-		if (hasEdits) syncResult = triggerNativeSync();
+		if (hasEdits === true) syncResult = triggerNativeSync();
 		let routeResult = false;
-		if (targetMonth && !transitionSuccess) routeResult = refreshNativeRoute();
+		if (safeTargetMonth && !transitionSuccess) routeResult = refreshNativeRoute();
 		bridgePostMessage({
 			namespace: NAMESPACE,
 			type: "TRIGGER_NATIVE_REFRESH_RESULT",
