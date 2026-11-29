@@ -19,15 +19,14 @@ export {
 	getTrailing12Months
 } from '$lib/utils';
 
-export function focusWithoutScroll(node: HTMLElement) {
-	setTimeout(() => {
-		node.focus({ preventScroll: true });
-	}, 0);
-}
-
 export function autoResize(node: HTMLTextAreaElement, _deps?: unknown) {
+	let rafId: number | null = null;
 	function resize() {
-		requestAnimationFrame(() => {
+		if (rafId !== null) {
+			cancelAnimationFrame(rafId);
+		}
+		rafId = requestAnimationFrame(() => {
+			rafId = null;
 			node.style.height = 'auto';
 			node.style.height = node.scrollHeight + 'px';
 		});
@@ -39,16 +38,11 @@ export function autoResize(node: HTMLTextAreaElement, _deps?: unknown) {
 			resize();
 		},
 		destroy() {
+			if (rafId !== null) {
+				cancelAnimationFrame(rafId);
+				rafId = null;
+			}
 			node.removeEventListener('input', resize);
-		}
-	};
-}
-
-export function setIndeterminate(node: HTMLInputElement, indeterminate: boolean) {
-	node.indeterminate = indeterminate;
-	return {
-		update(val: boolean) {
-			node.indeterminate = val;
 		}
 	};
 }
@@ -714,11 +708,15 @@ export function computeUnifiedTargetStatus(
 			? safeNum(budgetForMonth.goal_target)
 			: null;
 
+	const isCreditCardPayment = category.type === 'creditCardPayment';
 	const hasTarget = !!(
 		goal_type &&
 		((rawCategoryTarget !== null && rawCategoryTarget > 0) ||
 			(mcbcTarget !== null && mcbcTarget > 0) ||
-			(category.type === 'creditCardPayment' && rawCategoryTarget !== null))
+			(isCreditCardPayment &&
+				(rawCategoryTarget !== null ||
+					(budgetForMonth?.goal_under_funded !== null &&
+						budgetForMonth?.goal_under_funded !== undefined))))
 	);
 
 	const rawCreationStr = goal_creation_month || goal_created_on || null;
@@ -891,10 +889,10 @@ export function computeUnifiedTargetStatus(
 	}
 
 	const isSnoozed = !!budgetForMonth?.goal_snoozed_at;
-	// Only fall back to YNAB's mcbc fields when a multi-month cycle started before our loaded budget horizon.
-	// When full cycle history is present in memory, manualRequired reflects live rollover and target updates immediately.
+	// Fall back to YNAB's authoritative mcbc fields when a multi-month cycle started before our loaded budget
+	// horizon OR for creditCardPayment targets (whose payoff math depends on the linked card account balance).
 	const hasAuthoritativeMcbc =
-		!hasFullCycleHistory &&
+		(!hasFullCycleHistory || isCreditCardPayment) &&
 		appliesThisMonth &&
 		!!budgetForMonth &&
 		budgetForMonth.goal_under_funded !== null &&
@@ -912,7 +910,14 @@ export function computeUnifiedTargetStatus(
 			monthlyNeedsMore = rawUnderFunded;
 			isOnTrack = false;
 		} else {
-			required = manualRequired > 0 ? Math.min(manualRequired, Math.max(0, assigned)) : 0;
+			required =
+				manualRequired > 0
+					? Math.min(manualRequired, Math.max(0, assigned))
+					: isCreditCardPayment && effectiveTarget <= 0
+						? mcbcTarget !== null && mcbcTarget > 0
+							? Math.min(mcbcTarget, Math.max(0, assigned))
+							: Math.max(0, assigned)
+						: 0;
 			monthlyNeedsMore = 0;
 			isOnTrack = true;
 		}
@@ -935,21 +940,30 @@ export function computeUnifiedTargetStatus(
 	const isRefillGoal = goal_type === 'NEED' && goal_needs_whole_amount === false && !isDateBased;
 	// Goals whose Inspector breakdown tracks cumulative target (TB, TBD, and multi-month/date NEED)
 	const isBalanceGoal = isTrueBalanceGoal || isDateBasedNeed;
+	const isDynamicCreditCardPayoff = isCreditCardPayment && effectiveTarget <= 0;
 
 	const overallNeedsMore = appliesThisMonth
-		? isTrueBalanceGoal
-			? Math.max(0, roundToCent(effectiveTarget - Math.max(0, balance)))
-			: isDateBasedNeed
+		? isDynamicCreditCardPayoff
+			? hasAuthoritativeMcbc &&
+				budgetForMonth!.goal_overall_left !== null &&
+				budgetForMonth!.goal_overall_left !== undefined
 				? overallLeft
 				: monthlyNeedsMore
+			: isTrueBalanceGoal
+				? Math.max(0, roundToCent(effectiveTarget - Math.max(0, balance)))
+				: isDateBasedNeed
+					? overallLeft
+					: monthlyNeedsMore
 		: 0;
 
 	const isMet = appliesThisMonth
-		? isTrueBalanceGoal
-			? Math.round(balance * 100) >= Math.round(effectiveTarget * 100)
-			: isDateBasedNeed
-				? overallNeedsMore <= 0.005
-				: isOnTrack
+		? isDynamicCreditCardPayoff
+			? isOnTrack && overallNeedsMore <= 0.005
+			: isTrueBalanceGoal
+				? Math.round(balance * 100) >= Math.round(effectiveTarget * 100)
+				: isDateBasedNeed
+					? overallNeedsMore <= 0.005
+					: isOnTrack
 		: false;
 
 	const isFullyFunded = isMet;
@@ -964,9 +978,14 @@ export function computeUnifiedTargetStatus(
 							0,
 							Math.min(100, Math.floor((Math.max(0, balance) / effectiveTarget) * 100 + 1e-6))
 						)
-					: isMet
-						? 100
-						: 0;
+					: isDynamicCreditCardPayoff && required > 0
+						? Math.max(
+								0,
+								Math.min(100, Math.floor((Math.max(0, assigned) / required) * 100 + 1e-6))
+							)
+						: isMet
+							? 100
+							: 0;
 		} else if (goal_type === 'NEED') {
 			calculatedPercent =
 				effectiveTarget > 0
@@ -1181,7 +1200,10 @@ export function calculateAutoAssignEngine(
 		let count = 0;
 		for (const m of trailing) {
 			const key = `${catId}_${m}`;
-			if (rawMonthlyBudgetsMap.has(key)) {
+			const rawB = rawMonthlyBudgetsMap.get(key) as
+				| (MonthlyBudget & { _syntheticFutureRollover?: boolean })
+				| undefined;
+			if (rawB && !rawB._syntheticFutureRollover) {
 				const b = budgetLookupMap.get(key);
 				sum += b ? safeNum(b.budgeted) : 0;
 				count++;
@@ -1197,7 +1219,10 @@ export function calculateAutoAssignEngine(
 		let count = 0;
 		for (const m of trailing) {
 			const key = `${catId}_${m}`;
-			if (rawMonthlyBudgetsMap.has(key)) {
+			const rawB = rawMonthlyBudgetsMap.get(key) as
+				| (MonthlyBudget & { _syntheticFutureRollover?: boolean })
+				| undefined;
+			if (rawB && !rawB._syntheticFutureRollover) {
 				const b = budgetLookupMap.get(key);
 				sum += b ? -safeNum(b.activity) : 0;
 				count++;

@@ -10,7 +10,6 @@
 		syncStatus: string;
 		errorMessage?: string | null;
 		targetThemeColor: 'light' | 'dark';
-		isChangingTheme?: boolean;
 		isSwitchingBudget?: boolean;
 		switchingBudgetName?: string;
 		onRetry: () => void;
@@ -22,7 +21,6 @@
 		syncStatus,
 		errorMessage = '',
 		targetThemeColor,
-		isChangingTheme = false,
 		isSwitchingBudget = false,
 		switchingBudgetName = '',
 		onRetry
@@ -179,24 +177,5 @@
 				</div>
 			</div>
 		{/if}
-	</div>
-{/if}
-
-{#if isChangingTheme}
-	<div
-		class="pointer-events-auto absolute inset-0 z-[9999] flex flex-col items-center justify-center bg-[var(--ynab-color-background)]"
-		transition:fade={{ duration: 150 }}
-	>
-		<div class="relative mb-4 h-14 w-14">
-			<div class="absolute inset-0 rounded-full border-4 border-[var(--ynab-border-default)]"></div>
-			<div
-				class="absolute inset-0 animate-spin rounded-full border-4 border-transparent border-t-[var(--ynab-color-accent)]"
-			></div>
-		</div>
-		<div
-			class="animate-pulse font-sans text-xs font-bold tracking-wider text-[var(--ynab-color-text-primary)] uppercase select-none"
-		>
-			Applying Theme
-		</div>
 	</div>
 {/if}

@@ -1,5 +1,6 @@
 import { mount } from 'svelte';
 import { createBrandMarkSvgElement } from '$lib/branding/brandMark';
+import { emitBridgeMessage, type BridgeMessageDetail } from '$lib/services/bridgeBus';
 import { getTimestamp } from '$lib/utils';
 import ExtensionApp from './ExtensionApp.svelte';
 
@@ -289,6 +290,7 @@ function activateMultiMonth() {
 
 	// console.log('[Advanced Plan] Activated advanced plan view.');
 	window.postMessage({ namespace: NAMESPACE, type: 'ACTIVATED' }, window.location.origin);
+	emitBridgeMessage({ namespace: NAMESPACE, type: 'ACTIVATED' });
 
 	// Save original URL path (fallback to Plan link href if not already set or if reload happened on the hash)
 	if (
@@ -439,14 +441,14 @@ function invoke() {
 				// Only post BUDGET_SWITCH_STARTING if switching FROM an existing budget!
 				// On initial boot, currentAttr is null, so posting switch wipes the bootstrap cache!
 				if (currentAttr) {
-					window.postMessage(
-						{
-							namespace: NAMESPACE,
-							type: 'BUDGET_SWITCH_STARTING',
-							payload: { budgetId: pathMatch[1] }
-						},
-						window.location.origin
-					);
+					const switchMessage = {
+						namespace: NAMESPACE,
+						type: 'BUDGET_SWITCH_STARTING',
+						originator: 'content',
+						payload: { budgetId: pathMatch[1] }
+					};
+					window.postMessage(switchMessage, window.location.origin);
+					emitBridgeMessage(switchMessage);
 				}
 			}
 		}
@@ -571,7 +573,62 @@ if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
 	runInit();
 }
 
+const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+let bridgeListenerAttached = false;
+
+function handleBridgeWindowMessage(event: MessageEvent) {
+	// Strict validation: source must be this window and origin must match
+	if (event.source !== window || event.origin !== window.location.origin) {
+		return;
+	}
+	if (!event.data || typeof event.data !== 'object' || event.data.namespace !== NAMESPACE) {
+		return;
+	}
+	// Never self-reflect messages originated by content.ts (already emitted directly to bridgeBus)
+	if ((event.data as { originator?: unknown }).originator === 'content') {
+		return;
+	}
+	const { type, payload } = event.data as { type?: unknown; payload?: unknown };
+	if (typeof type !== 'string' || !ALLOWED_BRIDGE_MESSAGE_TYPES.has(type)) {
+		return;
+	}
+	if (type === 'BUDGET_SWITCH_STARTING') {
+		const budgetId =
+			payload && typeof payload === 'object'
+				? (payload as { budgetId?: unknown }).budgetId
+				: undefined;
+		if (typeof budgetId !== 'string' || !STRICT_UUID_RE.test(budgetId)) {
+			return;
+		}
+		// Sync the DOM attribute immediately so the 500ms invoke() poll does not redundantly re-post
+		if (document.documentElement.getAttribute('data-ynab-active-budget-id') !== budgetId) {
+			document.documentElement.setAttribute('data-ynab-active-budget-id', budgetId);
+		}
+	}
+	if (type === 'APPLY_NATIVE_BATCH_WRITE_SUCCESS' || type === 'SYNC_DELTA_SUCCESS') {
+		hasEditsInSession = true;
+	}
+	emitBridgeMessage(event.data as BridgeMessageDetail);
+}
+
+function attachBridgeListeners() {
+	if (bridgeListenerAttached) return;
+	bridgeListenerAttached = true;
+
+	if (import.meta.env.DEV) {
+		window.addEventListener('ynab-db-mutated', () => {
+			console.warn(
+				`[${getTimestamp()}] [Advanced Plan content.ts] Debug ynab-db-mutated event received!`
+			);
+		});
+	}
+
+	window.addEventListener('message', handleBridgeWindowMessage);
+}
+
 function runInit() {
+	attachBridgeListeners();
 	if (!initExtension()) {
 		const observer = new MutationObserver((_mutations, obs) => {
 			if (initExtension()) {
@@ -583,9 +640,11 @@ function runInit() {
 }
 
 // ─── 8. Secure postMessage bridge (page_script.js → content script) ──────────
+// Inbound message types from page_script.ts (ACTIVATED is outbound-only and emitted directly
+// to bridgeBus; BUDGET_SWITCH_STARTING is bidirectional and guarded against self-reflection
+// via originator: 'content' plus strict UUID validation).
 const ALLOWED_BRIDGE_MESSAGE_TYPES = new Set([
 	'PAGE_SCRIPT_READY',
-	'ACTIVATED',
 	'BUDGET_SWITCH_STARTING',
 	'BUDGET_DATA_RESPONSE',
 	'BUDGET_DATA_ERROR',
@@ -597,30 +656,3 @@ const ALLOWED_BRIDGE_MESSAGE_TYPES = new Set([
 	'TRIGGER_NATIVE_REFRESH_RESULT',
 	'INITIAL_USER_DATA'
 ]);
-
-if (import.meta.env.DEV) {
-	window.addEventListener('ynab-db-mutated', () => {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan content.ts] Debug ynab-db-mutated event received!`
-		);
-	});
-}
-
-window.addEventListener('message', (event) => {
-	// Strict validation: source must be this window and origin must match
-	if (event.source !== window || event.origin !== window.location.origin) {
-		return;
-	}
-	if (!event.data || typeof event.data !== 'object' || event.data.namespace !== NAMESPACE) {
-		return;
-	}
-	const { type } = event.data;
-	if (typeof type !== 'string' || !ALLOWED_BRIDGE_MESSAGE_TYPES.has(type)) {
-		return;
-	}
-	if (type === 'APPLY_NATIVE_BATCH_WRITE_SUCCESS' || type === 'SYNC_DELTA_SUCCESS') {
-		hasEditsInSession = true;
-	}
-	const customEvent = new CustomEvent('YNAB_EXT_MESSAGE', { detail: event.data });
-	window.dispatchEvent(customEvent);
-});

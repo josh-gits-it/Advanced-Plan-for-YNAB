@@ -21,10 +21,12 @@
 		type CompanionSettings,
 		type GroupCompanionSettings,
 		evaluateMathExpression,
-		getTodayDateStr
+		getTodayDateStr,
+		getTrailing12Months
 	} from '$lib/utils';
 
 	import { emberSync } from '$lib/services/emberSync.svelte';
+	import { subscribeBridgeMessage, type BridgeMessageDetail } from '$lib/services/bridgeBus';
 	import GoalProgressBar from '$lib/components/GoalProgressBar.svelte';
 	import BudgetCell from '$lib/components/BudgetCell.svelte';
 	import RecentMovesModal from '$lib/components/RecentMovesModal.svelte';
@@ -55,7 +57,7 @@
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { fade } from 'svelte/transition';
-	import { tweened } from 'svelte/motion';
+	import { Tween } from 'svelte/motion';
 	import { cubicOut, cubicInOut } from 'svelte/easing';
 	import { onMount, tick, untrack } from 'svelte';
 
@@ -86,9 +88,19 @@
 		Zap
 	} from '@lucide/svelte';
 
-	let scrollTimeout: ReturnType<typeof setTimeout> | null = null;
 	let lastProgrammaticScrollLeft = -1;
 	let scrollAnimationId: number | null = null;
+	let inspectorOpenTimeout: ReturnType<typeof setTimeout> | null = null;
+	let autoAlignTimeout: ReturnType<typeof setTimeout> | null = null;
+	let deferredScrollTimeout: ReturnType<typeof setTimeout> | null = null;
+
+	function scheduleDeferredScroll(callback: () => void, delayMs = 50) {
+		if (deferredScrollTimeout) clearTimeout(deferredScrollTimeout);
+		deferredScrollTimeout = setTimeout(() => {
+			deferredScrollTimeout = null;
+			callback();
+		}, delayMs);
+	}
 
 	function cancelScrollAnimation() {
 		if (scrollAnimationId !== null) {
@@ -152,7 +164,7 @@
 		const inspectorIdx = activeInspectorMonth ? allMonths.indexOf(activeInspectorMonth) : -1;
 		const left =
 			categoryColumnWidth +
-			idx * $animatedMonthWidth +
+			idx * animatedMonthWidth.current +
 			(inspectorIdx !== -1 && inspectorIdx < idx ? currentInspectorWidth : 0);
 
 		const visibleWidth = tableScrollContainer.clientWidth - categoryColumnWidth;
@@ -161,25 +173,25 @@
 
 		let targetScroll: number;
 
-		if (hasInspector && $animatedMonthWidth + activeMonthInspectorWidth > visibleWidth) {
+		if (hasInspector && animatedMonthWidth.current + activeMonthInspectorWidth > visibleWidth) {
 			// Combined width is wider than visible screen: split 50/50 centered
-			const combinedWidth = $animatedMonthWidth + activeMonthInspectorWidth;
+			const combinedWidth = animatedMonthWidth.current + activeMonthInspectorWidth;
 			targetScroll =
 				left + combinedWidth / 2 - tableScrollContainer.clientWidth / 2 - categoryColumnWidth / 2;
 		} else if (!hasInspector && viewMonthsCount === 2) {
 			// Special breakpoint: when exactly 2 months fit, align selected month to the right, previous month to the left
-			targetScroll = left - $animatedMonthWidth - categoryColumnWidth;
+			targetScroll = left - animatedMonthWidth.current - categoryColumnWidth;
 		} else {
 			// Center the month's budget fields only, and let the inspector expand to the right
 			targetScroll =
 				left +
-				$animatedMonthWidth / 2 -
+				animatedMonthWidth.current / 2 -
 				tableScrollContainer.clientWidth / 2 -
 				categoryColumnWidth / 2;
 
 			if (hasInspector) {
 				// Constrain the inspector's right edge within the right side of the window viewport
-				const rightEdgeOfInspector = left + $animatedMonthWidth + activeMonthInspectorWidth;
+				const rightEdgeOfInspector = left + animatedMonthWidth.current + activeMonthInspectorWidth;
 				const minScrollNeeded = rightEdgeOfInspector - tableScrollContainer.clientWidth;
 				if (targetScroll < minScrollNeeded) {
 					targetScroll = minScrollNeeded;
@@ -201,7 +213,6 @@
 			return;
 		}
 		isTransitioningView = true;
-		if (scrollTimeout) clearTimeout(scrollTimeout);
 
 		// Instantly update the debounced anchor month to force loadedMonths to update and render DOM
 		debouncedAnchorMonthStr = monthStr;
@@ -210,7 +221,7 @@
 		const targetInspectorWidth = hasInspectorSelection ? maxInspectorWidth : 0;
 		const targetInspectorMonth = hasInspectorSelection ? selectedMonth : null;
 		const finalScrollWidth =
-			allMonths.length * $animatedMonthWidth +
+			allMonths.length * animatedMonthWidth.current +
 			categoryColumnWidth +
 			(targetInspectorMonth ? maxInspectorWidth : 0);
 		const maxScroll = finalScrollWidth - tableScrollContainer.clientWidth;
@@ -233,7 +244,7 @@
 					const freshTargetInspectorWidth = hasInspectorSelection ? maxInspectorWidth : 0;
 					const freshTargetInspectorMonth = hasInspectorSelection ? selectedMonth : null;
 					const freshFinalScrollWidth =
-						allMonths.length * $animatedMonthWidth +
+						allMonths.length * animatedMonthWidth.current +
 						categoryColumnWidth +
 						(freshTargetInspectorMonth ? maxInspectorWidth : 0);
 					const freshMaxScroll = freshFinalScrollWidth - tableScrollContainer.clientWidth;
@@ -340,10 +351,33 @@
 		}
 
 		const map = new Map<string, MonthlyBudget>(rawMonthlyBudgetsMap);
-		// Sort visible months chronologically for balance rollover propagation
-		const sortedMonths = [...allMonths].sort((a, b) => a.localeCompare(b));
+		// Start propagation at the earliest month present in scheduled sums and only scan
+		// categories that actually have scheduled transactions.
+		let earliestSchedMonth = '';
+		const scheduledCatIds = new Set<string>();
+		for (const key of scheduledCategoryMonthSums.keys()) {
+			const sepIdx = key.lastIndexOf('_');
+			if (sepIdx <= 0) continue;
+			const catId = key.slice(0, sepIdx);
+			const month = key.slice(sepIdx + 1);
+			scheduledCatIds.add(catId);
+			if (!earliestSchedMonth || month < earliestSchedMonth) {
+				earliestSchedMonth = month;
+			}
+		}
+		if (!earliestSchedMonth || scheduledCatIds.size === 0) {
+			return map;
+		}
+
+		const sortedMonths = allMonths
+			.filter((m) => m >= earliestSchedMonth)
+			.sort((a, b) => a.localeCompare(b));
+		if (sortedMonths.length === 0) {
+			return map;
+		}
 
 		for (const c of categories) {
+			if (!scheduledCatIds.has(c.category_id)) continue;
 			let prevRawBalance = 0;
 			let prevAdj = 0;
 			let isFirstMonth = true;
@@ -714,6 +748,31 @@
 		}
 
 		return () => {
+			cancelScrollAnimation();
+			if (scrollDebounceTimeout) {
+				clearTimeout(scrollDebounceTimeout);
+				scrollDebounceTimeout = null;
+			}
+			if (snapTimeout) {
+				clearTimeout(snapTimeout);
+				snapTimeout = null;
+			}
+			if (hiddenGroupTimeout) {
+				clearTimeout(hiddenGroupTimeout);
+				hiddenGroupTimeout = null;
+			}
+			if (inspectorOpenTimeout) {
+				clearTimeout(inspectorOpenTimeout);
+				inspectorOpenTimeout = null;
+			}
+			if (autoAlignTimeout) {
+				clearTimeout(autoAlignTimeout);
+				autoAlignTimeout = null;
+			}
+			if (deferredScrollTimeout) {
+				clearTimeout(deferredScrollTimeout);
+				deferredScrollTimeout = null;
+			}
 			clearRecentMovesScrollInterval();
 			cleanupCategoryResize?.();
 			if (emberSync.onStatusChange === handleEmberSyncStatusChange) {
@@ -1292,14 +1351,14 @@
 		}
 	}
 
-	// Create a tweened store for the inspector column width
-	const animatedInspectorWidth = tweened(0, {
+	// Create a Svelte 5 Tween for the inspector column width
+	const animatedInspectorWidth = new Tween(0, {
 		duration: 1000,
 		easing: cubicOut
 	});
 
-	// Create a tweened store for the month column width (resizes smoothly between 3M and 6M+)
-	const animatedMonthWidth = tweened(350, {
+	// Create a Svelte 5 Tween for the month column width (resizes smoothly between 3M and 6M+)
+	const animatedMonthWidth = new Tween(350, {
 		duration: 300,
 		easing: cubicInOut
 	});
@@ -1312,11 +1371,11 @@
 
 	let isMobileMode = $derived(
 		(viewMonthsCount === 1 || tableWrapperWidth < 1280) &&
-			(hasInspectorSelection || $animatedInspectorWidth > 0)
+			(hasInspectorSelection || animatedInspectorWidth.current > 0)
 	);
 
 	let activeInspectorWidth = $derived(
-		isMobileMode ? targetInspectorWidth : $animatedInspectorWidth
+		isMobileMode ? targetInspectorWidth : animatedInspectorWidth.current
 	);
 
 	let targetMonthWidth = $derived(
@@ -1351,12 +1410,8 @@
 		}
 	});
 
-	let isSlidingClosed = $state(false);
-	let scrollDirection = $state<'left' | 'right'>('right');
-	let startScrollLeft = $state(0);
 	let lastKnownScrollLeft = $state(0);
 	let lastKnownScrollTop = 0;
-	let accumulatedDeltaX = $state(0);
 	let lastKnownClientWidth = 0;
 	let lastKnownClientHeight = 0;
 	let lastActiveInspectorMonth = $state<string | null>(null);
@@ -1376,17 +1431,13 @@
 		const currentAnchor = anchorMonthStr;
 		if (!currentAnchor) return;
 
-		if (
-			isTransitioningView ||
-			isSlidingClosed ||
-			lastProgrammaticScrollLeft !== -1 ||
-			viewMonthsCount === 1
-		) {
+		if (isTransitioningView || lastProgrammaticScrollLeft !== -1 || viewMonthsCount === 1) {
 			if (scrollDebounceTimeout) clearTimeout(scrollDebounceTimeout);
 			debouncedAnchorMonthStr = currentAnchor;
 		} else {
 			if (scrollDebounceTimeout) clearTimeout(scrollDebounceTimeout);
 			scrollDebounceTimeout = setTimeout(() => {
+				scrollDebounceTimeout = null;
 				untrack(() => {
 					debouncedAnchorMonthStr = currentAnchor;
 				});
@@ -1396,7 +1447,7 @@
 
 	function snapToClosestMonth() {
 		if (viewMonthsCount === 1 || !tableScrollContainer) return;
-		if (isUserScrolling || isTransitioningView || isSlidingClosed) {
+		if (isUserScrolling || isTransitioningView) {
 			return;
 		}
 
@@ -1430,6 +1481,7 @@
 
 		if (snapTimeout) clearTimeout(snapTimeout);
 		snapTimeout = setTimeout(() => {
+			snapTimeout = null;
 			snapToClosestMonth();
 		}, 500);
 	}
@@ -1447,17 +1499,11 @@
 
 	$effect(() => {
 		// Run this effect ONLY when the animated column width changes (resizing columns)
-		void $animatedMonthWidth;
+		void animatedMonthWidth.current;
 
 		untrack(() => {
 			const activeMonth = anchorMonthStr;
-			if (
-				activeMonth &&
-				tableScrollContainer &&
-				!isTransitioningView &&
-				!isSlidingClosed &&
-				!isMobileMode
-			) {
+			if (activeMonth && tableScrollContainer && !isTransitioningView && !isMobileMode) {
 				tableScrollContainer.scrollLeft = getScrollLeftForMonth(activeMonth);
 			}
 		});
@@ -1472,23 +1518,13 @@
 	});
 
 	$effect(() => {
-		if (isSlidingClosed && tableScrollContainer) {
-			const w = $animatedInspectorWidth;
-			if (scrollDirection === 'left') {
-				const target = startScrollLeft - (maxInspectorWidth - w);
-				lastProgrammaticScrollLeft = target;
-				tableScrollContainer.scrollLeft = target;
-			} else {
-				lastProgrammaticScrollLeft = startScrollLeft;
-				tableScrollContainer.scrollLeft = startScrollLeft;
-			}
-		}
-	});
-
-	$effect(() => {
 		const isVisible =
 			(selectedCategoryIds.size > 0 || selectedGroupId !== null) && selectedMonth !== null;
 		untrack(() => {
+			if (inspectorOpenTimeout) {
+				clearTimeout(inspectorOpenTimeout);
+				inspectorOpenTimeout = null;
+			}
 			if (isVisible) {
 				inspectorMonth = selectedMonth;
 				inspectorCategoryIds = new Set(selectedCategoryIds);
@@ -1500,17 +1536,16 @@
 					animatedInspectorWidth.set(maxInspectorWidth, { duration: 0 });
 				} else {
 					// Defer start of open width tween to allow Svelte DOM updates and browser layout to settle
-					setTimeout(() => {
+					inspectorOpenTimeout = setTimeout(() => {
+						inspectorOpenTimeout = null;
 						if ((selectedCategoryIds.size > 0 || selectedGroupId !== null) && selectedMonth) {
 							animatedInspectorWidth.set(maxInspectorWidth, { duration });
 						}
 					}, 50);
 				}
-				isSlidingClosed = false;
 			} else {
 				const duration = isMobileMode ? 0 : 1000;
 				isTransitioningView = true;
-				isSlidingClosed = false;
 
 				// Smoothly scroll to keep the anchor month centered as the inspector closes
 				if (anchorMonthStr && tableScrollContainer && !isMobileMode) {
@@ -1523,16 +1558,14 @@
 						inspectorMonth = null;
 						inspectorCategoryIds = new Set();
 						inspectorGroupId = null;
-						isSlidingClosed = false;
 						isTransitioningView = false;
 					});
 				} else {
 					animatedInspectorWidth.set(0, { duration }).then(() => {
-						if ($animatedInspectorWidth === 0) {
+						if (animatedInspectorWidth.current === 0) {
 							inspectorMonth = null;
 							inspectorCategoryIds = new Set();
 							inspectorGroupId = null;
-							isSlidingClosed = false;
 						}
 						isTransitioningView = false;
 					});
@@ -1544,15 +1577,6 @@
 	let liveCalculationResult = $derived.by(() => {
 		if (!currentExpression) return null;
 		return evaluateMathExpression(currentExpression);
-	});
-
-	let liveCalculationError = $derived.by(() => {
-		if (!currentExpression) return false;
-		if (/[+\-*/]/.test(currentExpression)) {
-			const res = evaluateMathExpression(currentExpression);
-			return res === null || isNaN(res);
-		}
-		return false;
 	});
 
 	let isMathModeActive = $derived.by(() => {
@@ -1666,7 +1690,7 @@
 		if (viewMonthsCount === 1 || isMobileMode) return 0;
 		if (allMonths.length === 0 || loadedMonths.length === 0) return 0;
 		const startIdx = allMonths.indexOf(loadedMonths[0]);
-		return startIdx > 0 ? startIdx * $animatedMonthWidth : 0;
+		return startIdx > 0 ? startIdx * animatedMonthWidth.current : 0;
 	});
 
 	let rightSpacerWidth = $derived.by(() => {
@@ -1674,7 +1698,7 @@
 		if (allMonths.length === 0 || loadedMonths.length === 0) return 0;
 		const startIdx = allMonths.indexOf(loadedMonths[0]);
 		const remaining = allMonths.length - startIdx - loadedMonths.length;
-		return remaining > 0 ? remaining * $animatedMonthWidth : 0;
+		return remaining > 0 ? remaining * animatedMonthWidth.current : 0;
 	});
 
 	// Auto-populate mock data on initial load if database is empty (dev preview only)
@@ -1803,7 +1827,6 @@
 			showMonthPicker = false;
 		}
 	}
-	function handleScrubberStart() {}
 	let scrubberMax = $derived(allMonths.length > 0 ? allMonths.length - 1 : 0);
 	const sessionStartTime = Date.now();
 
@@ -1979,90 +2002,7 @@
 
 		isUserScrolling = true;
 
-		// Handle fluid sliding closed of Category Inspector driven by scroll position (mobile only)
-		if (
-			isMobileMode &&
-			selectedCategoryIds.size > 0 &&
-			selectedMonth &&
-			lastProgrammaticScrollLeft === -1
-		) {
-			// Check if we need to initialize sliding closed
-			if (!isSlidingClosed) {
-				const scrollDiff = currentScroll - lastKnownScrollLeft;
-				if (Math.abs(scrollDiff) > 2) {
-					isSlidingClosed = true;
-					startScrollLeft = lastKnownScrollLeft;
-					scrollDirection = scrollDiff > 0 ? 'right' : 'left';
-					accumulatedDeltaX = 0;
-				}
-			}
-
-			if (isSlidingClosed) {
-				let targetWidth: number;
-				if (scrollDirection === 'right') {
-					const incrementalDelta = currentScroll - startScrollLeft;
-					accumulatedDeltaX = Math.max(
-						0,
-						Math.min(maxInspectorWidth, accumulatedDeltaX + incrementalDelta)
-					);
-					targetWidth = maxInspectorWidth - accumulatedDeltaX;
-				} else {
-					accumulatedDeltaX = Math.max(
-						0,
-						Math.min(maxInspectorWidth, startScrollLeft - currentScroll)
-					);
-					targetWidth = maxInspectorWidth - accumulatedDeltaX;
-				}
-
-				if (targetWidth <= 0) {
-					if (scrollTimeout) clearTimeout(scrollTimeout);
-					handleCancelSelection();
-					isSlidingClosed = false;
-					accumulatedDeltaX = 0;
-					lastKnownScrollLeft = currentScroll;
-					return;
-				}
-
-				if (targetWidth >= maxInspectorWidth) {
-					isSlidingClosed = false;
-					accumulatedDeltaX = 0;
-					animatedInspectorWidth.set(maxInspectorWidth, { duration: 0 });
-				} else {
-					animatedInspectorWidth.set(targetWidth, { duration: 0 });
-				}
-
-				// Debounce timer for snapping when scroll stops
-				if (scrollTimeout) clearTimeout(scrollTimeout);
-				scrollTimeout = setTimeout(() => {
-					if (
-						isSlidingClosed &&
-						(selectedCategoryIds.size > 0 || selectedGroupId !== null) &&
-						selectedMonth
-					) {
-						const finalWidth = $animatedInspectorWidth;
-						if (finalWidth < maxInspectorWidth / 2) {
-							animatedInspectorWidth.set(0, { duration: 200 }).then(() => {
-								if ($animatedInspectorWidth === 0) {
-									handleCancelSelection();
-									isSlidingClosed = false;
-									accumulatedDeltaX = 0;
-								}
-							});
-						} else {
-							animatedInspectorWidth.set(maxInspectorWidth, { duration: 200 }).then(() => {
-								isSlidingClosed = false;
-								accumulatedDeltaX = 0;
-							});
-						}
-					}
-				}, 150);
-
-				lastKnownScrollLeft = currentScroll;
-				return;
-			}
-		}
-
-		// Standard scroll handler (only when not sliding closed)
+		// Standard scroll handler
 		const viewportWidth = container.clientWidth;
 		const scrollCenter = currentScroll + viewportWidth / 2;
 		const startX = categoryColumnWidth;
@@ -2071,7 +2011,8 @@
 		let foundMonth = '';
 
 		for (const mDate of allMonths) {
-			const colWidth = $animatedMonthWidth + (inspectorMonth === mDate ? activeInspectorWidth : 0);
+			const colWidth =
+				animatedMonthWidth.current + (inspectorMonth === mDate ? activeInspectorWidth : 0);
 			if (scrollCenter >= currentX && scrollCenter < currentX + colWidth) {
 				foundMonth = mDate;
 				break;
@@ -2102,7 +2043,9 @@
 			anchorMonthStr = targetMonth;
 
 			// Wait for DOM layout, then center scroll area
-			setTimeout(() => {
+			if (autoAlignTimeout) clearTimeout(autoAlignTimeout);
+			autoAlignTimeout = setTimeout(() => {
+				autoAlignTimeout = null;
 				scrollToMonth(targetMonth, 'auto');
 			}, 100);
 		}
@@ -2116,7 +2059,7 @@
 		if (allMonths.length > 0 && previousFirstMonth && allMonths[0] !== previousFirstMonth) {
 			const prependedCount = allMonths.indexOf(previousFirstMonth);
 			if (prependedCount > 0 && tableScrollContainer) {
-				const shiftPx = prependedCount * $animatedMonthWidth;
+				const shiftPx = prependedCount * animatedMonthWidth.current;
 				tableScrollContainer.scrollLeft += shiftPx;
 				lastProgrammaticScrollLeft += shiftPx;
 			}
@@ -2234,6 +2177,57 @@
 		}
 
 		return mappedVisible;
+	});
+
+	let groupTotalsMap = $derived.by(() => {
+		const map = new Map<
+			string,
+			{
+				budgeted: number;
+				activity: number;
+				balance: number;
+				hasSchedActivity: boolean;
+				hasSchedAvailable: boolean;
+			}
+		>();
+		const schedEnabled = settingsService.enableScheduledInActivity;
+		for (const group of gridData) {
+			for (const mStr of visibleMonths) {
+				let budgeted = 0;
+				let activity = 0;
+				let balance = 0;
+				let hasSchedActivity = false;
+				let hasSchedAvailable = false;
+				for (const r of group.summaryRows) {
+					const b = r.budgets[mStr];
+					if (b) {
+						budgeted += b.budgeted;
+						activity += b.activity;
+						balance += b.balance;
+
+						if (schedEnabled) {
+							const key = `${r.category.category_id}_${mStr}`;
+							if ((scheduledCategoryMonthSums.get(key) || 0) !== 0) {
+								hasSchedActivity = true;
+							}
+							const rawB = rawMonthlyBudgetsMap.get(key);
+							const rawBalance = rawB ? rawB.balance : 0;
+							if (Math.abs(b.balance - rawBalance) > 0.001) {
+								hasSchedAvailable = true;
+							}
+						}
+					}
+				}
+				map.set(`${group.group.group_id}_${mStr}`, {
+					budgeted,
+					activity,
+					balance,
+					hasSchedActivity,
+					hasSchedAvailable
+				});
+			}
+		}
+		return map;
 	});
 
 	let visibleCategoryIds = $derived.by(() => {
@@ -2487,9 +2481,10 @@
 			let assignedFuture = suffixBudgeted.get(m) ?? 0;
 			if (Math.abs(assignedFuture) < 0.005) assignedFuture = 0;
 
-			// total: Adjusted Total RTA (base RTA - assigned in future)
-			// Future budgeting can only reduce positive baseRTA to 0, not drive it negative.
-			let total = baseRTA < 0 ? baseRTA : Math.max(0, baseRTA - assignedFuture);
+			// total: Adjusted Total RTA (base RTA - positive future assignments)
+			// Negative future net budgeting does not inflate earlier months' RTA, and future
+			// budgeting can only reduce positive baseRTA to 0, not drive it negative.
+			let total = baseRTA < 0 ? baseRTA : Math.max(0, baseRTA - Math.max(0, assignedFuture));
 			if (Math.abs(total) < 0.005) total = 0;
 
 			// rolloverRta: Rollover RTA = leftover - overspendingPrev - assignedThis
@@ -2535,24 +2530,35 @@
 		}
 	});
 
-	// Sync active month from native YNAB URL when Multi-Month view is activated
+	// Sync active month and user metadata from isolated-world bridge bus
 	$effect(() => {
-		const handleExtMessage = async (e: CustomEvent) => {
-			const { type, payload } = e.detail || {};
+		const handleExtMessage = async (detail: BridgeMessageDetail) => {
+			const { type, payload } = detail || {};
 			if (type === 'ACTIVATED') {
-				// console.log('[Advanced Plan] View activated event received. Checking YNAB URL for active month...');
 				const targetMonthStr = getInitialMonthFromUrl();
 				if (targetMonthStr && allMonths.includes(targetMonthStr)) {
-					// console.log(`[Advanced Plan] Auto-aligning advanced plan view to native YNAB active month: ${targetMonthStr}`);
 					anchorMonthStr = targetMonthStr;
 					scrollToMonth(targetMonthStr, 'auto');
 				}
 			} else if (type === 'INITIAL_USER_DATA') {
-				const { budget_version, user_budget } = payload || {};
+				const data = payload as
+					| {
+							budget_version?: {
+								id?: string;
+								budget_id?: string;
+								currency_format?: Parameters<typeof setCurrencyFormat>[0] | string;
+								date_format?: unknown;
+							};
+							user_budget?: unknown;
+					  }
+					| undefined;
+				const { budget_version, user_budget } = data || {};
 				if (budget_version && user_budget) {
 					// 1. Store currency and date formats
 					if (budget_version.currency_format) {
-						setCurrencyFormat(budget_version.currency_format);
+						setCurrencyFormat(
+							budget_version.currency_format as Parameters<typeof setCurrencyFormat>[0]
+						);
 						localStorage.setItem(
 							'ynab_currency_format',
 							typeof budget_version.currency_format === 'string'
@@ -2575,36 +2581,26 @@
 						console.warn(
 							`[Advanced Plan] Budget switch detected in getInitialUserData: ${emberSync.activeBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`
 						);
-						emberSync.activeBudgetId = incomingBudgetId;
-						budgetRepository.clearInMemoryState();
-						await budgetRepository.refreshAllFromDB();
-					} else if (!emberSync.activeBudgetId && incomingBudgetId) {
-						emberSync.activeBudgetId = incomingBudgetId;
+						await emberSync.switchActiveBudget(incomingBudgetId, {
+							requestFreshData: false,
+							setLoadingStatus: false
+						});
 					}
 				}
 			} else if (type === 'BUDGET_SWITCH_STARTING') {
-				const { budgetId } = payload || {};
+				const data = payload as { budgetId?: string } | undefined;
+				const budgetId = data?.budgetId;
 				if (budgetId && emberSync.activeBudgetId !== budgetId) {
 					console.warn(
 						`[Advanced Plan] BUDGET_SWITCH_STARTING in +page.svelte: switching to ${budgetId}`
 					);
-					emberSync.activeBudgetId = budgetId;
-					budgetRepository.clearInMemoryState();
-					await budgetRepository.refreshAllFromDB();
+					await emberSync.switchActiveBudget(budgetId);
 				}
 			}
 		};
-		if (typeof window !== 'undefined') {
-			window.addEventListener('YNAB_EXT_MESSAGE', handleExtMessage as unknown as EventListener);
-		}
-		return () => {
-			if (typeof window !== 'undefined') {
-				window.removeEventListener(
-					'YNAB_EXT_MESSAGE',
-					handleExtMessage as unknown as EventListener
-				);
-			}
-		};
+		return subscribeBridgeMessage((detail) => {
+			void handleExtMessage(detail);
+		});
 	});
 
 	// Update the native YNAB "Plan" nav sidebar link to point to our active advanced plan view month
@@ -2671,6 +2667,8 @@
 		}
 
 		try {
+			const curBudgetId = emberSync.activeBudgetId;
+			const incomeCategoryIdSet = new Set(incomeCategoryIds);
 			const scheduledTxIds = new Set(
 				budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean)
 			);
@@ -2678,22 +2676,40 @@
 				budgetRepository.scheduledTransactions.map((tx) => tx.transaction_id).filter(Boolean)
 			);
 
-			// Query regular transactions
-			const regularTxs = await db.transactions
-				.where('category_id')
-				.anyOf(incomeCategoryIds)
-				.filter(
-					(t) =>
-						!t.deleted &&
-						!t.is_pending &&
-						t.source !== 'matched_pending' &&
-						t.source !== 'matched_import' && // Skip shadow half of matched pairs
-						!scheduledTxIds.has(t.id) &&
-						!scheduledParentTxIds.has(t.id) &&
-						t.date.startsWith(yearMonth)
-				)
-				.toArray();
+			// Query month transactions strictly scoped to the active budget via [budget_id+date]
+			const txsInMonth = curBudgetId
+				? await db.transactions
+						.where('[budget_id+date]')
+						.between(
+							[curBudgetId, `${yearMonth}-01`],
+							[curBudgetId, `${yearMonth}-31T23:59:59.999Z`]
+						)
+						.toArray()
+				: await db.transactions
+						.where('date')
+						.between(`${yearMonth}-01`, `${yearMonth}-31T23:59:59.999Z`)
+						.toArray();
 			if (requestSeq !== rtaInflowRequestSeq) return;
+
+			const validParentMap = new Map<string, Transaction>();
+			const regularTxs: Transaction[] = [];
+			for (const t of txsInMonth) {
+				if (
+					t.deleted ||
+					t.is_pending ||
+					t.source === 'matched_pending' ||
+					t.source === 'matched_import' || // Skip shadow half of matched pairs
+					scheduledTxIds.has(t.id) ||
+					scheduledParentTxIds.has(t.id) ||
+					!t.date.startsWith(yearMonth)
+				) {
+					continue;
+				}
+				validParentMap.set(t.id, t);
+				if (incomeCategoryIdSet.has(t.category_id)) {
+					regularTxs.push(t);
+				}
+			}
 
 			// Deduplicate matched transaction pairs: when a pending import is matched to a
 			// manually-entered transaction, both records can end up cleared (neither
@@ -2708,15 +2724,23 @@
 			);
 			const dedupedRegularTxs = regularTxs.filter((t) => !matchedImportIds.has(t.id));
 
-			// Query subtransactions
-			const subTxs = await db.subtransactions
-				.where('category_id')
-				.anyOf(incomeCategoryIds)
-				.filter(
-					(st) =>
-						!st.deleted && !scheduledTxIds.has(st.id) && !scheduledTxIds.has(st.transaction_id)
-				)
-				.toArray();
+			// Query subtransactions scoped to this month's valid parent transactions and active budget
+			const parentIds = Array.from(validParentMap.keys());
+			const subTxs =
+				parentIds.length > 0
+					? await db.subtransactions
+							.where('transaction_id')
+							.anyOf(parentIds)
+							.filter(
+								(st) =>
+									!st.deleted &&
+									(!curBudgetId || !st.budget_id || st.budget_id === curBudgetId) &&
+									incomeCategoryIdSet.has(st.category_id) &&
+									!scheduledTxIds.has(st.id) &&
+									!scheduledTxIds.has(st.transaction_id)
+							)
+							.toArray()
+					: [];
 			if (requestSeq !== rtaInflowRequestSeq) return;
 
 			let matchedSubTxs: Array<{
@@ -2731,26 +2755,10 @@
 				isScheduled?: boolean;
 			}> = [];
 			if (subTxs.length > 0) {
-				const parentIds = [...new Set(subTxs.map((st) => st.transaction_id))];
-				const parents = await db.transactions.bulkGet(parentIds);
-				if (requestSeq !== rtaInflowRequestSeq) return;
-				const parentMap = new Map(
-					parents.filter((p): p is Transaction => p !== undefined).map((p) => [p.id, p])
-				);
-
 				matchedSubTxs = subTxs
 					.map((st) => {
-						const parent = parentMap.get(st.transaction_id);
-						if (
-							!parent ||
-							!parent.date.startsWith(yearMonth) ||
-							parent.is_pending ||
-							parent.source === 'matched_pending' ||
-							parent.deleted ||
-							scheduledTxIds.has(parent.id) ||
-							scheduledParentTxIds.has(parent.id)
-						)
-							return null;
+						const parent = validParentMap.get(st.transaction_id);
+						if (!parent) return null;
 						const accountName =
 							parent.accountName ||
 							parent.account_name ||
@@ -2919,6 +2927,22 @@
 		await applyGroupBudgetAndDistribute(groupId, month, initialAmount, groupName);
 	}
 
+	function getInMemoryAverageSpending(categoryId: string, month: string): number {
+		const trailingMonths = getTrailing12Months(month);
+		let sum = 0;
+		let count = 0;
+		for (const m of trailingMonths) {
+			const b = rawMonthlyBudgetsMap.get(`${categoryId}_${m}`) as
+				| (MonthlyBudget & { _syntheticFutureRollover?: boolean })
+				| undefined;
+			if (b && !b._syntheticFutureRollover) {
+				sum += typeof b.activity === 'number' ? Math.max(0, -b.activity) : 0;
+				count++;
+			}
+		}
+		return count === 0 ? 0 : roundToCent(sum / count);
+	}
+
 	async function disableGroupBudget(groupId: string, month: string, groupName: string) {
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
@@ -2929,6 +2953,8 @@
 		);
 
 		const searchMonth = month.slice(0, 7); // YYYY-MM
+		const noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }> =
+			[];
 
 		for (const cat of groupCats) {
 			const parsed = parseCategoryNote(cat.note);
@@ -2936,8 +2962,18 @@
 			parsed.settings.events = parsed.settings.events.filter((e) => e.month !== searchMonth);
 			parsed.settings.events.push({ type: 'disabled', month: searchMonth });
 
-			const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings);
-			await syncManager.updateNote(cat.category_id, combinedNote || null, cat.name);
+			const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings) || null;
+			if (combinedNote !== (cat.note ?? null)) {
+				noteUpdates.push({
+					categoryId: cat.category_id,
+					note: combinedNote,
+					categoryName: cat.name
+				});
+			}
+		}
+
+		if (noteUpdates.length > 0) {
+			await syncManager.bulkUpdateNotes(noteUpdates);
 		}
 
 		syncManager.addLog(
@@ -2957,7 +2993,7 @@
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
 
-		// Fetch current assignments, balances, and average spendings
+		// Compute current assignments, balances, and trailing average spendings from in-memory maps
 		const oldAssignments: number[] = [];
 		const balances: number[] = [];
 		const averageSpendings: number[] = [];
@@ -2966,9 +3002,7 @@
 			const budget = budgetLookupMap.get(`${cat.category_id}_${month}`);
 			oldAssignments.push(budget ? budget.budgeted : 0);
 			balances.push(budget ? budget.balance : 0);
-
-			const avg = await syncManager.getAverageSpending(cat.category_id, month);
-			averageSpendings.push(avg);
+			averageSpendings.push(getInMemoryAverageSpending(cat.category_id, month));
 		}
 
 		const oldTotal = oldAssignments.reduce((sum, a) => sum + a, 0);
@@ -2984,25 +3018,51 @@
 		}
 
 		const searchMonth = month.slice(0, 7); // YYYY-MM
+		const noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }> =
+			[];
 		for (const cat of groupCats) {
 			const parsed = parseCategoryNote(cat.note);
 
 			parsed.settings.events = parsed.settings.events.filter((e) => e.month !== searchMonth);
 			parsed.settings.events.push({ type: 'active', month: searchMonth, amount: totalGroupBudget });
 
-			const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings);
-			await syncManager.updateNote(cat.category_id, combinedNote || null, cat.name);
+			const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings) || null;
+			if (combinedNote !== (cat.note ?? null)) {
+				noteUpdates.push({
+					categoryId: cat.category_id,
+					note: combinedNote,
+					categoryName: cat.name
+				});
+			}
 		}
 
+		if (noteUpdates.length > 0) {
+			await syncManager.bulkUpdateNotes(noteUpdates);
+		}
+
+		const budgetUpdates: Array<{
+			categoryId: string;
+			month: string;
+			newBudgeted: number;
+			categoryName: string;
+		}> = [];
 		for (let i = 0; i < groupCats.length; i++) {
 			const cat = groupCats[i];
 			const newBudgeted = assignments[i];
-			const oldBudget = budgetLookupMap.get(`${cat.category_id}_${month}`);
-			const oldBudgeted = oldBudget ? oldBudget.budgeted : 0;
+			const oldBudgeted = oldAssignments[i];
 
 			if (Math.abs(newBudgeted - oldBudgeted) > 0.001) {
-				await syncManager.updateBudget(cat.category_id, month, newBudgeted, cat.name);
+				budgetUpdates.push({
+					categoryId: cat.category_id,
+					month,
+					newBudgeted,
+					categoryName: cat.name
+				});
 			}
+		}
+
+		if (budgetUpdates.length > 0) {
+			await syncManager.bulkUpdateBudgets(budgetUpdates);
 		}
 
 		syncManager.addLog(
@@ -3071,11 +3131,11 @@
 		anchorMonthStr = month;
 		targetInput.select();
 		// Defer scrolling to match the deferred width tween and avoid initial render lag
-		setTimeout(() => {
+		scheduleDeferredScroll(() => {
 			if (selectedCategoryIds.size > 0 && selectedMonth === month) {
 				scrollToMonth(month, 'smooth');
 			}
-		}, 50);
+		});
 	}
 
 	function handleCellInput(val: string) {
@@ -3147,7 +3207,7 @@
 						(((idx + delta * step) % visibleCategoryIds.length) + visibleCategoryIds.length) %
 						visibleCategoryIds.length;
 					const nextCatId = visibleCategoryIds[nextIdx];
-					const selector = `input[data-category-id="${nextCatId}"][data-month="${month}"]`;
+					const selector = `input[data-category-id="${CSS.escape(nextCatId)}"][data-month="${CSS.escape(month)}"]`;
 					const nextInput = document.querySelector(selector) as HTMLInputElement | null;
 					if (nextInput && !nextInput.disabled) {
 						nextInput.focus();
@@ -3160,8 +3220,17 @@
 			}
 		} else if (['+', '-', '*', '/'].includes(event.key)) {
 			const opKey = event.key;
-			event.preventDefault();
 			const currentVal = input.value;
+			const isEmptyOrFullySelected =
+				currentVal.trim() === '' ||
+				(input.selectionStart === 0 && input.selectionEnd === currentVal.length);
+
+			// Allow native '-' entry for negative numbers when the input is empty or fully selected
+			if (opKey === '-' && isEmptyOrFullySelected) {
+				return;
+			}
+
+			event.preventDefault();
 
 			// Case A: Trailing operator exists - replace it to switch operator easily
 			if (/[+\-*/]\s*$/.test(currentVal)) {
@@ -3532,9 +3601,10 @@
 		} else {
 			targetCategories = categories.filter((c) => c.category_id === id);
 		}
-		const categoryIds = targetCategories.map((c) => c.category_id);
+		const categoryIdSet = new Set(targetCategories.map((c) => c.category_id));
 
 		try {
+			const curBudgetId = emberSync.activeBudgetId;
 			const scheduledTxIds = new Set(
 				budgetRepository.scheduledTransactions.map((tx) => tx.id).filter(Boolean)
 			);
@@ -3542,22 +3612,40 @@
 				budgetRepository.scheduledTransactions.map((tx) => tx.transaction_id).filter(Boolean)
 			);
 
-			// A. Query regular transactions from Dexie
-			const regularTxs = await db.transactions
-				.where('category_id')
-				.anyOf(categoryIds)
-				.filter(
-					(t) =>
-						!t.deleted &&
-						!t.is_pending &&
-						t.source !== 'matched_pending' &&
-						t.source !== 'matched_import' && // Skip shadow half of matched pairs
-						!scheduledTxIds.has(t.id) &&
-						!scheduledParentTxIds.has(t.id) &&
-						t.date.startsWith(yearMonth)
-				)
-				.toArray();
+			// A. Query month transactions strictly scoped to active budget via [budget_id+date]
+			const txsInMonth = curBudgetId
+				? await db.transactions
+						.where('[budget_id+date]')
+						.between(
+							[curBudgetId, `${yearMonth}-01`],
+							[curBudgetId, `${yearMonth}-31T23:59:59.999Z`]
+						)
+						.toArray()
+				: await db.transactions
+						.where('date')
+						.between(`${yearMonth}-01`, `${yearMonth}-31T23:59:59.999Z`)
+						.toArray();
 			if (requestSeq !== txModalRequestSeq) return;
+
+			const validParentMap = new Map<string, Transaction>();
+			const regularTxs: Transaction[] = [];
+			for (const t of txsInMonth) {
+				if (
+					t.deleted ||
+					t.is_pending ||
+					t.source === 'matched_pending' ||
+					t.source === 'matched_import' || // Skip shadow half of matched pairs
+					scheduledTxIds.has(t.id) ||
+					scheduledParentTxIds.has(t.id) ||
+					!t.date.startsWith(yearMonth)
+				) {
+					continue;
+				}
+				validParentMap.set(t.id, t);
+				if (categoryIdSet.has(t.category_id)) {
+					regularTxs.push(t);
+				}
+			}
 
 			// Deduplicate matched transaction pairs
 			const matchedImportIds = new Set<string>(
@@ -3567,15 +3655,23 @@
 			);
 			const dedupedRegularTxs = regularTxs.filter((t) => !matchedImportIds.has(t.id));
 
-			// B. Query subtransactions from Dexie
-			const subTxs = await db.subtransactions
-				.where('category_id')
-				.anyOf(categoryIds)
-				.filter(
-					(st) =>
-						!st.deleted && !scheduledTxIds.has(st.id) && !scheduledTxIds.has(st.transaction_id)
-				)
-				.toArray();
+			// B. Query subtransactions scoped to this month's valid parents and active budget
+			const parentIds = Array.from(validParentMap.keys());
+			const subTxs =
+				parentIds.length > 0
+					? await db.subtransactions
+							.where('transaction_id')
+							.anyOf(parentIds)
+							.filter(
+								(st) =>
+									!st.deleted &&
+									(!curBudgetId || !st.budget_id || st.budget_id === curBudgetId) &&
+									categoryIdSet.has(st.category_id) &&
+									!scheduledTxIds.has(st.id) &&
+									!scheduledTxIds.has(st.transaction_id)
+							)
+							.toArray()
+					: [];
 			if (requestSeq !== txModalRequestSeq) return;
 
 			let matchedSubTxs: Array<{
@@ -3590,26 +3686,10 @@
 				isScheduled?: boolean;
 			}> = [];
 			if (subTxs.length > 0) {
-				const parentIds = [...new Set(subTxs.map((st) => st.transaction_id))];
-				const parentsRaw = await db.transactions.bulkGet(parentIds);
-				if (requestSeq !== txModalRequestSeq) return;
-				const parents = parentsRaw.filter((p): p is Transaction => p !== undefined);
-				const parentMap = new Map(parents.map((p) => [p.id, p]));
-
 				matchedSubTxs = subTxs
 					.map((st) => {
-						const parent = parentMap.get(st.transaction_id);
-						if (
-							!parent ||
-							parent.deleted ||
-							parent.is_pending ||
-							!parent.date.startsWith(yearMonth) ||
-							parent.source === 'matched_pending' ||
-							parent.source === 'matched_import' ||
-							scheduledTxIds.has(parent.id) ||
-							scheduledParentTxIds.has(parent.id)
-						)
-							return null;
+						const parent = validParentMap.get(st.transaction_id);
+						if (!parent) return null;
 
 						let payeeName = parent.payee || 'Split Transaction';
 						if (isGroup) {
@@ -3668,8 +3748,7 @@
 
 			if (settingsService.enableScheduledInActivity || includeScheduled) {
 				const matches = budgetRepository.scheduledTransactions.filter(
-					(tx) =>
-						!tx.deleted && categoryIds.includes(tx.category_id) && tx.date.startsWith(yearMonth)
+					(tx) => !tx.deleted && categoryIdSet.has(tx.category_id) && tx.date.startsWith(yearMonth)
 				);
 
 				mappedSchedTxs = matches.map((t) => {
@@ -3819,22 +3898,33 @@
 		return settingsMap;
 	});
 
-	let cellTargetStatusCache = $derived.by(() => {
-		void emberSync.activeBudgetId;
-		void categories;
-		void budgetLookupMap;
-		void groupCompanionSettingsMap;
-		return new Map<string, ReturnType<typeof computeCellTargetStatusEngine>>();
+	let cellTargetStatusMap = $derived.by(() => {
+		const map = new Map<string, ReturnType<typeof computeCellTargetStatusEngine>>();
+		for (const group of gridData) {
+			for (const row of group.rows) {
+				for (const mStr of visibleMonths) {
+					map.set(
+						`${row.category.category_id}_${mStr}`,
+						computeCellTargetStatusEngine(
+							row.category,
+							mStr,
+							categories,
+							budgetLookupMap,
+							groupCompanionSettingsMap
+						)
+					);
+				}
+			}
+		}
+		return map;
 	});
 
 	function getCellTargetStatus(category: Category, monthStr: string) {
 		const key = `${category.category_id}_${monthStr}`;
-		if (cellTargetStatusCache.has(key)) {
-			return cellTargetStatusCache.get(key) ?? null;
+		if (cellTargetStatusMap.has(key)) {
+			return cellTargetStatusMap.get(key) ?? null;
 		}
-		const result = computeCellTargetStatus(category, monthStr);
-		cellTargetStatusCache.set(key, result);
-		return result;
+		return computeCellTargetStatus(category, monthStr);
 	}
 
 	function computeCellTargetStatus(category: Category, monthStr: string) {
@@ -3981,11 +4071,11 @@
 		selectedGroupId = null;
 		anchorMonthStr = monthStr;
 		// Defer scrolling to match the deferred width tween and avoid initial render lag
-		setTimeout(() => {
+		scheduleDeferredScroll(() => {
 			if (selectedCategoryIds.size > 0 && selectedMonth === monthStr) {
 				scrollToMonth(monthStr, 'smooth');
 			}
-		}, 50);
+		});
 	}
 
 	function handleSelectCell(catId: string, monthStr: string, checked: boolean) {
@@ -4002,11 +4092,11 @@
 			}
 			anchorMonthStr = monthStr;
 			// Defer scrolling to match the deferred width tween and avoid initial render lag
-			setTimeout(() => {
+			scheduleDeferredScroll(() => {
 				if (selectedCategoryIds.size > 0 && selectedMonth === monthStr) {
 					scrollToMonth(monthStr, 'smooth');
 				}
-			}, 50);
+			});
 		} else {
 			if (selectedMonth === monthStr) {
 				selectedCategoryIds.delete(catId);
@@ -4086,11 +4176,11 @@
 			selectedGroupId = null;
 			anchorMonthStr = monthStr;
 			// Defer scrolling to match the deferred width tween and avoid initial render lag
-			setTimeout(() => {
+			scheduleDeferredScroll(() => {
 				if (selectedCategoryIds.size > 0 && selectedMonth === monthStr) {
 					scrollToMonth(monthStr, 'smooth');
 				}
-			}, 50);
+			});
 		} else {
 			if (selectedMonth === monthStr) {
 				selectedCategoryIds = new Set();
@@ -4143,9 +4233,12 @@
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
 
+		const noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }> =
+			[];
+
 		for (const cat of groupCats) {
 			const parsed = parseCategoryNote(cat.note);
-			const oldNote = cat.note;
+			const oldNote = cat.note ?? null;
 
 			if (updates.note !== undefined) {
 				if (updates.note === null || updates.note === '') {
@@ -4175,8 +4268,16 @@
 			const finalNote = newNote || null;
 
 			if (finalNote !== oldNote) {
-				await syncManager.updateNote(cat.category_id, finalNote, cat.name);
+				noteUpdates.push({
+					categoryId: cat.category_id,
+					note: finalNote,
+					categoryName: cat.name
+				});
 			}
+		}
+
+		if (noteUpdates.length > 0) {
+			await syncManager.bulkUpdateNotes(noteUpdates);
 		}
 	}
 
@@ -4189,18 +4290,17 @@
 		selectedGroupId = groupId;
 		anchorMonthStr = monthStr;
 		// Defer scrolling to match the deferred width tween and avoid initial render lag
-		setTimeout(() => {
+		scheduleDeferredScroll(() => {
 			if (selectedGroupId === groupId && selectedMonth === monthStr) {
 				scrollToMonth(monthStr, 'smooth');
 			}
-		}, 50);
+		});
 	}
 
 	function handleCancelSelection() {
 		selectedCategoryIds = new Set();
 		selectedGroupId = null;
 		selectedMonth = null;
-		isSlidingClosed = false;
 	}
 
 	function isGroupChecked(groupId: string, monthStr: string): boolean {
@@ -4330,8 +4430,15 @@
 				});
 				const newTotalBudget = roundToCent(currentlyAssigned);
 				const searchMonth = monthStr.slice(0, 7);
-				for (const cat of groupCats) {
-					const latestCat = (await db.categories.get(cat.category_id)) || cat;
+				const latestCats = await db.categories.bulkGet(groupCats.map((c) => c.category_id));
+				const noteUpdates: Array<{
+					categoryId: string;
+					note: string | null;
+					categoryName: string;
+				}> = [];
+				for (let i = 0; i < groupCats.length; i++) {
+					const cat = groupCats[i];
+					const latestCat = latestCats[i] || cat;
 					const parsed = parseCategoryNote(latestCat.note);
 					parsed.settings.events = parsed.settings.events.filter((e) => e.month !== searchMonth);
 					parsed.settings.events.push({
@@ -4339,10 +4446,17 @@
 						month: searchMonth,
 						amount: newTotalBudget
 					});
-					const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings);
-					if ((combinedNote || null) !== (latestCat.note ?? null)) {
-						await syncManager.updateNote(cat.category_id, combinedNote || null, cat.name);
+					const combinedNote = formatCategoryNote(parsed.userNote, parsed.settings) || null;
+					if (combinedNote !== (latestCat.note ?? null)) {
+						noteUpdates.push({
+							categoryId: cat.category_id,
+							note: combinedNote,
+							categoryName: cat.name
+						});
 					}
+				}
+				if (noteUpdates.length > 0) {
+					await syncManager.bulkUpdateNotes(noteUpdates);
 				}
 			}
 		} finally {
@@ -4648,7 +4762,7 @@
 />
 
 <div
-	class="ynab-advanced-plan-root {targetThemeColor} absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-slate-100 {isEditingNote
+	class="ynab-advanced-plan-root {targetThemeColor} absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-[var(--ynab-color-text-primary)] {isEditingNote
 		? 'is-editing-note'
 		: ''}"
 	data-theme={targetThemeColor}
@@ -4707,7 +4821,6 @@
 		onNextPickerYear={nextPickerYear}
 		onSelectMonth={(mStr) => selectMonth(mStr)}
 		onJumpToToday={jumpToCurrentMonth}
-		onScrubberStart={handleScrubberStart}
 		onSliderMouseMove={handleSliderMouseMove}
 		onSliderMouseEnter={() => (isHoveringSlider = true)}
 		onSliderMouseLeave={() => {
@@ -4750,16 +4863,16 @@
 			>
 				<table
 					class="w-full table-fixed border-separate border-spacing-0 text-left"
-					style="min-width: {visibleMonths.length * $animatedMonthWidth +
+					style="min-width: {visibleMonths.length * animatedMonthWidth.current +
 						categoryColumnWidth +
 						(inspectorMonth ? activeInspectorWidth : 0)}px;"
 				>
 					<colgroup>
 						<col style="width: {categoryColumnWidth}px;" />
 						{#each visibleMonths as mDate (mDate)}
-							<col style="width: {($animatedMonthWidth * 135) / 350}px;" />
-							<col style="width: {($animatedMonthWidth * 95) / 350}px;" />
-							<col style="width: {($animatedMonthWidth * 120) / 350}px;" />
+							<col style="width: {(animatedMonthWidth.current * 135) / 350}px;" />
+							<col style="width: {(animatedMonthWidth.current * 95) / 350}px;" />
+							<col style="width: {(animatedMonthWidth.current * 120) / 350}px;" />
 							<col style="width: {inspectorMonth === mDate ? activeInspectorWidth : 0}px;" />
 						{/each}
 					</colgroup>
@@ -4786,21 +4899,25 @@
 										>Categories</span
 									>
 									<!-- Filter Categories Search Bar -->
-									<div class="relative w-full font-normal text-slate-200 normal-case select-text">
-										<Search class="absolute top-2.5 left-2.5 h-3.5 w-3.5 text-slate-400" />
+									<div
+										class="relative w-full font-normal text-[var(--ynab-color-text-primary)] normal-case select-text"
+									>
+										<Search
+											class="absolute top-2.5 left-2.5 h-3.5 w-3.5 text-[var(--ynab-color-text-secondary)]"
+										/>
 										<input
 											type="text"
 											placeholder="Filter categories..."
 											bind:value={searchQuery}
-											style="border-color: var(--color-indigo-400, #818cf8);"
-											class="w-full rounded-lg border bg-slate-900/50 py-1.5 pr-7 pl-8 text-[12px] placeholder-slate-500 transition focus:border-indigo-400 focus:outline-none"
+											style="border-color: var(--ynab-color-accent);"
+											class="w-full rounded-lg border bg-[color-mix(in_srgb,var(--ynab-color-surface)_65%,transparent)] py-1.5 pr-7 pl-8 text-[12px] text-[var(--ynab-color-text-primary)] transition placeholder:text-[var(--ynab-color-text-secondary)] focus:border-[var(--ynab-color-accent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 										/>
 										{#if searchQuery}
 											<button
 												type="button"
 												aria-label="Clear search"
 												onclick={() => (searchQuery = '')}
-												class="absolute top-2.5 right-2 text-slate-400 hover:text-slate-200"
+												class="absolute top-2.5 right-2 text-[var(--ynab-color-text-secondary)] hover:text-[var(--ynab-color-text-primary)]"
 											>
 												<X class="h-3.5 w-3.5" />
 											</button>
@@ -4831,12 +4948,13 @@
 										<div class="flex items-center justify-center space-x-1.5">
 											<span
 												class="text-[18px] tracking-wide {isCurrent
-													? 'text-indigo-400'
-													: 'text-slate-100'}">{formatMonthHeader(mDate)}</span
+													? 'text-[var(--ynab-color-accent)]'
+													: 'text-[var(--ynab-color-text-primary)]'}"
+												>{formatMonthHeader(mDate)}</span
 											>
 											{#if isCurrent}
 												<span
-													class="py-0.2 rounded border border-indigo-500/30 bg-indigo-500/20 px-1.5 text-[9px] font-extrabold tracking-wider text-indigo-300 uppercase shadow-sm shadow-indigo-500/10"
+													class="py-0.2 rounded border border-[color-mix(in_srgb,var(--ynab-color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_18%,transparent)] px-1.5 text-[9px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase shadow-sm"
 													>Current</span
 												>
 											{/if}
@@ -4886,6 +5004,7 @@
 															class="modal ynab-assign-modal centered-popover absolute top-full z-30 mt-3.5 w-80 text-left font-sans select-none"
 															role="dialog"
 															aria-modal="true"
+															aria-label="Auto-Assign for {formatMonthHeader(mDate)}"
 															style="display: block !important; position: absolute !important;"
 															onwheel={(e) => {
 																e.stopPropagation();
@@ -5170,15 +5289,16 @@
 														<div
 															id="month-note-popup-{mDate}"
 															transition:fade={{ duration: 100 }}
-															class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-slate-800 bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none"
+															class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none"
 															role="dialog"
 															aria-modal="true"
+															aria-label="Month note for {formatMonthHeader(mDate)}"
 															style="display: block !important; position: absolute !important;"
 															onwheel={handleNotePopupWheel}
 														>
 															<div class="modal-content">
 																<textarea
-																	class="ember-text-area ember-view user-data h-24 w-full resize-none rounded-lg border border-slate-700 bg-slate-900 p-2.5 text-xs text-slate-100 transition-colors outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
+																	class="ember-text-area ember-view user-data h-24 w-full resize-none rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] p-2.5 text-xs text-[var(--ynab-color-text-primary)] transition-colors focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[var(--ynab-color-accent)] focus-visible:outline-none"
 																	placeholder="Enter a note..."
 																	bind:value={editingNoteText}
 																	onkeydown={(e) => {
@@ -5192,7 +5312,7 @@
 
 															<div class="modal-actions flex justify-end">
 																<button
-																	class="ynab-button primary rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-500"
+																	class="ynab-button primary rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90"
 																	type="button"
 																	onclick={() => saveMonthNote(mDate)}
 																>
@@ -5220,7 +5340,7 @@
 
 						<!-- Row 2: Assigned, Activity, Available Column Labels & Aggregates -->
 						<tr
-							class="border-b border-slate-800 bg-ynab-bg-even-header text-[9px] font-bold text-slate-400 uppercase select-none"
+							class="border-b border-[var(--ynab-border-default)] bg-ynab-bg-even-header text-[9px] font-bold text-[var(--ynab-color-text-secondary)] uppercase select-none"
 						>
 							{#each visibleMonths as mDate (mDate)}
 								{@const isCurrent = mDate === currentMonthStr}
@@ -5261,7 +5381,7 @@
 											</button>
 										</div>
 										<span
-											class="block pr-2 text-xs font-medium tracking-wider text-slate-455 uppercase select-none"
+											class="block pr-2 text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase select-none"
 											>Assigned</span
 										>
 									</div>
@@ -5288,7 +5408,7 @@
 										<span class="scheduled-indicator-dot"></span>
 									{/if}
 									<span
-										class="mb-1 block pr-[2px] text-right text-xs font-medium tracking-wider text-slate-455 uppercase"
+										class="mb-1 block pr-[2px] text-right text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase"
 										>Activity</span
 									>
 									{#if monthStats[mDate]}
@@ -5316,7 +5436,7 @@
 										<span class="scheduled-indicator-dot"></span>
 									{/if}
 									<span
-										class="mb-1 block pr-3 text-right text-xs font-medium tracking-wider text-slate-455 uppercase"
+										class="mb-1 block pr-3 text-right text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase"
 										>Available</span
 									>
 									{#if monthStats[mDate]}
@@ -5338,8 +5458,8 @@
 
 								{@const isInspectorVisible = inspectorMonth === mDate}
 								<th
-									class="ynab-inspector-cell sticky border-slate-800 text-left {solidBg} relative align-middle select-text {isInspectorVisible
-										? 'z-20 overflow-visible border-r-4 border-r-slate-800'
+									class="ynab-inspector-cell sticky border-[var(--ynab-border-default)] text-left {solidBg} relative align-middle select-text {isInspectorVisible
+										? 'z-20 overflow-visible border-r-4 border-r-[var(--ynab-border-default)]'
 										: 'z-20 overflow-hidden'}"
 									style="top: {monthHeaderRowHeight}px; transition: {isMobileMode
 										? 'none'
@@ -5358,7 +5478,7 @@
 									<!-- Vertically Fixed Side panel -->
 									{#if isInspectorVisible}
 										<aside
-											class="budget-inspector absolute top-full left-0 z-20 flex flex-col space-y-4 overflow-y-auto border-r-4 border-b border-slate-800 p-4.5 font-sans text-xs leading-normal font-normal text-slate-350 !normal-case shadow-2xl select-text"
+											class="budget-inspector absolute top-full left-0 z-20 flex flex-col space-y-4 overflow-y-auto border-r-4 border-b border-[var(--ynab-border-default)] p-4.5 font-sans text-xs leading-normal font-normal text-[var(--ynab-color-text-primary)] !normal-case shadow-2xl select-text"
 											style="width: {maxInspectorWidth}px; max-width: {maxInspectorWidth}px; height: {tableWrapperHeight -
 												tableHeaderHeight}px; max-height: {tableWrapperHeight -
 												tableHeaderHeight}px; opacity: {activeInspectorWidth /
@@ -5368,7 +5488,7 @@
 												: 'none'}; clip-path: inset(0px {Math.max(
 												0,
 												maxInspectorWidth - activeInspectorWidth
-											)}px 0px 0px); will-change: opacity, clip-path; background-color: var(--backgroundGroupedPrimary, var(--bg-inspector, #f6f7f8));"
+											)}px 0px 0px); will-change: opacity, clip-path; background-color: var(--backgroundGroupedPrimary, var(--ynab-color-surface));"
 										>
 											{#if inspectorGroupId}
 												<!-- State C: Group Inspector -->
@@ -5466,12 +5586,14 @@
 						</tr>
 					</thead>
 					<!-- Table Body -->
-					<tbody class="divide-y divide-slate-900/40">
+					<tbody
+						class="divide-y divide-[color-mix(in_srgb,var(--ynab-border-default)_45%,transparent)]"
+					>
 						{#if showUncategorizedRow}
 							<tr class="group is-sub-category transition-colors duration-150">
 								<!-- Sticky Category Title Column -->
 								<td
-									class="sticky-border-r-b sticky left-0 z-[30] cursor-pointer bg-ynab-sticky-cat px-4 py-1.5 pl-8 text-sm font-normal text-[color:var(--labelPrimary)] transition-colors duration-150 group-hover:bg-ynab-sticky-cat-hover"
+									class="sticky-border-r-b sticky left-0 z-[30] bg-ynab-sticky-cat px-4 py-1.5 pl-8 text-sm font-normal text-[color:var(--labelPrimary)] transition-colors duration-150 group-hover:bg-ynab-sticky-cat-hover"
 									title="Uncategorized Transactions"
 								>
 									<div class="flex w-full min-w-0 items-center overflow-hidden">
@@ -5480,8 +5602,8 @@
 												class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"
 											>
 												<div class="budget-table-cell-edit-category-label">
-													<button type="button" title="Uncategorized Transactions" class="truncate"
-														>Uncategorized Transactions</button
+													<span title="Uncategorized Transactions" class="block truncate"
+														>Uncategorized Transactions</span
 													>
 												</div>
 											</div>
@@ -5495,7 +5617,7 @@
 									{@const isCurrent = mStr === currentMonthStr}
 									{@const isOdd = parseInt(mStr.split('-')[1]) % 2 === 1}
 									{@const bgClass = isCurrent
-										? 'bg-indigo-500/[0.02]'
+										? 'bg-[color-mix(in_srgb,var(--ynab-color-accent)_2%,transparent)]'
 										: isOdd
 											? 'bg-ynab-cell-odd'
 											: 'bg-transparent'}
@@ -5503,7 +5625,7 @@
 
 									<!-- Column 1: Assigned (Static non-editable `-` label) -->
 									<td
-										class="border-standard-b relative px-1.5 py-1.5 align-middle transition-colors duration-150 {bgClass} {hoverClass} text-center font-medium text-slate-500 select-none"
+										class="border-standard-b relative px-1.5 py-1.5 align-middle transition-colors duration-150 {bgClass} {hoverClass} text-center font-medium text-[var(--ynab-color-text-secondary)] select-none"
 									>
 										-
 									</td>
@@ -5575,8 +5697,8 @@
 
 									{@const isInspectorVisible = inspectorMonth === mStr}
 									<td
-										class="overflow-hidden bg-slate-950/15 align-middle {bgClass} {hoverClass} border-slate-800 {isInspectorVisible
-											? 'border-r-4 border-r-slate-800'
+										class="overflow-hidden bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle {bgClass} {hoverClass} border-[var(--ynab-border-default)] {isInspectorVisible
+											? 'border-r-4 border-r-[var(--ynab-border-default)]'
 											: ''}"
 										style="padding: 0;"
 									>
@@ -5611,7 +5733,7 @@
 										{:else}
 											<button
 												type="button"
-												class="flex h-3.5 w-3.5 items-center justify-center rounded transition-colors hover:bg-slate-700/50 focus:outline-none"
+												class="flex h-3.5 w-3.5 items-center justify-center rounded transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_20%,transparent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 												onclick={(e) => {
 													e.stopPropagation();
 													toggleGroupCollapse(group.group.group_id);
@@ -5671,7 +5793,7 @@
 													}}
 												>
 													<svg
-														class="ynab-new-icon fill-current text-[var(--actionPrimary,#3b82f6)] hover:text-[var(--actionPrimaryActive,#2563eb)]"
+														class="ynab-new-icon fill-current text-[var(--ynab-color-accent)] hover:opacity-80"
 														width="14"
 														height="14"
 														viewBox="0 0 16 16"
@@ -5699,34 +5821,13 @@
 											: 'bg-ynab-group-even'}
 									{@const hoverClass = 'group-hover:bg-ynab-sticky-group-cat-hover'}
 
-									{@const groupTotals = (() => {
-										let budgeted = 0;
-										let activity = 0;
-										let balance = 0;
-										let hasSchedActivity = false;
-										let hasSchedAvailable = false;
-										group.summaryRows.forEach((r) => {
-											const b = r.budgets[mStr];
-											if (b) {
-												budgeted += b.budgeted;
-												activity += b.activity;
-												balance += b.balance;
-
-												if (settingsService.enableScheduledInActivity) {
-													const key = `${r.category.category_id}_${mStr}`;
-													if ((scheduledCategoryMonthSums.get(key) || 0) !== 0) {
-														hasSchedActivity = true;
-													}
-													const rawB = rawMonthlyBudgetsMap.get(key);
-													const rawBalance = rawB ? rawB.balance : 0;
-													if (Math.abs(b.balance - rawBalance) > 0.001) {
-														hasSchedAvailable = true;
-													}
-												}
-											}
-										});
-										return { budgeted, activity, balance, hasSchedActivity, hasSchedAvailable };
-									})()}
+									{@const groupTotals = groupTotalsMap.get(`${group.group.group_id}_${mStr}`) ?? {
+										budgeted: 0,
+										activity: 0,
+										balance: 0,
+										hasSchedActivity: false,
+										hasSchedAvailable: false
+									}}
 
 									<!-- Group Assigned Sum -->
 									<td
@@ -5793,7 +5894,7 @@
 														e.stopPropagation();
 														handleUnlockGroup(group.group.group_id, mStr, group.group.name);
 													}}
-													class="flex-shrink-0 cursor-pointer rounded p-1 text-amber-400 transition-colors hover:bg-slate-800/60 hover:text-amber-300"
+													class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-warning)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:opacity-85"
 													title="Deactivate group budget (unlink category edits)"
 												>
 													<Link class="h-3.5 w-3.5" />
@@ -5852,7 +5953,7 @@
 														);
 														handleSelectGroupInspector(group.group.group_id, mStr);
 													}}
-													class="flex-shrink-0 cursor-pointer rounded p-1 text-slate-500 transition-colors hover:bg-slate-800/40 hover:text-indigo-400"
+													class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-text-secondary)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:text-[var(--ynab-color-accent)]"
 													title="Activate group-level budgeting (link category edits)"
 												>
 													<Unlink class="h-3.5 w-3.5" />
@@ -5952,8 +6053,8 @@
 
 									{@const isInspectorVisible = inspectorMonth === mStr}
 									<td
-										class="overflow-hidden bg-slate-950/15 align-middle {bgClass} {hoverClass} border-slate-800 {isInspectorVisible
-											? 'border-r-4 border-r-slate-800'
+										class="overflow-hidden bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle {bgClass} {hoverClass} border-[var(--ynab-border-default)] {isInspectorVisible
+											? 'border-r-4 border-r-[var(--ynab-border-default)]'
 											: ''}"
 										style="padding: 0;"
 									>
@@ -5965,16 +6066,19 @@
 							{#if !isGroupCollapsed(group.group.group_id)}
 								{#if group.group.group_id === 'hidden_group_virtual' && isHiddenGroupLoading}
 									<!-- Loading Row with pulsed spinner overlay -->
-									<tr class="border-b border-slate-900/30 bg-slate-900/10">
+									<tr
+										class="border-b border-[color-mix(in_srgb,var(--ynab-border-default)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-surface)_20%,transparent)]"
+									>
 										<td
 											colspan={1 + visibleMonths.length * 4}
-											class="px-5 py-6 text-center font-medium text-slate-400"
+											class="px-5 py-6 text-center font-medium text-[var(--ynab-color-text-secondary)]"
 										>
 											<div class="flex items-center justify-center space-x-3 select-none">
 												<div
-													class="h-4.5 w-4.5 animate-spin rounded-full border-2 border-indigo-500 border-t-transparent"
+													class="h-4.5 w-4.5 animate-spin rounded-full border-2 border-[var(--ynab-color-accent)] border-t-transparent"
 												></div>
-												<span class="text-[13px] font-bold tracking-wide text-indigo-400"
+												<span
+													class="text-[13px] font-bold tracking-wide text-[var(--ynab-color-accent)]"
 													>Loading Hidden Categories from database...</span
 												>
 											</div>
@@ -5988,7 +6092,7 @@
 											<!-- Sticky Category Title Column -->
 											<td
 												class="sticky left-0 z-[30] px-4 py-1.5 pl-8 {isRowSelected
-													? 'bg-ynab-sticky-cat-selected font-bold text-indigo-400 group-hover:bg-ynab-sticky-cat-selected-hover'
+													? 'bg-ynab-sticky-cat-selected font-bold text-[var(--ynab-color-accent)] group-hover:bg-ynab-sticky-cat-selected-hover'
 													: 'bg-ynab-sticky-cat text-[color:var(--labelPrimary)] group-hover:bg-ynab-sticky-cat-hover'} sticky-border-r-b cursor-pointer text-sm font-normal transition-colors duration-150"
 												onclick={() =>
 													handleSelectCellRowClick(row.category.category_id, anchorMonthStr)}
@@ -6034,12 +6138,15 @@
 												{@const isCurrent = mStr === currentMonthStr}
 												{@const isOdd = parseInt(mStr.split('-')[1]) % 2 === 1}
 												{@const bgClass = isCurrent
-													? 'bg-indigo-500/[0.02]'
+													? 'bg-[color-mix(in_srgb,var(--ynab-color-accent)_2%,transparent)]'
 													: isOdd
 														? 'bg-ynab-cell-odd'
 														: 'bg-transparent'}
 												{@const hoverClass = 'group-hover:bg-ynab-row-hover'}
 												{@const tStatus = getCellTargetStatus(row.category, mStr)}
+												{@const isEditingThisCell =
+													activeEditingCell?.categoryId === row.category.category_id &&
+													activeEditingCell?.month === mStr}
 												<!-- Column 1: Assigned (Editable Input) -->
 												<BudgetCell
 													categoryId={row.category.category_id}
@@ -6049,15 +6156,20 @@
 													disabled={isGroupBudgeted(row.category.group_id, mStr)}
 													{bgClass}
 													{hoverClass}
-													{selectedMonth}
-													{selectedCategoryIds}
 													isCurrentlyChecked={selectedMonth === mStr &&
 														selectedCategoryIds.has(row.category.category_id)}
-													bind:activeEditingCell
-													bind:currentExpression
-													bind:isMathModeActive
-													bind:liveCalculationResult
-													{liveCalculationError}
+													isEditing={isEditingThisCell}
+													currentExpression={isEditingThisCell ? currentExpression : ''}
+													isMathModeActive={isEditingThisCell && isMathModeActive}
+													liveCalculationResult={isEditingThisCell ? liveCalculationResult : null}
+													onCancelEdit={() => {
+														if (
+															activeEditingCell?.categoryId === row.category.category_id &&
+															activeEditingCell?.month === mStr
+														) {
+															activeEditingCell = null;
+														}
+													}}
 													onSelectCellRowClick={(e) => {
 														if (isGroupBudgeted(row.category.group_id, mStr)) {
 															handleSelectCellRowClick(row.category.category_id, mStr);
@@ -6100,7 +6212,7 @@
 															{tStatus}
 															{budget}
 															isSnoozed={!!budget?.goal_snoozed_at}
-															width={$animatedMonthWidth}
+															width={animatedMonthWidth.current}
 															category={row.category}
 														/>
 													{/if}
@@ -6120,7 +6232,7 @@
 												<td
 													class="border-standard-b relative px-1.5 py-1.5 text-right align-middle {selectedMonth ===
 														mStr && selectedCategoryIds.has(row.category.category_id)
-														? 'bg-indigo-500/[0.04]'
+														? 'bg-[color-mix(in_srgb,var(--ynab-color-accent)_4%,transparent)]'
 														: bgClass} {hoverClass} cursor-pointer transition-colors duration-150"
 													onclick={() => handleSelectCellRowClick(row.category.category_id, mStr)}
 													title={hasSchedActivity
@@ -6184,7 +6296,7 @@
 												<td
 													class="border-standard-b border-standard-r relative px-1.5 py-1.5 text-right align-middle {selectedMonth ===
 														mStr && selectedCategoryIds.has(row.category.category_id)
-														? 'bg-indigo-500/[0.04]'
+														? 'bg-[color-mix(in_srgb,var(--ynab-color-accent)_4%,transparent)]'
 														: bgClass} {hoverClass} cursor-pointer transition-colors duration-150"
 													onclick={() => handleSelectCellRowClick(row.category.category_id, mStr)}
 													title={hasSchedAvailable
@@ -6292,8 +6404,8 @@
 
 												{@const isInspectorVisible = inspectorMonth === mStr}
 												<td
-													class="overflow-hidden border-slate-800 bg-slate-950/15 align-middle {isInspectorVisible
-														? 'border-r-4 border-r-slate-800'
+													class="overflow-hidden border-[var(--ynab-border-default)] bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle {isInspectorVisible
+														? 'border-r-4 border-r-[var(--ynab-border-default)]'
 														: ''}"
 													style="padding: 0;"
 												>
@@ -6312,7 +6424,7 @@
 		<!-- Full-height Column Resizer Handle -->
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
-			class="group/resize absolute top-0 bottom-0 z-40 flex w-2.5 cursor-col-resize items-center justify-center transition-all duration-150 select-none hover:bg-indigo-500/10 active:bg-indigo-500/30"
+			class="group/resize absolute top-0 bottom-0 z-40 flex w-2.5 cursor-col-resize items-center justify-center transition-all duration-150 select-none hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] active:bg-[color-mix(in_srgb,var(--ynab-color-accent)_30%,transparent)]"
 			style="left: {categoryColumnWidth - 5}px;"
 			onmousedown={handleCategoryResizeStart}
 			ontouchstart={handleCategoryResizeTouchStart}
@@ -6323,7 +6435,7 @@
 			title="Double-click to reset to default (260px)"
 		>
 			<div
-				class="h-full w-[1px] bg-slate-800/80 transition-colors group-hover/resize:bg-indigo-400/80 group-active/resize:bg-indigo-300"
+				class="h-full w-[1px] bg-[color-mix(in_srgb,var(--ynab-border-default)_80%,transparent)] transition-colors group-hover/resize:bg-[var(--ynab-color-accent)] group-active/resize:bg-[var(--ynab-color-accent)]"
 			></div>
 		</div>
 	</div>
@@ -6334,7 +6446,6 @@
 		syncStatus={emberSyncStatus}
 		errorMessage={emberSyncError || emberSync.errorMessage}
 		{targetThemeColor}
-		isChangingTheme={false}
 		onRetry={() => {
 			emberSync.requestBudget();
 			isInitialLoading = true;
@@ -6384,7 +6495,7 @@
 				clearRecentMovesScrollInterval();
 				let attempts = 0;
 				recentMovesScrollInterval = setInterval(() => {
-					const el = document.querySelector(`[data-category-id="${categoryId}"]`);
+					const el = document.querySelector(`[data-category-id="${CSS.escape(categoryId)}"]`);
 					const rowEl = el?.closest('tr');
 					if (rowEl && tableScrollContainer) {
 						clearRecentMovesScrollInterval();

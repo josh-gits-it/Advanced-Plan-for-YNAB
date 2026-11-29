@@ -11,6 +11,39 @@ const manifest = JSON.parse(
 );
 const appVersion = manifest.version || '1.0.0';
 
+const ALLOWED_EXTENSION_JS_ENTRIES = new Set(['content.js', 'page_script.js']);
+const TOP_LEVEL_IMPORT_RE = /^\s*import\s+(?:[\s\S]*?\s+from\s+)?['"][^'"]+['"]/m;
+
+function mv3SingleFileGuardPlugin(): PluginOption {
+	return {
+		name: 'mv3-single-file-guard',
+		apply: 'build',
+		generateBundle(_options, bundle) {
+			for (const [fileName, output] of Object.entries(bundle)) {
+				if (output.type !== 'chunk') continue;
+				if (!ALLOWED_EXTENSION_JS_ENTRIES.has(fileName)) {
+					this.error(
+						`[mv3-single-file-guard] Unexpected shared/extra JS chunk "${fileName}" emitted. ` +
+							'MV3 classic content.js and web_accessible page_script.js must not share imported modules.'
+					);
+				}
+				if (output.imports.length > 0 || output.dynamicImports.length > 0) {
+					this.error(
+						`[mv3-single-file-guard] Entry "${fileName}" contains external chunk imports ` +
+							`(${[...output.imports, ...output.dynamicImports].join(', ')}), which breaks MV3 script execution.`
+					);
+				}
+				if (TOP_LEVEL_IMPORT_RE.test(output.code)) {
+					this.error(
+						`[mv3-single-file-guard] Entry "${fileName}" contains a top-level ES import statement, ` +
+							'which breaks MV3 classic content script loading.'
+					);
+				}
+			}
+		}
+	};
+}
+
 export default defineConfig(({ mode }) => {
 	const isProd = mode !== 'development';
 	const plugins: PluginOption[] = [
@@ -19,7 +52,8 @@ export default defineConfig(({ mode }) => {
 			compilerOptions: {
 				runes: true
 			}
-		})
+		}),
+		mv3SingleFileGuardPlugin()
 	];
 
 	if (isProd) {

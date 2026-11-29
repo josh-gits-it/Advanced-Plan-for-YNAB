@@ -1,18 +1,82 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Category, MonthlyBudget, SyncQueueItem } from '../db';
 import { roundToCent } from './targetAndAutoAssignEngine';
 
+const mockState = vi.hoisted(() => ({
+	activeBudgetId: 'budget-a',
+	categories: new Map<string, Category>(),
+	monthlyBudgets: [] as MonthlyBudget[],
+	syncQueue: [] as SyncQueueItem[],
+	bulkPutCalls: [] as MonthlyBudget[][]
+}));
+
 vi.mock('../db', () => ({
-	db: {},
+	db: {
+		transaction: async (_mode: string, _tables: unknown[], cb: () => Promise<void>) => cb(),
+		categories: {
+			get: vi.fn(async (id: string) => mockState.categories.get(id)),
+			put: vi.fn(async (cat: Category) => {
+				mockState.categories.set(cat.category_id, cat);
+			})
+		},
+		monthly_budgets: {
+			where: vi.fn((index: string) => ({
+				equals: vi.fn((val: string) => ({
+					toArray: vi.fn(async () =>
+						index === 'category_id'
+							? mockState.monthlyBudgets.filter((b) => b.category_id === val)
+							: []
+					)
+				}))
+			})),
+			bulkPut: vi.fn(async (rows: MonthlyBudget[]) => {
+				mockState.bulkPutCalls.push(rows.map((r) => ({ ...r })));
+			})
+		},
+		sync_queue: {
+			where: vi.fn(() => ({
+				equals: vi.fn(() => ({
+					toArray: vi.fn(async () => [...mockState.syncQueue])
+				}))
+			})),
+			filter: vi.fn((pred: (item: SyncQueueItem) => boolean) => ({
+				toArray: vi.fn(async () => mockState.syncQueue.filter(pred))
+			})),
+			toArray: vi.fn(async () => [...mockState.syncQueue]),
+			add: vi.fn(async (item: SyncQueueItem) => {
+				mockState.syncQueue.push({ ...item, id: mockState.syncQueue.length + 1 });
+			}),
+			put: vi.fn(async (item: SyncQueueItem) => {
+				const idx = mockState.syncQueue.findIndex((i) => i.id === item.id);
+				if (idx >= 0) mockState.syncQueue[idx] = { ...item };
+				else mockState.syncQueue.push({ ...item });
+			}),
+			bulkDelete: vi.fn(async (ids: number[]) => {
+				const idSet = new Set(ids);
+				mockState.syncQueue = mockState.syncQueue.filter(
+					(i) => i.id === undefined || !idSet.has(i.id)
+				);
+			})
+		}
+	},
 	isBudgetAssignmentItem: () => false
 }));
 
 vi.mock('./budgetRepository.svelte', () => ({
-	budgetRepository: {},
+	budgetRepository: {
+		optimisticUpdateTarget: vi.fn(),
+		setSyncQueue: vi.fn()
+	},
 	adjustOptimisticGoalUnderFunded: vi.fn()
 }));
 
 vi.mock('./emberSync.svelte', () => ({
-	emberSync: {}
+	emberSync: {
+		get activeBudgetId() {
+			return mockState.activeBudgetId;
+		},
+		extractBudgetIdFromUrl: () => mockState.activeBudgetId
+	}
 }));
 
 vi.mock('./ynabSync', () => ({
@@ -20,6 +84,16 @@ vi.mock('./ynabSync', () => ({
 }));
 
 const { syncManager } = await import('./syncQueue.svelte');
+
+beforeEach(() => {
+	mockState.activeBudgetId = 'budget-a';
+	mockState.categories.clear();
+	mockState.monthlyBudgets = [];
+	mockState.syncQueue = [];
+	mockState.bulkPutCalls = [];
+	// Keep worker offline during unit tests so updateTarget does not spin background worker loop
+	syncManager._isOnline = false;
+});
 
 function sumCents(values: number[]): number {
 	return values.reduce((acc, v) => acc + Math.round(v * 100), 0);
@@ -134,5 +208,122 @@ describe('syncManager.calculateEqualDistribution', () => {
 				syncManager.calculateEqualDistribution(0.01, [0, 0, 0]).reduce((a, b) => a + b, 0)
 			)
 		).toBe(0.01);
+	});
+});
+
+describe('syncManager multi-budget scoping', () => {
+	it('getAverageSpending excludes monthly_budgets belonging to other budgets', async () => {
+		mockState.activeBudgetId = 'budget-a';
+		mockState.monthlyBudgets = [
+			{
+				category_id: 'cat-shared',
+				budget_id: 'budget-a',
+				month: '2026-04-01',
+				budgeted: 100,
+				activity: -100,
+				balance: 0
+			},
+			{
+				category_id: 'cat-shared',
+				budget_id: 'budget-a',
+				month: '2026-05-01',
+				budgeted: 200,
+				activity: -200,
+				balance: 0
+			},
+			{
+				// Legacy row with no budget_id should still be included
+				category_id: 'cat-shared',
+				month: '2026-03-01',
+				budgeted: 150,
+				activity: -150,
+				balance: 0
+			},
+			{
+				// Different budget sharing the same category UUID (e.g. YNAB Fresh Start)
+				category_id: 'cat-shared',
+				budget_id: 'budget-b',
+				month: '2026-04-01',
+				budgeted: 9999,
+				activity: -9999,
+				balance: 0
+			}
+		];
+
+		const avg = await syncManager.getAverageSpending('cat-shared', '2026-06-01');
+		// Average of 100, 200, 150 = 150 (budget-b's -9999 must be ignored)
+		expect(avg).toBe(150);
+	});
+
+	it('updateTarget clears cached goal_* fields only for active budget and legacy rows', async () => {
+		mockState.activeBudgetId = 'budget-a';
+		mockState.categories.set('cat-shared', {
+			category_id: 'cat-shared',
+			budget_id: 'budget-a',
+			name: 'Groceries',
+			group_id: 'grp-1',
+			hidden: false,
+			deleted: false,
+			goal_type: 'MF',
+			goal_target: 300
+		});
+
+		const activeRow: MonthlyBudget = {
+			category_id: 'cat-shared',
+			budget_id: 'budget-a',
+			month: '2026-06-01',
+			budgeted: 300,
+			activity: 0,
+			balance: 300,
+			goal_target: 300,
+			goal_under_funded: 0,
+			goal_percentage_complete: 100,
+			goal_overall_left: 0,
+			goal_overall_funded: 300
+		};
+		const legacyRow: MonthlyBudget = {
+			category_id: 'cat-shared',
+			month: '2026-05-01',
+			budgeted: 300,
+			activity: 0,
+			balance: 300,
+			goal_target: 300,
+			goal_under_funded: 0,
+			goal_percentage_complete: 100,
+			goal_overall_left: 0,
+			goal_overall_funded: 300
+		};
+		const otherBudgetRow: MonthlyBudget = {
+			category_id: 'cat-shared',
+			budget_id: 'budget-b',
+			month: '2026-06-01',
+			budgeted: 500,
+			activity: 0,
+			balance: 500,
+			goal_target: 500,
+			goal_under_funded: 50,
+			goal_percentage_complete: 90,
+			goal_overall_left: 50,
+			goal_overall_funded: 450
+		};
+		mockState.monthlyBudgets = [activeRow, legacyRow, otherBudgetRow];
+
+		await syncManager.updateTarget('cat-shared', 'MF', 450, null, null, 1, 1, null, 'Groceries');
+
+		expect(mockState.bulkPutCalls).toHaveLength(1);
+		const updatedRows = mockState.bulkPutCalls[0];
+		expect(updatedRows).toHaveLength(2);
+		expect(updatedRows.map((r) => r.budget_id)).toEqual(['budget-a', undefined]);
+		for (const row of updatedRows) {
+			expect(row.goal_target).toBeNull();
+			expect(row.goal_under_funded).toBeNull();
+			expect(row.goal_percentage_complete).toBeNull();
+			expect(row.goal_overall_left).toBeNull();
+			expect(row.goal_overall_funded).toBeNull();
+		}
+		// Other budget's row must remain untouched
+		expect(otherBudgetRow.goal_target).toBe(500);
+		expect(otherBudgetRow.goal_under_funded).toBe(50);
+		expect(otherBudgetRow.goal_overall_funded).toBe(450);
 	});
 });

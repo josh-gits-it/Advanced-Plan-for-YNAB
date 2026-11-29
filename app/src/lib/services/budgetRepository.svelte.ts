@@ -5,6 +5,7 @@ import {
 	type CategoryGroup,
 	type MonthlyBudget,
 	type MonthlyMetadata,
+	type Subtransaction,
 	type SyncQueueItem,
 	type Transaction
 } from '../db';
@@ -128,6 +129,193 @@ export function getNextOccurrence(
 	return `${y}-${m}-${d}`;
 }
 
+export type SyntheticMonthlyBudget = MonthlyBudget & {
+	_syntheticFutureRollover?: boolean;
+};
+
+const FIXED_DAY_INTERVALS: Record<string, number> = {
+	Daily: 1,
+	Weekly: 7,
+	EveryOtherWeek: 14,
+	EveryFourWeeks: 28
+};
+
+const MAX_OCCURRENCE_SAFETY_CEILING = 36600;
+
+function parseYmdToUtcDay(dateStr: string): number | null {
+	if (!dateStr) return null;
+	const parts = dateStr.split('-');
+	if (parts.length !== 3) return null;
+	const y = parseInt(parts[0], 10);
+	const m = parseInt(parts[1], 10);
+	const d = parseInt(parts[2], 10);
+	if (isNaN(y) || isNaN(m) || isNaN(d)) return null;
+	return Math.floor(Date.UTC(y, m - 1, d) / 86_400_000);
+}
+
+function utcDayToYmd(utcDay: number): string {
+	const d = new Date(utcDay * 86_400_000);
+	const y = d.getUTCFullYear();
+	const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+	const day = String(d.getUTCDate()).padStart(2, '0');
+	return `${y}-${m}-${day}`;
+}
+
+/**
+ * Advances a recurring scheduled template anchored at `startDateStr` to the first occurrence
+ * on or after `targetDateStr`. Fixed-day intervals advance in O(1) via UTC day-diff arithmetic;
+ * calendar-month intervals advance with a date-diff-derived bound rather than an arbitrary 500 cap.
+ */
+export function advanceOccurrenceToDate(
+	startDateStr: string,
+	frequency: string | null | undefined,
+	targetDateStr: string
+): string {
+	if (!startDateStr || !frequency || frequency === 'Once' || frequency === 'Never') {
+		return startDateStr;
+	}
+	if (!targetDateStr || startDateStr >= targetDateStr) {
+		return startDateStr;
+	}
+
+	const startUtcDay = parseYmdToUtcDay(startDateStr);
+	const targetUtcDay = parseYmdToUtcDay(targetDateStr);
+	const stepDays = FIXED_DAY_INTERVALS[frequency];
+
+	if (stepDays !== undefined && startUtcDay !== null && targetUtcDay !== null) {
+		const diffDays = targetUtcDay - startUtcDay;
+		if (diffDays <= 0) return startDateStr;
+		const steps = Math.ceil(diffDays / stepDays);
+		return utcDayToYmd(startUtcDay + steps * stepDays);
+	}
+
+	const maxAdvanceSteps =
+		startUtcDay !== null && targetUtcDay !== null && targetUtcDay > startUtcDay
+			? Math.min(MAX_OCCURRENCE_SAFETY_CEILING, Math.ceil((targetUtcDay - startUtcDay) / 14) + 4)
+			: 2000;
+
+	let curDate = startDateStr;
+	let steps = 0;
+	while (curDate && curDate < targetDateStr && steps < maxAdvanceSteps) {
+		const next = getNextOccurrence(curDate, frequency, startDateStr);
+		if (!next || next <= curDate) break;
+		curDate = next;
+		steps++;
+	}
+	return curDate;
+}
+
+/**
+ * Generates all scheduled transaction occurrence dates (YYYY-MM-DD) within
+ * `[minEmitDateStr, horizonDateStr]`, advancing recurring templates to `todayStr` first.
+ * Iteration limits are derived from `horizonDateStr` so Daily schedules never truncate at 100 days.
+ */
+export function generateScheduledOccurrences(
+	startDateStr: string,
+	frequency: string | null | undefined,
+	todayStr: string,
+	minEmitDateStr: string,
+	horizonDateStr: string
+): string[] {
+	if (!startDateStr || !horizonDateStr) return [];
+	const isSingleInstance = !frequency || frequency === 'Once' || frequency === 'Never';
+	let curDate = isSingleInstance
+		? startDateStr
+		: advanceOccurrenceToDate(startDateStr, frequency, todayStr);
+
+	if (!curDate || curDate > horizonDateStr) return [];
+
+	const startUtcDay = parseYmdToUtcDay(curDate);
+	const horizonUtcDay = parseYmdToUtcDay(horizonDateStr);
+	const maxOccurrences =
+		startUtcDay !== null && horizonUtcDay !== null && horizonUtcDay >= startUtcDay
+			? Math.min(MAX_OCCURRENCE_SAFETY_CEILING, horizonUtcDay - startUtcDay + 1)
+			: 1;
+
+	const occurrences: string[] = [];
+	let count = 0;
+	while (curDate && curDate <= horizonDateStr && count < maxOccurrences) {
+		if (curDate >= minEmitDateStr) {
+			occurrences.push(curDate);
+		}
+		if (isSingleInstance) {
+			break;
+		}
+		const next = getNextOccurrence(curDate, frequency, startDateStr);
+		if (!next || next <= curDate) {
+			break;
+		}
+		curDate = next;
+		count++;
+	}
+	return occurrences;
+}
+
+/**
+ * Synthesizes baseline rollover MonthlyBudget rows for unmaterialized current/future months
+ * (`>= minSyntheticMonth`) in `allMonthsSorted`, carrying forward `Math.max(0, prevBalance)`
+ * month-by-month so both raw balances and scheduled projections share accurate positive rollovers.
+ */
+export function synthesizeFutureRolloverBudgets(
+	budgets: MonthlyBudget[],
+	allMonthsSorted: string[],
+	minSyntheticMonth: string,
+	activeBudgetId: string,
+	activeCategoryIds?: Iterable<string>
+): SyntheticMonthlyBudget[] {
+	if (budgets.length === 0 || allMonthsSorted.length === 0) return [];
+
+	const futureMonths = allMonthsSorted.filter((m) => m >= minSyntheticMonth);
+	if (futureMonths.length === 0) return [];
+
+	const allowedSet = activeCategoryIds ? new Set<string>(activeCategoryIds) : null;
+	const existingByKey = new Map<string, MonthlyBudget>();
+	const seedBeforeWindow = new Map<string, { month: string; balance: number }>();
+	const candidateCategoryIds = new Set<string>();
+
+	for (const b of budgets) {
+		if (allowedSet && !allowedSet.has(b.category_id)) continue;
+		candidateCategoryIds.add(b.category_id);
+		existingByKey.set(`${b.category_id}_${b.month}`, b);
+
+		if (b.month < minSyntheticMonth) {
+			const prevSeed = seedBeforeWindow.get(b.category_id);
+			if (!prevSeed || b.month > prevSeed.month) {
+				seedBeforeWindow.set(b.category_id, { month: b.month, balance: b.balance });
+			}
+		}
+	}
+
+	const synthesized: SyntheticMonthlyBudget[] = [];
+	for (const catId of candidateCategoryIds) {
+		const seed = seedBeforeWindow.get(catId);
+		let seen = seed !== undefined;
+		let prevBalance = seed ? roundToCent(seed.balance) : 0;
+
+		for (const m of futureMonths) {
+			const existing = existingByKey.get(`${catId}_${m}`);
+			if (existing) {
+				seen = true;
+				prevBalance = roundToCent(existing.balance);
+			} else if (seen) {
+				const rollover = Math.max(0, prevBalance);
+				synthesized.push({
+					category_id: catId,
+					budget_id: activeBudgetId || undefined,
+					month: m,
+					budgeted: 0,
+					activity: 0,
+					balance: rollover,
+					_syntheticFutureRollover: true
+				});
+				prevBalance = rollover;
+			}
+		}
+	}
+
+	return synthesized;
+}
+
 export function adjustOptimisticGoalUnderFunded(
 	target: MonthlyBudget,
 	oldBudgeted: number,
@@ -189,6 +377,7 @@ function applyBudgetDeltaToCollections(
 	} else {
 		adjustOptimisticGoalUnderFunded(target, oldBudgeted, roundedNew);
 		target.budgeted = roundedNew;
+		delete (target as SyntheticMonthlyBudget)._syntheticFutureRollover;
 	}
 
 	const editMonthIdx = allMonthsSorted.indexOf(month);
@@ -302,8 +491,11 @@ class BudgetRepository {
 	_uncategorizedTransactions = $state<UncategorizedTransactionEntry[]>([]);
 	_loading = $state(true);
 	_dbVersion = $state(0);
-	_activityHasTransactions = $state(new Set<string>());
+	_activityHasTransactions = $state(new SvelteSet<string>());
 	private _hasHydratedHistoryForBudget: string | null = null;
+	private _loadedHistoricalMonths = new Set<string>();
+	private _loadedActiveCutoff: string | null = null;
+	private _loadedBudgetId: string | null = null;
 
 	public clearInMemoryState() {
 		if (this._refreshTimeout) {
@@ -316,6 +508,9 @@ class BudgetRepository {
 		}
 		this._isHydratingHistory = false;
 		this._hasHydratedHistoryForBudget = null;
+		this._loadedHistoricalMonths.clear();
+		this._loadedActiveCutoff = null;
+		this._loadedBudgetId = null;
 		this._pendingRefreshAgain = false;
 		this._categories = [];
 		this._groups = [];
@@ -325,12 +520,10 @@ class BudgetRepository {
 		this._monthlyMetadataList = [];
 		this._scheduledTransactions = [];
 		this._uncategorizedTransactions = [];
-		this._activityHasTransactions = new Set<string>();
+		this._activityHasTransactions = new SvelteSet<string>();
 		this._loading = true;
 	}
 
-	// Array to track subscription hooks for clean disposal
-	_subs: Array<{ unsubscribe: () => void }> = [];
 	private _refreshTimeout: ReturnType<typeof setTimeout> | null = null;
 	private _hydrationTimer: ReturnType<typeof setTimeout> | null = null;
 	private _isRefreshing = false;
@@ -414,8 +607,7 @@ class BudgetRepository {
 				rawQueue,
 				schedTxs,
 				schedSubtxs,
-				activeWindowTxs,
-				allBudgetSubtxs
+				activeWindowTxs
 			] = await Promise.all([
 				db.categories.where('budget_id').equals(activeBudgetId).toArray(),
 				db.category_groups.where('budget_id').equals(activeBudgetId).toArray(),
@@ -432,11 +624,6 @@ class BudgetRepository {
 				db.transactions
 					.where('[budget_id+date]')
 					.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
-					.toArray(),
-				db.subtransactions
-					.where('budget_id')
-					.equals(activeBudgetId)
-					.filter((st) => !st.deleted)
 					.toArray()
 			]);
 
@@ -444,6 +631,58 @@ class BudgetRepository {
 				emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
 			if (currentActiveBudgetId && currentActiveBudgetId !== activeBudgetId) {
 				return;
+			}
+
+			// Scope subtransaction reads strictly to parent transaction_ids in the active window
+			// instead of scanning all historical subtransactions across the entire budget on every mutation.
+			const activeParentIdSet = new Set<string>();
+			for (const t of activeWindowTxs) {
+				if (
+					t.deleted ||
+					t.is_pending ||
+					t.source === 'matched_pending' ||
+					t.source === 'matched_import'
+				) {
+					continue;
+				}
+				activeParentIdSet.add(t.id);
+				if (t.id.includes('_')) {
+					activeParentIdSet.add(t.id.split('_')[0]);
+				}
+				if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
+					activeParentIdSet.add(t.matched_transaction_id);
+					if (t.matched_transaction_id.includes('_')) {
+						activeParentIdSet.add(t.matched_transaction_id.split('_')[0]);
+					}
+				}
+			}
+
+			const activeParentIds = Array.from(activeParentIdSet);
+			const activeWindowSubtxs: Subtransaction[] = [];
+			if (activeParentIds.length > 0) {
+				const SUBTX_CHUNK_SIZE = 2000;
+				const subtxChunks: Array<Promise<Subtransaction[]>> = [];
+				for (let i = 0; i < activeParentIds.length; i += SUBTX_CHUNK_SIZE) {
+					const chunk = activeParentIds.slice(i, i + SUBTX_CHUNK_SIZE);
+					subtxChunks.push(
+						db.subtransactions
+							.where('transaction_id')
+							.anyOf(chunk)
+							.filter((st) => !st.deleted && (!st.budget_id || st.budget_id === activeBudgetId))
+							.toArray()
+					);
+				}
+				const subtxResults = await Promise.all(subtxChunks);
+				for (const batch of subtxResults) {
+					for (const st of batch) {
+						activeWindowSubtxs.push(st);
+					}
+				}
+				const postSubtxBudgetId =
+					emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
+				if (postSubtxBudgetId && postSubtxBudgetId !== activeBudgetId) {
+					return;
+				}
 			}
 
 			const cats = rawCats;
@@ -502,6 +741,23 @@ class BudgetRepository {
 					keys[keys.length - 1] > currentMonthStr ? keys[keys.length - 1] : currentMonthStr;
 				const endMonth = adjustMonthStr(maxKnownMonth, 6);
 				computedAllMonths = generateContinuousMonths(startMonth, endMonth);
+			}
+
+			// 1.1 Synthesize baseline positive rollover rows for unmaterialized current/future months
+			// so both rawMonthlyBudgetsMap and scheduled projections share accurate positive rollovers.
+			const activeCategoryIds = new Set<string>();
+			for (const c of cats) {
+				if (!c.deleted) activeCategoryIds.add(c.category_id);
+			}
+			const syntheticFutureRollovers = synthesizeFutureRolloverBudgets(
+				allBudgets,
+				computedAllMonths,
+				currentMonthStr,
+				activeBudgetId,
+				activeCategoryIds
+			);
+			if (syntheticFutureRollovers.length > 0) {
+				allBudgets.push(...syntheticFutureRollovers);
 			}
 
 			// 1.2 Overlay any in-flight optimistic edits (sync_queue + recentEdits) that may not yet have
@@ -731,8 +987,8 @@ class BudgetRepository {
 
 			// Map all split parents (even when every subtransaction is categorized) and track categorized split activity
 			const splitParentIds = new Set<string>();
-			const uncatSubtxs: typeof allBudgetSubtxs = [];
-			for (const st of allBudgetSubtxs) {
+			const uncatSubtxs: Subtransaction[] = [];
+			for (const st of activeWindowSubtxs) {
 				if (st.transaction_id) {
 					splitParentIds.add(st.transaction_id);
 				}
@@ -895,41 +1151,20 @@ class BudgetRepository {
 
 			const mappedSchedTxs = [];
 			for (const t of schedTxs) {
-				if (t.deleted) continue;
-				let curDate = t.date;
-				if (!curDate) continue;
-
-				const isSingleInstance = !t.frequency || t.frequency === 'Once' || t.frequency === 'Never';
-				if (!isSingleInstance) {
-					let advanceSafety = 0;
-					while (curDate && curDate < todayStr && advanceSafety < 500) {
-						const next = getNextOccurrence(curDate, t.frequency, t.date);
-						if (!next || next === curDate) break;
-						curDate = next;
-						advanceSafety++;
-					}
-				}
-
-				let safetyCounter = 0;
-				while (curDate && curDate <= horizonMonthStr && safetyCounter < 100) {
-					if (curDate >= currentMonthStr) {
-						mappedSchedTxs.push({
-							...t,
-							date: curDate,
-							occurrence_id: `${t.id}_${curDate}`
-						});
-					}
-
-					if (isSingleInstance) {
-						break;
-					}
-
-					const next = getNextOccurrence(curDate, t.frequency, t.date);
-					if (!next || next === curDate) {
-						break;
-					}
-					curDate = next;
-					safetyCounter++;
+				if (t.deleted || !t.date) continue;
+				const occDates = generateScheduledOccurrences(
+					t.date,
+					t.frequency,
+					todayStr,
+					currentMonthStr,
+					horizonMonthStr
+				);
+				for (const occDate of occDates) {
+					mappedSchedTxs.push({
+						...t,
+						date: occDate,
+						occurrence_id: `${t.id}_${occDate}`
+					});
 				}
 			}
 
@@ -945,49 +1180,28 @@ class BudgetRepository {
 					orphanedSchedSubtxIds.push(st.id);
 					continue;
 				}
+				if (!parent.date) continue;
 
-				let curDate = parent.date;
-				if (!curDate) continue;
-
-				const isSingleInstance =
-					!parent.frequency || parent.frequency === 'Once' || parent.frequency === 'Never';
-				if (!isSingleInstance) {
-					let advanceSafety = 0;
-					while (curDate && curDate < todayStr && advanceSafety < 500) {
-						const next = getNextOccurrence(curDate, parent.frequency, parent.date);
-						if (!next || next === curDate) break;
-						curDate = next;
-						advanceSafety++;
-					}
-				}
-
-				let safetyCounter = 0;
-				while (curDate && curDate <= horizonMonthStr && safetyCounter < 100) {
-					if (curDate >= currentMonthStr) {
-						mappedSchedSubTxs.push({
-							id: st.id,
-							occurrence_id: `${st.id}_${curDate}`,
-							transaction_id: st.transaction_id,
-							category_id: st.category_id,
-							date: curDate,
-							amount: st.amount,
-							payee: parent.payee,
-							memo: st.memo || parent.memo || '',
-							account_id: parent.account_id,
-							isSubtransaction: true
-						});
-					}
-
-					if (isSingleInstance) {
-						break;
-					}
-
-					const next = getNextOccurrence(curDate, parent.frequency, parent.date);
-					if (!next || next === curDate) {
-						break;
-					}
-					curDate = next;
-					safetyCounter++;
+				const occDates = generateScheduledOccurrences(
+					parent.date,
+					parent.frequency,
+					todayStr,
+					currentMonthStr,
+					horizonMonthStr
+				);
+				for (const occDate of occDates) {
+					mappedSchedSubTxs.push({
+						id: st.id,
+						occurrence_id: `${st.id}_${occDate}`,
+						transaction_id: st.transaction_id,
+						category_id: st.category_id,
+						date: occDate,
+						amount: st.amount,
+						payee: parent.payee,
+						memo: st.memo || parent.memo || '',
+						account_id: parent.account_id,
+						isSubtransaction: true
+					});
 				}
 			}
 
@@ -1048,6 +1262,11 @@ class BudgetRepository {
 			}
 
 			// Synchronously assign all reactive properties at once to prevent Svelte UI tearing
+			if (this._loadedBudgetId !== activeBudgetId) {
+				this._loadedHistoricalMonths.clear();
+				this._loadedBudgetId = activeBudgetId;
+			}
+			this._loadedActiveCutoff = activeCutoff;
 			this._categories = cats;
 			this._groups = groups;
 			this._monthlyBudgets = combinedBudgets;
@@ -1058,7 +1277,7 @@ class BudgetRepository {
 			this._syncQueue = queue;
 			this._scheduledTransactions = computedScheduledTransactions;
 			this._uncategorizedTransactions = computedUncategorizedTransactions;
-			this._activityHasTransactions = hasTxsKeys;
+			this._activityHasTransactions = new SvelteSet(hasTxsKeys);
 			this._loading = false;
 
 			// Phase 2: Asynchronously hydrate remaining historical monthly budgets in background
@@ -1275,24 +1494,32 @@ class BudgetRepository {
 	}
 
 	optimisticSnoozeUpdate(categoryId: string, month: string, isSnoozed: boolean) {
+		const activeBudgetId = emberSync.activeBudgetId || '';
 		const targetBudgetIdx = this._monthlyBudgets.findIndex(
 			(b) => b.category_id === categoryId && b.month === month
 		);
 		const snoozeVal = isSnoozed ? new Date().toISOString() : null;
 		if (targetBudgetIdx !== -1) {
-			this._monthlyBudgets[targetBudgetIdx].goal_snoozed_at = snoozeVal;
-		} else {
-			this._monthlyBudgets.push({
-				category_id: categoryId,
-				month,
-				budgeted: 0,
-				activity: 0,
-				balance: 0,
+			const updated = [...this._monthlyBudgets];
+			updated[targetBudgetIdx] = {
+				...updated[targetBudgetIdx],
 				goal_snoozed_at: snoozeVal
-			});
+			};
+			this._monthlyBudgets = updated;
+		} else {
+			this._monthlyBudgets = [
+				...this._monthlyBudgets,
+				{
+					category_id: categoryId,
+					budget_id: activeBudgetId || undefined,
+					month,
+					budgeted: 0,
+					activity: 0,
+					balance: 0,
+					goal_snoozed_at: snoozeVal
+				}
+			];
 		}
-		// Re-assign array reference for Svelte reactivity
-		this._monthlyBudgets = [...this._monthlyBudgets];
 	}
 
 	optimisticRenameCategory(categoryId: string, newName: string) {
@@ -1507,12 +1734,18 @@ class BudgetRepository {
 	 * if the user navigates directly to a historical month before background hydration finishes.
 	 */
 	async ensureMonthLoaded(month: string) {
-		const isLoaded = this._monthlyBudgets.some((b) => b.month === month);
-		if (isLoaded) return;
-
 		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
-
 		if (!activeBudgetId) return;
+
+		if (this._loadedBudgetId === activeBudgetId) {
+			if (
+				this._hasHydratedHistoryForBudget === activeBudgetId ||
+				(this._loadedActiveCutoff !== null && month >= this._loadedActiveCutoff) ||
+				this._loadedHistoricalMonths.has(month)
+			) {
+				return;
+			}
+		}
 
 		try {
 			const monthBudgets = await db.monthly_budgets
@@ -1551,6 +1784,11 @@ class BudgetRepository {
 					this._monthlyOverspendingTotals = newOverspendingTotals;
 				}
 			}
+			if (this._loadedBudgetId !== activeBudgetId) {
+				this._loadedHistoricalMonths.clear();
+				this._loadedBudgetId = activeBudgetId;
+			}
+			this._loadedHistoricalMonths.add(month);
 		} catch (err) {
 			console.error(`[${getTimestamp()}] [Advanced Plan] ensureMonthLoaded(${month}) error:`, err);
 		}
@@ -1558,8 +1796,14 @@ class BudgetRepository {
 
 	// Disposal hook
 	destroy() {
-		this._subs.forEach((s) => s.unsubscribe());
-		this._subs = [];
+		if (this._refreshTimeout) {
+			clearTimeout(this._refreshTimeout);
+			this._refreshTimeout = null;
+		}
+		if (this._hydrationTimer) {
+			clearTimeout(this._hydrationTimer);
+			this._hydrationTimer = null;
+		}
 	}
 }
 

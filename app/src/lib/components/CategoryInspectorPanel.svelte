@@ -2,10 +2,16 @@
 	import { slide } from 'svelte/transition';
 	import { ArrowRight, Calendar, Target, X } from '@lucide/svelte';
 	import { type Category } from '$lib/db';
-	import { formatCurrencyWithSymbol, formatMonthHeader, parseCategoryNote } from '$lib/utils';
+	import {
+		formatCurrencyWithSymbol,
+		formatMonthHeader,
+		getCurrencyFormat,
+		parseCategoryNote
+	} from '$lib/utils';
 	import {
 		autoResize,
 		getAvailablePillClass,
+		getOrdinal,
 		getProgressPiePath,
 		getTargetInspectorTexts as getTargetInspectorTextsEngine,
 		parseTargetAmount,
@@ -206,7 +212,7 @@
 				>
 					<div class="user-entered-text min-w-0 flex-1">
 						<h1
-							class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-[var(--labelHeading,#0f172a)]"
+							class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-[var(--labelHeading,var(--ynab-color-text-primary))]"
 						>
 							<button
 								type="button"
@@ -228,7 +234,7 @@
 						</h1>
 					</div>
 					<button
-						class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--labelSecondary,#a0a0a0)] transition hover:text-[var(--labelPrimary,#222222)]"
+						class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--ynab-color-text-secondary)] transition hover:text-[var(--ynab-color-text-primary)]"
 						aria-label="Edit category: {status.category.name}"
 						type="button"
 						onclick={(e) => {
@@ -254,7 +260,7 @@
 						e.stopPropagation();
 						onCancelSelection();
 					}}
-					class="shrink-0 cursor-pointer rounded-lg border border-[var(--ynab-separator-standard,#e2e8f0)] p-1 text-[var(--labelSecondary,#a0a0a0)] transition hover:bg-[var(--backgroundSecondary,#f1f5f9)]"
+					class="shrink-0 cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]"
 					title="Collapse Inspector"
 					aria-label="Collapse Inspector"
 				>
@@ -268,7 +274,7 @@
 			<div class="card-roll-up flex w-full items-center justify-between gap-2">
 				<h2 class="min-w-0 flex-1">
 					<button
-						class="flex w-full cursor-pointer items-center border-0 bg-transparent p-0 text-left outline-none focus:outline-none"
+						class="flex w-full cursor-pointer items-center rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 						style="font: inherit; color: inherit;"
 						type="button"
 						onclick={() => (isAvailableBalanceSectionOpen = !isAvailableBalanceSectionOpen)}
@@ -472,7 +478,7 @@
 							</div>
 							{#if !settingsService.enableScheduledInActivity}
 								<div
-									class="inspector-message-row mt-1 border-t border-[var(--ynab-separator-standard,#e2e8f0)]/30 pt-1"
+									class="inspector-message-row mt-1 border-t border-[color-mix(in_srgb,var(--ynab-border-default)_30%,transparent)] pt-1"
 								>
 									<div
 										class="inspector-message-label"
@@ -504,47 +510,52 @@
 		<!-- Target Card -->
 		<section class="card target-inspector-card">
 			<div class="ynab-new-inspector-goals">
-				<button
-					class="card-roll-up w-full cursor-pointer text-left outline-none focus:outline-none"
-					type="button"
-					onclick={() => (isTargetSectionOpen = !isTargetSectionOpen)}
-					aria-expanded={isTargetSectionOpen}
-				>
-					<h2 class="flex w-full items-center justify-between">
-						<span class="flex items-center">
-							{#if status.hasTarget && status.appliesThisMonth}
+				<div class="card-roll-up flex w-full items-center justify-between">
+					<h2 class="min-w-0 flex-1">
+						<button
+							class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
+							style="font: inherit; color: inherit;"
+							type="button"
+							onclick={() => (isTargetSectionOpen = !isTargetSectionOpen)}
+							aria-expanded={isTargetSectionOpen}
+							aria-controls="controls-target"
+						>
+							<span class="flex items-center">
+								{#if status.hasTarget && status.appliesThisMonth}
+									<svg
+										width="16"
+										height="16"
+										viewBox="-1 -1 2 2"
+										class="icon-circle-progress complete mr-1.5 inline-block fill-current align-middle {status.isMet ||
+										status.isOnTrack
+											? 'positive'
+											: 'warning'}"
+										xmlns="http://www.w3.org/2000/svg"
+									>
+										<circle r=".9" cx="0" cy="0" stroke-width=".2" fill="none" class="outer"
+										></circle>
+										<circle r=".65" cx="0" cy="0" class="inner"></circle>
+									</svg>
+								{:else}
+									<!-- Fallback target icon -->
+									<Target
+										class="mr-1.5 inline-block h-4 w-4 align-middle text-[var(--ynab-color-text-secondary)]"
+									/>
+								{/if}
+								<span class="align-middle">Target</span>
 								<svg
-									width="16"
-									height="16"
-									viewBox="-1 -1 2 2"
-									class="icon-circle-progress complete mr-1.5 inline-block fill-current align-middle {status.isMet ||
-									status.isOnTrack
-										? 'positive'
-										: 'warning'}"
-									xmlns="http://www.w3.org/2000/svg"
+									class="ynab-new-icon card-chevron ml-1 transition-transform {isTargetSectionOpen
+										? 'rotate-0'
+										: '-rotate-90'}"
+									width="12"
+									height="12"
 								>
-									<circle r=".9" cx="0" cy="0" stroke-width=".2" fill="none" class="outer"></circle>
-									<circle r=".65" cx="0" cy="0" class="inner"></circle>
+									<use href="#icon_sprite_chevron_down"></use>
 								</svg>
-							{:else}
-								<!-- Fallback target icon -->
-								<Target
-									class="mr-1.5 inline-block h-4 w-4 align-middle text-[var(--labelSecondary,#a0a0a0)]"
-								/>
-							{/if}
-							<span class="align-middle">Target</span>
-							<svg
-								class="ynab-new-icon card-chevron ml-1 transition-transform {isTargetSectionOpen
-									? 'rotate-0'
-									: '-rotate-90'}"
-								width="12"
-								height="12"
-							>
-								<use href="#icon_sprite_chevron_down"></use>
-							</svg>
-						</span>
+							</span>
+						</button>
 					</h2>
-				</button>
+				</div>
 
 				{#if isTargetSectionOpen}
 					<div transition:slide={{ duration: 150 }} class="card-body" id="controls-target">
@@ -560,7 +571,6 @@
 													<div
 														class="segmented-control textOnlyOption frequency-group"
 														role="tablist"
-														tabindex="0"
 													>
 														<button
 															class="segmented-control-button frequency-group-button {targetFrequency ===
@@ -625,8 +635,8 @@
 															<div class="ynab-new-currency-input mod-left-aligned text-input">
 																<div class="input-wrapper">
 																	<span
-																		class="currency-symbol mr-1 font-medium text-[var(--labelSecondary,#94a3b8)] select-none"
-																		>$</span
+																		class="currency-symbol mr-1 font-medium text-[var(--ynab-color-text-secondary)] select-none"
+																		>{getCurrencyFormat().currency_symbol}</span
 																	>
 																	<input
 																		class="ember-text-field ember-view tabular-nums"
@@ -710,15 +720,7 @@
 																	>
 																		<option value={null}>Last Day of Month</option>
 																		{#each Array.from({ length: 31 }, (_, i) => 31 - i) as d (d)}
-																			<option value={d}
-																				>{d}{d === 1
-																					? 'st'
-																					: d === 2
-																						? 'nd'
-																						: d === 3
-																							? 'rd'
-																							: 'th'}</option
-																			>
+																			<option value={d}>{getOrdinal(d)}</option>
 																		{/each}
 																	</select>
 																</div>
@@ -908,7 +910,7 @@
 											</dl>
 											{#if targetOriginalCreationMonth && inspectorMonth && targetOriginalCreationMonth !== inspectorMonth.slice(0, 7)}
 												<div
-													class="target-start-month-toggle mt-3 border-t border-[var(--ynab-separator-standard,rgba(255,255,255,0.08))] pt-2.5"
+													class="target-start-month-toggle mt-3 border-t border-[var(--ynab-border-default)] pt-2.5"
 												>
 													<button
 														class="ynab-switch {targetFormCreationMonth ===
@@ -931,7 +933,9 @@
 														>
 														<span class="text-[11.5px] leading-snug">
 															Start target in <strong>{formatMonthHeader(inspectorMonth)}</strong>
-															<span class="block text-[10px] text-[var(--labelSecondary,#94a3b8)]">
+															<span
+																class="block text-[10px] text-[var(--ynab-color-text-secondary)]"
+															>
 																{#if targetOriginalCreationMonth > inspectorMonth.slice(0, 7)}
 																	{targetFormCreationMonth === inspectorMonth.slice(0, 7)
 																		? `Will activate immediately in ${formatMonthHeader(inspectorMonth)}`
@@ -993,11 +997,11 @@
 										class="flex flex-col items-center justify-center space-y-2.5 px-2 py-3 text-center"
 									>
 										<div class="space-y-1">
-											<h5 class="text-xs font-bold text-[var(--labelPrimary,#1e293b)]">
+											<h5 class="text-xs font-bold text-[var(--ynab-color-text-primary)]">
 												No Target Setup
 											</h5>
 											<p
-												class="text-[11px] leading-normal font-medium text-[var(--labelSecondary,#64748b)]"
+												class="text-[11px] leading-normal font-medium text-[var(--ynab-color-text-secondary)]"
 											>
 												Set a target to keep your budget on track.
 											</p>
@@ -1016,18 +1020,18 @@
 										class="flex flex-col items-center justify-center space-y-2.5 px-2 py-3 text-center"
 									>
 										<div
-											class="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--fillSecondary,rgba(255,255,255,0.06))] text-[var(--labelSecondary,#94a3b8)]"
+											class="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--fillSecondary,color-mix(in_srgb,var(--ynab-color-text-primary)_6%,transparent))] text-[var(--ynab-color-text-secondary)]"
 										>
 											<Calendar class="h-4.5 w-4.5" />
 										</div>
 										<div class="space-y-1">
-											<h5 class="text-xs font-bold text-[var(--labelPrimary,#1e293b)]">
+											<h5 class="text-xs font-bold text-[var(--ynab-color-text-primary)]">
 												Target Starts in {status.goal_creation_month
 													? formatMonthHeader(status.goal_creation_month)
 													: 'Future Month'}
 											</h5>
 											<p
-												class="mx-auto max-w-[240px] text-[11px] leading-normal font-medium text-[var(--labelSecondary,#64748b)]"
+												class="mx-auto max-w-[240px] text-[11px] leading-normal font-medium text-[var(--ynab-color-text-secondary)]"
 											>
 												A target begins in {status.goal_creation_month
 													? formatMonthHeader(status.goal_creation_month)
@@ -1158,7 +1162,9 @@
 											{:else if status.isOnTrack}
 												You're on track to meet your target!
 											{:else}
-												You need {formatCurrencyWithSymbol(status.monthlyNeedsMore)} more this month.
+												You need <span class="tabular-nums"
+													>{formatCurrencyWithSymbol(status.monthlyNeedsMore)}</span
+												> more this month.
 											{/if}
 										</div>
 									</div>
@@ -1275,30 +1281,34 @@
 
 		<!-- Auto-Assign Section -->
 		<section class="card budget-breakdown-auto-assign">
-			<button
-				class="card-roll-up w-full cursor-pointer text-left outline-none focus:outline-none"
-				type="button"
-				onclick={() => (isAutoAssignSectionOpen = !isAutoAssignSectionOpen)}
-				aria-expanded={isAutoAssignSectionOpen}
-			>
-				<h2 class="flex w-full items-center justify-between">
-					<span class="flex items-center">
-						<svg class="ynab-new-icon mr-1.5 align-middle" width="16" height="16">
-							<use href="#icon_sprite_lightning"></use>
-						</svg>
-						<span class="align-middle">Auto-Assign</span>
-						<svg
-							class="ynab-new-icon card-chevron ml-1 transition-transform {isAutoAssignSectionOpen
-								? 'rotate-0'
-								: '-rotate-90'}"
-							width="12"
-							height="12"
-						>
-							<use href="#icon_sprite_chevron_down"></use>
-						</svg>
-					</span>
+			<div class="card-roll-up flex w-full items-center justify-between">
+				<h2 class="min-w-0 flex-1">
+					<button
+						class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
+						style="font: inherit; color: inherit;"
+						type="button"
+						onclick={() => (isAutoAssignSectionOpen = !isAutoAssignSectionOpen)}
+						aria-expanded={isAutoAssignSectionOpen}
+						aria-controls="controls-auto-assign"
+					>
+						<span class="flex items-center">
+							<svg class="ynab-new-icon mr-1.5 align-middle" width="16" height="16">
+								<use href="#icon_sprite_lightning"></use>
+							</svg>
+							<span class="align-middle">Auto-Assign</span>
+							<svg
+								class="ynab-new-icon card-chevron ml-1 transition-transform {isAutoAssignSectionOpen
+									? 'rotate-0'
+									: '-rotate-90'}"
+								width="12"
+								height="12"
+							>
+								<use href="#icon_sprite_chevron_down"></use>
+							</svg>
+						</span>
+					</button>
 				</h2>
-			</button>
+			</div>
 
 			{#if isAutoAssignSectionOpen}
 				<div transition:slide={{ duration: 150 }} class="card-body" id="controls-auto-assign">

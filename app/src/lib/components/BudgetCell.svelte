@@ -16,16 +16,13 @@
 		hoverClass: string;
 
 		// Selection states
-		selectedMonth: string | null;
-		selectedCategoryIds: Set<string>;
 		isCurrentlyChecked: boolean;
 
-		// Global input editing state references
-		activeEditingCell: { categoryId: string; month: string } | null;
-		currentExpression: string;
-		isMathModeActive: boolean;
-		liveCalculationResult: number | null;
-		liveCalculationError: boolean;
+		// Active cell editing state (only populated for the single active cell)
+		isEditing: boolean;
+		currentExpression?: string;
+		isMathModeActive?: boolean;
+		liveCalculationResult?: number | null;
 
 		// Event actions
 		onSelectCellRowClick: (e: MouseEvent) => void;
@@ -34,6 +31,7 @@
 		onInput: (val: string) => void;
 		onBlur: (e: FocusEvent) => void;
 		onKeyDown: (e: KeyboardEvent) => void;
+		onCancelEdit: () => void;
 		children?: import('svelte').Snippet;
 	}
 
@@ -45,15 +43,12 @@
 		disabled = false,
 		bgClass,
 		hoverClass,
-		selectedMonth,
-		selectedCategoryIds,
 		isCurrentlyChecked,
 
-		activeEditingCell = $bindable(),
-		currentExpression = $bindable(),
-		isMathModeActive = $bindable(),
-		liveCalculationResult = $bindable(),
-		liveCalculationError: _liveCalculationError,
+		isEditing,
+		currentExpression = '',
+		isMathModeActive = false,
+		liveCalculationResult = null,
 
 		onSelectCellRowClick,
 		onSelectCell,
@@ -61,6 +56,7 @@
 		onInput,
 		onBlur,
 		onKeyDown,
+		onCancelEdit,
 		children
 	}: Props = $props();
 
@@ -75,10 +71,8 @@
 
 	// Computed cell selectors
 	let inputElement: HTMLInputElement;
-	let isEditingThis = $derived(
-		activeEditingCell?.categoryId === categoryId && activeEditingCell?.month === month
-	);
-	let isSelected = $derived(selectedMonth === month && selectedCategoryIds.has(categoryId));
+	let isEditingThis = $derived(isEditing);
+	let isSelected = $derived(isCurrentlyChecked);
 	let displayVal = $derived(
 		optimisticValue !== null ? (evaluateMathExpression(optimisticValue) ?? 0) : budgeted
 	);
@@ -103,7 +97,7 @@
 
 <td
 	class="group/cell relative px-1.5 py-1.5 align-middle {isSelected
-		? 'bg-indigo-500/[0.04]'
+		? 'bg-[color-mix(in_srgb,var(--ynab-color-accent)_4%,transparent)]'
 		: bgClass} {hoverClass} border-standard-b cursor-pointer transition-colors duration-200 ease-out has-[.group\/tbar:hover]:z-50"
 	onclick={onSelectCellRowClick}
 >
@@ -111,10 +105,12 @@
 		<div class="budget-table-cell-checkbox mr-1.5 flex-shrink-0">
 			{#if disabled}
 				<div class="flex h-[13px] w-[13px] items-center justify-center">
-					<Lock
-						class="h-3 w-3 text-[color:var(--labelTertiary)]"
+					<span
+						class="inline-flex items-center justify-center"
 						title="This category is managed at the group level."
-					/>
+					>
+						<Lock class="h-3 w-3 text-[var(--ynab-color-text-secondary)]" aria-hidden="true" />
+					</span>
 				</div>
 			{:else}
 				<button
@@ -168,11 +164,8 @@
 							if (isCancelling) {
 								optimisticValue = null;
 								e.currentTarget.value = budgeted.toFixed(2);
-								if (
-									activeEditingCell?.categoryId === categoryId &&
-									activeEditingCell?.month === month
-								) {
-									activeEditingCell = null;
+								if (isEditingThis) {
+									onCancelEdit();
 								}
 								isCancelling = false;
 								return;
@@ -227,16 +220,14 @@
 				</div>
 
 				<!-- Interactive Popup Calculator -->
-				{#if isMathModeActive && isEditingThis}
+				{#if isEditingThis && isMathModeActive}
 					<div
-						class="animate-in fade-in slide-in-from-bottom-2 pointer-events-auto absolute bottom-full left-1/2 z-30 mb-3.5 flex w-64 -translate-x-1/2 flex-col space-y-2 rounded-xl p-4 font-sans shadow-[0_10px_25px_-5px_rgba(0,0,0,0.1),0_8px_10px_-6px_rgba(0,0,0,0.1)] transition-all duration-150 select-none"
-						style="background-color: var(--backgroundPrimary, #ffffff); border: 1px solid var(--ynab-separator-standard, #e2e8f0); color: var(--labelPrimary, #0f172a);"
+						class="animate-in fade-in slide-in-from-bottom-2 pointer-events-auto absolute bottom-full left-1/2 z-30 mb-3.5 flex w-64 -translate-x-1/2 flex-col space-y-2 rounded-xl border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-4 font-sans text-[var(--ynab-color-text-primary)] shadow-lg transition-all duration-150 select-none"
 					>
 						<!-- Title Row -->
 						<div class="flex items-center justify-between">
 							<span
-								class="text-[9px] font-extrabold tracking-wider uppercase"
-								style="color: var(--labelTertiary, #94a3b8);"
+								class="text-[9px] font-extrabold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase"
 							>
 								Calculator
 							</span>
@@ -244,23 +235,18 @@
 
 						<!-- Expression View -->
 						<div
-							class="max-w-full truncate py-0.5 text-left font-mono text-xs"
-							style="color: var(--labelSecondary, #475569);"
+							class="max-w-full truncate py-0.5 text-left font-mono text-xs text-[var(--ynab-color-text-secondary)] tabular-nums"
 						>
 							{currentExpression || '0'}
 						</div>
 
 						<!-- Result Row -->
 						<div
-							class="flex items-center justify-between pt-2"
-							style="border-top: 1px solid var(--ynab-separator-standard, #e2e8f0);"
+							class="flex items-center justify-between border-t border-[var(--ynab-border-default)] pt-2"
 						>
-							<span class="text-xs font-semibold" style="color: var(--labelTertiary, #94a3b8);"
-								>=</span
-							>
+							<span class="text-xs font-semibold text-[var(--ynab-color-text-secondary)]">=</span>
 							<span
-								class="font-mono text-sm font-bold"
-								style="color: var(--labelPrimary, #0f172a);"
+								class="font-mono text-sm font-bold text-[var(--ynab-color-text-primary)] tabular-nums"
 							>
 								{formatCurrencyWithSymbol(calcVal)}
 							</span>
@@ -268,8 +254,8 @@
 
 						<!-- Save/Cancel Buttons -->
 						<div
-							class="flex justify-end gap-2 pt-2"
-							style="border-top: 1px solid var(--ynab-separator-standard, #e2e8f0); pointer-events: auto;"
+							class="flex justify-end gap-2 border-t border-[var(--ynab-border-default)] pt-2"
+							style="pointer-events: auto;"
 						>
 							<button
 								type="button"
@@ -281,7 +267,7 @@
 									e.stopPropagation();
 									e.preventDefault();
 									inputElement.value = budgeted.toFixed(2);
-									activeEditingCell = null;
+									onCancelEdit();
 									isCancelling = false;
 								}}
 							>
@@ -303,11 +289,11 @@
 						<!-- Centered Caret pointing down to input -->
 						<div
 							class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent"
-							style="border-top-color: var(--backgroundPrimary, #ffffff);"
+							style="border-top-color: var(--ynab-color-surface);"
 						></div>
 						<div
 							class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent"
-							style="border-top-color: var(--ynab-separator-standard, #e2e8f0);"
+							style="border-top-color: var(--ynab-border-default);"
 						></div>
 					</div>
 				{/if}

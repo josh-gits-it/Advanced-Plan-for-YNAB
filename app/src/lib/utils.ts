@@ -23,13 +23,82 @@ const DEFAULT_CURRENCY_FORMAT: YnabCurrencyFormat = {
 let cachedCurrencyFormat: YnabCurrencyFormat | null = null;
 let cachedCurrencyFormatRaw: string | null = null;
 
-export function setCurrencyFormat(raw: string | YnabCurrencyFormat): void {
-	const serialized = typeof raw === 'string' ? raw : JSON.stringify(raw);
-	if (typeof localStorage !== 'undefined') {
-		localStorage.setItem('ynab_currency_format', serialized);
+function clampDecimalDigits(
+	val: unknown,
+	fallback = DEFAULT_CURRENCY_FORMAT.decimal_digits
+): number {
+	if (val === null || val === undefined || val === '') return fallback;
+	const num = Number(val);
+	if (!Number.isFinite(num)) return fallback;
+	return Math.max(0, Math.min(8, Math.trunc(num)));
+}
+
+function sanitizeCurrencyFormat(input: unknown): YnabCurrencyFormat {
+	if (!input || typeof input !== 'object') {
+		return { ...DEFAULT_CURRENCY_FORMAT };
 	}
+	const obj = input as Partial<Record<keyof YnabCurrencyFormat, unknown>>;
+	const decimalSeparator =
+		typeof obj.decimal_separator === 'string' && obj.decimal_separator.length > 0
+			? obj.decimal_separator
+			: obj.decimal_separator !== null &&
+				  obj.decimal_separator !== undefined &&
+				  String(obj.decimal_separator).length > 0
+				? String(obj.decimal_separator)
+				: DEFAULT_CURRENCY_FORMAT.decimal_separator;
+
+	return {
+		iso_code:
+			typeof obj.iso_code === 'string'
+				? obj.iso_code
+				: obj.iso_code != null
+					? String(obj.iso_code)
+					: DEFAULT_CURRENCY_FORMAT.iso_code,
+		example_format:
+			typeof obj.example_format === 'string'
+				? obj.example_format
+				: obj.example_format != null
+					? String(obj.example_format)
+					: DEFAULT_CURRENCY_FORMAT.example_format,
+		decimal_digits: clampDecimalDigits(obj.decimal_digits),
+		decimal_separator: decimalSeparator,
+		symbol_first:
+			typeof obj.symbol_first === 'boolean'
+				? obj.symbol_first
+				: DEFAULT_CURRENCY_FORMAT.symbol_first,
+		group_separator:
+			typeof obj.group_separator === 'string'
+				? obj.group_separator
+				: obj.group_separator != null
+					? String(obj.group_separator)
+					: DEFAULT_CURRENCY_FORMAT.group_separator,
+		currency_symbol:
+			typeof obj.currency_symbol === 'string'
+				? obj.currency_symbol
+				: obj.currency_symbol != null
+					? String(obj.currency_symbol)
+					: DEFAULT_CURRENCY_FORMAT.currency_symbol,
+		display_symbol:
+			typeof obj.display_symbol === 'boolean'
+				? obj.display_symbol
+				: DEFAULT_CURRENCY_FORMAT.display_symbol
+	};
+}
+
+export function setCurrencyFormat(raw: string | YnabCurrencyFormat): void {
 	try {
-		cachedCurrencyFormat = typeof raw === 'string' ? (JSON.parse(raw) as YnabCurrencyFormat) : raw;
+		const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
+		if (!parsed || typeof parsed !== 'object') {
+			cachedCurrencyFormat = null;
+			cachedCurrencyFormatRaw = null;
+			return;
+		}
+		const sanitized = sanitizeCurrencyFormat(parsed);
+		const serialized = JSON.stringify(sanitized);
+		if (typeof localStorage !== 'undefined') {
+			localStorage.setItem('ynab_currency_format', serialized);
+		}
+		cachedCurrencyFormat = sanitized;
 		cachedCurrencyFormatRaw = serialized;
 	} catch {
 		cachedCurrencyFormat = null;
@@ -45,10 +114,11 @@ export function getCurrencyFormat(): YnabCurrencyFormat {
 				return cachedCurrencyFormat;
 			}
 			try {
-				const parsed = JSON.parse(saved) as YnabCurrencyFormat;
-				cachedCurrencyFormat = parsed;
+				const parsed: unknown = JSON.parse(saved);
+				const sanitized = sanitizeCurrencyFormat(parsed);
+				cachedCurrencyFormat = sanitized;
 				cachedCurrencyFormatRaw = saved;
-				return parsed;
+				return sanitized;
 			} catch {
 				// Ignore invalid JSON in localStorage
 			}
@@ -125,10 +195,15 @@ export function safeEvaluate(expr: string): number {
 	return val;
 }
 
-export function evaluateMathExpression(expr: string): number | null {
-	if (!expr) return null;
+export function evaluateMathExpression(expr: string | number | null | undefined): number | null {
+	if (expr === null || expr === undefined) return null;
+	if (typeof expr === 'number') {
+		return Number.isFinite(expr) ? expr : null;
+	}
+	const rawExpr = String(expr ?? '');
+	if (!rawExpr) return null;
 	const fmt = getCurrencyFormat();
-	let cleanExpr = expr.replace(/\s+/g, '').replace(/\$/g, '');
+	let cleanExpr = rawExpr.replace(/\s+/g, '').replace(/\$/g, '');
 	if (fmt.currency_symbol) {
 		cleanExpr = cleanExpr.split(fmt.currency_symbol).join('');
 	}
@@ -201,7 +276,8 @@ export function formatCurrency(
 		val = 0;
 	}
 	const fmt = getCurrencyFormat();
-	const decimalDigits = maxDec !== undefined ? maxDec : (fmt.decimal_digits ?? 2);
+	const decimalDigits =
+		maxDec !== undefined ? clampDecimalDigits(maxDec, fmt.decimal_digits) : fmt.decimal_digits;
 	const zeroThreshold = 0.5 * Math.pow(10, -decimalDigits);
 
 	let num = Number(val);
@@ -416,9 +492,9 @@ export function formatCategoryNote(userNote: string, settings: CompanionSettings
 		return trimmedUser;
 	}
 
-	settings.events.sort((a, b) => a.month.localeCompare(b.month));
+	const sortedEvents = [...settings.events].sort((a, b) => a.month.localeCompare(b.month));
 
-	const settingsLines = settings.events.map((event) => {
+	const settingsLines = sortedEvents.map((event) => {
 		if (event.type === 'active') {
 			return `Group Budget Active ${event.month}: ${event.amount!.toFixed(2)}`;
 		} else {

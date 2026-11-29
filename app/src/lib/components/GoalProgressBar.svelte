@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { formatMonthHeader, formatCurrencyWithSymbol } from '$lib/utils';
+	import { getOrdinal, getTargetInspectorTexts } from '$lib/services/targetAndAutoAssignEngine';
 	import type { Category } from '$lib/db';
 
 	interface TargetStatus {
@@ -69,134 +70,39 @@
 	}
 
 	function getGoalDescriptionParts(): GoalDescriptionParts {
-		const goalType = category?.goal_type ?? tStatus.goal_type;
 		const targetVal = tStatus.perPeriodTarget ?? category?.goal_target ?? tStatus.goal_target;
-		const needsWhole =
-			category?.goal_needs_whole_amount ?? tStatus.goal_needs_whole_amount ?? false;
-		const cadence = category?.goal_cadence ?? tStatus.goal_cadence ?? 1;
-		const frequency = category?.goal_cadence_frequency ?? tStatus.goal_cadence_frequency ?? 1;
-		const targetMonth = tStatus.goal_target_month ?? category?.goal_target_month;
-		const dayOfWeek = category?.goal_day ?? tStatus.goal_day;
-		const catType = category?.type;
-
 		const formattedAmount = formatCurrencyWithSymbol(targetVal);
+		const { behavior, byDate } = getTargetInspectorTexts(
+			{
+				...tStatus,
+				category: category ?? undefined,
+				goal_type: category?.goal_type ?? tStatus.goal_type,
+				perPeriodTarget: targetVal,
+				goal_needs_whole_amount:
+					category?.goal_needs_whole_amount ?? tStatus.goal_needs_whole_amount ?? false,
+				goal_cadence: category?.goal_cadence ?? tStatus.goal_cadence ?? 1,
+				goal_cadence_frequency:
+					category?.goal_cadence_frequency ?? tStatus.goal_cadence_frequency ?? 1,
+				goal_target_month: tStatus.goal_target_month ?? category?.goal_target_month,
+				goal_day: category?.goal_day ?? tStatus.goal_day
+			},
+			category ? [category] : []
+		);
 
-		// 1. Credit Card Payoff
-		if (catType === 'creditCardPayment') {
-			if (goalType === 'TBD' && targetMonth) {
-				return {
-					prefix: 'Pay off balance',
-					byDate: `by ${formatMonthHeader(targetMonth)}`
-				};
-			} else {
-				return {
-					prefix: 'Pay ',
-					boldAmount: formattedAmount,
-					suffix: ' monthly',
-					byDate: 'Credit Card Payoff'
-				};
-			}
-		}
-
-		// 2. Target Balance
-		if (goalType === 'TB') {
+		const amountIndex = formattedAmount ? behavior.indexOf(formattedAmount) : -1;
+		if (amountIndex >= 0) {
 			return {
-				prefix: 'Have a balance of ',
+				prefix: behavior.slice(0, amountIndex),
 				boldAmount: formattedAmount,
-				byDate: 'Target Balance'
-			};
-		}
-		if (goalType === 'TBD') {
-			return {
-				prefix: 'Have a balance of ',
-				boldAmount: formattedAmount,
-				byDate: targetMonth ? `by ${formatMonthHeader(targetMonth)}` : 'Target Balance'
+				suffix: behavior.slice(amountIndex + formattedAmount.length),
+				byDate
 			};
 		}
 
-		// 3. Set aside another vs Refill up to
-		const action = needsWhole ? 'Set aside another ' : 'Refill up to ';
-
-		if (cadence === 0) {
-			return {
-				prefix: needsWhole ? 'Set aside ' : 'Fill up to ',
-				boldAmount: formattedAmount,
-				byDate: targetMonth ? `by ${formatMonthHeader(targetMonth)}` : ''
-			};
-		} else if (cadence === 2) {
-			// Weekly
-			const weekdays = [
-				'Sunday',
-				'Monday',
-				'Tuesday',
-				'Wednesday',
-				'Thursday',
-				'Friday',
-				'Saturday'
-			];
-			const dayName =
-				dayOfWeek !== null && dayOfWeek !== undefined && dayOfWeek >= 0 && dayOfWeek <= 6
-					? weekdays[dayOfWeek]
-					: '';
-			const freqText = frequency > 1 ? `every ${frequency} weeks` : 'weekly';
-			return {
-				prefix: action,
-				boldAmount: formattedAmount,
-				suffix: ` ${freqText}`,
-				byDate: dayName ? `every ${dayName}` : ''
-			};
-		} else if (cadence === 1) {
-			if (frequency > 1 || targetMonth) {
-				const freqText = frequency > 1 ? `every ${frequency} months` : 'each month';
-				return {
-					prefix: action,
-					boldAmount: formattedAmount,
-					suffix: ` ${freqText}`,
-					byDate: targetMonth ? `by ${formatMonthHeader(targetMonth)}` : ''
-				};
-			}
-			return {
-				prefix: action,
-				boldAmount: formattedAmount,
-				suffix: ' each month',
-				byDate:
-					dayOfWeek !== null && dayOfWeek !== undefined && dayOfWeek > 0
-						? `by the ${getOrdinal(dayOfWeek)} of the month`
-						: 'by the last day of the month'
-			};
-		} else if (cadence === 13) {
-			const freqText = frequency > 1 ? `every ${frequency} years` : 'yearly';
-			return {
-				prefix: action,
-				boldAmount: formattedAmount,
-				suffix: ` ${freqText}`,
-				byDate: targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : ''
-			};
-		} else if (cadence === 14) {
-			return {
-				prefix: action,
-				boldAmount: formattedAmount,
-				suffix: ' every 2 years',
-				byDate: targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : ''
-			};
-		} else if (cadence >= 3 && cadence <= 12) {
-			const monthsInterval = cadence - 1;
-			const unit = monthsInterval === 1 ? 'month' : 'months';
-			return {
-				prefix: action,
-				boldAmount: formattedAmount,
-				suffix: ` every ${monthsInterval} ${unit}`,
-				byDate: targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : ''
-			};
-		} else {
-			const monthsInterval = Math.max(1, frequency * 12);
-			return {
-				prefix: action,
-				boldAmount: formattedAmount,
-				suffix: ` every ${monthsInterval} months`,
-				byDate: targetMonth ? `by the end of ${formatMonthHeader(targetMonth)}` : ''
-			};
-		}
+		return {
+			prefix: behavior,
+			byDate
+		};
 	}
 
 	interface Segment {
@@ -222,11 +128,6 @@
 	 *   - Whole bar = target; section flex = min(100, (balance+spending)/target * 100)
 	 *   - Segments reflect proportions of (spending, balance) within that section
 	 */
-	function getOrdinal(day: number): string {
-		const s = ['th', 'st', 'nd', 'rd'];
-		const v = day % 100;
-		return day + (s[(v - 20) % 10] || s[v] || s[0]);
-	}
 
 	function getGoalStatusParts(): GoalStatusParts | null {
 		const { goal_target, isMet, needsMore } = tStatus;
@@ -355,12 +256,25 @@
 			if (isOverspent) {
 				const overspentAmount = Math.abs(balance);
 				const fundedAmount = Math.max(0, balance + spending);
+				if (spending <= 0.005) {
+					return [{ flex: 100, segments: [{ cls: 'is-overspent', width: 100 }] }];
+				}
+				const totalPool = Math.max(spending, fundedAmount + overspentAmount);
+				if (totalPool <= 0.005) {
+					return [{ flex: 100, segments: [{ cls: 'is-overspent', width: 100 }] }];
+				}
 				const segs: Segment[] = [];
 				if (fundedAmount > 0.005) {
-					segs.push({ cls: 'is-fully-funded-spending', width: (fundedAmount / spending) * 100 });
+					segs.push({
+						cls: 'is-fully-funded-spending',
+						width: Math.min(100, (fundedAmount / totalPool) * 100)
+					});
 				}
 				if (overspentAmount > 0.005) {
-					segs.push({ cls: 'is-overspent', width: (overspentAmount / spending) * 100 });
+					segs.push({
+						cls: 'is-overspent',
+						width: Math.min(100, (overspentAmount / totalPool) * 100)
+					});
 				}
 				return [{ flex: 100, segments: segs }];
 			}
@@ -386,7 +300,11 @@
 		if (isOverspent) {
 			const overspentAmount = Math.abs(balance);
 			const fundedAmount = Math.max(0, balance + spending); // total positive available cash before overspending
-			const prev = Math.max(0, fundedAmount - budgeted); // rollover before overspending
+			if (spending <= 0.005) {
+				return [{ flex: 100, segments: [{ cls: 'is-overspent', width: 100 }] }];
+			}
+
+			const prev = Math.max(0, balance - budgeted + spending); // rollover before overspending
 
 			// Classify target type
 			const isSimpleBalance =
@@ -394,14 +312,21 @@
 				(goal_type === 'NEED' && goal_needs_whole_amount === false && !tStatus.goal_target_month);
 
 			if (isSimpleBalance) {
-				const pool = Math.max(target, spending);
-				const sectionFlex = pool > 0 ? Math.min(100, (spending / pool) * 100) : 100;
+				const totalAmount = Math.max(spending, fundedAmount + overspentAmount);
+				if (totalAmount <= 0.005) {
+					return [{ flex: 100, segments: [{ cls: 'is-overspent', width: 100 }] }];
+				}
+				const pool = Math.max(target, totalAmount);
+				const sectionFlex = pool > 0.005 ? Math.min(100, (totalAmount / pool) * 100) : 100;
 				const segs: Segment[] = [];
 				if (fundedAmount > 0.005) {
-					segs.push({ cls: spentColor, width: (fundedAmount / spending) * 100 });
+					segs.push({ cls: spentColor, width: Math.min(100, (fundedAmount / totalAmount) * 100) });
 				}
 				if (overspentAmount > 0.005) {
-					segs.push({ cls: 'is-overspent', width: (overspentAmount / spending) * 100 });
+					segs.push({
+						cls: 'is-overspent',
+						width: Math.min(100, (overspentAmount / totalAmount) * 100)
+					});
 				}
 				return [{ flex: sectionFlex, segments: segs }];
 			}
@@ -411,11 +336,22 @@
 			if (hasPrev) {
 				const spendFromPrev = Math.min(spending, prev);
 				const spendFromCurrent = Math.max(0, spending - spendFromPrev);
-				const spendFromCurrentFunded = Math.min(spendFromCurrent, budgeted);
-				const spendFromCurrentOverspent = Math.max(0, spendFromCurrent - spendFromCurrentFunded);
+				const effectiveBudgeted = Math.max(0, budgeted);
+				const spendFromCurrentFunded = Math.min(spendFromCurrent, effectiveBudgeted);
+				const spendFromCurrentOverspent = Math.max(
+					overspentAmount,
+					spendFromCurrent - spendFromCurrentFunded
+				);
 
-				const section2Size = Math.max(target, budgeted + spendFromCurrentOverspent);
+				const section2Size = Math.max(
+					target,
+					effectiveBudgeted + spendFromCurrentOverspent,
+					spendFromCurrentFunded + spendFromCurrentOverspent
+				);
 				const pool = prev + section2Size;
+				if (pool <= 0.005 || section2Size <= 0.005) {
+					return [{ flex: 100, segments: [{ cls: 'is-overspent', width: 100 }] }];
+				}
 
 				const flex1 = (prev / pool) * 100;
 				const flex2 = (section2Size / pool) * 100;
@@ -426,13 +362,13 @@
 				if (spendFromCurrentFunded > 0.005) {
 					segs2.push({
 						cls: spentColor,
-						width: (spendFromCurrentFunded / section2Size) * 100
+						width: Math.min(100, (spendFromCurrentFunded / section2Size) * 100)
 					});
 				}
 				if (spendFromCurrentOverspent > 0.005) {
 					segs2.push({
 						cls: 'is-overspent',
-						width: (spendFromCurrentOverspent / section2Size) * 100
+						width: Math.min(100, (spendFromCurrentOverspent / section2Size) * 100)
 					});
 				}
 
@@ -442,13 +378,19 @@
 				];
 			} else {
 				// No rollover
-				const sectionSize = Math.max(target, spending);
+				const sectionSize = Math.max(target, spending, fundedAmount + overspentAmount);
+				if (sectionSize <= 0.005) {
+					return [{ flex: 100, segments: [{ cls: 'is-overspent', width: 100 }] }];
+				}
 				const segs: Segment[] = [];
 				if (fundedAmount > 0.005) {
-					segs.push({ cls: spentColor, width: (fundedAmount / sectionSize) * 100 });
+					segs.push({ cls: spentColor, width: Math.min(100, (fundedAmount / sectionSize) * 100) });
 				}
 				if (overspentAmount > 0.005) {
-					segs.push({ cls: 'is-overspent', width: (overspentAmount / sectionSize) * 100 });
+					segs.push({
+						cls: 'is-overspent',
+						width: Math.min(100, (overspentAmount / sectionSize) * 100)
+					});
 				}
 				return [{ flex: 100, segments: segs }];
 			}
@@ -580,7 +522,7 @@
 
 	let isHovered = $state(false);
 
-	function handleMouseEnter() {
+	function showTooltip() {
 		isHovered = true;
 		if (!barElement) return;
 		const rect = barElement.getBoundingClientRect();
@@ -593,15 +535,28 @@
 
 		opensDown = spaceAbove < 160 && spaceBelow > spaceAbove;
 	}
+
+	function handleKeyDown(e: KeyboardEvent) {
+		if (e.key === 'Escape' && isHovered) {
+			e.preventDefault();
+			e.stopPropagation();
+			isHovered = false;
+		}
+	}
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_static_element_interactions -->
 <div
 	bind:this={barElement}
-	onmouseenter={handleMouseEnter}
+	tabindex={shouldShowTooltip ? 0 : undefined}
+	aria-label={shouldShowTooltip ? 'Category target progress' : undefined}
+	onmouseenter={showTooltip}
 	onmouseleave={() => (isHovered = false)}
+	onfocusin={showTooltip}
+	onfocusout={() => (isHovered = false)}
+	onkeydown={handleKeyDown}
 	style="width: {width}px;"
-	class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px]"
+	class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px] focus-visible:z-50 focus-visible:h-[5.5px] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 >
 	<!-- Multi-section YNAB-native progress bar -->
 	<figure class="ynab-new-budget-bar-v2 is-visuals-refresh h-full" role="group">
@@ -617,11 +572,12 @@
 		{/each}
 	</figure>
 
-	<!-- Tooltip popup expanding on hover -->
+	<!-- Tooltip popup expanding on hover or keyboard focus -->
 	{#if isHovered && shouldShowTooltip}
 		{@const statusParts = getGoalStatusParts()}
 		<div
-			class="goal-tooltip-popover pointer-events-none absolute left-1/2 z-[500] w-60 -translate-x-1/2 scale-95 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-0 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none group-hover/tbar:scale-100 group-hover/tbar:opacity-100 {opensDown
+			role="tooltip"
+			class="goal-tooltip-popover pointer-events-none absolute left-1/2 z-[500] w-60 -translate-x-1/2 scale-100 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-3 text-left font-sans leading-normal opacity-100 shadow-2xl backdrop-blur-md transition-all duration-200 ease-out select-none {opensDown
 				? 'top-full mt-2.5'
 				: 'bottom-full mb-2.5'}"
 		>
@@ -632,8 +588,8 @@
 				{#if effectiveGoalType !== 'NONE'}
 					<span
 						class="{(tStatus.isOnTrack ?? tStatus.isMet)
-							? 'bg-emerald-500/10 text-[var(--ynab-color-positive)]'
-							: 'bg-amber-500/10 text-[var(--ynab-color-warning)]'} rounded px-1.5 py-0.5 font-extrabold tabular-nums"
+							? 'bg-[color-mix(in_srgb,var(--ynab-color-positive)_10%,transparent)] text-[var(--ynab-color-positive)]'
+							: 'bg-[color-mix(in_srgb,var(--ynab-color-warning)_10%,transparent)] text-[var(--ynab-color-warning)]'} rounded px-1.5 py-0.5 font-extrabold tabular-nums"
 						>{tStatus.percent}%</span
 					>
 				{/if}

@@ -29,7 +29,8 @@
 		<button
 			type="button"
 			onclick={onToggle}
-			class="flex w-full cursor-pointer items-center justify-between px-0.5 text-left transition duration-150 outline-none focus:outline-none"
+			aria-expanded={!collapsed}
+			class="flex w-full cursor-pointer items-center justify-between rounded px-0.5 text-left transition duration-150 focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 		>
 			<div
 				class="flex items-center space-x-1.5 text-xs font-bold text-[var(--ynab-color-text-primary,var(--labelHeading))]"

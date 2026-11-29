@@ -2,6 +2,9 @@
   "name": "advanced-plan-for-ynab-root",
   "version": "1.0.6",
   "private": true,
+  "engines": {
+    "node": ">=22.6.0"
+  },
   "scripts": {
     "dev": "npm run dev --prefix app",
     "build": "npm run build --prefix app && npm run build:ext --prefix app",
