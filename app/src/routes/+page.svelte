@@ -2488,9 +2488,10 @@
 			let assignedFuture = suffixBudgeted.get(m) ?? 0;
 			if (Math.abs(assignedFuture) < 0.005) assignedFuture = 0;
 
-			// total: Adjusted Total RTA (base RTA - assigned in future)
-			// Future budgeting can only reduce positive baseRTA to 0, not drive it negative.
-			let total = baseRTA < 0 ? baseRTA : Math.max(0, baseRTA - assignedFuture);
+			// total: Adjusted Total RTA (base RTA - positive future assignments)
+			// Negative future net budgeting does not inflate earlier months' RTA, and future
+			// budgeting can only reduce positive baseRTA to 0, not drive it negative.
+			let total = baseRTA < 0 ? baseRTA : Math.max(0, baseRTA - Math.max(0, assignedFuture));
 			if (Math.abs(total) < 0.005) total = 0;
 
 			// rolloverRta: Rollover RTA = leftover - overspendingPrev - assignedThis
@@ -3174,8 +3175,17 @@
 			}
 		} else if (['+', '-', '*', '/'].includes(event.key)) {
 			const opKey = event.key;
-			event.preventDefault();
 			const currentVal = input.value;
+			const isEmptyOrFullySelected =
+				currentVal.trim() === '' ||
+				(input.selectionStart === 0 && input.selectionEnd === currentVal.length);
+
+			// Allow native '-' entry for negative numbers when the input is empty or fully selected
+			if (opKey === '-' && isEmptyOrFullySelected) {
+				return;
+			}
+
+			event.preventDefault();
 
 			// Case A: Trailing operator exists - replace it to switch operator easily
 			if (/[+\-*/]\s*$/.test(currentVal)) {
