@@ -3,6 +3,10 @@
 // cannot spoof or intercept internal content-script notifications.
 // IMPORTANT: Never import this module from page_script.ts (main world).
 
+import { createLogger } from './logger';
+
+const log = createLogger('bridgeBus');
+
 export type BridgeMessageDetail = {
 	type: string;
 	payload?: unknown;
@@ -18,7 +22,7 @@ export function emitBridgeMessage(detail: BridgeMessageDetail): void {
 		try {
 			handler(detail);
 		} catch (err) {
-			console.error('[Advanced Plan] bridgeBus subscriber error:', err);
+			log.error('bridge_bus.subscriber_error', err, { type: detail.type });
 		}
 	}
 }

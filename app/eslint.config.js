@@ -39,6 +39,7 @@ export default defineConfig(
 	{
 		// Project-wide tuned rules for high-signal linting
 		rules: {
+			'no-console': 'error',
 			'no-empty': ['error', { allowEmptyCatch: true }],
 			'svelte/prefer-svelte-reactivity': 'off',
 			'@typescript-eslint/no-unused-vars': [
@@ -49,6 +50,18 @@ export default defineConfig(
 					caughtErrors: 'none'
 				}
 			]
+		}
+	},
+	{
+		// Logger adapters, CLI scripts, and unit tests are permitted to invoke console.*
+		files: [
+			'src/lib/services/logger.ts',
+			'src/extension/bridge/bridgeLogger.ts',
+			'scripts/**/*.ts',
+			'**/*.test.ts'
+		],
+		rules: {
+			'no-console': 'off'
 		}
 	},
 	{

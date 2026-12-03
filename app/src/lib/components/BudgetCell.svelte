@@ -140,7 +140,11 @@
 		<div class="budget-table-cell-budgeted flex-1">
 			<div class="ynab-new-currency-input w-full {disabled ? 'is-disabled' : ''}">
 				<div
-					class="input-wrapper relative w-full rounded border border-transparent hover:border-[color:var(--inputBorderActive)]"
+					class="input-wrapper relative w-full rounded border border-transparent transition-colors duration-150 {disabled
+						? ''
+						: 'focus-within:bg-[var(--inputBackground,var(--ynab-color-surface))] hover:border-[color:var(--inputBorderActive)] hover:bg-[var(--inputBackground,var(--ynab-color-surface))]'} {isEditingThis
+						? 'bg-[var(--inputBackground,var(--ynab-color-surface))]'
+						: ''}"
 				>
 					<input
 						bind:this={inputElement}

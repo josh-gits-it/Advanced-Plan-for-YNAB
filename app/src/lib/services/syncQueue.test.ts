@@ -1,13 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Category, MonthlyBudget, SyncQueueItem } from '../db';
+import type { Category, MonthlyBudget, MonthlyMetadata, SyncQueueItem } from '../db';
 import { roundToCent } from './targetAndAutoAssignEngine';
 
 const mockState = vi.hoisted(() => ({
 	activeBudgetId: 'budget-a',
+	allMonths: [] as string[],
 	categories: new Map<string, Category>(),
 	monthlyBudgets: [] as MonthlyBudget[],
+	monthlyMetadata: [] as MonthlyMetadata[],
 	syncQueue: [] as SyncQueueItem[],
-	bulkPutCalls: [] as MonthlyBudget[][]
+	bulkPutCalls: [] as MonthlyBudget[][],
+	metaBulkPutCalls: [] as MonthlyMetadata[][],
+	recentEditCalls: [] as Array<{ categoryId: string; month: string; budgeted: number; ts?: number }>
 }));
 
 vi.mock('../db', () => ({
@@ -33,10 +37,40 @@ vi.mock('../db', () => ({
 				mockState.bulkPutCalls.push(rows.map((r) => ({ ...r })));
 			})
 		},
+		monthly_metadata: {
+			where: vi.fn((index: string) => ({
+				equals: vi.fn((val: string) => ({
+					toArray: vi.fn(async () =>
+						index === 'budget_id'
+							? mockState.monthlyMetadata.filter((m) => m.budget_id === val)
+							: []
+					)
+				}))
+			})),
+			toArray: vi.fn(async () => [...mockState.monthlyMetadata]),
+			bulkPut: vi.fn(async (rows: MonthlyMetadata[]) => {
+				mockState.metaBulkPutCalls.push(rows.map((r) => ({ ...r })));
+				for (const row of rows) {
+					const idx = mockState.monthlyMetadata.findIndex((m) => m.id === row.id);
+					if (idx >= 0) mockState.monthlyMetadata[idx] = { ...row };
+					else mockState.monthlyMetadata.push({ ...row });
+				}
+			})
+		},
 		sync_queue: {
-			where: vi.fn(() => ({
-				equals: vi.fn(() => ({
-					toArray: vi.fn(async () => [...mockState.syncQueue])
+			where: vi.fn((index: string) => ({
+				equals: vi.fn((val: unknown) => ({
+					toArray: vi.fn(async () => {
+						if (index === '[category_id+month]' && Array.isArray(val)) {
+							return mockState.syncQueue.filter(
+								(i) => i.category_id === val[0] && i.month === val[1]
+							);
+						}
+						if (index === 'status') {
+							return mockState.syncQueue.filter((i) => i.status === val);
+						}
+						return [...mockState.syncQueue];
+					})
 				}))
 			})),
 			filter: vi.fn((pred: (item: SyncQueueItem) => boolean) => ({
@@ -59,15 +93,26 @@ vi.mock('../db', () => ({
 			})
 		}
 	},
-	isBudgetAssignmentItem: () => false
+	isBudgetAssignmentItem: (item: SyncQueueItem) =>
+		!item.operation_type || item.operation_type === 'budget'
 }));
 
 vi.mock('./budgetRepository.svelte', () => ({
 	budgetRepository: {
+		get allMonths() {
+			return mockState.allMonths;
+		},
+		optimisticUpdate: vi.fn(),
+		optimisticBulkUpdate: vi.fn(),
 		optimisticUpdateTarget: vi.fn(),
 		setSyncQueue: vi.fn()
 	},
-	adjustOptimisticGoalUnderFunded: vi.fn()
+	adjustOptimisticGoalUnderFunded: vi.fn(),
+	computeCashOverspending: (balance: number, creditOutflows: number | null | undefined) => {
+		if (balance >= -0.005) return 0;
+		const creditAbs = Math.abs(creditOutflows ?? 0);
+		return Math.max(0, roundToCent(Math.abs(balance) - creditAbs));
+	}
 }));
 
 vi.mock('./emberSync.svelte', () => ({
@@ -75,7 +120,16 @@ vi.mock('./emberSync.svelte', () => ({
 		get activeBudgetId() {
 			return mockState.activeBudgetId;
 		},
-		extractBudgetIdFromUrl: () => mockState.activeBudgetId
+		extractBudgetIdFromUrl: () => mockState.activeBudgetId,
+		recordRecentEdit: vi.fn((categoryId: string, month: string, budgeted: number) => {
+			mockState.recentEditCalls.push({ categoryId, month, budgeted });
+		}),
+		recordRecentEditIfNotStale: vi.fn(
+			(categoryId: string, month: string, budgeted: number, ts: number) => {
+				mockState.recentEditCalls.push({ categoryId, month, budgeted, ts });
+				return true;
+			}
+		)
 	}
 }));
 
@@ -87,10 +141,14 @@ const { syncManager } = await import('./syncQueue.svelte');
 
 beforeEach(() => {
 	mockState.activeBudgetId = 'budget-a';
+	mockState.allMonths = [];
 	mockState.categories.clear();
 	mockState.monthlyBudgets = [];
+	mockState.monthlyMetadata = [];
 	mockState.syncQueue = [];
 	mockState.bulkPutCalls = [];
+	mockState.metaBulkPutCalls = [];
+	mockState.recentEditCalls = [];
 	// Keep worker offline during unit tests so updateTarget does not spin background worker loop
 	syncManager._isOnline = false;
 });
@@ -325,5 +383,56 @@ describe('syncManager multi-budget scoping', () => {
 		expect(otherBudgetRow.goal_target).toBe(500);
 		expect(otherBudgetRow.goal_under_funded).toBe(50);
 		expect(otherBudgetRow.goal_overall_funded).toBe(450);
+	});
+});
+
+describe('syncManager.updateBudget cash overspending metadata propagation', () => {
+	it('persists over_spent and prevents future RTA inflation when reducing an assigned value into cash overspending', async () => {
+		mockState.activeBudgetId = 'budget-a';
+		mockState.allMonths = ['2026-11-01', '2026-12-01'];
+		mockState.monthlyBudgets = [
+			{
+				category_id: 'cat-1',
+				budget_id: 'budget-a',
+				month: '2026-11-01',
+				budgeted: 100,
+				activity: -100,
+				balance: 0,
+				cash_outflows: -100,
+				credit_outflows: 0
+			}
+		];
+		mockState.monthlyMetadata = [
+			{
+				id: 'budget-a_2026-11-01',
+				budget_id: 'budget-a',
+				month: '2026-11-01',
+				income: 500,
+				budgeted: 100,
+				to_be_budgeted: 400,
+				available_to_budget: 400,
+				over_spent: 0
+			},
+			{
+				id: 'budget-a_2026-12-01',
+				budget_id: 'budget-a',
+				month: '2026-12-01',
+				income: 0,
+				budgeted: 0,
+				to_be_budgeted: 400,
+				available_to_budget: 400,
+				over_spent: 0
+			}
+		];
+
+		await syncManager.updateBudget('cat-1', '2026-11-01', 0, 'Groceries');
+
+		const novMeta = mockState.monthlyMetadata.find((m) => m.month === '2026-11-01')!;
+		const decMeta = mockState.monthlyMetadata.find((m) => m.month === '2026-12-01')!;
+		expect(novMeta.budgeted).toBe(0);
+		expect(novMeta.available_to_budget).toBe(500);
+		expect(novMeta.over_spent).toBe(-100);
+		expect(decMeta.available_to_budget).toBe(400);
+		expect(decMeta.to_be_budgeted).toBe(400);
 	});
 });

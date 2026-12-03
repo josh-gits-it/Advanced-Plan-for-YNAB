@@ -1,5 +1,6 @@
 // app/src/extension/bridge/navigationAndDiagnostics.ts
 
+import { createBridgeLogger } from './bridgeLogger';
 import {
 	type EmberOwner,
 	extractBudgetVersionFromPage,
@@ -10,6 +11,8 @@ import {
 	getTimestamp,
 	safeGet
 } from './emberOwnerAndStore';
+
+const bridgeLog = createBridgeLogger('navigation');
 
 // Transaction jump highlight. Applied to native YNAB register rows, where our scoped
 // --ynab-color-* tokens may be undefined, so fall back to YNAB's theme-aware caution token.
@@ -22,7 +25,7 @@ export function triggerNativeSync(): boolean {
 		document.dispatchEvent(new Event('visibilitychange'));
 		document.body.dispatchEvent(new Event('focus'));
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to dispatch events:`, e);
+		bridgeLog.warn('trigger_sync_events_failed', { reason: getErrorMessage(e) });
 	}
 
 	try {
@@ -51,7 +54,7 @@ export function triggerNativeSync(): boolean {
 			}
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to trigger native sync:`, e);
+		bridgeLog.warn('trigger_native_sync_failed', { reason: getErrorMessage(e) });
 	}
 	return false;
 }
@@ -78,13 +81,15 @@ export function transitionToNativeMonth(monthParam: string): boolean {
 				if (typeof router.transitionTo === 'function') {
 					// 1. Try URL transition (standard in modern Ember)
 					try {
-						console.log(
-							`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${targetUrl})...`
-						);
+						bridgeLog.debug('transition_month_url', { targetUrl });
 						router.transitionTo(targetUrl);
 						return true;
 					} catch (e1) {
-						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] URL transition failed:`, e1);
+						bridgeLog.warn('bridge.nav_fallback', {
+							target: 'month',
+							method: 'url_failed',
+							reason: getErrorMessage(e1)
+						});
 					}
 
 					// 2. Try route name transition by guessing based on current route prefix
@@ -102,44 +107,42 @@ export function transitionToNativeMonth(monthParam: string): boolean {
 					for (const routeName of routesToTry) {
 						try {
 							if (budgetVersion && routeName.startsWith(prefix)) {
-								console.log(
-									`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${budgetVersion}, ${monthParam})...`
-								);
+								bridgeLog.debug('transition_month_route_prefixed', { routeName });
 								router.transitionTo(routeName, budgetVersion, monthParam);
+								bridgeLog.warn('bridge.nav_fallback', {
+									target: 'month',
+									method: 'route_name'
+								});
 								return true;
 							} else {
-								console.log(
-									`[${getTimestamp()}] [Advanced Plan Bridge] Attempting router.transitionTo(${routeName}, ${monthParam})...`
-								);
+								bridgeLog.debug('transition_month_route', { routeName });
 								router.transitionTo(routeName, monthParam);
+								bridgeLog.warn('bridge.nav_fallback', {
+									target: 'month',
+									method: 'route_name'
+								});
 								return true;
 							}
 						} catch (err) {
-							console.warn(
-								`[${getTimestamp()}] [Advanced Plan Bridge] Route transition for ${routeName} failed:`,
-								err
-							);
+							bridgeLog.debug('transition_month_route_failed', {
+								routeName,
+								reason: getErrorMessage(err)
+							});
 						}
 					}
 				} else {
-					console.error(
-						`[${getTimestamp()}] [Advanced Plan Bridge] router.transitionTo is not a function:`,
-						typeof router.transitionTo
-					);
+					bridgeLog.error('bridge.router_missing_transition', undefined, {
+						type: typeof router.transitionTo
+					});
 				}
 			} else {
-				console.error(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Could not locate router service.`
-				);
+				bridgeLog.error('bridge.router_missing');
 			}
 		} else {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Could not locate Ember owner.`);
+			bridgeLog.error('bridge.owner_missing');
 		}
 	} catch (e) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Failed to transition native month:`,
-			e
-		);
+		bridgeLog.warn('transition_native_month_failed', { reason: getErrorMessage(e) });
 	}
 	return false;
 }
@@ -155,7 +158,7 @@ export function refreshNativeRoute(): boolean {
 			}
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to refresh native route:`, e);
+		bridgeLog.warn('refresh_native_route_failed', { reason: getErrorMessage(e) });
 	}
 	return false;
 }
@@ -269,10 +272,7 @@ export function applySelectionAndScroll(owner: EmberOwner, transactionId: string
 		// Find DOM element and scroll
 		const el = findElementForTransaction(transactionId, owner);
 		if (el) {
-			console.log(
-				`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction DOM element, scrolling into view:`,
-				el
-			);
+			bridgeLog.debug('tx_dom_found_scrolling');
 			el.scrollIntoView({ behavior: 'smooth', block: 'center' });
 
 			// Highlight effect
@@ -284,10 +284,7 @@ export function applySelectionAndScroll(owner: EmberOwner, transactionId: string
 			}, 1500);
 		}
 	} catch (err) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Error in applySelectionAndScroll:`,
-			err
-		);
+		bridgeLog.warn('apply_selection_scroll_failed', { reason: getErrorMessage(err) });
 	}
 }
 
@@ -304,15 +301,12 @@ export function findTransactionRecord(transactionId: string, owner: EmberOwner):
 				em.getScheduledTransactionById?.(transactionId) ||
 				em.getScheduledSubTransactionById?.(transactionId);
 			if (record) {
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record in EntityManager:`,
-					record
-				);
+				bridgeLog.debug('tx_record_found_em');
 				return record;
 			}
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to peek in EntityManager:`, e);
+		bridgeLog.warn('tx_peek_em_failed', { reason: getErrorMessage(e) });
 	}
 
 	// 2. Try store service
@@ -325,10 +319,7 @@ export function findTransactionRecord(transactionId: string, owner: EmberOwner):
 				store.peekRecord('be_subtransaction', transactionId) ||
 				store.peekRecord('subtransaction', transactionId);
 			if (record) {
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record in Store:`,
-					record
-				);
+				bridgeLog.debug('tx_record_found_store');
 				return record;
 			}
 		} catch (e) {}
@@ -353,12 +344,13 @@ function clearPendingNavigationTimers() {
 
 export function navigateToTransaction(accountId: string, transactionId: string) {
 	clearPendingNavigationTimers();
-	console.log(
-		`[${getTimestamp()}] [Advanced Plan Bridge] navigateToTransaction called with accountId: "${accountId}", transactionId: "${transactionId}"`
-	);
+	bridgeLog.debug('navigate_to_tx_start');
 
 	const owner = getEmberOwner();
-	if (!owner) return;
+	if (!owner) {
+		bridgeLog.error('bridge.owner_missing', undefined, { op: 'navigateToTransaction' });
+		return;
+	}
 
 	const accountsService = owner.lookup('service:accounts');
 
@@ -367,10 +359,7 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 		if (accountsService && typeof accountsService.jumpToTransaction === 'function') {
 			const txRecord = findTransactionRecord(transactionId, owner);
 			if (txRecord) {
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Found transaction record, calling native accountsService.jumpToTransaction:`,
-					txRecord
-				);
+				bridgeLog.debug('navigate_to_tx_native_jump');
 				accountsService.jumpToTransaction(txRecord);
 
 				// Apply highlight overlay when DOM element shows up
@@ -409,46 +398,43 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 	}
 
 	// 2. Not loaded yet. Transition to the account register first
-	console.log(
-		`[${getTimestamp()}] [Advanced Plan Bridge] Transaction not in store cache. Transitioning to account register first...`
-	);
+	bridgeLog.debug('navigate_to_tx_loading_register');
 	const router =
 		owner.lookup('service:router') ||
 		owner.lookup('service:ynab-router') ||
 		owner.lookup('router:main');
-	if (!router) return;
+	if (!router) {
+		bridgeLog.error('bridge.router_missing', undefined, { op: 'navigateToTransaction' });
+		return;
+	}
 
 	const selectParam = accountId;
 	try {
-		console.log(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Attempting transition to accounts.select for account: ${selectParam}`
-		);
+		bridgeLog.debug('navigate_to_tx_accounts_select');
 		router.transitionTo('accounts.select', selectParam);
 	} catch (err) {
 		const currentRoute = router.currentRouteName || '';
 		const prefix = currentRoute.split('.')[0] || 'collab';
 		const prefixedSelectRoute = `${prefix}.accounts.select`;
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Relative transition failed, trying prefixed fallback:`,
-			prefixedSelectRoute,
-			err
-		);
+		bridgeLog.warn('bridge.nav_fallback', {
+			target: 'tx',
+			method: 'route_name',
+			reason: getErrorMessage(err)
+		});
 		try {
 			router.transitionTo(prefixedSelectRoute, selectParam);
 		} catch (err2) {
-			console.error(
-				`[${getTimestamp()}] [Advanced Plan Bridge] Select transition failed, trying direct URL navigation as final fallback`,
-				err2
-			);
+			bridgeLog.warn('bridge.nav_fallback', {
+				target: 'tx',
+				method: 'direct_url',
+				reason: getErrorMessage(err2)
+			});
 			const budgetId = extractBudgetVersionFromPage();
 			if (budgetId && accountId) {
 				try {
 					router.transitionTo(`/${budgetId}/accounts/${accountId}`);
 				} catch (err3) {
-					console.error(
-						`[${getTimestamp()}] [Advanced Plan Bridge] Direct URL transition failed`,
-						err3
-					);
+					bridgeLog.error('bridge.tx_direct_url_failed', err3);
 				}
 			}
 		}
@@ -464,20 +450,19 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 		const timerId = setTimeout(() => {
 			if (jumpSuccessful) return;
 
-			console.log(`[${getTimestamp()}] [Advanced Plan Bridge] Staggered check (${delay}ms)...`);
+			bridgeLog.debug('navigate_to_tx_staggered_check', { delay });
 			if (tryNativeJump()) {
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Native jump succeeded at ${delay}ms!`
-				);
+				bridgeLog.debug('navigate_to_tx_native_jump_ok', { delay });
 				jumpSuccessful = true;
 				checkTimers.forEach((id) => clearTimeout(id));
 				activeNavCheckTimers = [];
 			} else if (delay === 3000) {
 				activeNavCheckTimers = [];
 				// Last resort fallback
-				console.warn(
-					`[${getTimestamp()}] [Advanced Plan Bridge] Native jump failed after 3000ms. Applying manual custom selection/scroll.`
-				);
+				bridgeLog.warn('bridge.nav_fallback', {
+					target: 'tx',
+					method: 'manual_scroll_3000ms'
+				});
 				applySelectionAndScroll(owner, transactionId);
 			}
 		}, delay);
@@ -486,6 +471,7 @@ export function navigateToTransaction(accountId: string, transactionId: string) 
 	});
 }
 
+/* eslint-disable no-console */
 export function runUndoRedoDiagnostic() {
 	try {
 		const owner = getEmberOwner();
@@ -1219,3 +1205,4 @@ export function registerDevtoolsDiagnostics() {
 		}
 	};
 }
+/* eslint-enable no-console */

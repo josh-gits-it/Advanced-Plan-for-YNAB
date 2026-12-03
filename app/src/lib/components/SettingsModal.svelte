@@ -1,18 +1,118 @@
 <script lang="ts">
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
-	import { Settings, X, HelpCircle } from '@lucide/svelte';
+	import { telemetryService, type TelemetryStatus } from '$lib/services/telemetry';
+	import { Settings, X, HelpCircle, Activity, Download, Trash2, RefreshCw } from '@lucide/svelte';
 
 	interface Props {
 		onClose: () => void;
 	}
 
 	let { onClose }: Props = $props();
+
+	let telemetryStatus = $state<TelemetryStatus | null>(null);
+	let busyAction = $state<'flush' | 'export' | 'clear' | null>(null);
+	let actionNote = $state<string>('');
+
+	async function refreshTelemetryStatus() {
+		telemetryStatus = await telemetryService.getStatus();
+	}
+
+	$effect(() => {
+		void refreshTelemetryStatus();
+	});
+
+	async function handleFlushNow() {
+		busyAction = 'flush';
+		actionNote = '';
+		try {
+			const res = await telemetryService.flushNow();
+			telemetryStatus = res.status;
+			actionNote = res.ok ? `Flushed ${res.sent} event(s)` : 'Collector offline';
+		} finally {
+			busyAction = null;
+		}
+	}
+
+	async function handleExportJson() {
+		busyAction = 'export';
+		actionNote = '';
+		try {
+			const events = await telemetryService.exportEvents();
+			const payload = JSON.stringify(
+				{
+					exportedAt: new Date().toISOString(),
+					extVersion: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0',
+					count: events.length,
+					events
+				},
+				null,
+				2
+			);
+			const blob = new Blob([payload], { type: 'application/json' });
+			const url = URL.createObjectURL(blob);
+			const a = document.createElement('a');
+			const dateStr = new Date().toISOString().slice(0, 10);
+			a.href = url;
+			a.download = `advanced-plan-telemetry-${dateStr}.json`;
+			document.body.appendChild(a);
+			a.click();
+			a.remove();
+			URL.revokeObjectURL(url);
+			actionNote = `Exported ${events.length} event(s)`;
+			await refreshTelemetryStatus();
+		} finally {
+			busyAction = null;
+		}
+	}
+
+	async function handleClearBuffer() {
+		busyAction = 'clear';
+		actionNote = '';
+		try {
+			await telemetryService.clearBuffer();
+			await refreshTelemetryStatus();
+			actionNote = 'Buffer cleared';
+		} finally {
+			busyAction = null;
+		}
+	}
+
+	const statusBadge = $derived.by(() => {
+		if (!settingsService.telemetryEnabled) {
+			return {
+				label: 'Disabled',
+				color: 'var(--ynab-color-text-secondary)'
+			};
+		}
+		if (!telemetryStatus || telemetryStatus.lastFlushStatus === 'idle') {
+			return {
+				label: 'Ready',
+				color: 'var(--ynab-color-accent)'
+			};
+		}
+		if (telemetryStatus.lastFlushStatus === 'ok') {
+			return {
+				label: 'Connected',
+				color: 'var(--ynab-color-positive)'
+			};
+		}
+		if (telemetryStatus.lastFlushStatus === 'disabled') {
+			return {
+				label: 'Disabled',
+				color: 'var(--ynab-color-text-secondary)'
+			};
+		}
+		return {
+			label: 'Collector Offline',
+			color: 'var(--ynab-color-warning)'
+		};
+	});
 </script>
 
 <div class="settings-modal-overlay" role="presentation" onclick={onClose}>
 	<div
-		class="settings-modal-card flex w-full max-w-[420px] flex-col gap-5 rounded-2xl p-6"
+		class="settings-modal-card flex max-h-[85vh] w-full max-w-[420px] flex-col gap-5 overflow-y-auto rounded-2xl p-6"
 		role="dialog"
 		aria-modal="true"
 		aria-labelledby="settings-modal-title"
@@ -181,6 +281,213 @@
 					<option value={12}>12 Months (1 Year)</option>
 					<option value={0}>Max Available</option>
 				</select>
+			</div>
+		</div>
+
+		<!-- Account Reconciliation Settings -->
+		<div class="flex flex-col gap-2">
+			<span
+				class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase"
+				>Account Reconciliation</span
+			>
+			<div
+				class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"
+			>
+				<div class="flex flex-col gap-0.5">
+					<label
+						for="settings-reconcile-indicator"
+						class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]"
+						>Sidebar Reconcile Indicators</label
+					>
+					<span class="text-[11px] text-[var(--ynab-color-text-secondary)]"
+						>Show green/amber dot for cleared, unreconciled accounts</span
+					>
+				</div>
+				<label class="toggle-switch">
+					<input
+						id="settings-reconcile-indicator"
+						type="checkbox"
+						aria-label="Sidebar Reconcile Indicators"
+						checked={settingsService.showReconcileIndicator}
+						onchange={(e) =>
+							settingsService.saveSetting('showReconcileIndicator', e.currentTarget.checked)}
+					/>
+					<span class="toggle-slider"></span>
+				</label>
+			</div>
+
+			<div
+				class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"
+			>
+				<div class="flex flex-col gap-0.5">
+					<label
+						for="settings-bulk-reconcile"
+						class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]"
+						>Bulk Reconcile Walkthrough</label
+					>
+					<span class="text-[11px] text-[var(--ynab-color-text-secondary)]"
+						>Add All Accounts badge & sequential reconcile walkthrough</span
+					>
+				</div>
+				<label class="toggle-switch">
+					<input
+						id="settings-bulk-reconcile"
+						type="checkbox"
+						aria-label="Bulk Reconcile Walkthrough"
+						checked={settingsService.enableBulkReconcile}
+						onchange={(e) =>
+							settingsService.saveSetting('enableBulkReconcile', e.currentTarget.checked)}
+					/>
+					<span class="toggle-slider"></span>
+				</label>
+			</div>
+
+			<div
+				class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"
+			>
+				<div class="flex flex-col gap-0.5">
+					<label
+						for="settings-reconcile-tracking"
+						class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]"
+						>Include Tracking Accounts</label
+					>
+					<span class="text-[11px] text-[var(--ynab-color-text-secondary)]"
+						>Show indicators & include tracking accounts in bulk reconcile</span
+					>
+				</div>
+				<label class="toggle-switch">
+					<input
+						id="settings-reconcile-tracking"
+						type="checkbox"
+						aria-label="Include Tracking Accounts"
+						checked={settingsService.reconcileIncludeTracking}
+						onchange={(e) =>
+							settingsService.saveSetting('reconcileIncludeTracking', e.currentTarget.checked)}
+					/>
+					<span class="toggle-slider"></span>
+				</label>
+			</div>
+		</div>
+
+		<!-- Diagnostics & Telemetry -->
+		<div class="flex flex-col gap-2">
+			<div class="flex items-center justify-between">
+				<span
+					class="flex items-center gap-1.5 text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase"
+				>
+					<Activity class="h-3.5 w-3.5" />
+					<span>Diagnostics & Telemetry</span>
+				</span>
+				<span
+					class="rounded-full border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] px-2 py-0.5 text-[10px] font-bold tabular-nums"
+					style="color: {statusBadge.color};"
+				>
+					{statusBadge.label}
+				</span>
+			</div>
+
+			<div
+				class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"
+			>
+				<div class="flex flex-col gap-0.5">
+					<label
+						for="settings-debug-logging"
+						class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]"
+						>Verbose Debug Logging</label
+					>
+					<span class="text-[11px] text-[var(--ynab-color-text-secondary)]"
+						>Print detailed logs to browser DevTools console</span
+					>
+				</div>
+				<label class="toggle-switch">
+					<input
+						id="settings-debug-logging"
+						type="checkbox"
+						aria-label="Verbose Debug Logging"
+						checked={settingsService.debugLogging}
+						onchange={(e) => settingsService.saveSetting('debugLogging', e.currentTarget.checked)}
+					/>
+					<span class="toggle-slider"></span>
+				</label>
+			</div>
+
+			<div
+				class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"
+			>
+				<div class="flex flex-col gap-0.5">
+					<label
+						for="settings-telemetry-enabled"
+						class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]"
+						>Developer Diagnostics (Local Only)</label
+					>
+					<span class="text-[11px] text-[var(--ynab-color-text-secondary)]"
+						>Opt-in: buffer sanitized errors & perf metrics for local collector / JSON export</span
+					>
+				</div>
+				<label class="toggle-switch">
+					<input
+						id="settings-telemetry-enabled"
+						type="checkbox"
+						aria-label="Developer Diagnostics (Local Only)"
+						checked={settingsService.telemetryEnabled}
+						onchange={async (e) => {
+							await settingsService.saveSetting('telemetryEnabled', e.currentTarget.checked);
+							await refreshTelemetryStatus();
+						}}
+					/>
+					<span class="toggle-slider"></span>
+				</label>
+			</div>
+
+			<div
+				class="flex flex-col gap-2 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"
+			>
+				<div
+					class="flex items-center justify-between text-[11px] text-[var(--ynab-color-text-secondary)] tabular-nums"
+				>
+					<span>
+						Buffered: <strong class="text-[var(--ynab-color-text-primary)]"
+							>{telemetryStatus?.bufferCount ?? 0}</strong
+						>
+						· Unsent:
+						<strong class="text-[var(--ynab-color-text-primary)]"
+							>{telemetryStatus?.unsentCount ?? 0}</strong
+						>
+					</span>
+					{#if actionNote}
+						<span class="font-medium text-[var(--ynab-color-accent)]">{actionNote}</span>
+					{/if}
+				</div>
+				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						disabled={busyAction !== null}
+						onclick={handleFlushNow}
+						class="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-[11px] font-semibold text-[var(--ynab-color-text-primary)] transition hover:border-[var(--ynab-color-accent)] disabled:opacity-50"
+					>
+						<RefreshCw class="h-3 w-3" />
+						<span>Flush Now</span>
+					</button>
+					<button
+						type="button"
+						disabled={busyAction !== null}
+						onclick={handleExportJson}
+						class="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-[11px] font-semibold text-[var(--ynab-color-text-primary)] transition hover:border-[var(--ynab-color-accent)] disabled:opacity-50"
+					>
+						<Download class="h-3 w-3" />
+						<span>Export JSON</span>
+					</button>
+					<button
+						type="button"
+						disabled={busyAction !== null}
+						onclick={handleClearBuffer}
+						class="flex cursor-pointer items-center justify-center gap-1 rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-[11px] font-semibold text-[var(--ynab-color-text-secondary)] transition hover:border-[var(--ynab-color-negative)] hover:text-[var(--ynab-color-negative)] disabled:opacity-50"
+						aria-label="Clear telemetry buffer"
+					>
+						<Trash2 class="h-3 w-3" />
+						<span>Clear</span>
+					</button>
+				</div>
 			</div>
 		</div>
 

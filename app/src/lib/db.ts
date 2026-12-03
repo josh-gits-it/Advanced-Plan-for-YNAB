@@ -1,4 +1,7 @@
 import Dexie, { type Table } from 'dexie';
+import { createLogger } from '$lib/services/logger';
+
+const log = createLogger('db');
 
 export interface CategoryGroup {
 	group_id: string;
@@ -276,7 +279,7 @@ if (typeof localStorage !== 'undefined' && !localStorage.getItem('ynab_cleaned_c
 }
 
 export async function wipeDatabase() {
-	console.warn('[Advanced Plan] Wiping database...');
+	log.warn('db.wipe_started');
 	await db.transaction(
 		'rw',
 		[
@@ -304,5 +307,5 @@ export async function wipeDatabase() {
 			await db.scheduled_subtransactions.clear();
 		}
 	);
-	console.log('[Advanced Plan] Database wiped successfully.');
+	log.debug('db.wipe_complete');
 }

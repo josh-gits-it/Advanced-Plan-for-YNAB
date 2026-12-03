@@ -41,7 +41,7 @@
 		tStatus: TargetStatus;
 		budget: Budget;
 		isSnoozed: boolean;
-		width: number;
+		width?: number;
 		category?: Category | null;
 	}
 
@@ -555,7 +555,7 @@
 	onfocusin={showTooltip}
 	onfocusout={() => (isHovered = false)}
 	onkeydown={handleKeyDown}
-	style="width: {width}px;"
+	style={width !== undefined ? `width: ${width}px;` : 'width: var(--ap-month-width, 350px);'}
 	class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px] focus-visible:z-50 focus-visible:h-[5.5px] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
 >
 	<!-- Multi-section YNAB-native progress bar -->

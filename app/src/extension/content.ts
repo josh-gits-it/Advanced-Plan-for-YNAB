@@ -1,13 +1,20 @@
 import { mount } from 'svelte';
 import { createBrandMarkSvgElement } from '$lib/branding/brandMark';
 import { emitBridgeMessage, type BridgeMessageDetail } from '$lib/services/bridgeBus';
-import { getTimestamp } from '$lib/utils';
+import { createLogger } from '$lib/services/logger';
+import { reconcileStore } from '$lib/services/reconcileStore.svelte';
+import { settingsService } from '$lib/services/settingsService.svelte';
+import { telemetryService } from '$lib/services/telemetry';
+import ReconcileOverlayHost from '$lib/components/ReconcileOverlayHost.svelte';
 import ExtensionApp from './ExtensionApp.svelte';
+import { startReconcileDomSync, syncReconcileDom } from './reconcileDom.svelte';
 
+const log = createLogger('content');
 const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 
 // Selectors — mirroring Toolkit for YNAB's approach
 const CONTAINER_ID = 'ynab-advanced-plan-container';
+const RECONCILE_OVERLAY_ID = 'ynab-ap-reconcile-overlay';
 const NAV_ID = 'ynab-advanced-plan-nav';
 const NAVLINK_CLASS = 'navlink-advanced-plan';
 const OTHER_NAVLINK_SELECTOR = `.navlink:not(#${NAV_ID})`;
@@ -16,6 +23,20 @@ const YNAB_CONTENT_SELECTOR = '.ynab-u.content';
 let hasEditsInSession = false;
 let originalUrlPath = '';
 let savedNativeDocumentTitle = '';
+const startedWithExtensionRuntime = typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
+let notifiedContextInvalidated = false;
+
+function checkExtensionContextInvalidated(): boolean {
+	const hasRuntime = typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
+	if (startedWithExtensionRuntime && !hasRuntime) {
+		if (!notifiedContextInvalidated) {
+			notifiedContextInvalidated = true;
+			window.dispatchEvent(new CustomEvent('ynab-ext-context-invalidated'));
+		}
+		return true;
+	}
+	return false;
+}
 let initialUrlHadHash = window.location.hash.includes('advanced');
 if (initialUrlHadHash) {
 	window.history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -66,25 +87,39 @@ function updateHash(active: boolean, targetHref?: string) {
 
 // ─── 1. Inject the page_script.js context bridge ────────────────────────────
 function injectPageScript() {
-	if (document.getElementById('ynab-mm-page-script')) return;
-	const script = document.createElement('script');
-	script.id = 'ynab-mm-page-script';
-	script.src = chrome.runtime.getURL('page_script.js');
-	script.type = 'module';
-	script.onload = () => script.remove();
-	(document.head || document.documentElement).appendChild(script);
+	if (document.getElementById('ynab-mm-page-script') || checkExtensionContextInvalidated()) return;
+	try {
+		const script = document.createElement('script');
+		script.id = 'ynab-mm-page-script';
+		script.src = chrome.runtime.getURL('page_script.js');
+		script.type = 'module';
+		script.onload = () => script.remove();
+		(document.head || document.documentElement).appendChild(script);
+	} catch (err) {
+		checkExtensionContextInvalidated();
+		log.warn('inject_page_script_failed', {
+			reason: err instanceof Error ? err.message : String(err)
+		});
+	}
 }
 
 // ─── 1b. Inject Svelte component CSS into YNAB's <head> ──────────────────────
 // Since we mount directly into the real DOM (no Shadow DOM), the compiled
 // content.css must be injected into <head> so YNAB's page sees it.
 function injectExtensionCSS() {
-	if (document.getElementById('ynab-mm-styles')) return;
-	const link = document.createElement('link');
-	link.id = 'ynab-mm-styles';
-	link.rel = 'stylesheet';
-	link.href = chrome.runtime.getURL('content.css');
-	document.head.appendChild(link);
+	if (document.getElementById('ynab-mm-styles') || checkExtensionContextInvalidated()) return;
+	try {
+		const link = document.createElement('link');
+		link.id = 'ynab-mm-styles';
+		link.rel = 'stylesheet';
+		link.href = chrome.runtime.getURL('content.css');
+		document.head.appendChild(link);
+	} catch (err) {
+		checkExtensionContextInvalidated();
+		log.warn('inject_extension_css_failed', {
+			reason: err instanceof Error ? err.message : String(err)
+		});
+	}
 }
 
 // ─── 2. Inject our nav <li> into .nav-main ──────────────────────────────────
@@ -132,52 +167,87 @@ function injectNavLink() {
 		budgetLink.parentNode?.appendChild(li);
 	}
 
-	console.log(`[${getTimestamp()}] [Advanced Plan] Nav link injected.`);
+	log.debug('nav_link_injected');
 }
 
 // ─── 3. Inject our app container inside .ynab-u.content ─────────────────────
 // Mirrors exactly how Toolkit appends its React container to .ynab-u.content
 function injectContentContainer() {
-	if (document.getElementById(CONTAINER_ID)) return;
-
 	const contentArea = document.querySelector<HTMLElement>(YNAB_CONTENT_SELECTOR);
 	if (!contentArea) return;
 
-	// Force the parent to relative so our absolute container fits it exactly
-	if (getComputedStyle(contentArea).position === 'static') {
-		contentArea.style.position = 'relative';
+	if (!document.getElementById(CONTAINER_ID)) {
+		const mountStart = performance.now();
+
+		// Force the parent to relative so our absolute container fits it exactly
+		if (getComputedStyle(contentArea).position === 'static') {
+			contentArea.style.position = 'relative';
+		}
+
+		const div = document.createElement('div');
+		div.id = CONTAINER_ID;
+		div.style.cssText =
+			'visibility:hidden;position:absolute;top:0;left:0;right:0;bottom:0;overflow:hidden;pointer-events:none;z-index:-1000;';
+
+		contentArea.appendChild(div);
+
+		// Mount Svelte app directly — no Shadow DOM (same approach as Toolkit's React root)
+		mount(ExtensionApp, { target: div });
+
+		const mountMs = performance.now() - mountStart;
+		log.metric('perf.inject_mount_ms', mountMs);
+		log.debug('container_mounted', { mountMs: Math.round(mountMs) });
 	}
 
-	const div = document.createElement('div');
-	div.id = CONTAINER_ID;
-	div.style.cssText =
-		'visibility:hidden;position:absolute;top:0;left:0;right:0;bottom:0;overflow:hidden;pointer-events:none;z-index:-1000;';
+	if (!document.getElementById(RECONCILE_OVERLAY_ID)) {
+		const overlayDiv = document.createElement('div');
+		overlayDiv.id = RECONCILE_OVERLAY_ID;
+		overlayDiv.style.cssText =
+			'position:fixed;top:0;left:0;width:0;height:0;overflow:visible;z-index:10005;';
+		contentArea.appendChild(overlayDiv);
 
-	contentArea.appendChild(div);
+		mount(ReconcileOverlayHost, { target: overlayDiv });
 
-	// Mount Svelte app directly — no Shadow DOM (same approach as Toolkit's React root)
-	mount(ExtensionApp, { target: div });
-
-	console.log(
-		`[${getTimestamp()}] [Advanced Plan] Content container injected and Svelte app mounted.`
-	);
+		reconcileStore.initialize({
+			onDeactivateAdvancedPlan: () => {
+				if (document.getElementById(NAV_ID)?.classList.contains('active')) {
+					deactivateMultiMonth(false, false);
+				}
+			}
+		});
+		startReconcileDomSync();
+	}
 }
+
+const boundDeactivationElements = new WeakSet<Element>();
 
 function registerDeactivationListeners() {
 	document.querySelectorAll(OTHER_NAVLINK_SELECTOR).forEach((el) => {
-		el.addEventListener('click', handleNativeNavClick, { capture: true });
+		if (!boundDeactivationElements.has(el)) {
+			boundDeactivationElements.add(el);
+			el.addEventListener('click', handleNativeNavClick, { capture: true });
+		}
 	});
 	document.querySelectorAll('.nav-account-row').forEach((el) => {
-		el.addEventListener('click', handleNativeNavClick, { capture: true });
+		if (!boundDeactivationElements.has(el)) {
+			boundDeactivationElements.add(el);
+			el.addEventListener('click', handleNativeNavClick, { capture: true });
+		}
 	});
 }
 
 function removeDeactivationListeners() {
 	document.querySelectorAll(OTHER_NAVLINK_SELECTOR).forEach((el) => {
-		el.removeEventListener('click', handleNativeNavClick, { capture: true });
+		if (boundDeactivationElements.has(el)) {
+			boundDeactivationElements.delete(el);
+			el.removeEventListener('click', handleNativeNavClick, { capture: true });
+		}
 	});
 	document.querySelectorAll('.nav-account-row').forEach((el) => {
-		el.removeEventListener('click', handleNativeNavClick, { capture: true });
+		if (boundDeactivationElements.has(el)) {
+			boundDeactivationElements.delete(el);
+			el.removeEventListener('click', handleNativeNavClick, { capture: true });
+		}
 	});
 }
 
@@ -288,7 +358,13 @@ function activateMultiMonth() {
 
 	syncDocumentTitle(true);
 
-	// console.log('[Advanced Plan] Activated advanced plan view.');
+	telemetryService.startLongTaskObserver();
+	telemetryService.record({
+		world: 'content',
+		kind: 'event',
+		scope: 'ui',
+		name: 'ui.view_activated'
+	});
 	window.postMessage({ namespace: NAMESPACE, type: 'ACTIVATED' }, window.location.origin);
 	emitBridgeMessage({ namespace: NAMESPACE, type: 'ACTIVATED' });
 
@@ -373,6 +449,7 @@ function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningT
 	}
 
 	syncDocumentTitle(false);
+	telemetryService.stopLongTaskObserver();
 
 	// Always clear the #advanced hash immediately so the 500ms polling loop
 	// cannot see hasHash=true / isActive=false and snap back to Advanced Plan.
@@ -421,8 +498,10 @@ function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningT
 // ─── 6. Main injection loop (polling, handles SPA route changes) ─────────────
 // Mirrors Toolkit's _waitForUserSettings poll approach
 function invoke() {
+	checkExtensionContextInvalidated();
 	injectNavLink();
 	injectContentContainer();
+	syncReconcileDom();
 
 	// Dynamically update the active budget ID attribute on every poll to handle SPA navigation
 	try {
@@ -433,10 +512,7 @@ function invoke() {
 			const currentAttr = document.documentElement.getAttribute('data-ynab-active-budget-id');
 			if (currentAttr !== pathMatch[1]) {
 				document.documentElement.setAttribute('data-ynab-active-budget-id', pathMatch[1]);
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan] Dynamically updated data-ynab-active-budget-id attribute:`,
-					pathMatch[1]
-				);
+				log.debug('active_budget_attr_updated');
 
 				// Only post BUDGET_SWITCH_STARTING if switching FROM an existing budget!
 				// On initial boot, currentAttr is null, so posting switch wipes the bootstrap cache!
@@ -453,10 +529,7 @@ function invoke() {
 			}
 		}
 	} catch (e) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan] Failed to parse budget ID from URL in invoke:`,
-			e
-		);
+		log.warn('parse_budget_id_failed', { reason: e instanceof Error ? e.message : String(e) });
 	}
 
 	const toolkitNavLink = document.querySelector<HTMLElement>(
@@ -514,7 +587,7 @@ function invoke() {
 }
 
 // ─── 7. Initialize ───────────────────────────────────────────────────────────
-console.log(`[${getTimestamp()}] [Advanced Plan] Extension Content Script Loaded.`);
+log.debug('content_script_loaded');
 
 function initExtension(): boolean {
 	// Check for YNAB's ember app root or the nav element we need
@@ -522,7 +595,7 @@ function initExtension(): boolean {
 		document.querySelector('.ember-application') || document.querySelector('.nav-main')
 	);
 	if (isReady) {
-		console.log(`[${getTimestamp()}] [Advanced Plan] YNAB app found, initializing UI...`);
+		log.debug('ynab_app_found_initializing');
 
 		// Extract budget ID from URL pathname before page_script loads and before we rewrite the pathname
 		try {
@@ -531,13 +604,12 @@ function initExtension(): boolean {
 			);
 			if (pathMatch) {
 				document.documentElement.setAttribute('data-ynab-active-budget-id', pathMatch[1]);
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan] Set data-ynab-active-budget-id attribute:`,
-					pathMatch[1]
-				);
+				log.debug('initial_budget_attr_set');
 			}
 		} catch (e) {
-			console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to parse budget ID from URL:`, e);
+			log.warn('init_parse_budget_id_failed', {
+				reason: e instanceof Error ? e.message : String(e)
+			});
 		}
 
 		injectPageScript();
@@ -593,6 +665,23 @@ function handleBridgeWindowMessage(event: MessageEvent) {
 	if (typeof type !== 'string' || !ALLOWED_BRIDGE_MESSAGE_TYPES.has(type)) {
 		return;
 	}
+	if (type === 'TELEMETRY_EVENT') {
+		telemetryService.recordFromBridge(payload);
+		return;
+	}
+	if (type === 'PAGE_SCRIPT_READY') {
+		window.postMessage(
+			{
+				namespace: NAMESPACE,
+				type: 'SET_DEBUG_LOGGING',
+				originator: 'content',
+				payload: {
+					enabled: settingsService.debugLogging || Boolean(import.meta.env?.DEV)
+				}
+			},
+			window.location.origin
+		);
+	}
 	if (type === 'BUDGET_SWITCH_STARTING') {
 		const budgetId =
 			payload && typeof payload === 'object'
@@ -618,9 +707,7 @@ function attachBridgeListeners() {
 
 	if (import.meta.env.DEV) {
 		window.addEventListener('ynab-db-mutated', () => {
-			console.warn(
-				`[${getTimestamp()}] [Advanced Plan content.ts] Debug ynab-db-mutated event received!`
-			);
+			log.debug('debug_db_mutated_event');
 		});
 	}
 
@@ -628,6 +715,7 @@ function attachBridgeListeners() {
 }
 
 function runInit() {
+	telemetryService.installExtensionErrorListeners();
 	attachBridgeListeners();
 	if (!initExtension()) {
 		const observer = new MutationObserver((_mutations, obs) => {
@@ -654,5 +742,7 @@ const ALLOWED_BRIDGE_MESSAGE_TYPES = new Set([
 	'APPLY_NATIVE_BATCH_WRITE_ERROR',
 	'SYNC_DELTA_SUCCESS',
 	'TRIGGER_NATIVE_REFRESH_RESULT',
-	'INITIAL_USER_DATA'
+	'INITIAL_USER_DATA',
+	'ACCOUNT_RECONCILE_SUMMARY',
+	'TELEMETRY_EVENT'
 ]);

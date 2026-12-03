@@ -1,9 +1,12 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { createLogger } from '$lib/services/logger';
 	import { formatCurrency, formatCurrencyWithSymbol, evaluateMathExpression } from '$lib/utils';
 	import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
 	import type { Category, CategoryGroup, MonthlyBudget } from '$lib/db';
+
+	const log = createLogger('MoveMoneyModal');
 
 	interface Props {
 		sourceCategoryId: string;
@@ -260,7 +263,7 @@
 
 			onClose();
 		} catch (e: unknown) {
-			console.error('[MoveMoneyModal] Error moving money:', e);
+			log.error('move_money.failed', e);
 		} finally {
 			isSubmitting = false;
 		}

@@ -16,10 +16,17 @@ import {
 	getTrailing12Months,
 	parseCategoryNote
 } from '../utils';
-import { budgetRepository, adjustOptimisticGoalUnderFunded } from './budgetRepository.svelte';
+import {
+	budgetRepository,
+	adjustOptimisticGoalUnderFunded,
+	computeCashOverspending
+} from './budgetRepository.svelte';
 import { emberSync } from './emberSync.svelte';
+import { createLogger } from './logger';
 import { ingestYnabBudget } from './ynabSync';
 import { roundToCent } from './targetAndAutoAssignEngine';
+
+const log = createLogger('syncQueue');
 
 export interface SyncLog {
 	id: number;
@@ -197,7 +204,7 @@ class SyncManager {
 		const time =
 			d.toTimeString().split(' ')[0] + '.' + String(d.getMilliseconds()).padStart(3, '0');
 		this._logs = [{ id: Math.random(), time, msg, type }, ...this._logs.slice(0, 49)];
-		console.log(`[${time}] [Advanced Plan SyncQueue] [${type}] ${msg}`);
+		log.debug('queue.log', { type, msg });
 	}
 
 	/**
@@ -273,6 +280,7 @@ class SyncManager {
 		currentBudgetId: string,
 		logIndividual: boolean
 	): Promise<void> {
+		const persistStart = performance.now();
 		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
 		const uniqueCategoryIds = [...new Set(sortedUpdates.map((u) => u.categoryId))];
 
@@ -335,6 +343,25 @@ class SyncManager {
 						target.budgeted = parsedBudgeted;
 					}
 
+					const cashOverDeltaByMonth = new Map<string, number>();
+					const recordCashOverDelta = (
+						mStr: string,
+						oldBal: number,
+						newBal: number,
+						creditOutflows: number | null | undefined
+					) => {
+						const cashOverDelta = roundToCent(
+							computeCashOverspending(newBal, creditOutflows) -
+								computeCashOverspending(oldBal, creditOutflows)
+						);
+						if (Math.abs(cashOverDelta) >= 0.005) {
+							cashOverDeltaByMonth.set(
+								mStr,
+								roundToCent((cashOverDeltaByMonth.get(mStr) || 0) + cashOverDelta)
+							);
+						}
+					};
+
 					// Propagate balance delta forward with YNAB overspending rollover clamping
 					const monthTimeline =
 						allMonthsInRepo.length > 0 && allMonthsInRepo.includes(u.month)
@@ -344,7 +371,10 @@ class SyncManager {
 								);
 					const editIdx = monthTimeline.indexOf(u.month);
 					if (editIdx === -1) {
-						target.balance = roundToCent((target.balance ?? 0) + movementAmount);
+						const oldBal = roundToCent(target.balance ?? 0);
+						const newBal = roundToCent(oldBal + movementAmount);
+						target.balance = newBal;
+						recordCashOverDelta(u.month, oldBal, newBal, target.credit_outflows);
 						dirtyBudgets.set(`${u.categoryId}_${u.month}`, target);
 					} else {
 						let incomingDelta = movementAmount;
@@ -387,6 +417,7 @@ class SyncManager {
 								const oldBal = roundToCent(b.balance ?? 0);
 								const newBal = roundToCent(oldBal + incomingDelta);
 								b.balance = newBal;
+								recordCashOverDelta(m, oldBal, newBal, b.credit_outflows);
 								dirtyBudgets.set(`${u.categoryId}_${m}`, b);
 								incomingDelta = roundToCent(Math.max(0, newBal) - Math.max(0, oldBal));
 							} else if (i === editIdx) {
@@ -415,6 +446,30 @@ class SyncManager {
 									);
 								}
 								dirtyMetaMonths.add(m);
+							}
+						}
+					}
+
+					for (const [overMonth, overDelta] of cashOverDeltaByMonth.entries()) {
+						if (Math.abs(overDelta) < 0.005) continue;
+						const overMeta = metaByMonth.get(overMonth);
+						if (overMeta && overMeta.over_spent !== undefined) {
+							const nextAbs = Math.max(
+								0,
+								roundToCent(Math.abs(overMeta.over_spent || 0) + overDelta)
+							);
+							overMeta.over_spent = nextAbs < 0.005 ? 0 : -nextAbs;
+							dirtyMetaMonths.add(overMonth);
+						}
+						for (const [k, meta] of metaByMonth.entries()) {
+							if (k > overMonth) {
+								meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - overDelta);
+								if (meta.available_to_budget !== undefined) {
+									meta.available_to_budget = roundToCent(
+										(meta.available_to_budget || 0) - overDelta
+									);
+								}
+								dirtyMetaMonths.add(k);
 							}
 						}
 					}
@@ -479,6 +534,10 @@ class SyncManager {
 				}
 			}
 		);
+		const persistMs = performance.now() - persistStart;
+		if (updates.length > 1 || persistMs >= 30) {
+			log.metric('perf.persist_budget_ms', persistMs, { updateCount: updates.length });
+		}
 	}
 
 	/**
@@ -1615,7 +1674,7 @@ class SyncManager {
 		if (this._isWorkerRunning) return;
 		this._isWorkerRunning = true;
 		this.runWorkerLoop().catch((err) => {
-			console.error('Error in sync worker loop:', err);
+			log.error('sync.worker_error', err);
 			this.addLog(`Sync worker error: ${err.message}`, 'error');
 			this._status = 'error';
 			this._isWorkerRunning = false;
@@ -1844,10 +1903,12 @@ class SyncManager {
 					}, 8000);
 				});
 
+				const batchStart = performance.now();
 				try {
 					await emberSync.applyNativeBatchWrite({ batchId, items: batchPayloads });
 
 					const result = await Promise.race([ackPromise, timeoutPromise]);
+					const batchDurationMs = Math.round(performance.now() - batchStart);
 					if (timeoutId) clearTimeout(timeoutId);
 					this.inFlightBatchResolvers.delete(batchId);
 
@@ -1967,18 +2028,35 @@ class SyncManager {
 							}
 						}
 
-						// Keep recent edit timestamp fresh for succeeded items so post-write settlement window is protected
+						// Keep recent edit timestamp fresh for succeeded items unless a newer pending edit
+						// was queued for the same cell while this batch was in flight.
+						const stillPendingItems = await db.sync_queue
+							.where('status')
+							.equals('pending')
+							.toArray();
+						const pendingBudgetKeys = new Set<string>();
+						for (const pi of stillPendingItems) {
+							if (
+								(!currentBudgetId || !pi.budget_id || pi.budget_id === currentBudgetId) &&
+								isBudgetAssignmentItem(pi) &&
+								(pi.id === undefined || !succeededIdSet.has(pi.id))
+							) {
+								pendingBudgetKeys.add(`${pi.category_id}_${pi.month}`);
+							}
+						}
 						for (const item of succeededItems) {
 							if (
 								isBudgetAssignmentItem(item) &&
 								item.budgeted !== undefined &&
 								item.category_id &&
-								item.month
+								item.month &&
+								!pendingBudgetKeys.has(`${item.category_id}_${item.month}`)
 							) {
-								emberSync.recordRecentEdit(
+								emberSync.recordRecentEditIfNotStale(
 									item.category_id,
 									item.month,
 									item.budgeted,
+									item.timestamp ?? 0,
 									item.budget_id ?? emberSync.activeBudgetId
 								);
 							}
@@ -2003,6 +2081,20 @@ class SyncManager {
 							const exhausted = this.recordRetryFailure(failedBatchItems.map((f) => f.item));
 							this._lastRequestTimestamp = Date.now();
 							await this.updateQueueLength();
+							log.metric('sync.batch_result', batchDurationMs, {
+								ok: false,
+								itemCount: pendingItems.length,
+								failedCount: failedBatchItems.length
+							});
+							if (exhausted > 0) {
+								log.error('sync.retry_exhausted', new Error('Partial batch retry exhausted'), {
+									exhausted
+								});
+							} else {
+								log.warn('sync.partial_batch_failed', {
+									failedCount: failedBatchItems.length
+								});
+							}
 							const errSummary = failedBatchItems.map((f) => f.error).join('; ');
 							this.addLog(
 								exhausted > 0
@@ -2016,6 +2108,10 @@ class SyncManager {
 
 						this._lastRequestTimestamp = Date.now();
 						await this.updateQueueLength();
+						log.metric('sync.batch_result', batchDurationMs, {
+							ok: true,
+							itemCount: pendingItems.length
+						});
 
 						if (pendingItems.length === 1) {
 							const cat = await db.categories.get(pendingItems[0].category_id);
@@ -2039,6 +2135,19 @@ class SyncManager {
 							}
 						});
 						const exhausted = this.recordRetryFailure(pendingItems);
+						log.metric('sync.batch_result', batchDurationMs, {
+							ok: false,
+							itemCount: pendingItems.length
+						});
+						if (exhausted > 0) {
+							log.error('sync.retry_exhausted', new Error(result.error || 'Batch failed'), {
+								exhausted
+							});
+						} else {
+							log.warn('sync.batch_failed', {
+								reason: result.error || 'Batch failed'
+							});
+						}
 						this.addLog(
 							exhausted > 0
 								? `Sync batch patch failed (${exhausted} item(s) reached auto-retry limit of ${SyncManager.MAX_AUTO_RETRIES}): ${result.error}`
@@ -2059,6 +2168,11 @@ class SyncManager {
 						}
 					});
 					const exhausted = this.recordRetryFailure(pendingItems);
+					log.metric('sync.batch_result', Math.round(performance.now() - batchStart), {
+						ok: false,
+						itemCount: pendingItems.length
+					});
+					log.error('sync.batch_exception', err, { exhausted });
 					this.addLog(
 						exhausted > 0
 							? `Sync batch patch failed (${exhausted} item(s) reached auto-retry limit of ${SyncManager.MAX_AUTO_RETRIES}): ${errMsg}`

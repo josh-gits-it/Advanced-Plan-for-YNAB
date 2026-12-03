@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { onMount, tick, untrack } from 'svelte';
+	import { createLogger } from '$lib/services/logger';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
+
+	const log = createLogger('EditCategoryModal');
 
 	interface Props {
 		categoryId: string;
@@ -112,7 +115,7 @@
 				: syncManager.renameCategory(categoryId, trimmed);
 			promise
 				.then(() => onRenamed?.(categoryId, trimmed))
-				.catch((err) => console.error('[EditCategoryModal] Error renaming category/group:', err))
+				.catch((err) => log.error('category.rename_failed', err, { isGroup }))
 				.finally(() => (isSubmitting = false));
 		} else {
 			isSubmitting = false;
@@ -129,7 +132,7 @@
 			: syncManager.hideCategory(categoryId);
 		promise
 			.then(() => onHidden?.(categoryId))
-			.catch((err) => console.error('[EditCategoryModal] Error hiding category/group:', err))
+			.catch((err) => log.error('category.hide_failed', err, { isGroup }))
 			.finally(() => (isSubmitting = false));
 	}
 
@@ -143,7 +146,7 @@
 			: syncManager.unhideCategory(categoryId);
 		promise
 			.then(() => onUnhidden?.(categoryId))
-			.catch((err) => console.error('[EditCategoryModal] Error unhiding category/group:', err))
+			.catch((err) => log.error('category.unhide_failed', err, { isGroup }))
 			.finally(() => (isSubmitting = false));
 	}
 
@@ -169,7 +172,7 @@
 			: syncManager.deleteCategory(categoryId);
 		promise
 			.then(() => onDeleted?.(categoryId))
-			.catch((err) => console.error('[EditCategoryModal] Error deleting category/group:', err))
+			.catch((err) => log.error('category.delete_failed', err, { isGroup }))
 			.finally(() => (isSubmitting = false));
 	}
 

@@ -15,11 +15,16 @@ import { historyManager } from './history.svelte';
 import { budgetRepository, getNextOccurrence } from './budgetRepository.svelte';
 import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-import { cleanPayeeName, getTimestamp } from '../utils';
+import { cleanPayeeName } from '../utils';
+import { createLogger } from './logger';
+import { bucketCount } from './telemetry';
+
+const log = createLogger('emberSync');
 
 export { cleanPayeeName } from '../utils';
 
 const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
+const RECENT_EDIT_TTL_MS = 6000;
 
 export type EmberSyncStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -33,7 +38,31 @@ export interface SwitchActiveBudgetOptions {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type RawBridgeEntity = Record<string, any>;
 
-export function parseMonthFromId(id: string): string {
+export function normalizeSnoozedAt(val: unknown): string | null {
+	if (val === null || val === undefined || val === '') return null;
+	if (typeof val === 'string') return val;
+	if (val instanceof Date) {
+		return Number.isFinite(val.getTime()) ? val.toISOString() : null;
+	}
+	if (typeof val === 'object') {
+		const obj = val as { toISOString?: () => string; toString?: () => string };
+		if (typeof obj.toISOString === 'function') {
+			try {
+				const iso = obj.toISOString();
+				if (typeof iso === 'string' && iso) return iso;
+			} catch {}
+		}
+		if (typeof obj.toString === 'function' && obj.toString !== Object.prototype.toString) {
+			try {
+				const str = obj.toString();
+				if (typeof str === 'string' && str && str !== '[object Object]') return str;
+			} catch {}
+		}
+	}
+	return null;
+}
+
+function parseMonthFromId(id: string): string {
 	if (!id) return '';
 	const parts = id.split('/');
 	if (parts.length < 2) return '';
@@ -60,10 +89,36 @@ export class EmberSyncManager {
 	private pendingOrphanPruneBudgetId: string | null = null;
 	private activeSwitchPromise: { budgetId: string; promise: Promise<boolean> } | null = null;
 	private unsubscribeBridge: (() => void) | null = null;
+	private ingestChain: Promise<void> = Promise.resolve();
+	private maxDeviceKnowledgeByBudget = new Map<string, number>();
+	private startedWithExtensionRuntime =
+		typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
+	private boundCheckExtensionContext: (() => void) | null = null;
 
 	// Reactive state for the UI
 	status: EmberSyncStatus = 'idle';
 	errorMessage = '';
+	extensionUpdateRequired = $state(false);
+
+	private hasActiveExtensionRuntime(): boolean {
+		return typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
+	}
+
+	private isContextInvalidatedError(err: unknown): boolean {
+		const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+		if (msg.includes('extension context invalidated')) {
+			return true;
+		}
+		return this.startedWithExtensionRuntime && !this.hasActiveExtensionRuntime();
+	}
+
+	public checkExtensionContext(): boolean {
+		if (this.startedWithExtensionRuntime && !this.hasActiveExtensionRuntime()) {
+			this.extensionUpdateRequired = true;
+			return true;
+		}
+		return this.extensionUpdateRequired;
+	}
 
 	// Callback to notify Svelte UI of status changes reactively
 	onStatusChange?: (status: EmberSyncStatus, errorMessage: string) => void;
@@ -84,30 +139,70 @@ export class EmberSyncManager {
 	onQueueChanged?: () => void;
 
 	// In-memory anti-revert TTL shield for recently edited budgets
-	private recentlyEditedBudgets = new SvelteMap<string, { budgeted: number; timestamp: number }>();
+	private recentlyEditedBudgets = new SvelteMap<
+		string,
+		{ budgeted: number; timestamp: number; editTimestamp: number }
+	>();
 
 	/**
 	 * Records a local user budget edit to prevent in-flight or delayed syncs
 	 * from reverting the UI during the settlement window.
 	 */
-	public recordRecentEdit(categoryId: string, month: string, budgeted: number, budgetId?: string) {
+	public recordRecentEdit(
+		categoryId: string,
+		month: string,
+		budgeted: number,
+		budgetId?: string,
+		editTimestamp?: number
+	) {
 		const bId = budgetId || this.activeBudgetId || '';
 		const key = `${bId}_${categoryId}_${month}`;
+		const now = Date.now();
 		this.recentlyEditedBudgets.set(key, {
 			budgeted,
-			timestamp: Date.now()
+			timestamp: now,
+			editTimestamp: editTimestamp ?? now
 		});
 	}
 
 	/**
-	 * Returns the recently edited budgeted amount if within the 4-second TTL window.
+	 * Updates the TTL shield only if no newer local edit has already been recorded for this cell.
+	 */
+	public recordRecentEditIfNotStale(
+		categoryId: string,
+		month: string,
+		budgeted: number,
+		editTimestamp: number,
+		budgetId?: string
+	): boolean {
+		const bId = budgetId || this.activeBudgetId || '';
+		const key = `${bId}_${categoryId}_${month}`;
+		const now = Date.now();
+		const existing = this.recentlyEditedBudgets.get(key);
+		if (
+			existing &&
+			now - existing.timestamp <= RECENT_EDIT_TTL_MS &&
+			existing.editTimestamp > editTimestamp
+		) {
+			return false;
+		}
+		this.recentlyEditedBudgets.set(key, {
+			budgeted,
+			timestamp: now,
+			editTimestamp
+		});
+		return true;
+	}
+
+	/**
+	 * Returns the recently edited budgeted amount if within the 6-second TTL window.
 	 */
 	public getRecentEdit(categoryId: string, month: string, budgetId?: string): number | null {
 		const bId = budgetId || this.activeBudgetId || '';
 		const key = `${bId}_${categoryId}_${month}`;
 		const item = this.recentlyEditedBudgets.get(key);
 		if (!item) return null;
-		if (Date.now() - item.timestamp > 4000) {
+		if (Date.now() - item.timestamp > RECENT_EDIT_TTL_MS) {
 			this.recentlyEditedBudgets.delete(key);
 			return null;
 		}
@@ -127,7 +222,7 @@ export class EmberSyncManager {
 		const now = Date.now();
 		const active: Array<{ categoryId: string; month: string; budgeted: number }> = [];
 		for (const [key, item] of this.recentlyEditedBudgets.entries()) {
-			if (now - item.timestamp > 4000) {
+			if (now - item.timestamp > RECENT_EDIT_TTL_MS) {
 				this.recentlyEditedBudgets.delete(key);
 				continue;
 			}
@@ -225,15 +320,17 @@ export class EmberSyncManager {
 		this.hasIngestedRealData = false;
 		this.isInitialBackfillComplete = false;
 		this.recentlyEditedBudgets.clear();
+		this.maxDeviceKnowledgeByBudget.delete(targetId);
 		this.pendingOrphanPruneBudgetId = targetId;
 		if (this.backfillTimeout) {
 			clearTimeout(this.backfillTimeout);
 			this.backfillTimeout = null;
 		}
 
-		console.debug(
-			`[${getTimestamp()}] [Advanced Plan] switchActiveBudget: ${previousId || '(none)'} -> ${targetId}`
-		);
+		log.debug('ember_sync.switch_active_budget', {
+			previousId: previousId || '(none)',
+			targetId
+		});
 
 		const switchWork = (async () => {
 			try {
@@ -290,14 +387,39 @@ export class EmberSyncManager {
 		const ingestedKey = `ynab_has_ingested_real_data_${bId}`;
 
 		if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-			chrome.storage.local.set({
-				[accountsKey]: this.accounts,
-				[accountMetaKey]: this.accountMeta,
-				[payeesKey]: this.payees,
-				[backfillKey]: this.isInitialBackfillComplete,
-				[ingestedKey]: this.hasIngestedRealData,
-				ynab_last_visited_budget_id: bId
-			});
+			if (this.checkExtensionContext()) {
+				// Extension was updated/reloaded; skip invalidated chrome.storage and use localStorage fallback
+			} else {
+				try {
+					const maybePromise = chrome.storage.local.set({
+						[accountsKey]: this.accounts,
+						[accountMetaKey]: this.accountMeta,
+						[payeesKey]: this.payees,
+						[backfillKey]: this.isInitialBackfillComplete,
+						[ingestedKey]: this.hasIngestedRealData,
+						ynab_last_visited_budget_id: bId
+					});
+					if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+						void (maybePromise as Promise<unknown>).catch((err) => {
+							if (this.isContextInvalidatedError(err)) {
+								this.extensionUpdateRequired = true;
+							} else {
+								log.warn('ember_sync.save_session_chrome_failed', {
+									reason: err instanceof Error ? err.message : String(err)
+								});
+							}
+						});
+					}
+				} catch (err) {
+					if (this.isContextInvalidatedError(err)) {
+						this.extensionUpdateRequired = true;
+					} else {
+						log.warn('ember_sync.save_session_chrome_failed', {
+							reason: err instanceof Error ? err.message : String(err)
+						});
+					}
+				}
+			}
 		}
 		if (typeof localStorage !== 'undefined') {
 			try {
@@ -308,10 +430,9 @@ export class EmberSyncManager {
 				localStorage.setItem(ingestedKey, String(this.hasIngestedRealData));
 				localStorage.setItem('ynab_last_visited_budget_id', bId);
 			} catch (e) {
-				console.warn(
-					`[${getTimestamp()}] [Advanced Plan] Failed to save session state to localStorage:`,
-					e
-				);
+				log.warn('ember_sync.save_session_localstorage_failed', {
+					reason: e instanceof Error ? e.message : String(e)
+				});
 			}
 		}
 	}
@@ -335,48 +456,70 @@ export class EmberSyncManager {
 				? `ynab_has_ingested_real_data_${currentId}`
 				: 'ynab_has_ingested_real_data';
 
-			if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-				const data: RawBridgeEntity = await chrome.storage.local.get([
-					accountsKey,
-					accountMetaKey,
-					payeesKey,
-					backfillKey,
-					ingestedKey,
-					'ynab_accounts',
-					'ynab_account_meta',
-					'ynab_payees',
-					'ynab_has_ingested_real_data',
-					'ynab_initial_backfill_complete',
-					'ynab_last_visited_budget_id'
-				]);
+			let loadedFromChromeStorage = false;
+			if (
+				typeof chrome !== 'undefined' &&
+				chrome.storage &&
+				chrome.storage.local &&
+				!this.checkExtensionContext()
+			) {
+				try {
+					const data: RawBridgeEntity = await chrome.storage.local.get([
+						accountsKey,
+						accountMetaKey,
+						payeesKey,
+						backfillKey,
+						ingestedKey,
+						'ynab_accounts',
+						'ynab_account_meta',
+						'ynab_payees',
+						'ynab_has_ingested_real_data',
+						'ynab_initial_backfill_complete',
+						'ynab_last_visited_budget_id'
+					]);
 
-				// Abort stale session load if another budget switch claimed activeBudgetId mid-flight
-				if (currentId && this._activeBudgetId && this._activeBudgetId !== currentId) {
-					return;
+					// Abort stale session load if another budget switch claimed activeBudgetId mid-flight
+					if (currentId && this._activeBudgetId && this._activeBudgetId !== currentId) {
+						return;
+					}
+
+					if (!this._activeBudgetId && data.ynab_last_visited_budget_id) {
+						this._activeBudgetId = data.ynab_last_visited_budget_id;
+					}
+
+					this.accounts = currentId
+						? data[accountsKey] || {}
+						: data[accountsKey] || data.ynab_accounts || {};
+					this.accountMeta = currentId
+						? data[accountMetaKey] || {}
+						: data[accountMetaKey] || data.ynab_account_meta || {};
+					this.payees = currentId
+						? data[payeesKey] || {}
+						: data[payeesKey] || data.ynab_payees || {};
+					this.hasIngestedRealData = !!(currentId
+						? data[ingestedKey]
+						: (data[ingestedKey] ?? data.ynab_has_ingested_real_data));
+					this.isInitialBackfillComplete = !!(currentId
+						? data[backfillKey]
+						: (data[backfillKey] ?? data.ynab_initial_backfill_complete));
+					loadedFromChromeStorage = true;
+
+					log.debug('ember_sync.loaded_session_chrome', {
+						hasIngestedRealData: this.hasIngestedRealData,
+						accountsCount: Object.keys(this.accounts).length,
+						payeesCount: Object.keys(this.payees).length
+					});
+				} catch (err) {
+					if (this.isContextInvalidatedError(err)) {
+						this.extensionUpdateRequired = true;
+					} else {
+						log.warn('ember_sync.load_session_chrome_failed', {
+							reason: err instanceof Error ? err.message : String(err)
+						});
+					}
 				}
-
-				if (!this._activeBudgetId && data.ynab_last_visited_budget_id) {
-					this._activeBudgetId = data.ynab_last_visited_budget_id;
-				}
-
-				this.accounts = currentId
-					? data[accountsKey] || {}
-					: data[accountsKey] || data.ynab_accounts || {};
-				this.accountMeta = currentId
-					? data[accountMetaKey] || {}
-					: data[accountMetaKey] || data.ynab_account_meta || {};
-				this.payees = currentId ? data[payeesKey] || {} : data[payeesKey] || data.ynab_payees || {};
-				this.hasIngestedRealData = !!(currentId
-					? data[ingestedKey]
-					: (data[ingestedKey] ?? data.ynab_has_ingested_real_data));
-				this.isInitialBackfillComplete = !!(currentId
-					? data[backfillKey]
-					: (data[backfillKey] ?? data.ynab_initial_backfill_complete));
-
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan] Loaded session state for budget="${this._activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
-				);
-			} else if (typeof localStorage !== 'undefined') {
+			}
+			if (!loadedFromChromeStorage && typeof localStorage !== 'undefined') {
 				if (!this._activeBudgetId) {
 					this._activeBudgetId = localStorage.getItem('ynab_last_visited_budget_id') || '';
 				}
@@ -415,9 +558,11 @@ export class EmberSyncManager {
 				} catch (e) {
 					this.payees = {};
 				}
-				console.log(
-					`[${getTimestamp()}] [Advanced Plan] Loaded session state for budget="${this.activeBudgetId}": hasIngestedRealData=${this.hasIngestedRealData}, accountsCount=${Object.keys(this.accounts).length}, payeesCount=${Object.keys(this.payees).length}`
-				);
+				log.debug('ember_sync.loaded_session_localstorage', {
+					hasIngestedRealData: this.hasIngestedRealData,
+					accountsCount: Object.keys(this.accounts).length,
+					payeesCount: Object.keys(this.payees).length
+				});
 			}
 		})();
 		return this.initPromise;
@@ -426,6 +571,9 @@ export class EmberSyncManager {
 	initialize() {
 		if (this.isInitialized) return;
 		this.isInitialized = true;
+		if (this.hasActiveExtensionRuntime()) {
+			this.startedWithExtensionRuntime = true;
+		}
 
 		this.loadSessionState();
 
@@ -433,19 +581,36 @@ export class EmberSyncManager {
 			void this.handleExtensionMessage(detail);
 		});
 
+		if (typeof window !== 'undefined') {
+			this.boundCheckExtensionContext = () => {
+				this.checkExtensionContext();
+			};
+			window.addEventListener('focus', this.boundCheckExtensionContext);
+			window.addEventListener('ynab-ext-context-invalidated', this.boundCheckExtensionContext);
+			if (typeof document !== 'undefined') {
+				document.addEventListener('visibilitychange', this.boundCheckExtensionContext);
+			}
+		}
+
 		// Two-way handshake:
 		// - If page_script.js loads AFTER us:  it fires PAGE_SCRIPT_READY → we send FETCH_BUDGET
 		// - If page_script.js loaded BEFORE us: we send PING → it responds PAGE_SCRIPT_READY → we send FETCH_BUDGET
 		// Either way, FETCH_BUDGET is only sent after the XHR interceptor is confirmed installed.
 		window.postMessage({ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'PING' }, window.location.origin);
-		console.log(
-			`[${getTimestamp()}] [Advanced Plan] emberSync initialized, sent PING to page_script.`
-		);
+		log.debug('ember_sync.ping_sent');
 	}
 
 	destroy() {
 		this.unsubscribeBridge?.();
 		this.unsubscribeBridge = null;
+		if (this.boundCheckExtensionContext && typeof window !== 'undefined') {
+			window.removeEventListener('focus', this.boundCheckExtensionContext);
+			window.removeEventListener('ynab-ext-context-invalidated', this.boundCheckExtensionContext);
+			if (typeof document !== 'undefined') {
+				document.removeEventListener('visibilitychange', this.boundCheckExtensionContext);
+			}
+			this.boundCheckExtensionContext = null;
+		}
 		if (this.backfillTimeout) {
 			clearTimeout(this.backfillTimeout);
 			this.backfillTimeout = null;
@@ -515,6 +680,8 @@ export class EmberSyncManager {
 		const requestId = typeof detail?.requestId === 'string' ? detail.requestId : undefined;
 
 		try {
+			this.checkExtensionContext();
+
 			// Handle budget switch immediately without awaiting an earlier budget's initPromise,
 			// so _activeBudgetId is claimed synchronously before any other listener can race.
 			if (type === 'BUDGET_SWITCH_STARTING') {
@@ -554,17 +721,14 @@ export class EmberSyncManager {
 				await this.initPromise;
 			}
 
-			console.log(
-				`[${getTimestamp()}] [Advanced Plan] Received extension message:`,
-				type,
-				'payload keys:',
-				payload ? Object.keys(payload) : null
-			);
+			log.debug('ember_sync.message_received', {
+				type: String(type),
+				payloadKeyCount: payload ? Object.keys(payload).length : 0
+			});
 
 			if (type === 'PAGE_SCRIPT_READY') {
 				if (!this.hasSentFetchBudget) {
 					this.hasSentFetchBudget = true;
-					// console.log('[Advanced Plan] page_script ready — sending FETCH_BUDGET.');
 					this.requestBudget();
 				}
 			} else if (type === 'ACTIVATED') {
@@ -608,7 +772,7 @@ export class EmberSyncManager {
 				}
 			} else if (type === 'BUDGET_DATA_ERROR') {
 				this.setStatus('error', this.friendlyError(error));
-				console.error(`[${getTimestamp()}] [Advanced Plan] Budget data error:`, error);
+				log.error('sync.budget_data_error', new Error(error || 'BUDGET_DATA_ERROR'));
 			} else if (type === 'GET_RECENT_MOVES_RESPONSE') {
 				if (requestId && this.recentMovesPending.has(requestId)) {
 					const entry = this.recentMovesPending.get(requestId)!;
@@ -638,8 +802,13 @@ export class EmberSyncManager {
 				}
 			}
 		} catch (err) {
+			if (this.isContextInvalidatedError(err)) {
+				this.extensionUpdateRequired = true;
+				log.warn('ember_sync.extension_context_invalidated', { type: String(type ?? '') });
+				return;
+			}
 			const errMsg = err instanceof Error ? err.message : String(err);
-			console.error(`[${getTimestamp()}] [Advanced Plan] Extension message handler failed:`, err);
+			log.error('ember_sync.message_handler_failed', err, { type: String(type ?? '') });
 			if (
 				this.status === 'loading' ||
 				type === 'BUDGET_DATA_RESPONSE' ||
@@ -665,11 +834,16 @@ export class EmberSyncManager {
 
 	// ─── Data ingestion from intercepted /api/v1/catalog responses ────────────
 
-	private async ingestCatalogData(payload: RawBridgeEntity) {
+	private ingestCatalogData(payload: RawBridgeEntity): Promise<void> {
+		const run = this.ingestChain.then(() => this.ingestCatalogDataImpl(payload));
+		this.ingestChain = run.catch(() => {});
+		return run;
+	}
+
+	private async ingestCatalogDataImpl(payload: RawBridgeEntity) {
+		const ingestStart = performance.now();
 		if (payload?.source === 'xhr_request_intercept') {
-			console.debug(
-				`[${getTimestamp()}] [Advanced Plan Ingest] Ignoring outgoing XHR request intercept payload to prevent transient display revert.`
-			);
+			log.debug('ingest.skip_xhr_request_intercept');
 			return;
 		}
 
@@ -681,9 +855,7 @@ export class EmberSyncManager {
 			this.isInitialBackfillComplete &&
 			isSameBudget
 		) {
-			console.debug(
-				`[${getTimestamp()}] [Advanced Plan Ingest] Ignoring post-hydration ember_memory_ingest for active budget to protect calculation stability.`
-			);
+			log.debug('ingest.skip_post_hydration_ember_memory');
 			return;
 		}
 
@@ -709,25 +881,19 @@ export class EmberSyncManager {
 			scheduledSubtransactions = []
 		} = payload;
 
-		console.debug(
-			`[${getTimestamp()}] [Advanced Plan Ingest] ingestCatalogData start: ` +
-				JSON.stringify({
-					syncType,
-					masterCategories: masterCategories.length,
-					subcategories: subcategories.length,
-					mcbs: mcbs.length,
-					mcbcs: mcbcs.length,
-					monthlyBudgets: monthlyBudgets.length,
-					monthlyBudgetCalculations: monthlyBudgetCalculations.length,
-					transactions: transactions.length,
-					subtransactions: subtransactions.length,
-					budgetVersionId,
-					budgetId,
-					activeUserId,
-					serverKnowledge,
-					deviceKnowledge
-				})
-		);
+		log.debug('ingest.start', {
+			syncType,
+			masterCategories: masterCategories.length,
+			subcategories: subcategories.length,
+			mcbs: mcbs.length,
+			mcbcs: mcbcs.length,
+			monthlyBudgets: monthlyBudgets.length,
+			monthlyBudgetCalculations: monthlyBudgetCalculations.length,
+			transactions: transactions.length,
+			subtransactions: subtransactions.length,
+			serverKnowledge,
+			deviceKnowledge
+		});
 
 		// Detect budget switch using budgetVersionId — it is consistent across both the XHR intercept
 		// path (where budgetId carries the budget FAMILY UUID) and the Ember memory scrape path
@@ -744,15 +910,10 @@ export class EmberSyncManager {
 			this._activeBudgetId !== incomingId
 		);
 
-		console.debug(
-			`[${getTimestamp()}] [Advanced Plan Ingest] Switch Check: ` +
-				JSON.stringify({
-					activeBudgetId: this._activeBudgetId,
-					incomingBudgetId: budgetId,
-					isBudgetSwitch,
-					hasIngestedRealData: this.hasIngestedRealData
-				})
-		);
+		log.debug('ingest.switch_check', {
+			isBudgetSwitch,
+			hasIngestedRealData: this.hasIngestedRealData
+		});
 
 		if (isBudgetSwitch) {
 			await this.switchActiveBudget(incomingId, {
@@ -805,9 +966,7 @@ export class EmberSyncManager {
 			isFullScheduledSnapshot;
 
 		if (!hasEntities) {
-			console.debug(
-				`[${getTimestamp()}] [Advanced Plan Ingest] Ingest catalog data called with no entities. Skipping DB transaction.`
-			);
+			log.debug('ingest.skip_empty_entities');
 			return;
 		}
 
@@ -1127,6 +1286,35 @@ export class EmberSyncManager {
 		}
 
 		const isDelta = syncType === 'delta';
+		const isUndoRedoSource = source === 'undo' || source === 'redo';
+		let isStaleDeviceKnowledge = false;
+		if (
+			incomingId &&
+			typeof deviceKnowledge === 'number' &&
+			Number.isFinite(deviceKnowledge) &&
+			deviceKnowledge > 0
+		) {
+			const prevMaxDk = this.maxDeviceKnowledgeByBudget.get(incomingId) ?? 0;
+			if (
+				source !== 'native_write_ack' &&
+				!isUndoRedoSource &&
+				isDelta &&
+				deviceKnowledge < prevMaxDk
+			) {
+				isStaleDeviceKnowledge = true;
+				log.debug('ingest.stale_device_knowledge_skipped', {
+					deviceKnowledge,
+					prevMaxDk,
+					source
+				});
+			} else if (isUndoRedoSource || deviceKnowledge > prevMaxDk) {
+				this.maxDeviceKnowledgeByBudget.set(
+					incomingId,
+					isUndoRedoSource ? deviceKnowledge : Math.max(prevMaxDk, deviceKnowledge)
+				);
+			}
+		}
+
 		const isFullSnapshot =
 			((!isDelta && (syncType === 'bootstrap' || syncType === 'backfill')) ||
 				source === 'ember_memory_ingest') &&
@@ -1136,6 +1324,14 @@ export class EmberSyncManager {
 			isFullSnapshot &&
 			(isBudgetSwitch || (Boolean(incomingId) && this.pendingOrphanPruneBudgetId === incomingId));
 		let hasDBChanges = false;
+		const changedScopes = {
+			categories: false,
+			groups: false,
+			budgets: false,
+			metadata: false,
+			transactions: false,
+			scheduled: false
+		};
 		let clearedUndoQueueItems = false;
 
 		// Pre-load and diff scheduled transactions & subtransactions outside the 'rw' transaction
@@ -1506,11 +1702,14 @@ export class EmberSyncManager {
 		const addTable = (t: Table<unknown, unknown>) => {
 			if (!transactionTables.includes(t)) transactionTables.push(t);
 		};
-		if (mcbs.length > 0 || mcbcs.length > 0) {
+		if (!isStaleDeviceKnowledge && (mcbs.length > 0 || mcbcs.length > 0)) {
 			addTable(db.monthly_budgets);
 			addTable(db.sync_queue);
 		}
-		if (monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0) {
+		if (
+			!isStaleDeviceKnowledge &&
+			(monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0)
+		) {
 			addTable(db.monthly_metadata);
 			addTable(db.sync_queue);
 		}
@@ -1774,6 +1973,7 @@ export class EmberSyncManager {
 				if (scopedGroupIds.length > 0) {
 					await db.category_groups.bulkDelete(scopedGroupIds);
 					hasDBChanges = true;
+					changedScopes.groups = true;
 				}
 			}
 
@@ -1878,6 +2078,7 @@ export class EmberSyncManager {
 				if (scopedCatIds.length > 0) {
 					await db.categories.bulkDelete(scopedCatIds);
 					hasDBChanges = true;
+					changedScopes.categories = true;
 				}
 			}
 
@@ -1893,14 +2094,13 @@ export class EmberSyncManager {
 						.filter((g) => !incomingGroupIds.has(g.group_id))
 						.map((g) => g.group_id);
 					if (orphanedGroupIds.length > 0) {
-						console.debug(
-							`[Advanced Plan Ingest] Purging ${orphanedGroupIds.length} orphaned category groups from budget ${incomingId}.`
-						);
+						log.debug('ingest.purge_orphaned_groups', { count: orphanedGroupIds.length });
 						await db.category_groups.bulkDelete(orphanedGroupIds);
 					}
 				}
 				await db.category_groups.bulkPut(groupsToPut);
 				hasDBChanges = true;
+				changedScopes.groups = true;
 			}
 			if (categoriesToPut.length > 0) {
 				if (shouldPruneOrphans) {
@@ -1916,15 +2116,14 @@ export class EmberSyncManager {
 						)
 						.map((c) => c.category_id);
 					if (orphanedCatIds.length > 0) {
-						console.debug(
-							`[Advanced Plan Ingest] Purging ${orphanedCatIds.length} orphaned categories from budget ${incomingId}.`
-						);
+						log.debug('ingest.purge_orphaned_categories', { count: orphanedCatIds.length });
 						await db.categories.bulkDelete(orphanedCatIds);
 						await db.monthly_budgets
 							.where('category_id')
 							.anyOf(orphanedCatIds)
 							.filter((b) => !b.budget_id || b.budget_id === incomingId)
 							.delete();
+						changedScopes.budgets = true;
 					}
 					if (
 						shouldPruneOrphans &&
@@ -1936,413 +2135,449 @@ export class EmberSyncManager {
 				}
 				await db.categories.bulkPut(categoriesToPut);
 				hasDBChanges = true;
+				changedScopes.categories = true;
 			}
 
 			// ── 3. Monthly assignments: join mcb + mcbc ────────────────────────
 			// We map updates from both mcbs (budget assignments) and mcbcs (budget calculations)
 			// to support partial updates in delta syncs without erasing calculations.
-			const budgetUpdatesMap = new Map<
-				string,
-				{
-					catId: string;
-					month: string;
-					budgeted?: number;
-					calc?: RawBridgeEntity;
-					goal_snoozed_at?: string | null;
-				}
-			>();
+			const unresolvedBudgetDiffByMonth = new SvelteMap<string, number>();
+			const confirmedMcbKeys = new Set<string>();
 
-			// Process budgets
-			for (const mcb of mcbs) {
-				const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
-				if (!id || mcb.is_tombstone) continue;
-				const parts = id.split('/');
-				if (parts.length < 3) continue;
-				const month = parseMonthFromId(id);
-				const catId = parts[2];
-				const key = `${catId}_${month}`;
+			if (!isStaleDeviceKnowledge) {
+				const budgetUpdatesMap = new Map<
+					string,
+					{
+						catId: string;
+						month: string;
+						budgeted?: number;
+						calc?: RawBridgeEntity;
+						goal_snoozed_at?: string | null;
+					}
+				>();
 
-				budgetUpdatesMap.set(key, {
-					catId,
-					month,
-					budgeted: (mcb.budgeted || 0) / 1000,
-					goal_snoozed_at: mcb.goal_snoozed_at || mcb.goalSnoozedAt || null
-				});
-			}
+				// Process budgets
+				for (const mcb of mcbs) {
+					const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
+					if (!id || mcb.is_tombstone) continue;
+					const parts = id.split('/');
+					if (parts.length < 3) continue;
+					const month = parseMonthFromId(id);
+					const catId = parts[2];
+					const key = `${catId}_${month}`;
 
-			// Process calculations
-			for (const calc of mcbcs) {
-				const id = calc?.id || calc?.entity_id || calc?.entityId;
-				if (!id || calc.is_tombstone) continue;
-				const parts = id.split('/');
-				if (parts.length < 3) continue;
-				const month = parseMonthFromId(id);
-				const catId = parts[2];
-				const key = `${catId}_${month}`;
-
-				const existingUpdate = budgetUpdatesMap.get(key);
-				if (existingUpdate) {
-					existingUpdate.calc = calc;
-				} else {
 					budgetUpdatesMap.set(key, {
 						catId,
 						month,
-						calc
+						budgeted: (mcb.budgeted || 0) / 1000,
+						goal_snoozed_at: normalizeSnoozedAt(mcb.goal_snoozed_at ?? mcb.goalSnoozedAt)
 					});
 				}
-			}
 
-			// Sort chronologically per category so rollover deltas from overridden stale budgets
-			// propagate accurately into subsequent months of the same payload.
-			const sortedUpdates = Array.from(budgetUpdatesMap.values()).sort((a, b) =>
-				a.catId === b.catId ? a.month.localeCompare(b.month) : a.catId.localeCompare(b.catId)
-			);
+				// Process calculations
+				for (const calc of mcbcs) {
+					const id = calc?.id || calc?.entity_id || calc?.entityId;
+					if (!id || calc.is_tombstone) continue;
+					const parts = id.split('/');
+					if (parts.length < 3) continue;
+					const month = parseMonthFromId(id);
+					const catId = parts[2];
+					const key = `${catId}_${month}`;
 
-			const unresolvedBudgetDiffByMonth = new SvelteMap<string, number>();
-
-			// Perform updates in IndexedDB using read-modify-write merging
-			const budgetsToPut: MonthlyBudget[] = [];
-			let activeRolloverCatId = '';
-			let catRolloverDelta = 0;
-
-			for (const update of sortedUpdates) {
-				const { catId, month, budgeted, calc, goal_snoozed_at: mcbSnoozedAt } = update;
-				if (catId !== activeRolloverCatId) {
-					activeRolloverCatId = catId;
-					catRolloverDelta = 0;
-				}
-
-				const existing = existingBudgetsMap.get(`${catId}_${month}`);
-				const pendingQueueItem = pendingQueueMap.get(`${catId}_${month}`);
-				const pendingTargetItem = pendingTargetMap.get(catId);
-				let recentEdit = !isUndoRedo ? this.getRecentEdit(catId, month, incomingId) : null;
-
-				// Once YNAB's incoming mcb.budgeted catches up to our recentEdit and no queue item is pending,
-				// release the TTL shield so authoritative calculations flow through immediately.
-				if (
-					!pendingQueueItem &&
-					recentEdit !== null &&
-					budgeted !== undefined &&
-					Math.abs(budgeted - recentEdit) <= 0.005
-				) {
-					this.clearRecentEdit(catId, month, incomingId);
-					recentEdit = null;
-				}
-
-				let finalBudgeted = existing ? existing.budgeted : 0;
-				if (!isUndoRedo && pendingQueueItem && pendingQueueItem.budgeted !== undefined) {
-					finalBudgeted = pendingQueueItem.budgeted;
-				} else if (recentEdit !== null && recentEdit !== undefined) {
-					finalBudgeted = recentEdit;
-				} else if (budgeted !== undefined) {
-					finalBudgeted = budgeted;
-				}
-
-				const staleBudgetDiff =
-					budgeted !== undefined && Math.abs(finalBudgeted - budgeted) > 0.005
-						? roundToCent(finalBudgeted - budgeted)
-						: 0;
-				if (Math.abs(staleBudgetDiff) > 0.005) {
-					unresolvedBudgetDiffByMonth.set(
-						month,
-						roundToCent((unresolvedBudgetDiffByMonth.get(month) || 0) + staleBudgetDiff)
-					);
-				}
-
-				const hasUnverifiedCalcOnlyWhilePending =
-					budgeted === undefined &&
-					!isUndoRedo &&
-					(pendingQueueItem !== undefined ||
-						(recentEdit !== null && source !== 'native_write_ack'));
-
-				let activity = existing ? existing.activity : 0;
-				if (calc) {
-					if (calc.activity !== undefined) {
-						activity = (calc.activity ?? 0) / 1000;
-					} else if (calc.cash_outflows !== undefined) {
-						activity = (calc.cash_outflows ?? 0) / 1000;
-					} else if (calc.cashOutflows !== undefined) {
-						activity = (calc.cashOutflows ?? 0) / 1000;
-					}
-				}
-
-				let cash_outflows = existing ? (existing.cash_outflows ?? null) : null;
-				if (calc) {
-					if (calc.cash_outflows !== undefined) {
-						cash_outflows = calc.cash_outflows !== null ? calc.cash_outflows / 1000 : null;
-					} else if (calc.cashOutflows !== undefined) {
-						cash_outflows = calc.cashOutflows !== null ? calc.cashOutflows / 1000 : null;
-					}
-				}
-
-				let credit_outflows = existing ? (existing.credit_outflows ?? null) : null;
-				if (calc) {
-					if (calc.credit_outflows !== undefined) {
-						credit_outflows = calc.credit_outflows !== null ? calc.credit_outflows / 1000 : null;
-					} else if (calc.creditOutflows !== undefined) {
-						credit_outflows = calc.creditOutflows !== null ? calc.creditOutflows / 1000 : null;
-					}
-				}
-
-				const totalStaleCatDelta = roundToCent(staleBudgetDiff + catRolloverDelta);
-				let balance = existing ? existing.balance : 0;
-				let goal_under_funded = existing ? existing.goal_under_funded : null;
-				let goal_overall_left = existing ? existing.goal_overall_left : null;
-				let goal_percentage_complete = existing ? existing.goal_percentage_complete : null;
-				let goal_target = existing ? existing.goal_target : null;
-				let goal_overall_funded = existing ? existing.goal_overall_funded : null;
-
-				if (Math.abs(totalStaleCatDelta) > 0.005) {
-					if (calc && calc.balance !== undefined) {
-						const rawBal = (calc.balance ?? 0) / 1000;
-						const adjustedBal = roundToCent(rawBal + totalStaleCatDelta);
-						balance = adjustedBal;
-						catRolloverDelta = roundToCent(Math.max(0, adjustedBal) - Math.max(0, rawBal));
+					const existingUpdate = budgetUpdatesMap.get(key);
+					if (existingUpdate) {
+						existingUpdate.calc = calc;
 					} else {
-						balance = existing ? existing.balance : finalBudgeted;
+						budgetUpdatesMap.set(key, {
+							catId,
+							month,
+							calc
+						});
 					}
-					if (calc && calc.goal_target !== undefined && !pendingTargetItem) {
-						goal_target = calc.goal_target !== null ? calc.goal_target / 1000 : null;
+				}
+
+				// Sort chronologically per category so rollover deltas from overridden stale budgets
+				// propagate accurately into subsequent months of the same payload.
+				const sortedUpdates = Array.from(budgetUpdatesMap.values()).sort((a, b) =>
+					a.catId === b.catId ? a.month.localeCompare(b.month) : a.catId.localeCompare(b.catId)
+				);
+
+				// Perform updates in IndexedDB using read-modify-write merging
+				const budgetsToPut: MonthlyBudget[] = [];
+				let activeRolloverCatId = '';
+				let catRolloverDelta = 0;
+
+				for (const update of sortedUpdates) {
+					const { catId, month, budgeted, calc, goal_snoozed_at: mcbSnoozedAt } = update;
+					if (budgeted !== undefined) {
+						confirmedMcbKeys.add(`${catId}_${month}`);
 					}
-					// Clear stale goal calculations computed against the superseded budgeted amount
-					goal_under_funded = null;
-					goal_overall_left = null;
-					goal_percentage_complete = null;
-					goal_overall_funded = null;
-				} else if (hasUnverifiedCalcOnlyWhilePending) {
-					catRolloverDelta = 0;
-					goal_overall_left = null;
-					goal_percentage_complete = null;
-					goal_overall_funded = null;
-				} else {
-					catRolloverDelta = 0;
-					if (calc && calc.balance !== undefined) {
-						balance = (calc.balance ?? 0) / 1000;
+					if (catId !== activeRolloverCatId) {
+						activeRolloverCatId = catId;
+						catRolloverDelta = 0;
 					}
-					if (!isUndoRedo && pendingTargetItem) {
-						goal_target = null;
+
+					const existing = existingBudgetsMap.get(`${catId}_${month}`);
+					const pendingQueueItem = pendingQueueMap.get(`${catId}_${month}`);
+					const pendingTargetItem = pendingTargetMap.get(catId);
+					let recentEdit = !isUndoRedo ? this.getRecentEdit(catId, month, incomingId) : null;
+
+					// Keep the recent-edit TTL shield alive across immediate native_write_ack so delayed
+					// out-of-order XHRs cannot revert the value during settlement. For non-ack syncs,
+					// release the shield once incoming mcb.budgeted matches recentEdit and no queue item is pending.
+					if (
+						source !== 'native_write_ack' &&
+						!pendingQueueItem &&
+						recentEdit !== null &&
+						budgeted !== undefined &&
+						Math.abs(budgeted - recentEdit) <= 0.005
+					) {
+						this.clearRecentEdit(catId, month, incomingId);
+						recentEdit = null;
+					}
+
+					let finalBudgeted = existing ? existing.budgeted : 0;
+					if (!isUndoRedo && pendingQueueItem && pendingQueueItem.budgeted !== undefined) {
+						finalBudgeted = pendingQueueItem.budgeted;
+					} else if (recentEdit !== null && recentEdit !== undefined) {
+						finalBudgeted = recentEdit;
+					} else if (budgeted !== undefined) {
+						finalBudgeted = budgeted;
+					}
+
+					const staleBudgetDiff =
+						budgeted !== undefined && Math.abs(finalBudgeted - budgeted) > 0.005
+							? roundToCent(finalBudgeted - budgeted)
+							: 0;
+					if (Math.abs(staleBudgetDiff) > 0.005) {
+						unresolvedBudgetDiffByMonth.set(
+							month,
+							roundToCent((unresolvedBudgetDiffByMonth.get(month) || 0) + staleBudgetDiff)
+						);
+					}
+
+					const hasUnverifiedCalcOnlyWhilePending =
+						budgeted === undefined &&
+						!isUndoRedo &&
+						(pendingQueueItem !== undefined ||
+							(recentEdit !== null && source !== 'native_write_ack'));
+
+					let activity = existing ? existing.activity : 0;
+					if (calc) {
+						if (calc.activity !== undefined) {
+							activity = (calc.activity ?? 0) / 1000;
+						} else if (calc.cash_outflows !== undefined) {
+							activity = (calc.cash_outflows ?? 0) / 1000;
+						} else if (calc.cashOutflows !== undefined) {
+							activity = (calc.cashOutflows ?? 0) / 1000;
+						}
+					}
+
+					let cash_outflows = existing ? (existing.cash_outflows ?? null) : null;
+					if (calc) {
+						if (calc.cash_outflows !== undefined) {
+							cash_outflows = calc.cash_outflows !== null ? calc.cash_outflows / 1000 : null;
+						} else if (calc.cashOutflows !== undefined) {
+							cash_outflows = calc.cashOutflows !== null ? calc.cashOutflows / 1000 : null;
+						}
+					}
+
+					let credit_outflows = existing ? (existing.credit_outflows ?? null) : null;
+					if (calc) {
+						if (calc.credit_outflows !== undefined) {
+							credit_outflows = calc.credit_outflows !== null ? calc.credit_outflows / 1000 : null;
+						} else if (calc.creditOutflows !== undefined) {
+							credit_outflows = calc.creditOutflows !== null ? calc.creditOutflows / 1000 : null;
+						}
+					}
+
+					const totalStaleCatDelta = roundToCent(staleBudgetDiff + catRolloverDelta);
+					let balance = existing ? existing.balance : 0;
+					let goal_under_funded = existing ? existing.goal_under_funded : null;
+					let goal_overall_left = existing ? existing.goal_overall_left : null;
+					let goal_percentage_complete = existing ? existing.goal_percentage_complete : null;
+					let goal_target = existing ? existing.goal_target : null;
+					let goal_overall_funded = existing ? existing.goal_overall_funded : null;
+
+					if (Math.abs(totalStaleCatDelta) > 0.005) {
+						if (calc && calc.balance !== undefined) {
+							const rawBal = (calc.balance ?? 0) / 1000;
+							const adjustedBal = roundToCent(rawBal + totalStaleCatDelta);
+							balance = adjustedBal;
+							catRolloverDelta = roundToCent(Math.max(0, adjustedBal) - Math.max(0, rawBal));
+						} else {
+							balance = existing ? existing.balance : finalBudgeted;
+						}
+						if (calc && calc.goal_target !== undefined && !pendingTargetItem) {
+							goal_target = calc.goal_target !== null ? calc.goal_target / 1000 : null;
+						}
+						// Clear stale goal calculations computed against the superseded budgeted amount
 						goal_under_funded = null;
 						goal_overall_left = null;
 						goal_percentage_complete = null;
 						goal_overall_funded = null;
+					} else if (hasUnverifiedCalcOnlyWhilePending) {
+						catRolloverDelta = 0;
+						goal_overall_left = null;
+						goal_percentage_complete = null;
+						goal_overall_funded = null;
 					} else {
-						if (calc && calc.goal_under_funded !== undefined) {
-							goal_under_funded =
-								calc.goal_under_funded !== null ? calc.goal_under_funded / 1000 : null;
+						catRolloverDelta = 0;
+						if (calc && calc.balance !== undefined) {
+							balance = (calc.balance ?? 0) / 1000;
 						}
-						if (calc && calc.goal_overall_left !== undefined) {
-							goal_overall_left =
-								calc.goal_overall_left !== null ? calc.goal_overall_left / 1000 : null;
-						}
-						if (calc && calc.goal_percentage_complete !== undefined) {
-							goal_percentage_complete = calc.goal_percentage_complete;
-						}
-						if (calc && calc.goal_target !== undefined) {
-							goal_target = calc.goal_target !== null ? calc.goal_target / 1000 : null;
-						}
-						if (calc && calc.goal_overall_funded !== undefined) {
-							goal_overall_funded =
-								calc.goal_overall_funded !== null ? calc.goal_overall_funded / 1000 : null;
+						if (!isUndoRedo && pendingTargetItem) {
+							goal_target = null;
+							goal_under_funded = null;
+							goal_overall_left = null;
+							goal_percentage_complete = null;
+							goal_overall_funded = null;
+						} else {
+							if (calc && calc.goal_under_funded !== undefined) {
+								goal_under_funded =
+									calc.goal_under_funded !== null ? calc.goal_under_funded / 1000 : null;
+							}
+							if (calc && calc.goal_overall_left !== undefined) {
+								goal_overall_left =
+									calc.goal_overall_left !== null ? calc.goal_overall_left / 1000 : null;
+							}
+							if (calc && calc.goal_percentage_complete !== undefined) {
+								goal_percentage_complete = calc.goal_percentage_complete;
+							}
+							if (calc && calc.goal_target !== undefined) {
+								goal_target = calc.goal_target !== null ? calc.goal_target / 1000 : null;
+							}
+							if (calc && calc.goal_overall_funded !== undefined) {
+								goal_overall_funded =
+									calc.goal_overall_funded !== null ? calc.goal_overall_funded / 1000 : null;
+							}
 						}
 					}
-				}
 
-				let goal_snoozed_at =
-					mcbSnoozedAt !== undefined
-						? mcbSnoozedAt
-						: calc && calc.goal_snoozed_at !== undefined
-							? calc.goal_snoozed_at
-							: calc && calc.goalSnoozedAt !== undefined
-								? calc.goalSnoozedAt
-								: existing
-									? existing.goal_snoozed_at
-									: null;
+					let goal_snoozed_at =
+						mcbSnoozedAt !== undefined
+							? mcbSnoozedAt
+							: calc && calc.goal_snoozed_at !== undefined
+								? normalizeSnoozedAt(calc.goal_snoozed_at)
+								: calc && calc.goalSnoozedAt !== undefined
+									? normalizeSnoozedAt(calc.goalSnoozedAt)
+									: existing
+										? existing.goal_snoozed_at
+										: null;
 
-				const pendingSnooze = pendingSnoozeMap.get(`${catId}_${month}`);
-				if (!isUndoRedo && pendingSnooze !== undefined) {
-					goal_snoozed_at = pendingSnooze;
-				}
+					const pendingSnooze = pendingSnoozeMap.get(`${catId}_${month}`);
+					if (!isUndoRedo && pendingSnooze !== undefined) {
+						goal_snoozed_at = pendingSnooze;
+					}
 
-				const isDifferent =
-					!existing ||
-					existing.budgeted !== finalBudgeted ||
-					existing.activity !== activity ||
-					existing.balance !== balance ||
-					existing.goal_under_funded !== goal_under_funded ||
-					existing.goal_overall_left !== goal_overall_left ||
-					existing.goal_percentage_complete !== goal_percentage_complete ||
-					existing.goal_target !== goal_target ||
-					existing.goal_overall_funded !== goal_overall_funded ||
-					existing.goal_snoozed_at !== goal_snoozed_at ||
-					existing.cash_outflows !== cash_outflows ||
-					existing.credit_outflows !== credit_outflows;
+					const isDifferent =
+						!existing ||
+						existing.budgeted !== finalBudgeted ||
+						existing.activity !== activity ||
+						existing.balance !== balance ||
+						existing.goal_under_funded !== goal_under_funded ||
+						existing.goal_overall_left !== goal_overall_left ||
+						existing.goal_percentage_complete !== goal_percentage_complete ||
+						existing.goal_target !== goal_target ||
+						existing.goal_overall_funded !== goal_overall_funded ||
+						existing.goal_snoozed_at !== goal_snoozed_at ||
+						existing.cash_outflows !== cash_outflows ||
+						existing.credit_outflows !== credit_outflows;
 
-				if (isDifferent) {
-					budgetsToPut.push({
-						category_id: catId,
-						budget_id: incomingId,
-						month,
-						budgeted: finalBudgeted,
-						activity,
-						balance,
-						goal_under_funded,
-						goal_overall_left,
-						goal_percentage_complete,
-						goal_target,
-						goal_overall_funded,
-						goal_snoozed_at,
-						cash_outflows,
-						credit_outflows
-					});
+					if (isDifferent) {
+						budgetsToPut.push({
+							category_id: catId,
+							budget_id: incomingId,
+							month,
+							budgeted: finalBudgeted,
+							activity,
+							balance,
+							goal_under_funded,
+							goal_overall_left,
+							goal_percentage_complete,
+							goal_target,
+							goal_overall_funded,
+							goal_snoozed_at,
+							cash_outflows,
+							credit_outflows
+						});
+					}
 				}
-			}
-			if (budgetsToPut.length > 0) {
-				for (let i = 0; i < budgetsToPut.length; i += 1000) {
-					await db.monthly_budgets.bulkPut(budgetsToPut.slice(i, i + 1000));
+				if (budgetsToPut.length > 0) {
+					for (let i = 0; i < budgetsToPut.length; i += 1000) {
+						await db.monthly_budgets.bulkPut(budgetsToPut.slice(i, i + 1000));
+					}
+					hasDBChanges = true;
+					changedScopes.budgets = true;
 				}
-				hasDBChanges = true;
 			}
 
 			// ── 4. Monthly metadata (be_monthly_budgets & calculations) ───────
-			const metadataToPut: MonthlyMetadata[] = [];
+			if (!isStaleDeviceKnowledge) {
+				const metadataToPut: MonthlyMetadata[] = [];
 
-			// Map monthly budget calculations by month string
-			const mbcalMap = new Map<string, RawBridgeEntity>();
-			for (const cal of monthlyBudgetCalculations) {
-				const id = cal?.id || cal?.entity_id || cal?.entityId;
-				if (!id || cal.is_tombstone) continue;
-				const month = parseMonthFromId(id);
-				if (month) mbcalMap.set(month, cal);
-			}
-
-			const mbMap = new Map<string, RawBridgeEntity>();
-			for (const mb of monthlyBudgets) {
-				if (!mb || mb.is_tombstone) continue;
-				let month = '';
-				const mbId = mb.id || mb.entity_id || mb.entityId;
-				if (mbId) {
-					month = parseMonthFromId(mbId);
-				}
-				if (!month && mb.month) {
-					month = mb.month.slice(0, 7) + '-01';
-				}
-				if (month) {
-					mbMap.set(month, mb);
-				}
-			}
-
-			const sortedMetaMonths = Array.from(
-				new Set<string>([
-					...mbcalMap.keys(),
-					...mbMap.keys(),
-					...unresolvedBudgetDiffByMonth.keys()
-				])
-			).sort((a, b) => a.localeCompare(b));
-
-			let cumulativeUnresolvedDiff = 0;
-
-			for (const month of sortedMetaMonths) {
-				const mb = mbMap.get(month);
-				const cal = mbcalMap.get(month);
-				const monthUnresolvedDiff = unresolvedBudgetDiffByMonth.get(month) || 0;
-				cumulativeUnresolvedDiff = roundToCent(cumulativeUnresolvedDiff + monthUnresolvedDiff);
-
-				if (!mb && !cal) continue;
-
-				const existing = existingMetadataMap.get(month);
-
-				let income = existing ? existing.income : 0;
-				if (mb && mb.income !== undefined) {
-					income = (mb.income ?? 0) / 1000;
-				}
-
-				let to_be_budgeted = existing ? existing.to_be_budgeted : 0;
-				if (mb) {
-					const val = mb.to_be_budgeted !== undefined ? mb.to_be_budgeted : mb.toBeBudgeted;
-					if (val !== undefined) {
-						to_be_budgeted = roundToCent((val ?? 0) / 1000 - cumulativeUnresolvedDiff);
+				// Detect unconfirmed pending/recent budget edits whose mcb was not part of this partial delta.
+				// A partial non-ack XHR delta cannot tell us whether its monthly_budget_calculations already
+				// reflect those edits, so preserve existing RTA/budgeted/balance/over_spent for >= that month.
+				let earliestUnconfirmedEditMonth: string | null = null;
+				if (!isUndoRedo && source !== 'native_write_ack' && isDelta) {
+					for (const [key, item] of pendingQueueMap.entries()) {
+						if (!confirmedMcbKeys.has(key) && item.month) {
+							if (!earliestUnconfirmedEditMonth || item.month < earliestUnconfirmedEditMonth) {
+								earliestUnconfirmedEditMonth = item.month;
+							}
+						}
+					}
+					for (const edit of this.getActiveRecentEdits(incomingId)) {
+						const key = `${edit.categoryId}_${edit.month}`;
+						if (!confirmedMcbKeys.has(key) && edit.month) {
+							if (!earliestUnconfirmedEditMonth || edit.month < earliestUnconfirmedEditMonth) {
+								earliestUnconfirmedEditMonth = edit.month;
+							}
+						}
 					}
 				}
-				if (cal && cal.available_to_budget !== undefined) {
-					to_be_budgeted = roundToCent(
-						(cal.available_to_budget ?? 0) / 1000 - cumulativeUnresolvedDiff
-					);
+
+				// Map monthly budget calculations by month string
+				const mbcalMap = new Map<string, RawBridgeEntity>();
+				for (const cal of monthlyBudgetCalculations) {
+					const id = cal?.id || cal?.entity_id || cal?.entityId;
+					if (!id || cal.is_tombstone) continue;
+					const month = parseMonthFromId(id);
+					if (month) mbcalMap.set(month, cal);
 				}
 
-				let immediate_income = existing ? existing.immediate_income : undefined;
-				if (cal && cal.immediate_income !== undefined) {
-					immediate_income = (cal.immediate_income ?? 0) / 1000;
+				const mbMap = new Map<string, RawBridgeEntity>();
+				for (const mb of monthlyBudgets) {
+					if (!mb || mb.is_tombstone) continue;
+					let month = '';
+					const mbId = mb.id || mb.entity_id || mb.entityId;
+					if (mbId) {
+						month = parseMonthFromId(mbId);
+					}
+					if (!month && mb.month) {
+						month = mb.month.slice(0, 7) + '-01';
+					}
+					if (month) {
+						mbMap.set(month, mb);
+					}
 				}
 
-				let budgeted = existing ? existing.budgeted : undefined;
-				if (cal && cal.budgeted !== undefined) {
-					budgeted = roundToCent((cal.budgeted ?? 0) / 1000 + monthUnresolvedDiff);
-				}
+				const sortedMetaMonths = Array.from(
+					new Set<string>([
+						...mbcalMap.keys(),
+						...mbMap.keys(),
+						...unresolvedBudgetDiffByMonth.keys()
+					])
+				).sort((a, b) => a.localeCompare(b));
 
-				let cash_outflows = existing ? existing.cash_outflows : undefined;
-				if (cal && cal.cash_outflows !== undefined) {
-					cash_outflows = (cal.cash_outflows ?? 0) / 1000;
-				}
+				let cumulativeUnresolvedDiff = 0;
 
-				let balance = existing ? existing.balance : undefined;
-				if (cal && cal.balance !== undefined) {
-					balance = roundToCent((cal.balance ?? 0) / 1000 + cumulativeUnresolvedDiff);
-				}
+				for (const month of sortedMetaMonths) {
+					const mb = mbMap.get(month);
+					const cal = mbcalMap.get(month);
+					const monthUnresolvedDiff = unresolvedBudgetDiffByMonth.get(month) || 0;
+					cumulativeUnresolvedDiff = roundToCent(cumulativeUnresolvedDiff + monthUnresolvedDiff);
 
-				let over_spent = existing ? existing.over_spent : undefined;
-				if (cal && cal.over_spent !== undefined) {
-					over_spent = (cal.over_spent ?? 0) / 1000;
-				}
+					if (!mb && !cal) continue;
 
-				let available_to_budget = existing ? existing.available_to_budget : undefined;
-				if (cal && cal.available_to_budget !== undefined) {
-					available_to_budget = roundToCent(
-						(cal.available_to_budget ?? 0) / 1000 - cumulativeUnresolvedDiff
-					);
-				}
+					const existing = existingMetadataMap.get(month);
+					const preserveFinancialMeta =
+						Boolean(existing) &&
+						earliestUnconfirmedEditMonth !== null &&
+						month >= earliestUnconfirmedEditMonth;
 
-				let note = existing ? existing.note : null;
-				if (mb && mb.note !== undefined) {
-					note = mb.note || null;
-				}
-				if (!isUndoRedo && pendingMonthNoteMap.has(month)) {
-					note = pendingMonthNoteMap.get(month) ?? null;
-				}
+					let income = existing ? existing.income : 0;
+					if (mb && mb.income !== undefined) {
+						income = (mb.income ?? 0) / 1000;
+					}
 
-				const isDifferent =
-					!existing ||
-					existing.income !== income ||
-					existing.to_be_budgeted !== to_be_budgeted ||
-					existing.immediate_income !== immediate_income ||
-					existing.budgeted !== budgeted ||
-					existing.cash_outflows !== cash_outflows ||
-					existing.balance !== balance ||
-					existing.over_spent !== over_spent ||
-					existing.available_to_budget !== available_to_budget ||
-					existing.note !== note;
+					let to_be_budgeted = existing ? existing.to_be_budgeted : 0;
+					let immediate_income = existing ? existing.immediate_income : undefined;
+					if (cal && cal.immediate_income !== undefined) {
+						immediate_income = (cal.immediate_income ?? 0) / 1000;
+					}
+					let budgeted = existing ? existing.budgeted : undefined;
+					let cash_outflows = existing ? existing.cash_outflows : undefined;
+					if (cal && cal.cash_outflows !== undefined) {
+						cash_outflows = (cal.cash_outflows ?? 0) / 1000;
+					}
+					let balance = existing ? existing.balance : undefined;
+					let over_spent = existing ? existing.over_spent : undefined;
+					let available_to_budget = existing ? existing.available_to_budget : undefined;
 
-				if (isDifferent) {
-					metadataToPut.push({
-						id: `${incomingId}_${month}`,
-						budget_id: incomingId,
-						month,
-						income,
-						to_be_budgeted,
-						immediate_income,
-						budgeted,
-						cash_outflows,
-						balance,
-						over_spent,
-						available_to_budget,
-						note
-					});
+					if (!preserveFinancialMeta) {
+						if (mb) {
+							const val = mb.to_be_budgeted !== undefined ? mb.to_be_budgeted : mb.toBeBudgeted;
+							if (val !== undefined) {
+								to_be_budgeted = roundToCent((val ?? 0) / 1000 - cumulativeUnresolvedDiff);
+							}
+						}
+						if (cal && cal.available_to_budget !== undefined) {
+							to_be_budgeted = roundToCent(
+								(cal.available_to_budget ?? 0) / 1000 - cumulativeUnresolvedDiff
+							);
+						}
+						if (cal && cal.budgeted !== undefined) {
+							budgeted = roundToCent((cal.budgeted ?? 0) / 1000 + monthUnresolvedDiff);
+						}
+						if (cal && cal.balance !== undefined) {
+							balance = roundToCent((cal.balance ?? 0) / 1000 + cumulativeUnresolvedDiff);
+						}
+						if (cal && cal.over_spent !== undefined) {
+							over_spent = (cal.over_spent ?? 0) / 1000;
+						}
+						if (cal && cal.available_to_budget !== undefined) {
+							available_to_budget = roundToCent(
+								(cal.available_to_budget ?? 0) / 1000 - cumulativeUnresolvedDiff
+							);
+						}
+					}
+
+					let note = existing ? existing.note : null;
+					if (mb && mb.note !== undefined) {
+						note = mb.note || null;
+					}
+					if (!isUndoRedo && pendingMonthNoteMap.has(month)) {
+						note = pendingMonthNoteMap.get(month) ?? null;
+					}
+
+					const isDifferent =
+						!existing ||
+						existing.income !== income ||
+						existing.to_be_budgeted !== to_be_budgeted ||
+						existing.immediate_income !== immediate_income ||
+						existing.budgeted !== budgeted ||
+						existing.cash_outflows !== cash_outflows ||
+						existing.balance !== balance ||
+						existing.over_spent !== over_spent ||
+						existing.available_to_budget !== available_to_budget ||
+						existing.note !== note;
+
+					if (isDifferent) {
+						metadataToPut.push({
+							id: `${incomingId}_${month}`,
+							budget_id: incomingId,
+							month,
+							income,
+							to_be_budgeted,
+							immediate_income,
+							budgeted,
+							cash_outflows,
+							balance,
+							over_spent,
+							available_to_budget,
+							note
+						});
+					}
 				}
-			}
-			if (metadataToPut.length > 0) {
-				for (let i = 0; i < metadataToPut.length; i += 1000) {
-					await db.monthly_metadata.bulkPut(metadataToPut.slice(i, i + 1000));
+				if (metadataToPut.length > 0) {
+					for (let i = 0; i < metadataToPut.length; i += 1000) {
+						await db.monthly_metadata.bulkPut(metadataToPut.slice(i, i + 1000));
+					}
+					hasDBChanges = true;
+					changedScopes.metadata = true;
 				}
-				hasDBChanges = true;
 			}
 
 			// ── 5. Transactions (be_transactions) ───────────────────────────────
@@ -2356,6 +2591,7 @@ export class EmberSyncManager {
 						.delete()
 				]);
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 
 			if (txsToPut.length > 0) {
@@ -2363,12 +2599,14 @@ export class EmberSyncManager {
 					await db.transactions.bulkPut(txsToPut.slice(i, i + 1000));
 				}
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 
 			// ── 6. Subtransactions (be_subtransactions) ──────────────────────────
 			if (subTxsToDelete.length > 0) {
 				await db.subtransactions.bulkDelete(subTxsToDelete);
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 
 			if (subTxsToPut.length > 0) {
@@ -2376,6 +2614,7 @@ export class EmberSyncManager {
 					await db.subtransactions.bulkPut(subTxsToPut.slice(i, i + 1000));
 				}
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 
 			// ── 7. Scheduled Transactions (be_scheduled_transactions) ────────────
@@ -2385,10 +2624,12 @@ export class EmberSyncManager {
 					db.scheduled_subtransactions.where('transaction_id').anyOf(schedTxsToDelete).delete()
 				]);
 				hasDBChanges = true;
+				changedScopes.scheduled = true;
 			}
 			if (schedTxsToPut.length > 0) {
 				await db.scheduled_transactions.bulkPut(schedTxsToPut);
 				hasDBChanges = true;
+				changedScopes.scheduled = true;
 			}
 
 			// Clean up any stale records from db.transactions and db.subtransactions if converted to scheduled
@@ -2398,34 +2639,53 @@ export class EmberSyncManager {
 					db.subtransactions.where('transaction_id').anyOf(convertedSchedTxIds).delete()
 				]);
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 
 			// ── 8. Scheduled Subtransactions (be_scheduled_subtransactions) ──────
 			if (schedSubTxsToDelete.length > 0) {
 				await db.scheduled_subtransactions.bulkDelete(schedSubTxsToDelete);
 				hasDBChanges = true;
+				changedScopes.scheduled = true;
 			}
 			if (schedSubTxsToPut.length > 0) {
 				await db.scheduled_subtransactions.bulkPut(schedSubTxsToPut);
 				hasDBChanges = true;
+				changedScopes.scheduled = true;
 			}
 		});
 
 		if (hasDBChanges) {
-			console.debug(
-				`[${getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. Dispatching ynab-db-mutated to Svelte.`
-			);
+			log.debug('ingest.db_transaction_complete', { syncType });
 
 			// Notify budgetRepository (and any other listeners) that DB data changed.
 			// Dexie 4's liveQuery storagemutated event is unreliable in Chrome extension
 			// content scripts, so we dispatch an explicit event after the transaction commits.
 			if (typeof window !== 'undefined') {
-				window.dispatchEvent(new CustomEvent('ynab-db-mutated'));
+				window.dispatchEvent(
+					new CustomEvent('ynab-db-mutated', {
+						detail: {
+							scopes: changedScopes,
+							immediate: source === 'native_write_ack' || isUndoRedoSource
+						}
+					})
+				);
 			}
 		} else {
-			console.debug(
-				`[${getTimestamp()}] [Advanced Plan Ingest] DB transaction complete for syncType=${syncType}. No changes detected. Skipping event dispatch.`
-			);
+			log.debug('ingest.db_transaction_no_changes', { syncType });
+		}
+
+		const ingestMs = performance.now() - ingestStart;
+		const scaleMeta = {
+			syncType: String(syncType),
+			cats: bucketCount(subcategories.length || budgetRepository.categories.length, [50, 150]),
+			txns: bucketCount(transactions.length, [1000, 10000]),
+			months: bucketCount(budgetRepository.allMonths.length, [12, 36])
+		};
+		if (syncType === 'bootstrap' || syncType === 'backfill') {
+			log.metric('perf.initial_hydrate_ms', ingestMs, scaleMeta);
+		} else {
+			log.metric('perf.delta_sync_ms', ingestMs, scaleMeta);
 		}
 
 		// Refresh sync manager queue length if budget switch occurred or undo/redo cleared queued items

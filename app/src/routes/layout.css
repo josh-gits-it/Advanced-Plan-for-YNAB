@@ -110,7 +110,7 @@
 	--bg-cards-container: rgba(2, 6, 23, 0.3);
 	--bg-card: rgba(2, 6, 23, 0.2);
 	--border-card: var(--ynab-separator-standard, #1e293b);
-	--bg-row-hover: var(--fillHover, rgba(26, 34, 56, 0.6));
+	--bg-row-hover: color-mix(in srgb, var(--ynab-color-accent) 8%, transparent);
 
 	--bg-current-month: #12162a;
 	--bg-odd-month: #0d1324;
@@ -127,7 +127,11 @@
 	--bg-cell-odd: rgba(15, 23, 42, 0.15);
 
 	--bg-sticky-cat: var(--ynab-bg-table-row, #080b12);
-	--bg-sticky-cat-hover: var(--ynab-bg-table-row-selected, #131929);
+	--bg-sticky-cat-hover: color-mix(
+		in srgb,
+		var(--ynab-color-accent) 8%,
+		var(--ynab-bg-table-row, #080b12)
+	);
 	--bg-sticky-cat-selected: var(--ynab-bg-table-row-selected, #12162a);
 	--bg-sticky-cat-selected-hover: var(--ynab-bg-table-row-selected, #171d32);
 
@@ -251,7 +255,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) {
 	--bg-cards-container: #ffffff;
 	--bg-card: #ffffff;
 	--border-card: var(--ynab-separator-standard, #e2e8f0);
-	--bg-row-hover: var(--fillHover, rgba(99, 102, 241, 0.05));
+	--bg-row-hover: color-mix(in srgb, var(--ynab-color-accent) 5%, transparent);
 
 	--bg-current-month: #e8ebf5;
 	--bg-odd-month: #f4f5f7;
@@ -268,7 +272,11 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) {
 	--bg-cell-odd: rgba(0, 0, 0, 0.02);
 
 	--bg-sticky-cat: var(--ynab-bg-table-row, #ffffff);
-	--bg-sticky-cat-hover: var(--ynab-bg-table-row-selected, #f7f7fe);
+	--bg-sticky-cat-hover: color-mix(
+		in srgb,
+		var(--ynab-color-accent) 5%,
+		var(--ynab-bg-table-row, #ffffff)
+	);
 	--bg-sticky-cat-selected: var(--ynab-bg-table-row-selected, #e8ebf5);
 	--bg-sticky-cat-selected-hover: var(--ynab-bg-table-row-selected, #e1e4f5);
 

@@ -333,3 +333,99 @@ describe('budgetRepository.optimisticSnoozeUpdate and ensureMonthLoaded', () => 
 		expect(mockMonthlyBudgetsEquals).toHaveBeenCalledTimes(3);
 	});
 });
+
+describe('budgetRepository.optimisticUpdate overspending & immutability', () => {
+	beforeEach(() => {
+		budgetRepository.clearInMemoryState();
+		mockEmberSync.activeBudgetId = 'budget-A';
+	});
+
+	it('updates meta.over_spent and prevents future RTA inflation on cash overspending, while credit overspending increases future RTA', () => {
+		const untouchedRow: MonthlyBudget = {
+			category_id: 'cat-other',
+			budget_id: 'budget-A',
+			month: '2026-11-01',
+			budgeted: 50,
+			activity: 0,
+			balance: 50
+		};
+		const cashRowNov: MonthlyBudget = {
+			category_id: 'cat-cash',
+			budget_id: 'budget-A',
+			month: '2026-11-01',
+			budgeted: 100,
+			activity: -100,
+			balance: 0,
+			cash_outflows: -100,
+			credit_outflows: 0
+		};
+		const creditRowNov: MonthlyBudget = {
+			category_id: 'cat-credit',
+			budget_id: 'budget-A',
+			month: '2026-11-01',
+			budgeted: 100,
+			activity: -100,
+			balance: 0,
+			cash_outflows: 0,
+			credit_outflows: -100
+		};
+
+		budgetRepository._allMonths = ['2026-11-01', '2026-12-01'];
+		budgetRepository._monthlyBudgets = [untouchedRow, cashRowNov, creditRowNov];
+		budgetRepository._monthlyMetadataList = [
+			{
+				id: 'budget-A_2026-11-01',
+				budget_id: 'budget-A',
+				month: '2026-11-01',
+				income: 700,
+				budgeted: 250,
+				to_be_budgeted: 500,
+				available_to_budget: 500,
+				over_spent: 0
+			},
+			{
+				id: 'budget-A_2026-12-01',
+				budget_id: 'budget-A',
+				month: '2026-12-01',
+				income: 0,
+				budgeted: 0,
+				to_be_budgeted: 500,
+				available_to_budget: 500,
+				over_spent: 0
+			}
+		];
+
+		// Reduce cash-spent category from 100 -> 0: creates $100 cash overspending in Nov
+		budgetRepository.optimisticUpdate('cat-cash', '2026-11-01', 0);
+
+		const novMetaAfterCash = budgetRepository.monthlyMetadataList.find(
+			(m) => m.month === '2026-11-01'
+		)!;
+		const decMetaAfterCash = budgetRepository.monthlyMetadataList.find(
+			(m) => m.month === '2026-12-01'
+		)!;
+		expect(novMetaAfterCash.available_to_budget).toBe(600);
+		expect(novMetaAfterCash.over_spent).toBe(-100);
+		// Dec RTA must remain 500 because cash overspending in Nov offsets the freed $100
+		expect(decMetaAfterCash.available_to_budget).toBe(500);
+		expect(decMetaAfterCash.to_be_budgeted).toBe(500);
+		// Untouched category row keeps exact object reference identity
+		expect(budgetRepository.monthlyBudgets[0]).toBe(untouchedRow);
+		expect(budgetRepository.monthlyBudgets[1]).not.toBe(cashRowNov);
+
+		// Reduce credit-spent category from 100 -> 0: creates $100 credit overspending (CC debt, NOT cash overspending)
+		budgetRepository.optimisticUpdate('cat-credit', '2026-11-01', 0);
+
+		const novMetaAfterCredit = budgetRepository.monthlyMetadataList.find(
+			(m) => m.month === '2026-11-01'
+		)!;
+		const decMetaAfterCredit = budgetRepository.monthlyMetadataList.find(
+			(m) => m.month === '2026-12-01'
+		)!;
+		expect(novMetaAfterCredit.available_to_budget).toBe(700);
+		expect(novMetaAfterCredit.over_spent).toBe(-100);
+		// Dec RTA increases by $100 because credit overspending becomes debt, not cash overspending
+		expect(decMetaAfterCredit.available_to_budget).toBe(600);
+		expect(decMetaAfterCredit.to_be_budgeted).toBe(600);
+	});
+});

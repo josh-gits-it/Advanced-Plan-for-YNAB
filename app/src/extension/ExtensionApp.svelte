@@ -2,7 +2,10 @@
 	import '../routes/layout.css';
 	import Page from '../routes/+page.svelte';
 	import { setEmberSyncMode } from '$lib/services/budgetRepository.svelte';
+	import { createLogger } from '$lib/services/logger';
 	import { onMount } from 'svelte';
+
+	const log = createLogger('app');
 
 	// Enable Ember Sync Mode when running inside the extension
 	setEmberSyncMode(true);
@@ -58,5 +61,33 @@
 		position: relative;
 	"
 >
-	<Page />
+	<svelte:boundary onerror={(err) => log.error('ui.boundary_crash', err)}>
+		<Page />
+		{#snippet failed(_error, reset)}
+			<div
+				class="flex h-full w-full items-center justify-center p-6"
+				style="background-color: var(--ynab-color-background, var(--backgroundPrimary)); color: var(--ynab-color-text-primary, var(--labelPrimary));"
+			>
+				<div
+					class="flex max-w-md flex-col gap-3 rounded-xl border p-5"
+					style="background-color: var(--ynab-color-surface); border-color: var(--ynab-border-default);"
+				>
+					<h2 class="text-sm font-bold">Advanced Plan encountered an unexpected error</h2>
+					<p class="text-xs" style="color: var(--ynab-color-text-secondary);">
+						The error was recorded in your local diagnostics log. YNAB data remains safe.
+					</p>
+					<div>
+						<button
+							type="button"
+							onclick={reset}
+							class="cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold text-white"
+							style="background-color: var(--ynab-color-accent);"
+						>
+							Retry
+						</button>
+					</div>
+				</div>
+			</div>
+		{/snippet}
+	</svelte:boundary>
 </div>

@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { createLogger } from '$lib/services/logger';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
 	import type { Category } from '$lib/db';
+
+	const log = createLogger('AddCategoryModal');
 
 	interface Props {
 		groupId: string;
@@ -96,7 +99,7 @@
 				onCreated?.(createdCat);
 			})
 			.catch((err) => {
-				console.error('[AddCategoryModal] Error creating category:', err);
+				log.error('category.create_failed', err);
 			})
 			.finally(() => {
 				isSubmitting = false;

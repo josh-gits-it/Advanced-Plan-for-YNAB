@@ -3,9 +3,12 @@
 	import { db } from '$lib/db';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { emberSync } from '$lib/services/emberSync.svelte';
+	import { createLogger } from '$lib/services/logger';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
 	import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
 	import { formatCurrencyWithSymbol, getTodayDateStr } from '$lib/utils';
+
+	const log = createLogger('RecentMovesModal');
 
 	interface Props {
 		sessionStartTime: number;
@@ -89,7 +92,7 @@
 			});
 			categoryNameMap = maps;
 		} catch (e: unknown) {
-			console.error('[RecentMovesModal] Error loading category names:', e);
+			log.error('recent_moves.load_categories_failed', e);
 		}
 	}
 
@@ -362,7 +365,7 @@
 
 			onClose();
 		} catch (e: unknown) {
-			console.error('[RecentMovesModal] Error reverting money movement:', e);
+			log.error('recent_moves.revert_failed', e);
 		} finally {
 			isReverting = false;
 		}

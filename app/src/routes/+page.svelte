@@ -26,6 +26,7 @@
 	} from '$lib/utils';
 
 	import { emberSync } from '$lib/services/emberSync.svelte';
+	import { createLogger } from '$lib/services/logger';
 	import { subscribeBridgeMessage, type BridgeMessageDetail } from '$lib/services/bridgeBus';
 	import GoalProgressBar from '$lib/components/GoalProgressBar.svelte';
 	import BudgetCell from '$lib/components/BudgetCell.svelte';
@@ -33,6 +34,8 @@
 	import MoveMoneyModal from '$lib/components/MoveMoneyModal.svelte';
 	import EditCategoryModal from '$lib/components/EditCategoryModal.svelte';
 	import AddCategoryModal from '$lib/components/AddCategoryModal.svelte';
+
+	const log = createLogger('budgetPage');
 	import ActivityModal from '$lib/components/ActivityModal.svelte';
 	import SettingsModal from '$lib/components/SettingsModal.svelte';
 	import ReadyToAssignBanner from '$lib/components/ReadyToAssignBanner.svelte';
@@ -233,7 +236,7 @@
 		lastProgrammaticScrollLeft = targetScrollLeft;
 
 		if (behavior === 'smooth') {
-			animateScroll(tableScrollContainer, targetScrollLeft, 1000);
+			animateScroll(tableScrollContainer, targetScrollLeft, 280);
 		} else {
 			cancelScrollAnimation();
 			isTransitioningView = true;
@@ -615,6 +618,10 @@
 
 	let allMonths = $derived(budgetRepository.allMonths);
 	let isInitialLoading = $state(true);
+	let isExtensionUpdateBannerDismissed = $state(false);
+	let showExtensionUpdateBanner = $derived(
+		emberSync.extensionUpdateRequired && !isExtensionUpdateBannerDismissed
+	);
 
 	// Month Picker dropdown popup state
 	let showMonthPicker = $state(false);
@@ -1353,7 +1360,7 @@
 
 	// Create a Svelte 5 Tween for the inspector column width
 	const animatedInspectorWidth = new Tween(0, {
-		duration: 1000,
+		duration: 220,
 		easing: cubicOut
 	});
 
@@ -1469,8 +1476,7 @@
 
 		if (Math.abs(currentScroll - finalTarget) > 2) {
 			isTransitioningView = true;
-			// Slowly ease to the target over 800ms
-			animateScroll(tableScrollContainer, finalTarget, 800);
+			animateScroll(tableScrollContainer, finalTarget, 300);
 		}
 	}
 
@@ -1529,7 +1535,7 @@
 				inspectorMonth = selectedMonth;
 				inspectorCategoryIds = new Set(selectedCategoryIds);
 				inspectorGroupId = selectedGroupId;
-				const duration = isMobileMode ? 0 : 1000;
+				const duration = isMobileMode ? 0 : 220;
 
 				if (isMobileMode) {
 					// Instantly set width on mobile synchronously to avoid layout thrashing and flashing
@@ -1544,7 +1550,7 @@
 					}, 50);
 				}
 			} else {
-				const duration = isMobileMode ? 0 : 1000;
+				const duration = isMobileMode ? 0 : 220;
 				isTransitioningView = true;
 
 				// Smoothly scroll to keep the anchor month centered as the inspector closes
@@ -1602,8 +1608,8 @@
 		const activeMonth = debouncedAnchorMonthStr;
 		const anchorIdx = allMonths.indexOf(activeMonth);
 
-		// Load up to 5x what's visible, capped at 21 months (or 25 months on mobile to avoid query thrashing)
-		const targetSize = viewMonthsCount === 1 ? 25 : Math.min(21, 5 * viewMonthsCount);
+		// Load a tight horizontal buffer around the viewport to keep rendered DOM cell count small
+		const targetSize = viewMonthsCount === 1 ? 13 : Math.min(11, viewMonthsCount + 4);
 		const maxAvailableSize = Math.min(allMonths.length, targetSize);
 
 		if (anchorIdx === -1) {
@@ -1621,7 +1627,7 @@
 				loadedMonths.length > 0 ? allMonths.indexOf(loadedMonths[loadedMonths.length - 1]) : -1;
 
 			// Re-center if layout width changed, range is uninitialized, or anchor is too close to boundaries
-			const edgeBuffer = Math.max(3, viewMonthsCount);
+			const edgeBuffer = Math.max(2, Math.min(3, viewMonthsCount));
 			const needsReCenter =
 				loadedMonths.length !== maxAvailableSize ||
 				currentStartIdx === -1 ||
@@ -2078,6 +2084,26 @@
 	});
 
 	// 3. Derived Grid Data Structure (flattens category groups & rows)
+	const emptyGridBudgetCache = new Map<string, MonthlyBudget>();
+
+	function getStableGridBudget(categoryId: string, month: string): MonthlyBudget {
+		const key = `${categoryId}_${month}`;
+		const found = budgetLookupMap.get(key);
+		if (found) return found;
+		let placeholder = emptyGridBudgetCache.get(key);
+		if (!placeholder) {
+			placeholder = {
+				category_id: categoryId,
+				month,
+				budgeted: 0,
+				activity: 0,
+				balance: 0
+			};
+			emptyGridBudgetCache.set(key, placeholder);
+		}
+		return placeholder;
+	}
+
 	let gridData = $derived.by(() => {
 		if (groups.length === 0) return [];
 
@@ -2114,14 +2140,7 @@
 					const rowBudgets: Record<string, MonthlyBudget> = {};
 
 					for (const m of visibleMonths) {
-						const found = budgetLookupMap.get(`${c.category_id}_${m}`);
-						rowBudgets[m] = found || {
-							category_id: c.category_id,
-							month: m,
-							budgeted: 0,
-							activity: 0,
-							balance: 0
-						};
+						rowBudgets[m] = getStableGridBudget(c.category_id, m);
 					}
 
 					return {
@@ -2148,14 +2167,7 @@
 				const rowBudgets: Record<string, MonthlyBudget> = {};
 
 				for (const m of visibleMonths) {
-					const found = budgetLookupMap.get(`${c.category_id}_${m}`);
-					rowBudgets[m] = found || {
-						category_id: c.category_id,
-						month: m,
-						budgeted: 0,
-						activity: 0,
-						balance: 0
-					};
+					rowBudgets[m] = getStableGridBudget(c.category_id, m);
 				}
 
 				return {
@@ -2513,11 +2525,6 @@
 			};
 		}
 
-		// console.log('--- RTA DEBUG ---');
-		// console.log('currentMonthIdx:', currentMonthIdx, 'currentMonthStr:', currentMonthStr);
-		// console.log('availableToBudgetMap:', availableToBudgetMap);
-		// console.log('breakdowns:', breakdowns);
-
 		return breakdowns;
 	});
 
@@ -2578,9 +2585,7 @@
 					// 2. Budget switch detection - prefer budget_version.id (version UUID) to match URL and IndexedDB
 					const incomingBudgetId = budget_version.id || budget_version.budget_id;
 					if (incomingBudgetId && emberSync.activeBudgetId !== incomingBudgetId) {
-						console.warn(
-							`[Advanced Plan] Budget switch detected in getInitialUserData: ${emberSync.activeBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`
-						);
+						log.debug('budget_switch_initial_user_data');
 						await emberSync.switchActiveBudget(incomingBudgetId, {
 							requestFreshData: false,
 							setLoadingStatus: false
@@ -2591,9 +2596,7 @@
 				const data = payload as { budgetId?: string } | undefined;
 				const budgetId = data?.budgetId;
 				if (budgetId && emberSync.activeBudgetId !== budgetId) {
-					console.warn(
-						`[Advanced Plan] BUDGET_SWITCH_STARTING in +page.svelte: switching to ${budgetId}`
-					);
+					log.debug('budget_switch_starting');
 					await emberSync.switchActiveBudget(budgetId);
 				}
 			}
@@ -2617,7 +2620,6 @@
 						const targetHref = `/${budgetId}/budget/${newMonthParam}`;
 						if (planLink.getAttribute('href') !== targetHref) {
 							planLink.setAttribute('href', targetHref);
-							// console.log(`[Advanced Plan] Updated native Plan link href to match Multi-Month anchor month: ${targetHref}`);
 						}
 						// Synchronize the browser's address bar path and hash as we scroll/navigate months
 						const targetHrefWithHash = `${targetHref}#advanced`;
@@ -2854,7 +2856,9 @@
 			if (requestSeq !== rtaInflowRequestSeq) return;
 			rtaPopupTransactions = combinedRta;
 		} catch (err) {
-			console.warn('[Advanced Plan] Failed to load RTA inflow transactions:', err);
+			log.warn('rta_inflow_query_failed', {
+				reason: err instanceof Error ? err.message : String(err)
+			});
 		} finally {
 			if (requestSeq === rtaInflowRequestSeq) {
 				rtaPopupLoading = false;
@@ -3127,7 +3131,6 @@
 		selectedMonth = month;
 		selectedCategoryIds = new Set([categoryId]);
 		selectedGroupId = null;
-		// console.log('handleCellFocus assign selection:', { categoryId, month, selectedMonth, selectedCategoryIds: Array.from(selectedCategoryIds), hasCat: selectedCategoryIds.has(categoryId) });
 		anchorMonthStr = month;
 		targetInput.select();
 		// Defer scrolling to match the deferred width tween and avoid initial render lag
@@ -3221,12 +3224,10 @@
 		} else if (['+', '-', '*', '/'].includes(event.key)) {
 			const opKey = event.key;
 			const currentVal = input.value;
-			const isEmptyOrFullySelected =
-				currentVal.trim() === '' ||
-				(input.selectionStart === 0 && input.selectionEnd === currentVal.length);
+			const isEmpty = currentVal.trim() === '';
 
-			// Allow native '-' entry for negative numbers when the input is empty or fully selected
-			if (opKey === '-' && isEmptyOrFullySelected) {
+			// Allow native '-' entry for negative numbers only when the input is empty
+			if (opKey === '-' && isEmpty) {
 				return;
 			}
 
@@ -3584,7 +3585,9 @@
 				if (requestSeq !== txModalRequestSeq) return;
 				modalTransactions = results;
 			} catch (err) {
-				console.warn('[Advanced Plan] IndexedDB uncategorized transaction query failed:', err);
+				log.warn('uncat_tx_query_failed', {
+					reason: err instanceof Error ? err.message : String(err)
+				});
 			}
 
 			if (requestSeq !== txModalRequestSeq) return;
@@ -3793,7 +3796,9 @@
 			if (requestSeq !== txModalRequestSeq) return;
 			modalTransactions = results;
 		} catch (err) {
-			console.warn('[Advanced Plan] IndexedDB transaction query failed:', err);
+			log.warn('tx_query_failed', {
+				reason: err instanceof Error ? err.message : String(err)
+			});
 		}
 
 		if (requestSeq !== txModalRequestSeq) return;
@@ -3821,7 +3826,9 @@
 				window.location.origin
 			);
 		} catch (err) {
-			console.warn('[Advanced Plan] Failed to post navigation message:', err);
+			log.warn('post_nav_message_failed', {
+				reason: err instanceof Error ? err.message : String(err)
+			});
 		}
 	}
 
@@ -3898,24 +3905,94 @@
 		return settingsMap;
 	});
 
+	const cellTargetStatusMemo = new Map<
+		string,
+		{
+			catSig: string;
+			visibleKey: string;
+			results: Map<string, ReturnType<typeof computeCellTargetStatusEngine>>;
+		}
+	>();
+
+	function buildCategoryTargetSignature(
+		category: Category,
+		groupTargetType: string,
+		monthsToScan: string[]
+	): string {
+		const parts: string[] = [
+			category.goal_type ?? '',
+			String(category.goal_target ?? ''),
+			category.goal_creation_month ?? '',
+			category.goal_created_on ?? '',
+			category.goal_target_month ?? '',
+			category.goal_needs_whole_amount ? '1' : '0',
+			String(category.goal_cadence ?? ''),
+			String(category.goal_cadence_frequency ?? ''),
+			String(category.goal_day ?? ''),
+			category.type ?? '',
+			groupTargetType
+		];
+		for (const m of monthsToScan) {
+			const b = budgetLookupMap.get(`${category.category_id}_${m}`) as
+				| (MonthlyBudget & { _scheduledAdjusted?: boolean })
+				| undefined;
+			if (!b) continue;
+			parts.push(
+				`${m}:${b.budgeted},${b.activity},${b.balance},${b.goal_under_funded ?? ''},${b.goal_overall_left ?? ''},${b.goal_percentage_complete ?? ''},${b.goal_target ?? ''},${b.goal_overall_funded ?? ''},${b.goal_snoozed_at ?? ''},${b._scheduledAdjusted ? 1 : 0}`
+			);
+		}
+		return parts.join('|');
+	}
+
 	let cellTargetStatusMap = $derived.by(() => {
 		const map = new Map<string, ReturnType<typeof computeCellTargetStatusEngine>>();
+		const visibleKey = visibleMonths.join(',');
+
 		for (const group of gridData) {
+			if (isGroupCollapsed(group.group.group_id)) continue;
+			const groupTargetType =
+				groupCompanionSettingsMap.get(group.group.group_id)?.groupTargetType ?? '';
+
 			for (const row of group.rows) {
+				const cat = row.category;
+				const needsCycleHistory = Boolean(cat.goal_type || cat.type === 'creditCardPayment');
+				const monthsToScan = needsCycleHistory ? allMonths : visibleMonths;
+				const catSig = buildCategoryTargetSignature(cat, groupTargetType, monthsToScan);
+				const cached = cellTargetStatusMemo.get(cat.category_id);
+
+				if (cached && cached.catSig === catSig && cached.visibleKey === visibleKey) {
+					for (const [k, v] of cached.results) {
+						map.set(k, v);
+					}
+					continue;
+				}
+
+				const results = new Map<string, ReturnType<typeof computeCellTargetStatusEngine>>();
 				for (const mStr of visibleMonths) {
-					map.set(
-						`${row.category.category_id}_${mStr}`,
-						computeCellTargetStatusEngine(
-							row.category,
-							mStr,
-							categories,
-							budgetLookupMap,
-							groupCompanionSettingsMap
-						)
+					const key = `${cat.category_id}_${mStr}`;
+					const status = computeCellTargetStatusEngine(
+						cat,
+						mStr,
+						categories,
+						budgetLookupMap,
+						groupCompanionSettingsMap
 					);
+					results.set(key, status);
+					map.set(key, status);
+				}
+				cellTargetStatusMemo.set(cat.category_id, { catSig, visibleKey, results });
+			}
+		}
+
+		if (cellTargetStatusMemo.size > categories.length + 50) {
+			const activeIds = new Set(categories.map((c) => c.category_id));
+			for (const cachedId of cellTargetStatusMemo.keys()) {
+				if (!activeIds.has(cachedId)) {
+					cellTargetStatusMemo.delete(cachedId);
 				}
 			}
 		}
+
 		return map;
 	});
 
@@ -4800,47 +4877,85 @@
 	}}
 >
 	<!-- MAIN BUDGET SPREADSHEET GRID HEADER -->
-	<BudgetHeaderToolbar
-		{anchorMonthStr}
-		{currentMonthStr}
-		{allMonths}
-		{showMonthPicker}
-		{pickerYear}
-		{minPickerYear}
-		{maxPickerYear}
-		{scrubberMax}
-		{sliderValue}
-		{isHoveringSlider}
-		{hoveredMonthVal}
-		{hoverTooltipX}
-		{canUndo}
-		{canRedo}
-		onStepMonth={(delta) => stepMonth(delta)}
-		onToggleMonthPicker={toggleMonthPicker}
-		onPrevPickerYear={prevPickerYear}
-		onNextPickerYear={nextPickerYear}
-		onSelectMonth={(mStr) => selectMonth(mStr)}
-		onJumpToToday={jumpToCurrentMonth}
-		onSliderMouseMove={handleSliderMouseMove}
-		onSliderMouseEnter={() => (isHoveringSlider = true)}
-		onSliderMouseLeave={() => {
-			isHoveringSlider = false;
-			hoveredMonthVal = null;
-		}}
-		onSliderInput={(val) => {
-			const targetMonth = allMonths[val];
-			anchorMonthStr = targetMonth;
-			if (selectedMonth) {
-				selectedMonth = targetMonth;
-			}
-			budgetRepository.ensureMonthLoaded(targetMonth);
-			scrollToMonth(targetMonth, 'auto');
-		}}
-		onUndo={undo}
-		onRedo={redo}
-		onTriggerRecentMoves={triggerRecentMoves}
-		onOpenSettings={() => (showSettingsModal = true)}
-	/>
+	<div class="flex flex-col">
+		{#if showExtensionUpdateBanner}
+			<div
+				class="ap-ext-update-banner flex items-center justify-between gap-3 border-b px-6 py-2 text-xs font-medium"
+				role="status"
+				aria-live="polite"
+			>
+				<div class="flex min-w-0 items-center gap-2.5">
+					<span
+						class="ap-ext-update-icon flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
+					>
+						<RefreshCw class="h-3.5 w-3.5" />
+					</span>
+					<span class="truncate">
+						Advanced Plan for YNAB was updated. Refresh this page to load the latest version.
+					</span>
+				</div>
+				<div class="flex shrink-0 items-center gap-2">
+					<button
+						type="button"
+						class="ap-ext-update-refresh-btn cursor-pointer rounded-md px-3 py-1 text-xs font-bold transition hover:opacity-90"
+						onclick={() => window.location.reload()}
+					>
+						Refresh Now
+					</button>
+					<button
+						type="button"
+						class="ap-ext-update-dismiss-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition"
+						aria-label="Dismiss update banner"
+						onclick={() => (isExtensionUpdateBannerDismissed = true)}
+					>
+						<X class="h-3.5 w-3.5" />
+					</button>
+				</div>
+			</div>
+		{/if}
+
+		<BudgetHeaderToolbar
+			{anchorMonthStr}
+			{currentMonthStr}
+			{allMonths}
+			{showMonthPicker}
+			{pickerYear}
+			{minPickerYear}
+			{maxPickerYear}
+			{scrubberMax}
+			{sliderValue}
+			{isHoveringSlider}
+			{hoveredMonthVal}
+			{hoverTooltipX}
+			{canUndo}
+			{canRedo}
+			onStepMonth={(delta) => stepMonth(delta)}
+			onToggleMonthPicker={toggleMonthPicker}
+			onPrevPickerYear={prevPickerYear}
+			onNextPickerYear={nextPickerYear}
+			onSelectMonth={(mStr) => selectMonth(mStr)}
+			onJumpToToday={jumpToCurrentMonth}
+			onSliderMouseMove={handleSliderMouseMove}
+			onSliderMouseEnter={() => (isHoveringSlider = true)}
+			onSliderMouseLeave={() => {
+				isHoveringSlider = false;
+				hoveredMonthVal = null;
+			}}
+			onSliderInput={(val) => {
+				const targetMonth = allMonths[val];
+				anchorMonthStr = targetMonth;
+				if (selectedMonth) {
+					selectedMonth = targetMonth;
+				}
+				budgetRepository.ensureMonthLoaded(targetMonth);
+				scrollToMonth(targetMonth, 'auto');
+			}}
+			onUndo={undo}
+			onRedo={redo}
+			onTriggerRecentMoves={triggerRecentMoves}
+			onOpenSettings={() => (showSettingsModal = true)}
+		/>
+	</div>
 
 	<!-- Horizontal Budget Grid Table Wrapper -->
 	<div class="relative h-full w-full overflow-hidden">
@@ -4863,7 +4978,8 @@
 			>
 				<table
 					class="w-full table-fixed border-separate border-spacing-0 text-left"
-					style="min-width: {visibleMonths.length * animatedMonthWidth.current +
+					style="--ap-month-width: {animatedMonthWidth.current}px; min-width: {visibleMonths.length *
+						animatedMonthWidth.current +
 						categoryColumnWidth +
 						(inspectorMonth ? activeInspectorWidth : 0)}px;"
 				>
@@ -6212,7 +6328,6 @@
 															{tStatus}
 															{budget}
 															isSnoozed={!!budget?.goal_snoozed_at}
-															width={animatedMonthWidth.current}
 															category={row.category}
 														/>
 													{/if}
@@ -6580,3 +6695,59 @@
 		/>
 	{/if}
 </div>
+
+<style>
+	.ap-ext-update-banner {
+		background-color: color-mix(in srgb, var(--ynab-color-accent) 12%, var(--ynab-color-surface));
+		border-color: var(--ynab-border-default);
+		color: var(--ynab-color-text-primary);
+	}
+
+	.ap-ext-update-icon {
+		background-color: color-mix(in srgb, var(--ynab-color-accent) 18%, transparent);
+		color: var(--ynab-color-accent);
+	}
+
+	.ap-ext-update-refresh-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		padding: 0.375rem 0.75rem;
+		border-radius: 0.375rem;
+		line-height: 1.25;
+		font-size: 0.75rem;
+		font-weight: 700;
+		white-space: nowrap;
+		background-color: var(--buttonPrimaryBg, var(--ynab-color-accent));
+		color: var(--buttonPrimaryLabel, #ffffff);
+		border: none;
+		cursor: pointer;
+		transition:
+			background-color 150ms ease,
+			opacity 150ms ease;
+	}
+
+	.ap-ext-update-refresh-btn:hover {
+		background-color: var(--buttonPrimaryHoverBg, var(--ynab-color-accent));
+		opacity: 0.92;
+	}
+
+	.ap-ext-update-dismiss-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 1.75rem;
+		height: 1.75rem;
+		padding: 0;
+		border-radius: 0.375rem;
+		background-color: transparent;
+		color: var(--ynab-color-text-secondary);
+		border: none;
+		cursor: pointer;
+	}
+
+	.ap-ext-update-dismiss-btn:hover {
+		background-color: color-mix(in srgb, var(--ynab-color-text-secondary) 14%, transparent);
+		color: var(--ynab-color-text-primary);
+	}
+</style>

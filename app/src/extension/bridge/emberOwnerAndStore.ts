@@ -1,5 +1,9 @@
 // app/src/extension/bridge/emberOwnerAndStore.ts
 
+import { createBridgeLogger } from './bridgeLogger';
+
+const bridgeLog = createBridgeLogger('ownerAndStore');
+
 export const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 
 export interface BridgeOutboundMessage {
@@ -100,10 +104,9 @@ export function extractActiveUserIdFromDOM(): string {
 			}
 		}
 	} catch (e) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse ynab_client_constants:`,
-			e
-		);
+		bridgeLog.warn('parse_client_constants_failed', {
+			reason: getErrorMessage(e)
+		});
 	}
 	return '';
 }
@@ -210,10 +213,9 @@ export function getWebpackRequire(): any {
 			]);
 		}
 	} catch (e) {
-		console.warn(
-			`[${getTimestamp()}] [Advanced Plan Bridge] Could not capture webpack require:`,
-			e
-		);
+		bridgeLog.warn('capture_webpack_require_failed', {
+			reason: getErrorMessage(e)
+		});
 	}
 	return cachedWebpackRequire;
 }
