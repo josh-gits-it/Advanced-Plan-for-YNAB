@@ -1,0 +1,262 @@
+import { describe, expect, it } from 'vitest';
+import {
+	computeAccountReconcileSummaryFromEntities,
+	isLoanAccountType
+} from '../../extension/bridge/reconcileSummary';
+
+describe('isLoanAccountType', () => {
+	it('identifies mortgage, loan, and debt account types while excluding credit cards and lines of credit', () => {
+		expect(isLoanAccountType('Mortgage')).toBe(true);
+		expect(isLoanAccountType('autoLoan')).toBe(true);
+		expect(isLoanAccountType('student_loan')).toBe(true);
+		expect(isLoanAccountType('personalLoan')).toBe(true);
+		expect(isLoanAccountType('medicalDebt')).toBe(true);
+		expect(isLoanAccountType('otherDebt')).toBe(true);
+
+		expect(isLoanAccountType('Checking')).toBe(false);
+		expect(isLoanAccountType('Savings')).toBe(false);
+		expect(isLoanAccountType('CreditCard')).toBe(false);
+		expect(isLoanAccountType('credit_card')).toBe(false);
+		expect(isLoanAccountType('lineOfCredit')).toBe(false);
+		expect(isLoanAccountType('OtherAsset')).toBe(false);
+	});
+});
+
+describe('computeAccountReconcileSummaryFromEntities', () => {
+	it('counts cleared-unreconciled, uncleared, and unapproved transactions while ignoring reconciled, pending, and tombstoned rows', () => {
+		const accounts = [
+			{
+				id: 'acc-1',
+				accountName: 'Checking',
+				onBudget: true,
+				isClosed: false,
+				accountType: 'Checking',
+				sortableIndex: 1
+			}
+		];
+		const accountCalculations = [
+			{
+				id: 'ac/acc-1',
+				entitiesAccountId: 'acc-1',
+				clearedBalance: 125000
+			}
+		];
+		const transactions = [
+			// Cleared, unreconciled, approved (plain string) -> counts
+			{ id: 't1', accountId: 'acc-1', cleared: 'Cleared', accepted: true, source: 'Imported' },
+			// Cleared via Ember method getter, unreconciled, approved -> counts
+			{
+				id: 't2',
+				accountId: 'acc-1',
+				isCleared: () => true,
+				isReconciled: () => false,
+				isUncleared: () => false,
+				accepted: true
+			},
+			// Cleared, unreconciled, unapproved -> counts in unapprovedCount ONLY, NOT clearedUnreconciledCount
+			{ id: 't3', accountId: 'acc-1', cleared: 'Cleared', accepted: false },
+			// Reconciled via Ember method getter -> ignored from clearedUnreconciledCount
+			{
+				id: 't4',
+				accountId: 'acc-1',
+				cleared: 'Reconciled',
+				isReconciled: () => true,
+				accepted: true
+			},
+			// Uncleared via Ember method getter -> counts in unclearedCount
+			{
+				id: 't5',
+				accountId: 'acc-1',
+				isCleared: () => false,
+				isReconciled: () => false,
+				isUncleared: () => true,
+				accepted: true
+			},
+			// Internal shadow/pending import sources -> ignored completely
+			{ id: 't6', accountId: 'acc-1', cleared: 'Cleared', accepted: false, source: 'Pending' },
+			{
+				id: 't7',
+				accountId: 'acc-1',
+				cleared: 'Cleared',
+				accepted: true,
+				source: 'matched_import'
+			},
+			{
+				id: 't8',
+				accountId: 'acc-1',
+				cleared: 'Uncleared',
+				accepted: false,
+				source: 'matched_pending'
+			},
+			{
+				id: 't9',
+				accountId: 'acc-1',
+				cleared: 'Cleared',
+				accepted: false,
+				source: 'raw_import'
+			},
+			// Tombstoned -> ignored completely
+			{ id: 't10', accountId: 'acc-1', cleared: 'Cleared', accepted: true, isTombstone: true }
+		];
+
+		const [item] = computeAccountReconcileSummaryFromEntities({
+			accounts,
+			accountCalculations,
+			transactions
+		});
+
+		expect(item.accountId).toBe('acc-1');
+		expect(item.clearedUnreconciledCount).toBe(2);
+		expect(item.unclearedCount).toBe(1);
+		expect(item.unapprovedCount).toBe(1);
+		expect(item.clearedBalance).toBe(125000);
+	});
+
+	it('evaluates linked bank balance matching against fresh, healthy direct-import accounts', () => {
+		const accounts = [
+			{
+				id: 'acc-matched',
+				accountName: 'Matched Bank',
+				onBudget: true,
+				isClosed: false,
+				accountType: 'Checking',
+				sortableIndex: 1,
+				isDirectImportActive: true,
+				isDirectImportError: false,
+				directImportBalance: 500000,
+				directImportBalanceUpdatedRecently: true
+			},
+			{
+				id: 'acc-stale',
+				accountName: 'Stale Bank',
+				onBudget: true,
+				isClosed: false,
+				accountType: 'Checking',
+				sortableIndex: 2,
+				isDirectImportActive: true,
+				isDirectImportError: false,
+				directImportBalance: 500000,
+				directImportBalanceUpdatedRecently: false
+			},
+			{
+				id: 'acc-error',
+				accountName: 'Errored Bank',
+				onBudget: true,
+				isClosed: false,
+				accountType: 'Checking',
+				sortableIndex: 3,
+				isDirectImportActive: true,
+				isDirectImportError: true,
+				directImportBalance: 500000,
+				directImportBalanceUpdatedRecently: true
+			},
+			{
+				id: 'acc-mismatch',
+				accountName: 'Mismatched Bank',
+				onBudget: true,
+				isClosed: false,
+				accountType: 'CreditCard',
+				sortableIndex: 4,
+				isDirectImportActive: true,
+				isDirectImportError: false,
+				directImportBalance: -25000,
+				directImportBalanceUpdatedRecently: true
+			},
+			{
+				id: 'acc-unlinked',
+				accountName: 'Cash Wallet',
+				onBudget: true,
+				isClosed: false,
+				accountType: 'Cash',
+				sortableIndex: 5,
+				isDirectImportActive: false
+			}
+		];
+		const accountCalculations = [
+			{ entitiesAccountId: 'acc-matched', clearedBalance: 500000 },
+			{ entitiesAccountId: 'acc-stale', clearedBalance: 500000 },
+			{ entitiesAccountId: 'acc-error', clearedBalance: 500000 },
+			{ entitiesAccountId: 'acc-mismatch', clearedBalance: -30000 },
+			{ entitiesAccountId: 'acc-unlinked', clearedBalance: 10000 }
+		];
+
+		const summary = computeAccountReconcileSummaryFromEntities({
+			accounts,
+			accountCalculations,
+			transactions: []
+		});
+
+		const byId = Object.fromEntries(summary.map((a) => [a.accountId, a]));
+		expect(byId['acc-matched'].bankBalanceMatchesCleared).toBe(true);
+		expect(byId['acc-stale'].bankBalanceMatchesCleared).toBe(false);
+		expect(byId['acc-error'].bankBalanceMatchesCleared).toBe(false);
+		expect(byId['acc-mismatch'].bankBalanceMatchesCleared).toBe(false);
+		expect(byId['acc-unlinked'].bankBalanceMatchesCleared).toBe(false);
+	});
+
+	it('marks loan/mortgage accounts, preserves credit card & tracking, ignores tombstones, and sorts Cash before Tracking', () => {
+		const accounts = [
+			{
+				id: 'acc-track-2',
+				accountName: 'Roth IRA',
+				onBudget: false,
+				isClosed: false,
+				accountType: 'OtherAsset',
+				sortableIndex: 20
+			},
+			{
+				id: 'acc-loan',
+				accountName: 'Mortgage',
+				onBudget: false,
+				isClosed: false,
+				accountType: 'Mortgage',
+				sortableIndex: 1
+			},
+			{
+				id: 'acc-cc',
+				accountName: 'Visa',
+				onBudget: true,
+				isClosed: false,
+				accountType: 'CreditCard',
+				sortableIndex: 10
+			},
+			{
+				id: 'acc-checking',
+				accountName: 'Primary Checking',
+				onBudget: true,
+				isClosed: false,
+				accountType: 'Checking',
+				sortableIndex: 2,
+				lastReconciledAt: new Date('2026-11-20T12:00:00.000Z')
+			},
+			{
+				id: 'acc-tomb',
+				accountName: 'Deleted',
+				onBudget: true,
+				isClosed: false,
+				accountType: 'Checking',
+				sortableIndex: 0,
+				isTombstone: true
+			}
+		];
+
+		const summary = computeAccountReconcileSummaryFromEntities({
+			accounts,
+			accountCalculations: [],
+			transactions: []
+		});
+
+		expect(summary.map((a) => a.accountId)).toEqual([
+			'acc-checking',
+			'acc-cc',
+			'acc-loan',
+			'acc-track-2'
+		]);
+		expect(summary.find((a) => a.accountId === 'acc-loan')?.isLoan).toBe(true);
+		expect(summary.find((a) => a.accountId === 'acc-cc')?.isLoan).toBe(false);
+		expect(summary.find((a) => a.accountId === 'acc-track-2')?.isLoan).toBe(false);
+		expect(summary.find((a) => a.accountId === 'acc-checking')?.lastReconciledAt).toBe(
+			'2026-11-20T12:00:00.000Z'
+		);
+	});
+});

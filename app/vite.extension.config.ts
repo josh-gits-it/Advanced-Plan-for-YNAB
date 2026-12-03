@@ -60,6 +60,7 @@ export default defineConfig(({ mode }) => {
 		plugins.push({
 			...strip({
 				include: ['**/*.ts', '**/*.js', '**/*.svelte'],
+				exclude: ['**/logger.ts', '**/bridgeLogger.ts'],
 				functions: ['console.log', 'console.debug', 'console.info']
 			}),
 			apply: 'build',

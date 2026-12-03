@@ -25,6 +25,42 @@ toggle.addEventListener('change', () => {
   });
 });
 
+// Account Reconciliation settings (chrome.storage.sync — live-applied without page refresh)
+const showReconcileIndicatorToggle = document.getElementById('showReconcileIndicatorToggle');
+const enableBulkReconcileToggle = document.getElementById('enableBulkReconcileToggle');
+const reconcileIncludeTrackingToggle = document.getElementById('reconcileIncludeTrackingToggle');
+
+if (chrome.storage?.sync) {
+  chrome.storage.sync.get(
+    {
+      showReconcileIndicator: true,
+      enableBulkReconcile: true,
+      reconcileIncludeTracking: false
+    },
+    (result) => {
+      if (showReconcileIndicatorToggle) {
+        showReconcileIndicatorToggle.checked = result.showReconcileIndicator !== false;
+      }
+      if (enableBulkReconcileToggle) {
+        enableBulkReconcileToggle.checked = result.enableBulkReconcile !== false;
+      }
+      if (reconcileIncludeTrackingToggle) {
+        reconcileIncludeTrackingToggle.checked = Boolean(result.reconcileIncludeTracking);
+      }
+    }
+  );
+
+  showReconcileIndicatorToggle?.addEventListener('change', () => {
+    chrome.storage.sync.set({ showReconcileIndicator: showReconcileIndicatorToggle.checked });
+  });
+  enableBulkReconcileToggle?.addEventListener('change', () => {
+    chrome.storage.sync.set({ enableBulkReconcile: enableBulkReconcileToggle.checked });
+  });
+  reconcileIncludeTrackingToggle?.addEventListener('change', () => {
+    chrome.storage.sync.set({ reconcileIncludeTracking: reconcileIncludeTrackingToggle.checked });
+  });
+}
+
 function updateUI(enabled) {
   if (!badge) return;
   badge.className = enabled ? 'status-badge enabled' : 'status-badge disabled';

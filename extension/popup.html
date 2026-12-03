@@ -154,6 +154,55 @@
       from { opacity: 0; transform: translateY(-5px); }
       to { opacity: 1; transform: translateY(0); }
     }
+    .card-title {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-sub);
+      margin-bottom: 10px;
+    }
+    .setting-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 0;
+    }
+    .setting-row + .setting-row {
+      border-top: 1px solid var(--border);
+    }
+    .setting-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-main);
+    }
+    .setting-sub {
+      font-size: 10px;
+      color: var(--text-sub);
+      margin-top: 1px;
+    }
+    .switch-sm {
+      position: relative;
+      display: inline-block;
+      width: 34px;
+      height: 18px;
+      flex-shrink: 0;
+    }
+    .switch-sm input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .switch-sm .slider:before {
+      height: 14px;
+      width: 14px;
+      left: 2px;
+      bottom: 2px;
+    }
+    .switch-sm input:checked + .slider:before {
+      transform: translateX(16px);
+    }
   </style>
 </head>
 <body>
@@ -214,6 +263,40 @@
         <path d="M12 17h.01" />
       </svg>
       <span>Refresh YNAB tabs to apply changes.</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Account Reconciliation</div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label">Sidebar Indicators</div>
+        <div class="setting-sub">Show cleared, unreconciled dots</div>
+      </div>
+      <label class="switch-sm">
+        <input type="checkbox" id="showReconcileIndicatorToggle" checked>
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label">Bulk Reconcile</div>
+        <div class="setting-sub">All Accounts badge &amp; walkthrough</div>
+      </div>
+      <label class="switch-sm">
+        <input type="checkbox" id="enableBulkReconcileToggle" checked>
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-label">Include Tracking</div>
+        <div class="setting-sub">Apply to non-loan tracking accounts</div>
+      </div>
+      <label class="switch-sm">
+        <input type="checkbox" id="reconcileIncludeTrackingToggle">
+        <span class="slider"></span>
+      </label>
     </div>
   </div>
 

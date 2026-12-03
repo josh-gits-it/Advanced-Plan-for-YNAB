@@ -27,3 +27,6 @@ scratch/
 *dump*.json
 *.sqlite
 *.sqlite3
+
+# Local telemetry collector logs
+.telemetry/
