@@ -16,6 +16,7 @@
   - [Scheduled Transaction Projections](#scheduled-transaction-projections)
   - [Category & Group Inspector](#category--group-inspector)
   - [Recent Moves & Activity Modals](#recent-moves--activity-modals)
+  - [Account Reconciliation & Bulk Reconcile Walkthrough](#account-reconciliation--bulk-reconcile-walkthrough)
   - [Settings Reference](#settings-reference)
   - [Keyboard Shortcuts](#keyboard-shortcuts)
   - [Privacy & Security](#privacy--security)
@@ -32,6 +33,7 @@
 - **Exact Native YNAB Target Math:** Full parity with YNAB's target types (`Set Aside Another`, `Refill Up To`, `Have a Balance of`, Weekly, Monthly, Yearly, and Custom cadences), including ceiling-cent division, snoozed targets, and 1-click Auto-Assign.
 - **Scheduled Transaction Projections:** Optionally include upcoming and recurring scheduled transactions in category Activity columns and future-month target calculations across a configurable projection horizon (1 to 12+ months).
 - **Native YNAB Sync & Undo/Redo:** All edits write directly through YNAB's in-page `EntityManager` change sets, supporting native Undo/Redo and multi-budget switching.
+- **Account Reconciliation & Bulk Reconcile Walkthrough:** Spot accounts with cleared, unreconciled transactions right from YNAB's left sidebar via green/amber status dots, click the **All Accounts** count badge or **Reconcile All** button to pick accounts, and step through YNAB's native Reconcile dialogs sequentially with a guided HUD.
 - **Theme Parity & Toolkit Coexistence:** Automatically adapts to YNAB's Default, Dark, and Classic themes and coexists cleanly alongside **Toolkit for YNAB**.
 
 ---
@@ -99,6 +101,21 @@ Selecting one or more categories (or a category group) opens the right-hand **In
 - **Activity Modal:** Click any non-zero `Activity` cell to inspect all cleared, uncleared, and projected scheduled transactions for that category and month. Click any transaction row to jump directly to it in YNAB's account register.
 - **Recent Moves Modal:** Click **Recent Moves** in the top toolbar to audit budget assignment changes and money movements across your session or history, filtered by `All` or category.
 
+### Account Reconciliation & Bulk Reconcile Walkthrough
+
+- **Sidebar Reconcile Indicators:** Each eligible account row in YNAB's left sidebar displays a status dot whenever the account has cleared, unreconciled transactions (hidden on row hover or when YNAB already displays a native left status icon):
+  - **Green dot (`Bank matches`):** Your cleared balance matches the linked bank balance.
+  - **Amber dot (`Review / Unlinked`):** The account is unlinked, has a direct-import attention flag, or its cleared balance differs from the linked bank balance.
+- **All Accounts Badge & `Reconcile All` Button:**
+  - The **All Accounts** sidebar link shows a pill badge with the number of eligible accounts (green when all match bank balances, amber when any need review). Clicking the badge (or pressing `Enter`/`Space`) navigates to **All Accounts** and opens the **Bulk Reconcile** checklist.
+  - On the **All Accounts** page, the header also adds a **Reconcile All** button showing the ready-account count to toggle the same checklist popover.
+- **Bulk Reconcile Checklist Popover:**
+  - Lists eligible accounts grouped under **Cash & Credit** and (when enabled) **Tracking**, showing cleared transaction count, bank-match status, and time since last reconciliation.
+  - Includes quick-select actions (**All**, **None**, **Bank Matched**), an inline **Tracking** toggle, and **Start Walkthrough (`N`)**.
+- **Guided Sequential Walkthrough HUD:**
+  - Automatically navigates through your selected accounts one at a time and opens YNAB's native **Reconcile** dialog for each account.
+  - Shows step progress (`1 of N`), the active account name and status dot, and walkthrough controls (**Prev**, **Skip**, **Reconcile** when paused, and **Stop**), followed by a completion summary when finished (`Escape` closes the checklist or dismisses completion).
+
 ### Settings Reference
 
 Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
@@ -108,6 +125,11 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
 | **Ready to Assign Display** | `Display Both`, `Display Only Ready to Assign`, `Display Only Rollover RTA` | Choose which RTA summary cards appear at the top of each month column. |
 | **Scheduled Transactions** | `On` / `Off` | Include upcoming and projected recurring scheduled transactions in category Activity. |
 | **Projection Horizon** | `1 Month`, `2 Months`, `3 Months (Recommended)`, `6 Months`, `12 Months`, `Max Available` | Control how many future months recurring scheduled transactions are projected forward. |
+| **Sidebar Reconcile Indicators** | `On` (default) / `Off` | Show green/amber dot for cleared, unreconciled accounts in YNAB's left sidebar. |
+| **Bulk Reconcile Walkthrough** | `On` (default) / `Off` | Add the **All Accounts** count badge, **Reconcile All** button, checklist popover, and sequential walkthrough HUD. |
+| **Include Tracking Accounts** | `On` / `Off` (default) | Show reconcile indicators and include tracking accounts in Bulk Reconcile. |
+| **Verbose Debug Logging** | `On` / `Off` (default) | Print detailed diagnostic logs to the browser DevTools console. |
+| **Developer Diagnostics (Local Only)** | `On` / `Off` (default) | Opt-in local buffering of sanitized errors and performance metrics, with **Flush Now** (to `http://127.0.0.1:47321`), **Export JSON**, and **Clear** controls. |
 
 ### Keyboard Shortcuts
 
@@ -122,7 +144,7 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
 ### Privacy & Security
 
 - **100% Local Execution:** Advanced Plan for YNAB runs entirely inside your browser on `https://app.ynab.com/*`.
-- **Zero External Servers or Telemetry:** Your budget data never leaves your device. Local state is cached in your browser's own `IndexedDB` (`Dexie.js`) and synchronized directly with YNAB's in-page Ember data store.
+- **Zero External Servers or Cloud Telemetry:** Your budget data never leaves your device. Local state is cached in your browser's own `IndexedDB` (`Dexie.js`) and synchronized directly with YNAB's in-page Ember data store. Optional **Developer Diagnostics (Local Only)** are disabled by default and only flush sanitized runtime metrics/errors to your local loopback collector (`127.0.0.1`) or export to a local JSON file.
 
 ---
 
@@ -180,7 +202,10 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
 │   │   └── routes/                    # Multi-month spreadsheet grid & standalone dev harness
 ├── extension/                         # Compiled MV3 extension bundle (manifest.json, content.js, page_script.js)
 ├── scripts/
-│   └── bump-version.mjs               # Synchronized SemVer release bumper across all 3 manifests
+│   ├── bump-version.mjs               # Synchronized SemVer release bumper across all 3 manifests
+│   ├── telemetry-collector.mjs        # Opt-in localhost (127.0.0.1) diagnostic event collector
+│   ├── install-telemetry-autostart.mjs# Windows Startup launcher manager for the local collector
+│   └── weekly-telemetry-report.mjs    # Weekly markdown diagnostic summary generator
 └── AGENTS.md                          # Engineering standards & architectural invariants
 ```
 
@@ -193,11 +218,15 @@ Run commands from the repository root:
 | Command | Description |
 | --- | --- |
 | `npm run dev` | Start Vite development server (`app/`) |
+| `npm run test` | Run Vitest unit test suite (`app/`) |
 | `npm run check` | Run `svelte-kit sync` and `svelte-check` type checking |
 | `npm run format` | Format workspace files with Prettier |
 | `npm run lint` | Check formatting and ESLint rules |
 | `npm run build:ext` | Build production MV3 bundle into `extension/` and strip UTF-8 BOM |
 | `npm run profile` | Run automated Playwright/Chrome performance timing benchmark |
+| `npm run telemetry:collector` | Start the local loopback (`127.0.0.1`) telemetry collector |
+| `npm run telemetry:status` | Check local telemetry collector health and startup autostart status |
+| `npm run telemetry:weekly` | Generate a weekly summary from `.telemetry/events.jsonl` |
 | `npm run version:status` | Verify version alignment across root, `app/`, and `extension/manifest.json` |
 | `npm run bump:patch` | Bump `PATCH` version across all three manifests |
 | `npm run bump:minor` | Bump `MINOR` version across all three manifests |

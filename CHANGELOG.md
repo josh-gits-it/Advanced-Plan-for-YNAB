@@ -6,6 +6,44 @@ The format follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), k
 
 ---
 
+## [1.1.0] - 2026-12-03
+
+### Added
+- **Account Reconciliation & Bulk Reconcile Walkthrough**:
+  - Added green (`Bank matches`) and amber (`Review / Unlinked`) **Sidebar Reconcile Indicators** for accounts with cleared, unreconciled transactions (`reconcileDom.svelte.ts`, `reconcileSummary.ts`).
+  - Added an **All Accounts** sidebar count badge and header **Reconcile All** button opening a grouped **Bulk Reconcile** checklist popover (`All`, `None`, `Bank Matched`, inline **Tracking** toggle) and a guided sequential walkthrough HUD (`ReconcileOverlayHost.svelte`, `reconcileStore.svelte.ts`) that steps through YNAB's native Reconcile dialog per account.
+  - Added **Account Reconciliation** toggles in Settings (**Sidebar Reconcile Indicators**, **Bulk Reconcile Walkthrough**, **Include Tracking Accounts**).
+- **Non-Blocking Extension Update Refresh Banner**: Guarded `chrome.storage.local` access and bridge message handling on `Extension context invalidated` / missing `chrome.runtime.id` so Chrome extension updates no longer mis-trigger the *"Budget Data Unavailable"* overlay, and instead display a dismissible YNAB-styled **Refresh Now** banner at the top of Advanced Plan.
+- **Opt-In Local Diagnostics & Telemetry**: Added sanitized local-only telemetry buffering, structured `logger.ts`/`bridgeLogger.ts` adapters, `ynabContractValidator.ts` & `ynabInvariantMonitor.ts` runtime checks, `background.js`/`popup.html` controls, Settings actions (**Verbose Debug Logging**, **Developer Diagnostics (Local Only)**, **Flush Now**, **Export JSON**, **Clear**), and local collector scripts (`scripts/telemetry-collector.mjs`, `scripts/install-telemetry-autostart.mjs`, `scripts/weekly-telemetry-report.mjs`).
+
+### Fixed
+- **Minus Key Calculator Trigger**: Fixed `handleCellKeyDown` in `+page.svelte` so pressing `-` when an existing assignment value is highlighted triggers inline calculator mode rather than replacing the value.
+- **Target Snooze Crash**: Replaced blind `toggleGoalSnooze()` / raw `goal_snoozed_at` ISO string writes in `page_script.ts` with live runtime timestamp probing, `setGoalSnoozedAt` / `set('goalSnoozedAt', ...)` application, and `toServerObject()` validation + rollback.
+- **RTA Bouncing & Double-Write Sync Races**: Serialized concurrent `ingestCatalogData` calls (FIFO queue), rejected stale out-of-order `deviceKnowledge` deltas, kept `recentlyEditedBudgets` shields alive across `native_write_ack`, prevented older completed batches from overwriting newer edit shields (`recordRecentEditIfNotStale`), protected `monthly_metadata` RTA during partial non-ack deltas, and propagated cash-overspending (`over_spent`) deltas to subsequent months' RTA in `budgetRepository` and `syncQueue`.
+- **Overlay & Banner Button Contrast**: Added unlayered scoped button padding, border-radius, and accent/text rules to `.ap-overlay-retry-btn` (`BudgetStatusOverlays.svelte`) and `.ap-ext-update-refresh-btn` / `.ap-ext-update-dismiss-btn` (`+page.svelte`) to prevent YNAB's global `button` reset from stripping styles.
+- **Security, Multi-Budget Isolation & Svelte 5 Refactors**: Escaped dynamic `CSS.escape` selectors, locked `activeBudgetId` across switches, deduplicated `bridgeBus` subscriptions, clamped negative future assignments in RTA math, and migrated tween animations cleanly to Svelte 5 `Tween`.
+
+### Changed
+- **Grid & Sync Performance**: Scoped Dexie reloads in `refreshAllFromDB()` to only mutated tables, memoized `cellTargetStatusMap` while skipping collapsed category groups, narrowed the `loadedMonths` window (`Math.min(11, viewMonthsCount + 4)`), replaced per-cell `width` prop fanout on `GoalProgressBar` with a `--ap-month-width` CSS custom property, shortened scroll/inspector animations (`220–300ms`), and deduplicated sidebar deactivation listeners with a `WeakSet`.
+
+---
+
+## [1.0.6] - 2026-11-26
+
+### Fixed & Changed
+- **Round 3 Hardening & UI Polish**: Hardened multi-budget isolation, undo/redo queue tombstones, auth header capture races, currency/locale formatting, modal accessibility/Escape handling, and inline category delete confirmation.
+- **Design System & Extension Poll Hygiene**: Completed full migration to native YNAB CSS variables (`var(--ynab-*)`), added brand mark/icon assets, guarded hidden-tab `invoke()` polling, and stripped debug `console` logs from production builds.
+- **Unit Test Suite**: Added comprehensive Vitest coverage for rounding, target cadence math, auto-assign distributions, and utility helpers.
+
+---
+
+## [1.0.5] - 2026-11-14
+
+### Fixed
+- **Target Ceiling & Cycle Reset**: Preserved overall target ceilings during target edits and added support for resetting a category target's cycle start month.
+
+---
+
 ## [1.0.4] - 2026-11-07
 
 ### Fixed
