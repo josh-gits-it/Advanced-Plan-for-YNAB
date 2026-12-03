@@ -1,10 +1,142 @@
+//#region src/extension/bridge/bridgeLogger.ts
+var NAMESPACE$1 = "YNAB_EXT_DELTA_SYNC";
+var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+var YNAB_URL_RE = /https:\/\/app\.ynab\.com[^\s)"']*/gi;
+var EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
+var RATE_WINDOW_MS = 1e4;
+var MAX_EVENTS_PER_WINDOW = 25;
+var MAX_META_KEYS = 12;
+var bridgeDebugEnabled = Boolean(false);
+var recentEmitTimestamps = [];
+function setBridgeDebugLogging(enabled) {
+	bridgeDebugEnabled = Boolean(enabled);
+}
+function getLocalTimestamp() {
+	const d = /* @__PURE__ */ new Date();
+	return d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
+}
+function createId() {
+	if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+	return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+		const r = Math.random() * 16 | 0;
+		return (c === "x" ? r : r & 3 | 8).toString(16);
+	});
+}
+function scrubBridgeText(text, maxLen = 300) {
+	const scrubbed = text.replace(UUID_RE, "<uuid>").replace(YNAB_URL_RE, "<ynab-url>").replace(EXT_ORIGIN_RE, "ext://");
+	if (scrubbed.length <= maxLen) return scrubbed;
+	return scrubbed.slice(0, maxLen) + "...";
+}
+function sanitizeBridgeMeta(meta) {
+	if (!meta || typeof meta !== "object") return void 0;
+	const clean = {};
+	let count = 0;
+	for (const [key, val] of Object.entries(meta)) {
+		if (count >= MAX_META_KEYS) break;
+		if (!key || key.length > 48) continue;
+		if (val === null) {
+			clean[key] = null;
+			count++;
+		} else if (typeof val === "boolean") {
+			clean[key] = val;
+			count++;
+		} else if (typeof val === "number") {
+			if (Number.isFinite(val)) {
+				clean[key] = Math.round(val * 1e3) / 1e3;
+				count++;
+			}
+		} else if (typeof val === "string") {
+			clean[key] = scrubBridgeText(val, 120);
+			count++;
+		}
+	}
+	return count > 0 ? clean : void 0;
+}
+function formatBridgeError(err) {
+	const name = err instanceof Error && err.name ? scrubBridgeText(err.name, 64) : "Error";
+	const message = scrubBridgeText((err instanceof Error ? err.message : String(err)) || "Unknown error", 300);
+	const rawStack = err instanceof Error ? err.stack : void 0;
+	let stack;
+	if (rawStack) {
+		const lines = rawStack.split("\n").slice(0, 5).map((line) => scrubBridgeText(line.trim(), 200)).filter(Boolean);
+		if (lines.length > 0) stack = lines.join("\n");
+	}
+	return stack ? {
+		name,
+		message,
+		stack
+	} : {
+		name,
+		message
+	};
+}
+function canEmitTelemetry() {
+	const now = Date.now();
+	while (recentEmitTimestamps.length > 0 && now - recentEmitTimestamps[0] > RATE_WINDOW_MS) recentEmitTimestamps.shift();
+	if (recentEmitTimestamps.length >= MAX_EVENTS_PER_WINDOW) return false;
+	recentEmitTimestamps.push(now);
+	return true;
+}
+function emitBridgeTelemetry(kind, scope, name, options) {
+	if (!canEmitTelemetry()) return;
+	if (typeof window === "undefined" || !window.location?.origin || window.location.origin === "null") return;
+	const cleanMeta = sanitizeBridgeMeta(options?.meta);
+	const payload = {
+		id: createId(),
+		ts: Date.now(),
+		world: "page",
+		kind,
+		scope: scrubBridgeText(scope, 48),
+		name: scrubBridgeText(name, 80)
+	};
+	if (options?.value !== void 0 && Number.isFinite(options.value)) payload.value = Math.round(options.value * 1e3) / 1e3;
+	if (options?.error) payload.error = options.error;
+	if (cleanMeta) payload.meta = cleanMeta;
+	window.postMessage({
+		namespace: NAMESPACE$1,
+		type: "TELEMETRY_EVENT",
+		payload
+	}, window.location.origin);
+}
+function createBridgeLogger(scope) {
+	const prefix = `[Advanced Plan Bridge:${scope}]`;
+	return {
+		debug(event, ...args) {
+			if (!bridgeDebugEnabled) return;
+			console.debug(`[${getLocalTimestamp()}] ${prefix} ${event}`, ...args);
+		},
+		info(event, ...args) {
+			if (!bridgeDebugEnabled) return;
+			console.info(`[${getLocalTimestamp()}] ${prefix} ${event}`, ...args);
+		},
+		warn(event, meta) {
+			if (bridgeDebugEnabled) if (meta) console.warn(`[${getLocalTimestamp()}] ${prefix} ${event}`, meta);
+			else console.warn(`[${getLocalTimestamp()}] ${prefix} ${event}`);
+			emitBridgeTelemetry("warn", scope, event, { meta });
+		},
+		error(event, err, meta) {
+			if (bridgeDebugEnabled) console.error(`[${getLocalTimestamp()}] ${prefix} ${event}`, err ?? "", meta ?? "");
+			emitBridgeTelemetry("error", scope, event, {
+				error: err !== void 0 ? formatBridgeError(err) : void 0,
+				meta
+			});
+		},
+		metric(name, value, meta) {
+			if (!Number.isFinite(value)) return;
+			if (bridgeDebugEnabled) console.debug(`[${getLocalTimestamp()}] ${prefix} [metric] ${name}=${value}`, meta ?? "");
+			emitBridgeTelemetry("metric", scope, name, {
+				value,
+				meta
+			});
+		}
+	};
+}
+//#endregion
 //#region src/extension/bridge/emberOwnerAndStore.ts
+var bridgeLog$4 = createBridgeLogger("ownerAndStore");
 var NAMESPACE = "YNAB_EXT_DELTA_SYNC";
 function getErrorMessage(err) {
 	return err instanceof Error ? err.message : String(err);
-}
-function getErrorStack(err) {
-	return err instanceof Error ? err.stack : void 0;
 }
 function bridgePostMessage(message) {
 	if (!window.location.origin || window.location.origin === "null") return;
@@ -31,10 +163,6 @@ function safeGetDateString(record, prop) {
 	}
 	return "";
 }
-function getTimestamp() {
-	const d = /* @__PURE__ */ new Date();
-	return d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
-}
 function generateUUID() {
 	if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
 	return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
@@ -50,7 +178,7 @@ function extractActiveUserIdFromDOM() {
 			if (data && data.USER && data.USER.id) return data.USER.id;
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse ynab_client_constants:`, e);
+		bridgeLog$4.warn("parse_client_constants_failed", { reason: getErrorMessage(e) });
 	}
 	return "";
 }
@@ -126,7 +254,7 @@ function getWebpackRequire() {
 			}
 		]);
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Could not capture webpack require:`, e);
+		bridgeLog$4.warn("capture_webpack_require_failed", { reason: getErrorMessage(e) });
 	}
 	return cachedWebpackRequire;
 }
@@ -504,7 +632,417 @@ function getStoreService(owner) {
 	return null;
 }
 //#endregion
+//#region src/extension/bridge/ynabContractValidator.ts
+var bridgeLog$3 = createBridgeLogger("contract");
+var MAX_RECORDS_PER_ENTITY = 5;
+var ISO_DATE_PREFIX_RE = /^\d{4}-\d{2}-\d{2}/;
+var KNOWN_BE_COLLECTIONS = new Set([
+	"be_budget",
+	"be_budgets",
+	"be_users",
+	"be_master_categories",
+	"be_subcategories",
+	"be_monthly_subcategory_budgets",
+	"be_monthly_subcategory_budget_calculations",
+	"be_monthly_budgets",
+	"be_monthly_budget_calculations",
+	"be_transactions",
+	"be_subtransactions",
+	"be_transaction_groups",
+	"be_scheduled_transactions",
+	"be_scheduled_subtransactions",
+	"be_scheduled_transaction_groups",
+	"be_payees",
+	"be_payee_locations",
+	"be_payee_rename_conditions",
+	"be_accounts",
+	"be_account_calculations",
+	"be_account_mappings",
+	"be_money_movements",
+	"be_money_movement_groups",
+	"be_settings",
+	"be_transaction_flags",
+	"be_master_category_views",
+	"be_subcategory_views",
+	"be_monthly_budget_views",
+	"be_debt_accounts",
+	"be_loan_accounts",
+	"be_reconciliations",
+	"be_account_calculation_histories",
+	"be_subtransaction_views",
+	"be_transaction_views",
+	"be_scheduled_transaction_views"
+]);
+var ENTITY_CONTRACTS = {
+	be_master_categories: { fields: [
+		{
+			name: "id",
+			type: "string",
+			required: true
+		},
+		{
+			name: "name",
+			type: "string",
+			required: true
+		},
+		{
+			name: "is_hidden",
+			type: "boolean"
+		},
+		{
+			name: "sortable_index",
+			type: "number"
+		}
+	] },
+	be_subcategories: {
+		fields: [
+			{
+				name: "id",
+				type: "string",
+				required: true
+			},
+			{
+				name: "name",
+				type: "string",
+				required: true
+			},
+			{
+				name: "is_hidden",
+				type: "boolean"
+			},
+			{
+				name: "goal_target_amount",
+				type: "number"
+			},
+			{
+				name: "goal_cadence",
+				type: "number"
+			},
+			{
+				name: "goal_cadence_frequency",
+				type: "number"
+			},
+			{
+				name: "goal_day",
+				type: "number"
+			},
+			{
+				name: "goal_needs_whole_amount",
+				type: "boolean"
+			},
+			{
+				name: "sortable_index",
+				type: "number"
+			}
+		],
+		conditionalRequired: (rec) => !rec.internal_name ? [{
+			name: "entities_master_category_id",
+			type: "string",
+			required: true
+		}] : [],
+		enumField: {
+			name: "goal_type",
+			allowed: new Set([
+				"TB",
+				"TBD",
+				"MF",
+				"NEED",
+				"DEBT"
+			])
+		}
+	},
+	be_monthly_subcategory_budgets: { fields: [{
+		name: "id",
+		type: "string",
+		required: true,
+		requireSlash: true
+	}, {
+		name: "budgeted",
+		type: "number",
+		required: true
+	}] },
+	be_monthly_subcategory_budget_calculations: { fields: [
+		{
+			name: "id",
+			type: "string",
+			required: true
+		},
+		{
+			name: "balance",
+			type: "number",
+			required: true
+		},
+		{
+			name: "cash_outflows",
+			type: "number"
+		},
+		{
+			name: "credit_outflows",
+			type: "number"
+		},
+		{
+			name: "goal_under_funded",
+			type: "number"
+		},
+		{
+			name: "goal_overall_left",
+			type: "number"
+		},
+		{
+			name: "goal_percentage_complete",
+			type: "number"
+		},
+		{
+			name: "goal_target",
+			type: "number"
+		}
+	] },
+	be_monthly_budgets: { fields: [
+		{
+			name: "id",
+			type: "string",
+			required: true
+		},
+		{
+			name: "income",
+			type: "number"
+		},
+		{
+			name: "to_be_budgeted",
+			type: "number"
+		}
+	] },
+	be_monthly_budget_calculations: { fields: [
+		{
+			name: "id",
+			type: "string",
+			required: true
+		},
+		{
+			name: "immediate_income",
+			type: "number"
+		},
+		{
+			name: "budgeted",
+			type: "number"
+		},
+		{
+			name: "cash_outflows",
+			type: "number"
+		},
+		{
+			name: "balance",
+			type: "number"
+		},
+		{
+			name: "over_spent",
+			type: "number"
+		},
+		{
+			name: "available_to_budget",
+			type: "number"
+		}
+	] },
+	be_transactions: { fields: [
+		{
+			name: "id",
+			type: "string",
+			required: true
+		},
+		{
+			name: "date",
+			type: "string",
+			required: true,
+			pattern: ISO_DATE_PREFIX_RE,
+			patternName: "YYYY-MM-DD"
+		},
+		{
+			name: "amount",
+			type: "number",
+			required: true
+		},
+		{
+			name: "entities_subcategory_id",
+			type: "string"
+		},
+		{
+			name: "entities_account_id",
+			type: "string"
+		}
+	] },
+	be_scheduled_transactions: {
+		fields: [
+			{
+				name: "id",
+				type: "string",
+				required: true
+			},
+			{
+				name: "date",
+				type: "string",
+				required: true,
+				pattern: ISO_DATE_PREFIX_RE,
+				patternName: "YYYY-MM-DD"
+			},
+			{
+				name: "amount",
+				type: "number",
+				required: true
+			}
+		],
+		enumField: {
+			name: "frequency",
+			allowed: new Set([
+				"Never",
+				"Once",
+				"Daily",
+				"Weekly",
+				"EveryOtherWeek",
+				"TwiceAMonth",
+				"EveryFourWeeks",
+				"Monthly",
+				"EveryOtherMonth",
+				"EveryThreeMonths",
+				"EveryFourMonths",
+				"SemiAnnually",
+				"Yearly",
+				"EveryOtherYear"
+			])
+		}
+	}
+};
+var reportedDriftKeys = /* @__PURE__ */ new Set();
+var hasProbedCapabilities = false;
+function reportOnce(key, event, meta) {
+	if (reportedDriftKeys.has(key)) return;
+	reportedDriftKeys.add(key);
+	bridgeLog$3.warn(event, meta);
+}
+function actualTypeOf(val) {
+	if (val === null) return "null";
+	if (Array.isArray(val)) return "array";
+	return typeof val;
+}
+function validateField(entity, rec, spec, source) {
+	const val = rec[spec.name];
+	if (val === void 0 || val === null) {
+		if (spec.required) reportOnce(`missing:${entity}:${spec.name}`, "schema.missing_field", {
+			entity,
+			field: spec.name,
+			source
+		});
+		return;
+	}
+	const actual = actualTypeOf(val);
+	if (actual !== spec.type || spec.type === "number" && !Number.isFinite(val)) {
+		reportOnce(`type:${entity}:${spec.name}:${actual}`, "schema.type_mismatch", {
+			entity,
+			field: spec.name,
+			expected: spec.type,
+			actual: actual === "number" ? "non-finite" : actual,
+			source
+		});
+		return;
+	}
+	if (spec.type === "string" && typeof val === "string") {
+		if (spec.pattern && !spec.pattern.test(val)) reportOnce(`fmt:${entity}:${spec.name}:${spec.patternName ?? "regex"}`, "schema.format_mismatch", {
+			entity,
+			field: spec.name,
+			pattern: spec.patternName ?? "regex",
+			source
+		});
+		if (spec.requireSlash && !val.includes("/")) reportOnce(`fmt:${entity}:${spec.name}:slash`, "schema.format_mismatch", {
+			entity,
+			field: spec.name,
+			pattern: "contains_slash",
+			source
+		});
+	}
+}
+function validateSchemaVersion(schemaVersion) {
+	if (typeof schemaVersion === "number" && Number.isFinite(schemaVersion) && schemaVersion > 42) reportOnce(`ver:${schemaVersion}`, "schema.version_bumped", {
+		version: schemaVersion,
+		expectedMax: 42
+	});
+}
+function validateCatalogSchema(entities, source) {
+	if (!entities || typeof entities !== "object" || Array.isArray(entities)) return;
+	for (const key of Object.keys(entities)) if (key.startsWith("be_") && !KNOWN_BE_COLLECTIONS.has(key)) reportOnce(`unknown_coll:${key}`, "schema.unknown_collection", {
+		collection: key,
+		source
+	});
+	for (const [entityName, contract] of Object.entries(ENTITY_CONTRACTS)) {
+		const rawList = entities[entityName];
+		if (!Array.isArray(rawList) || rawList.length === 0) continue;
+		let sampled = 0;
+		for (let i = 0; i < rawList.length; i++) {
+			const item = rawList[i];
+			if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+			const rec = item;
+			if (rec.is_tombstone === true) continue;
+			if (sampled < MAX_RECORDS_PER_ENTITY) {
+				sampled++;
+				for (const spec of contract.fields) validateField(entityName, rec, spec, source);
+				if (contract.conditionalRequired) for (const spec of contract.conditionalRequired(rec)) validateField(entityName, rec, spec, source);
+			}
+			if (contract.enumField) {
+				const enumVal = rec[contract.enumField.name];
+				if (enumVal !== void 0 && enumVal !== null && enumVal !== "") {
+					if (typeof enumVal !== "string") reportOnce(`type:${entityName}:${contract.enumField.name}:${actualTypeOf(enumVal)}`, "schema.type_mismatch", {
+						entity: entityName,
+						field: contract.enumField.name,
+						expected: "string",
+						actual: actualTypeOf(enumVal),
+						source
+					});
+					else if (!contract.enumField.allowed.has(enumVal)) reportOnce(`enum:${entityName}:${contract.enumField.name}:${enumVal}`, "schema.unknown_enum", {
+						entity: entityName,
+						field: contract.enumField.name,
+						value: enumVal,
+						source
+					});
+				}
+			}
+		}
+	}
+}
+function probeEmberCapabilities(owner) {
+	if (hasProbedCapabilities || !owner) return;
+	const budgetSvc = owner.lookup("service:budget");
+	const bvm = budgetSvc?.budgetViewModel;
+	const em = bvm?.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager;
+	if (!bvm || !em) return;
+	hasProbedCapabilities = true;
+	const router = owner.lookup("service:router") || owner.lookup("service:ynab-router") || owner.lookup("router:main");
+	const accountsSvc = owner.lookup("service:accounts");
+	const store = getStoreService(owner);
+	const hasUndoRedoManager = Boolean(em?._sharedLibInstance?.getUndoRedoManager || em?._sharedLibInstance?.undoRedoManager);
+	const checks = [
+		["router.service", Boolean(router)],
+		["router.transitionTo", typeof router?.transitionTo === "function"],
+		["router.on", typeof router?.on === "function"],
+		["budget.createCategory", typeof budgetSvc?.createCategory === "function"],
+		["budget.deleteCategory", typeof budgetSvc?.deleteCategory === "function"],
+		["bvm.moveMoneyBetweenMonthlySubCategoryBudgets", typeof bvm?.moveMoneyBetweenMonthlySubCategoryBudgets === "function"],
+		["em.getAllMasterCategories", typeof em?.getAllMasterCategories === "function"],
+		["em.getAllSubCategories", typeof em?.getAllSubCategories === "function"],
+		["em.getSubCategoryById", typeof em?.getSubCategoryById === "function"],
+		["em.getMasterCategoryById", typeof em?.getMasterCategoryById === "function"],
+		["em.budgetSourceCollections", Boolean(em?.budgetSourceCollections?.map)],
+		["em.undoRedoManager", hasUndoRedoManager],
+		["accounts.jumpToTransaction", typeof accountsSvc?.jumpToTransaction === "function"],
+		["store.service", Boolean(store)]
+	];
+	let missingCount = 0;
+	for (const [capability, ok] of checks) if (!ok) {
+		missingCount++;
+		reportOnce(`cap:${capability}`, "bridge.capability_missing", { capability });
+	}
+	if (missingCount === 0) bridgeLog$3.debug("capability_probe_ok", { checked: checks.length });
+}
+//#endregion
 //#region src/extension/bridge/navigationAndDiagnostics.ts
+var bridgeLog$2 = createBridgeLogger("navigation");
 var TRANSACTION_HIGHLIGHT_BG = "color-mix(in srgb, var(--ynab-color-warning, var(--currencyCaution)) 40%, transparent)";
 function triggerNativeSync() {
 	try {
@@ -512,7 +1050,7 @@ function triggerNativeSync() {
 		document.dispatchEvent(new Event("visibilitychange"));
 		document.body.dispatchEvent(new Event("focus"));
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to dispatch events:`, e);
+		bridgeLog$2.warn("trigger_sync_events_failed", { reason: getErrorMessage(e) });
 	}
 	try {
 		const owner = getEmberOwner();
@@ -527,7 +1065,7 @@ function triggerNativeSync() {
 			}
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to trigger native sync:`, e);
+		bridgeLog$2.warn("trigger_native_sync_failed", { reason: getErrorMessage(e) });
 	}
 	return false;
 }
@@ -543,10 +1081,15 @@ function transitionToNativeMonth(monthParam) {
 				const targetUrl = budgetVersionId ? `/${budgetVersionId}/budget/${monthParam}` : `/budget/${monthParam}`;
 				if (typeof router.transitionTo === "function") {
 					try {
+						bridgeLog$2.debug("transition_month_url", { targetUrl });
 						router.transitionTo(targetUrl);
 						return true;
 					} catch (e1) {
-						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] URL transition failed:`, e1);
+						bridgeLog$2.warn("bridge.nav_fallback", {
+							target: "month",
+							method: "url_failed",
+							reason: getErrorMessage(e1)
+						});
 					}
 					const budgetVersion = budgetVersionId || extractBudgetVersionFromPage();
 					const prefix = (router.currentRouteName || "").split(".")[0] || "collab";
@@ -558,20 +1101,33 @@ function transitionToNativeMonth(monthParam) {
 					];
 					for (const routeName of routesToTry) try {
 						if (budgetVersion && routeName.startsWith(prefix)) {
+							bridgeLog$2.debug("transition_month_route_prefixed", { routeName });
 							router.transitionTo(routeName, budgetVersion, monthParam);
+							bridgeLog$2.warn("bridge.nav_fallback", {
+								target: "month",
+								method: "route_name"
+							});
 							return true;
 						} else {
+							bridgeLog$2.debug("transition_month_route", { routeName });
 							router.transitionTo(routeName, monthParam);
+							bridgeLog$2.warn("bridge.nav_fallback", {
+								target: "month",
+								method: "route_name"
+							});
 							return true;
 						}
 					} catch (err) {
-						console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Route transition for ${routeName} failed:`, err);
+						bridgeLog$2.debug("transition_month_route_failed", {
+							routeName,
+							reason: getErrorMessage(err)
+						});
 					}
-				} else console.error(`[${getTimestamp()}] [Advanced Plan Bridge] router.transitionTo is not a function:`, typeof router.transitionTo);
-			} else console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Could not locate router service.`);
-		} else console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Could not locate Ember owner.`);
+				} else bridgeLog$2.error("bridge.router_missing_transition", void 0, { type: typeof router.transitionTo });
+			} else bridgeLog$2.error("bridge.router_missing");
+		} else bridgeLog$2.error("bridge.owner_missing");
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to transition native month:`, e);
+		bridgeLog$2.warn("transition_native_month_failed", { reason: getErrorMessage(e) });
 	}
 	return false;
 }
@@ -586,7 +1142,7 @@ function refreshNativeRoute() {
 			}
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to refresh native route:`, e);
+		bridgeLog$2.warn("refresh_native_route_failed", { reason: getErrorMessage(e) });
 	}
 	return false;
 }
@@ -662,6 +1218,7 @@ function applySelectionAndScroll(owner, transactionId) {
 		}
 		const el = findElementForTransaction(transactionId, owner);
 		if (el) {
+			bridgeLog$2.debug("tx_dom_found_scrolling");
 			el.scrollIntoView({
 				behavior: "smooth",
 				block: "center"
@@ -674,7 +1231,7 @@ function applySelectionAndScroll(owner, transactionId) {
 			}, 1500);
 		}
 	} catch (err) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in applySelectionAndScroll:`, err);
+		bridgeLog$2.warn("apply_selection_scroll_failed", { reason: getErrorMessage(err) });
 	}
 }
 function findTransactionRecord(transactionId, owner) {
@@ -683,15 +1240,21 @@ function findTransactionRecord(transactionId, owner) {
 		const em = bvm?.getEntityManager?.() || bvm?.entityManager;
 		if (em) {
 			const record = em.getTransactionById?.(transactionId) || em.getSubTransactionById?.(transactionId) || em.getScheduledTransactionById?.(transactionId) || em.getScheduledSubTransactionById?.(transactionId);
-			if (record) return record;
+			if (record) {
+				bridgeLog$2.debug("tx_record_found_em");
+				return record;
+			}
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to peek in EntityManager:`, e);
+		bridgeLog$2.warn("tx_peek_em_failed", { reason: getErrorMessage(e) });
 	}
 	const store = getStoreService(owner);
 	if (store) try {
 		const record = store.peekRecord("be_transaction", transactionId) || store.peekRecord("transaction", transactionId) || store.peekRecord("be_subtransaction", transactionId) || store.peekRecord("subtransaction", transactionId);
-		if (record) return record;
+		if (record) {
+			bridgeLog$2.debug("tx_record_found_store");
+			return record;
+		}
 	} catch (e) {}
 	return null;
 }
@@ -705,13 +1268,18 @@ function clearPendingNavigationTimers() {
 }
 function navigateToTransaction(accountId, transactionId) {
 	clearPendingNavigationTimers();
+	bridgeLog$2.debug("navigate_to_tx_start");
 	const owner = getEmberOwner();
-	if (!owner) return;
+	if (!owner) {
+		bridgeLog$2.error("bridge.owner_missing", void 0, { op: "navigateToTransaction" });
+		return;
+	}
 	const accountsService = owner.lookup("service:accounts");
 	const tryNativeJump = () => {
 		if (accountsService && typeof accountsService.jumpToTransaction === "function") {
 			const txRecord = findTransactionRecord(transactionId, owner);
 			if (txRecord) {
+				bridgeLog$2.debug("navigate_to_tx_native_jump");
 				accountsService.jumpToTransaction(txRecord);
 				const highlightIntervals = [
 					100,
@@ -747,23 +1315,36 @@ function navigateToTransaction(accountId, transactionId) {
 		return false;
 	};
 	if (tryNativeJump()) return;
+	bridgeLog$2.debug("navigate_to_tx_loading_register");
 	const router = owner.lookup("service:router") || owner.lookup("service:ynab-router") || owner.lookup("router:main");
-	if (!router) return;
+	if (!router) {
+		bridgeLog$2.error("bridge.router_missing", void 0, { op: "navigateToTransaction" });
+		return;
+	}
 	const selectParam = accountId;
 	try {
+		bridgeLog$2.debug("navigate_to_tx_accounts_select");
 		router.transitionTo("accounts.select", selectParam);
 	} catch (err) {
 		const prefixedSelectRoute = `${(router.currentRouteName || "").split(".")[0] || "collab"}.accounts.select`;
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Relative transition failed, trying prefixed fallback:`, prefixedSelectRoute, err);
+		bridgeLog$2.warn("bridge.nav_fallback", {
+			target: "tx",
+			method: "route_name",
+			reason: getErrorMessage(err)
+		});
 		try {
 			router.transitionTo(prefixedSelectRoute, selectParam);
 		} catch (err2) {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Select transition failed, trying direct URL navigation as final fallback`, err2);
+			bridgeLog$2.warn("bridge.nav_fallback", {
+				target: "tx",
+				method: "direct_url",
+				reason: getErrorMessage(err2)
+			});
 			const budgetId = extractBudgetVersionFromPage();
 			if (budgetId && accountId) try {
 				router.transitionTo(`/${budgetId}/accounts/${accountId}`);
 			} catch (err3) {
-				console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Direct URL transition failed`, err3);
+				bridgeLog$2.error("bridge.tx_direct_url_failed", err3);
 			}
 		}
 	}
@@ -784,13 +1365,18 @@ function navigateToTransaction(accountId, transactionId) {
 	checkIntervals.forEach((delay) => {
 		const timerId = setTimeout(() => {
 			if (jumpSuccessful) return;
+			bridgeLog$2.debug("navigate_to_tx_staggered_check", { delay });
 			if (tryNativeJump()) {
+				bridgeLog$2.debug("navigate_to_tx_native_jump_ok", { delay });
 				jumpSuccessful = true;
 				checkTimers.forEach((id) => clearTimeout(id));
 				activeNavCheckTimers = [];
 			} else if (delay === 3e3) {
 				activeNavCheckTimers = [];
-				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Native jump failed after 3000ms. Applying manual custom selection/scroll.`);
+				bridgeLog$2.warn("bridge.nav_fallback", {
+					target: "tx",
+					method: "manual_scroll_3000ms"
+				});
 				applySelectionAndScroll(owner, transactionId);
 			}
 		}, delay);
@@ -799,7 +1385,282 @@ function navigateToTransaction(accountId, transactionId) {
 	});
 }
 //#endregion
+//#region src/extension/bridge/reconcileSummary.ts
+var bridgeLog$1 = createBridgeLogger("reconcileSummary");
+var STRICT_UUID_RE$1 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function isLoanAccountType(accountType) {
+	const normalized = String(accountType || "").toLowerCase().replace(/[^a-z]/g, "");
+	if (!normalized || normalized === "creditcard" || normalized === "lineofcredit") return false;
+	if (normalized === "mortgage" || normalized === "autoloan" || normalized === "studentloan" || normalized === "personalloan" || normalized === "medicaldebt" || normalized === "otherdebt") return true;
+	return normalized.endsWith("loan") || normalized.endsWith("debt");
+}
+function serializeTimestamp(val) {
+	if (!val) return null;
+	if (typeof val === "string") {
+		const trimmed = val.trim();
+		return trimmed.length > 0 ? trimmed : null;
+	}
+	if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString();
+	if (typeof val === "object") {
+		const maybeObj = val;
+		if (typeof maybeObj.toISOString === "function") try {
+			const iso = maybeObj.toISOString();
+			if (typeof iso === "string" && iso.length > 0) return iso;
+		} catch {}
+		return extractDateStr(val);
+	}
+	return null;
+}
+var EXCLUDED_TRANSACTION_SOURCES = new Set([
+	"Pending",
+	"matched_import",
+	"matched_pending",
+	"raw_import"
+]);
+function readBooleanOrMethod(obj, key) {
+	const val = safeGet(obj, key);
+	if (typeof val === "function") try {
+		return Boolean(val.call(obj));
+	} catch {
+		return false;
+	}
+	return val === true;
+}
+function computeAccountReconcileSummaryFromEntities(input) {
+	const txStatsByAccount = /* @__PURE__ */ new Map();
+	for (const tx of input.transactions || []) {
+		if (!tx || typeof tx !== "object") continue;
+		if (Boolean(safeGet(tx, "isTombstone") ?? safeGet(tx, "is_tombstone"))) continue;
+		const source = safeGet(tx, "source");
+		if (typeof source === "string" && EXCLUDED_TRANSACTION_SOURCES.has(source)) continue;
+		const accountId = safeGet(tx, "accountId") || safeGet(tx, "entitiesAccountId") || safeGet(tx, "entities_account_id");
+		if (typeof accountId !== "string" || !accountId) continue;
+		let stats = txStatsByAccount.get(accountId);
+		if (!stats) {
+			stats = {
+				clearedUnreconciledCount: 0,
+				unclearedCount: 0,
+				unapprovedCount: 0
+			};
+			txStatsByAccount.set(accountId, stats);
+		}
+		const clearedVal = safeGet(tx, "cleared");
+		const isReconciled = clearedVal === "Reconciled" || readBooleanOrMethod(tx, "isReconciled");
+		const isClearedUnreconciled = !isReconciled && (clearedVal === "Cleared" || readBooleanOrMethod(tx, "isCleared"));
+		const isUncleared = !isReconciled && !isClearedUnreconciled && (clearedVal === "Uncleared" || readBooleanOrMethod(tx, "isUncleared"));
+		const isUnapproved = safeGet(tx, "accepted") === false;
+		if (isClearedUnreconciled && !isUnapproved) stats.clearedUnreconciledCount++;
+		if (isUncleared) stats.unclearedCount++;
+		if (isUnapproved) stats.unapprovedCount++;
+	}
+	const clearedBalanceByAccount = /* @__PURE__ */ new Map();
+	for (const calc of input.accountCalculations || []) {
+		if (!calc || typeof calc !== "object") continue;
+		if (Boolean(safeGet(calc, "isTombstone") ?? safeGet(calc, "is_tombstone"))) continue;
+		const accountId = safeGet(calc, "entitiesAccountId") || safeGet(calc, "entities_account_id") || safeGet(calc, "accountId") || safeGet(calc, "id");
+		if (typeof accountId !== "string" || !accountId) continue;
+		const clearedBalance = safeGet(calc, "clearedBalance") ?? safeGet(calc, "cleared_balance");
+		if (typeof clearedBalance === "number" && Number.isFinite(clearedBalance)) clearedBalanceByAccount.set(accountId, clearedBalance);
+	}
+	const items = [];
+	for (const acc of input.accounts || []) {
+		if (!acc || typeof acc !== "object") continue;
+		if (Boolean(safeGet(acc, "isTombstone") ?? safeGet(acc, "is_tombstone"))) continue;
+		const accountId = safeGet(acc, "entityId") || safeGet(acc, "id");
+		if (typeof accountId !== "string" || !accountId) continue;
+		const name = safeGet(acc, "accountName") || safeGet(acc, "account_name") || safeGet(acc, "name") || "Unnamed Account";
+		const rawOnBudget = safeGet(acc, "onBudget") ?? safeGet(acc, "on_budget");
+		const onBudget = rawOnBudget !== void 0 ? Boolean(rawOnBudget) : true;
+		const closed = Boolean(safeGet(acc, "isClosed") ?? safeGet(acc, "is_closed") ?? safeGet(acc, "closed"));
+		const accountType = String(safeGet(acc, "accountType") ?? safeGet(acc, "account_type") ?? "");
+		const isLoan = isLoanAccountType(accountType);
+		const rawSortable = safeGet(acc, "sortableIndex") ?? safeGet(acc, "sortable_index") ?? 0;
+		const sortableIndex = typeof rawSortable === "number" && Number.isFinite(rawSortable) ? rawSortable : 0;
+		const stats = txStatsByAccount.get(accountId);
+		const clearedBalance = clearedBalanceByAccount.get(accountId) ?? null;
+		const rawActive = safeGet(acc, "isDirectImportActive");
+		const isLinked = rawActive !== void 0 ? Boolean(rawActive) : Boolean(safeGet(acc, "directImportStatus") || safeGet(acc, "direct_import_status"));
+		const isDirectImportError = Boolean(safeGet(acc, "isDirectImportError") || safeGet(acc, "isDirectImportUserActionable"));
+		const rawBankBalance = safeGet(acc, "directImportBalance") ?? safeGet(acc, "direct_import_balance");
+		const directImportBalance = typeof rawBankBalance === "number" && Number.isFinite(rawBankBalance) ? rawBankBalance : null;
+		const rawRecent = safeGet(acc, "directImportBalanceUpdatedRecently");
+		const directImportBalanceUpdatedRecently = rawRecent === void 0 ? isLinked : Boolean(rawRecent);
+		const bankBalanceMatchesCleared = isLinked && !isDirectImportError && directImportBalance !== null && clearedBalance !== null && directImportBalance === clearedBalance && directImportBalanceUpdatedRecently;
+		const lastReconciledAt = serializeTimestamp(safeGet(acc, "lastReconciledAt") ?? safeGet(acc, "last_reconciled_at"));
+		items.push({
+			accountId,
+			name: String(name),
+			onBudget,
+			closed,
+			accountType,
+			isLoan,
+			sortableIndex,
+			clearedUnreconciledCount: stats?.clearedUnreconciledCount ?? 0,
+			unclearedCount: stats?.unclearedCount ?? 0,
+			unapprovedCount: stats?.unapprovedCount ?? 0,
+			clearedBalance,
+			isLinked,
+			isDirectImportError,
+			directImportBalance,
+			directImportBalanceUpdatedRecently,
+			bankBalanceMatchesCleared,
+			lastReconciledAt
+		});
+	}
+	items.sort((a, b) => {
+		if (a.onBudget !== b.onBudget) return a.onBudget ? -1 : 1;
+		if (a.sortableIndex !== b.sortableIndex) return a.sortableIndex - b.sortableIndex;
+		return a.name.localeCompare(b.name);
+	});
+	return items;
+}
+function mergeCollectionModels(coll, fallbackArray) {
+	const merged = /* @__PURE__ */ new Map();
+	const socDict = coll?.serverObjectCollection?.collectionById?.dictionaryObj;
+	if (socDict && typeof socDict === "object") {
+		for (const [k, v] of Object.entries(socDict)) if (v) merged.set(k, v);
+	}
+	const liveDict = coll?.collectionByEntityId?.dictionaryObj;
+	if (liveDict && typeof liveDict === "object") {
+		for (const [k, v] of Object.entries(liveDict)) if (v) {
+			const id = safeGet(v, "entityId") || safeGet(v, "id") || k;
+			merged.set(id, v);
+		}
+	}
+	if (merged.size === 0 && Array.isArray(fallbackArray)) return fallbackArray;
+	return Array.from(merged.values());
+}
+function collectReconcileSummaryFromEmber() {
+	try {
+		const owner = getEmberOwner();
+		if (!owner) return null;
+		const bvm = owner.lookup("service:budget")?.budgetViewModel;
+		const em = bvm?.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager;
+		if (!em) return null;
+		const accColl = getCollectionByName(em, "accountsCollection");
+		const calcColl = getCollectionByName(em, "accountCalculationsCollection");
+		const txColl = getCollectionByName(em, "transactionsCollection");
+		const accounts = mergeCollectionModels(accColl, em.getAllAccounts?.());
+		const accountCalculations = mergeCollectionModels(calcColl);
+		const transactions = mergeCollectionModels(txColl, em.getAllTransactions?.());
+		if (accounts.length === 0) return null;
+		return {
+			budgetId: typeof bvm?.budgetVersionId === "string" && bvm.budgetVersionId || extractBudgetVersionFromPage(),
+			accounts: computeAccountReconcileSummaryFromEntities({
+				accounts,
+				accountCalculations,
+				transactions
+			}),
+			generatedAt: Date.now()
+		};
+	} catch (e) {
+		bridgeLog$1.warn("collect_reconcile_summary_failed", { reason: getErrorMessage(e) });
+		return null;
+	}
+}
+function buildSummaryFingerprint(payload) {
+	return payload.budgetId + "|" + payload.accounts.map((a) => `${a.accountId}:${a.clearedUnreconciledCount}:${a.unclearedCount}:${a.unapprovedCount}:${a.clearedBalance ?? ""}:${a.bankBalanceMatchesCleared ? 1 : 0}:${a.isLinked ? 1 : 0}:${a.isDirectImportError ? 1 : 0}:${a.closed ? 1 : 0}:${a.onBudget ? 1 : 0}:${a.lastReconciledAt ?? ""}:${a.name}`).join(";");
+}
+var summaryBroadcastTimer = null;
+var lastSummaryFingerprint = "";
+function resetReconcileSummaryState() {
+	if (summaryBroadcastTimer) {
+		clearTimeout(summaryBroadcastTimer);
+		summaryBroadcastTimer = null;
+	}
+	lastSummaryFingerprint = "";
+}
+function scheduleReconcileSummaryBroadcast(reason, force = false) {
+	if (summaryBroadcastTimer) clearTimeout(summaryBroadcastTimer);
+	summaryBroadcastTimer = setTimeout(() => {
+		summaryBroadcastTimer = null;
+		const payload = collectReconcileSummaryFromEmber();
+		if (!payload) return;
+		const fp = buildSummaryFingerprint(payload);
+		if (!force && fp === lastSummaryFingerprint) return;
+		lastSummaryFingerprint = fp;
+		bridgeLog$1.debug("reconcile_summary_broadcast", {
+			reason,
+			accountCount: payload.accounts.length
+		});
+		bridgePostMessage({
+			namespace: NAMESPACE,
+			type: "ACCOUNT_RECONCILE_SUMMARY",
+			payload
+		});
+	}, force ? 0 : 50);
+}
+function navigateToAccount(accountId) {
+	if (!STRICT_UUID_RE$1.test(accountId)) {
+		bridgeLog$1.warn("navigate_to_account_invalid_id");
+		return false;
+	}
+	try {
+		const owner = getEmberOwner();
+		if (!owner) {
+			bridgeLog$1.warn("navigate_to_account_owner_missing");
+			return false;
+		}
+		const router = owner.lookup("service:router") || owner.lookup("service:ynab-router") || owner.lookup("router:main");
+		if (!router || typeof router.transitionTo !== "function") {
+			bridgeLog$1.warn("navigate_to_account_router_missing");
+			return false;
+		}
+		try {
+			router.transitionTo("accounts.select", accountId);
+			return true;
+		} catch {
+			const prefix = (router.currentRouteName || "").split(".")[0] || "collab";
+			try {
+				router.transitionTo(`${prefix}.accounts.select`, accountId);
+				return true;
+			} catch {
+				const budgetId = extractBudgetVersionFromPage();
+				if (budgetId) try {
+					router.transitionTo(`/${budgetId}/accounts/${accountId}`);
+					return true;
+				} catch (e3) {
+					bridgeLog$1.warn("navigate_to_account_url_failed", { reason: getErrorMessage(e3) });
+				}
+			}
+		}
+	} catch (e) {
+		bridgeLog$1.warn("navigate_to_account_failed", { reason: getErrorMessage(e) });
+	}
+	return false;
+}
+function navigateToAllAccounts() {
+	try {
+		const owner = getEmberOwner();
+		if (!owner) return false;
+		const router = owner.lookup("service:router") || owner.lookup("service:ynab-router") || owner.lookup("router:main");
+		if (!router || typeof router.transitionTo !== "function") return false;
+		const budgetId = extractBudgetVersionFromPage();
+		if (budgetId) try {
+			router.transitionTo(`/${budgetId}/accounts`);
+			return true;
+		} catch {}
+		const prefix = (router.currentRouteName || "").split(".")[0] || "collab";
+		const routeCandidates = [
+			`${prefix}.accounts.index`,
+			`${prefix}.accounts`,
+			"accounts.index",
+			"accounts"
+		];
+		for (const routeName of routeCandidates) try {
+			if (budgetId && routeName.startsWith(prefix)) router.transitionTo(routeName, budgetId);
+			else router.transitionTo(routeName);
+			return true;
+		} catch {}
+	} catch (e) {
+		bridgeLog$1.warn("navigate_to_all_accounts_failed", { reason: getErrorMessage(e) });
+	}
+	return false;
+}
+//#endregion
 //#region src/extension/page_script.ts
+var bridgeLog = createBridgeLogger("page");
+bridgeLog.debug("page_script_injected");
 generateUUID();
 var SAFE_ENTITY_ID_RE = /^[0-9a-z_-]{1,128}$/i;
 var STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -895,16 +1756,25 @@ window.XMLHttpRequest = function() {
 			const bodyStr = body && typeof body === "string" ? body : "";
 			if (requestUrl.includes("syncCatalogData") || bodyStr.includes("syncCatalogData")) isCatalogRequest = false;
 		}
-		if (isCatalogRequest) {}
+		if (isCatalogRequest) bridgeLog.debug("xhr_send_intercepted", {
+			url: requestUrl,
+			bodyType: typeof body,
+			bodyLength: body ? typeof body === "string" ? body.length : "unknown" : 0
+		});
 		if (body && typeof body === "string" && isCatalogRequest) {
 			requestBody = body;
 			try {
 				let reqData = null;
 				const trimmed = body.trim();
-				if (trimmed.startsWith("{")) reqData = JSON.parse(trimmed);
-				else {
+				if (trimmed.startsWith("{")) {
+					reqData = JSON.parse(trimmed);
+					bridgeLog.debug("xhr_parsed_json_body", Object.keys(reqData));
+				} else {
 					const reqDataStr = new URLSearchParams(body).get("request_data");
-					if (reqDataStr) reqData = JSON.parse(reqDataStr);
+					if (reqDataStr) {
+						reqData = JSON.parse(reqDataStr);
+						bridgeLog.debug("xhr_parsed_form_body", Object.keys(reqData));
+					}
 				}
 				if (reqData) {
 					if (hasTransactionDeltaEntities(reqData.changed_entities)) txDeltaSeq++;
@@ -924,11 +1794,14 @@ window.XMLHttpRequest = function() {
 						capturedBudgetId = extractBudgetVersionFromPage();
 					} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
-					if (typeof reqData.schema_version === "number") capturedSchemaVersion = reqData.schema_version;
+					if (typeof reqData.schema_version === "number") {
+						capturedSchemaVersion = reqData.schema_version;
+						validateSchemaVersion(reqData.schema_version);
+					}
 					capturedBudgetId = extractBudgetVersionFromPage();
 				}
 			} catch (e) {
-				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse request body in send:`, e);
+				bridgeLog.warn("xhr_parse_request_body_failed", { reason: getErrorMessage(e) });
 			}
 		}
 		if (pendingHeaders["x-session-token"]) captureAuthHeaders(pendingHeaders, isCatalogRequest);
@@ -936,6 +1809,7 @@ window.XMLHttpRequest = function() {
 			if (!hasCapturedAuthHeaders && pendingHeaders["x-session-token"]) captureAuthHeaders(pendingHeaders, isCatalogRequest);
 			if (isCatalogRequest) try {
 				if (isBackfillRequest || requestBody && requestBody.includes("backfill")) {
+					bridgeLog.debug("xhr_backfill_completed", { bytes: xhr.responseText ? xhr.responseText.length : 0 });
 					scheduleSocReconciliation(100, "backfill_xhr_completion");
 					return;
 				}
@@ -1043,19 +1917,23 @@ window.fetch = async function(input, init) {
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
 					capturedBudgetId = extractBudgetVersionFromPage();
 				} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
-				else if (reqData.changed_entities) {}
+				else if (reqData.changed_entities) bridgeLog.debug("fetch_outgoing_changed_entities", Object.keys(reqData.changed_entities));
 				if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
-				if (typeof reqData.schema_version === "number") capturedSchemaVersion = reqData.schema_version;
+				if (typeof reqData.schema_version === "number") {
+					capturedSchemaVersion = reqData.schema_version;
+					validateSchemaVersion(reqData.schema_version);
+				}
 				capturedBudgetId = extractBudgetVersionFromPage();
 			}
 		} catch (e) {
-			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse fetch request body:`, e);
+			bridgeLog.warn("fetch_parse_request_body_failed", { reason: getErrorMessage(e) });
 		}
 	}
 	if (!isExtensionRequest && headersToCapture["x-session-token"]) captureAuthHeaders(headersToCapture, isCatalog);
 	const response = await OriginalFetch(fetchInput, fetchInit);
 	if (isBudgetData && !isExtensionRequest && response.ok) try {
 		if (isBackfillRequest || requestBody && requestBody.includes("backfill")) {
+			bridgeLog.debug("fetch_backfill_completed");
 			scheduleSocReconciliation(100, "backfill_fetch_completion");
 			return response;
 		}
@@ -1193,7 +2071,11 @@ function getRecentMovesData() {
 				initial: activeUserInitial
 			};
 		} catch (e) {}
-		if (movementsList.length > 0) {}
+		if (movementsList.length > 0) bridgeLog.debug("recent_moves_sample", {
+			raw: movementsList[0],
+			serialized: serializedMovements[0]
+		});
+		bridgeLog.debug("recent_moves_member_map", memberMap);
 		return {
 			movements: serializedMovements,
 			groups: serializedGroups,
@@ -1202,7 +2084,7 @@ function getRecentMovesData() {
 		};
 	} catch (e) {
 		const msg = getErrorMessage(e);
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in getRecentMovesData:`, msg);
+		bridgeLog.warn("recent_moves_error", { reason: msg });
 		return { error: msg };
 	}
 }
@@ -1251,7 +2133,7 @@ function getMonthlyBudgetsFromEmber() {
 			};
 		});
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to fetch monthly budgets from Ember store:`, e);
+		bridgeLog.warn("fetch_monthly_budgets_ember_failed", { reason: getErrorMessage(e) });
 	}
 	return [];
 }
@@ -1278,16 +2160,26 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 			else if (typeof reqData.starting_device_knowledge === "number") bodyDeviceKnowledge = reqData.starting_device_knowledge;
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse request body for sync type:`, getErrorMessage(e));
+		bridgeLog.warn("parse_request_body_sync_type_failed", { reason: getErrorMessage(e) });
 	}
 	const currentActiveBudgetBeforeIngest = extractBudgetVersionFromPage() || capturedBudgetVersionId;
-	if ((source === "extension_fetch" || syncType === "backfill") && reqBudgetVersionId && currentActiveBudgetBeforeIngest && reqBudgetVersionId !== currentActiveBudgetBeforeIngest) return;
+	if ((source === "extension_fetch" || syncType === "backfill") && reqBudgetVersionId && currentActiveBudgetBeforeIngest && reqBudgetVersionId !== currentActiveBudgetBeforeIngest) {
+		bridgeLog.debug("discard_cross_budget_response", {
+			source,
+			syncType
+		});
+		return;
+	}
 	const responseData = data?.data || data;
 	if (!responseData) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] No responseData found in payload!`);
+		bridgeLog.warn("forward_catalog_missing_response_data", {
+			source,
+			syncType
+		});
 		return;
 	}
 	const entities = responseData.changed_entities || {};
+	if (syncType === "bootstrap" || syncType === "backfill" || source === "ember_memory_ingest") validateCatalogSchema(entities, source);
 	const beBudget = entities.be_budget || (Array.isArray(entities.be_budgets) ? entities.be_budgets[0] : null);
 	if (beBudget) {
 		const versionId = beBudget.id || beBudget.budget_id;
@@ -1464,6 +2356,7 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 	}
 	if (!(masterCategories.length > 0 || subcategories.length > 0 || mcbs.length > 0 || mcbcs.length > 0 || mbcals.length > 0 || transactions.length > 0 || subtransactions.length > 0 || scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0)) {
 		if (Object.keys(entities).some((k) => k.startsWith("be_"))) {}
+		if (Array.isArray(entities.be_transactions) && entities.be_transactions.length > 0 || Array.isArray(entities.be_accounts) && entities.be_accounts.length > 0 || Array.isArray(entities.be_account_calculations) && entities.be_account_calculations.length > 0 || Array.isArray(entities.be_reconciliations) && entities.be_reconciliations.length > 0) scheduleReconcileSummaryBroadcast("catalog_non_budget_delta");
 		if (capturedActiveUserId) bridgePostMessage({
 			namespace: NAMESPACE,
 			type: "BUDGET_DATA_RESPONSE",
@@ -1481,6 +2374,17 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		});
 		return;
 	}
+	bridgeLog.debug("forward_catalog_response", {
+		syncType,
+		source,
+		masterCategories: masterCategories.length,
+		subcategories: subcategories.length,
+		mcbs: mcbs.length,
+		mcbcs: mcbcs.length,
+		transactions: transactions.length,
+		subtransactions: subtransactions.length,
+		serverKnowledge
+	});
 	const payload = {
 		masterCategories,
 		subcategories,
@@ -1509,6 +2413,7 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		type: "BUDGET_DATA_RESPONSE",
 		payload
 	});
+	scheduleReconcileSummaryBroadcast(`catalog_${syncType}`);
 }
 function getScheduledEntitiesFromEmber(emOverride) {
 	try {
@@ -1602,7 +2507,11 @@ function scrapeEmberMemory(em, includeTransactions = true) {
 		const subcategories = serializeEntities(em.getAllSubCategories?.() || []);
 		const budgets = serializeEntities(getEntitiesFromCollection(mcbColl));
 		if (masterCategories.length === 0 || subcategories.length === 0 || budgets.length === 0) {
-			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Ember memory scrape returned incomplete data (masterCategories:`, masterCategories.length, "subcategories:", subcategories.length, "budgets:", budgets.length, "). Rejecting as partial hydration.");
+			bridgeLog.warn("ember_scrape_incomplete", {
+				masterCategories: masterCategories.length,
+				subcategories: subcategories.length,
+				budgets: budgets.length
+			});
 			return null;
 		}
 		return {
@@ -1623,7 +2532,7 @@ function scrapeEmberMemory(em, includeTransactions = true) {
 			server_knowledge: -1
 		};
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Ember memory scrape failed:`, e);
+		bridgeLog.warn("ember_scrape_failed", { reason: getErrorMessage(e) });
 		return null;
 	}
 }
@@ -1711,7 +2620,7 @@ function scrapeServerObjectCollections(em, includeTransactions = true) {
 			source: "ember_soc_reconcile"
 		};
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] scrapeServerObjectCollections failed:`, e);
+		bridgeLog.warn("soc_scrape_failed", { reason: getErrorMessage(e) });
 		return null;
 	}
 }
@@ -1719,7 +2628,7 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 	try {
 		const owner = getEmberOwner();
 		if (!owner) {
-			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] triggerSocReconciliation: owner not found.`);
+			bridgeLog.warn("soc_reconcile_owner_missing", { reason });
 			return;
 		}
 		const budgetService = owner.lookup?.("service:budget");
@@ -1762,13 +2671,21 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		lastSocReconciledFingerprint = socFingerprint;
 		lastSocTxFingerprint = txFingerprint;
 		lastSocReconciledTimestamp = Date.now();
+		bridgeLog.debug("soc_reconcile_dispatched", {
+			mcbs: payload.mcbs.length,
+			mcbcs: payload.mcbcs.length,
+			monthlyBudgets: payload.monthlyBudgets.length,
+			txs: payload.transactions.length,
+			reason
+		});
 		bridgePostMessage({
 			namespace: NAMESPACE,
 			type: "BUDGET_DATA_RESPONSE",
 			payload
 		});
+		scheduleReconcileSummaryBroadcast(`soc_${reason}`);
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] triggerSocReconciliation error:`, getErrorMessage(e));
+		bridgeLog.warn("soc_reconcile_error", { reason: getErrorMessage(e) });
 	}
 }
 var pendingBackfill = false;
@@ -1796,6 +2713,7 @@ function markNativeUndoStart() {
 	}, 2e3);
 }
 function handleFetchBudget(requestedBudgetId) {
+	const fetchStart = performance.now();
 	hasSvelteListenerConnected = true;
 	tryHookUndoRedo();
 	const activeBudget = requestedBudgetId || extractBudgetVersionFromPage();
@@ -1812,31 +2730,38 @@ function handleFetchBudget(requestedBudgetId) {
 			if (budgetService && budgetService.budgetViewModel) {
 				const bvm = budgetService.budgetViewModel;
 				const bvmVersionId = bvm.budgetVersionId || bvm.get?.("budgetVersionId");
-				if (activeBudget && bvmVersionId && bvmVersionId !== activeBudget) console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Ember budgetViewModel (${bvmVersionId}) does not match requested budget (${activeBudget}). Skipping stale Ember memory scrape.`);
+				if (activeBudget && bvmVersionId && bvmVersionId !== activeBudget) bridgeLog.warn("fetch_budget_bvm_mismatch");
 				else {
 					const em = bvm.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager || budgetService?.entityManager;
 					if (em) {
 						const socDict = (em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"])?.serverObjectCollection?.collectionById?.dictionaryObj;
-						if ((socDict ? Object.keys(socDict).length : 0) > 0 && (!activeBudget || activeBackfillBudgetId !== activeBudget)) {
+						const socCount = socDict ? Object.keys(socDict).length : 0;
+						if (socCount > 0 && (!activeBudget || activeBackfillBudgetId !== activeBudget)) {
+							bridgeLog.debug("fetch_budget_soc_ready", { socCount });
 							triggerSocReconciliation("fetch_budget_soc_ready");
 							emberScrapeSuccess = true;
 						} else {
 							const extracted = scrapeEmberMemory(em);
 							if (extracted) {
+								bridgeLog.debug("fetch_budget_ember_scraped");
 								forwardCatalogResponse(extracted, "", "ember_memory_ingest");
 								emberScrapeSuccess = true;
-							} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] scrapeEmberMemory returned null.`);
+							} else bridgeLog.warn("fetch_budget_ember_scrape_null");
 						}
-					} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] getEntityManager returned null.`);
+					} else bridgeLog.warn("fetch_budget_entity_manager_null");
 				}
-			} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetViewModel not found on service:budget.`);
-		} else console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] getEmberOwner returned null.`);
+			} else bridgeLog.warn("fetch_budget_bvm_missing");
+		} else bridgeLog.warn("bridge.owner_missing", { op: "handleFetchBudget" });
 	} catch (e) {
-		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error while trying to scrape Ember memory:`, e);
+		bridgeLog.error("fetch_budget_ember_scrape_error", e);
 	}
 	if (cachedPayloads.length > 0) {
+		bridgeLog.debug("fetch_budget_deliver_cached", { count: cachedPayloads.length });
 		for (const payload of cachedPayloads) {
-			if (emberScrapeSuccess && payload.syncType === "delta") continue;
+			if (emberScrapeSuccess && payload.syncType === "delta") {
+				bridgeLog.debug("fetch_budget_discard_cached_delta");
+				continue;
+			}
 			bridgePostMessage({
 				namespace: NAMESPACE,
 				type: "BUDGET_DATA_RESPONSE",
@@ -1847,13 +2772,18 @@ function handleFetchBudget(requestedBudgetId) {
 	}
 	if (emberScrapeSuccess || cachedPayloads.length > 0) cachedPayloads = [];
 	if (!hasNativeBootstrap) {
+		bridgeLog.debug("fetch_budget_trigger_manual_backfill");
 		pendingBackfill = true;
 		if (hasCapturedAuthHeaders && capturedHeaders["x-session-token"]) {
 			pendingBackfill = false;
 			triggerBackfill();
-		}
-	}
+		} else bridgeLog.warn("bridge.auth_headers_missing", { op: "handleFetchBudget" });
+	} else bridgeLog.debug("fetch_budget_await_native_backfill");
 	if (!emberScrapeSuccess && !hasNativeBootstrap) pendingFetchBudget = true;
+	bridgeLog.metric("bridge.fetch_budget_ms", performance.now() - fetchStart, {
+		emberScrapeSuccess,
+		hasNativeBootstrap
+	});
 }
 var activeBackfillBudgetId = "";
 function resetBudgetPartitionBridgeState(nextBudgetId) {
@@ -1873,6 +2803,7 @@ function resetBudgetPartitionBridgeState(nextBudgetId) {
 	lastUndoChangesetMovementIds.clear();
 	lastUndoChangesetMcbIds.clear();
 	txDeltaSeq = 0;
+	resetReconcileSummaryState();
 }
 async function triggerBackfill() {
 	if (!hasCapturedAuthHeaders || !capturedHeaders["x-session-token"]) {
@@ -1882,7 +2813,10 @@ async function triggerBackfill() {
 	if (!capturedBudgetVersionId) capturedBudgetVersionId = extractBudgetVersionFromPage();
 	const requestedVersionId = capturedBudgetVersionId;
 	if (!requestedVersionId || !isValidBudgetId(requestedVersionId)) return;
-	if (activeBackfillBudgetId === requestedVersionId) return;
+	if (activeBackfillBudgetId === requestedVersionId) {
+		bridgeLog.debug("backfill_already_inflight");
+		return;
+	}
 	activeBackfillBudgetId = requestedVersionId;
 	const requestData = JSON.stringify({
 		budget_version_id: requestedVersionId,
@@ -1915,21 +2849,27 @@ async function triggerBackfill() {
 		credentials: "same-origin"
 	}).then(async (response) => {
 		const activeVersionId = capturedBudgetVersionId || extractBudgetVersionFromPage();
-		if (activeVersionId && activeVersionId !== requestedVersionId) return;
+		if (activeVersionId && activeVersionId !== requestedVersionId) {
+			bridgeLog.debug("backfill_stale_discarded");
+			return;
+		}
 		if (response.ok) try {
 			const data = await response.json();
 			const postJsonActiveVersionId = capturedBudgetVersionId || extractBudgetVersionFromPage();
-			if (postJsonActiveVersionId && postJsonActiveVersionId !== requestedVersionId) return;
+			if (postJsonActiveVersionId && postJsonActiveVersionId !== requestedVersionId) {
+				bridgeLog.debug("backfill_stale_json_discarded");
+				return;
+			}
 			forwardCatalogResponse(data, backfillBody, "extension_fetch");
 		} catch (e) {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Failed to parse backfill response:`, e);
+			bridgeLog.error("backfill_parse_error", e);
 		}
 		else {
-			const text = await response.text();
-			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill failed:`, response.status, text.slice(0, 200));
+			await response.text();
+			bridgeLog.warn("backfill_http_failed", { status: response.status });
 		}
 	}).catch((err) => {
-		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Backfill network error:`, err);
+		bridgeLog.error("backfill_network_error", err);
 	}).finally(() => {
 		if (activeBackfillBudgetId === requestedVersionId) activeBackfillBudgetId = "";
 	});
@@ -1943,6 +2883,7 @@ function hookUndoRedoManager(urm) {
 		return;
 	}
 	proto.__ap_hooked = true;
+	bridgeLog.debug("undo_redo_hooked");
 	let lastCanUndo = false;
 	let lastCanRedo = false;
 	const notify = (source, instance) => {
@@ -1953,9 +2894,19 @@ function hookUndoRedoManager(urm) {
 				try {
 					const canUndo = (activeUrm._undoStack?.length || 0) > 0;
 					const canRedo = (activeUrm._redoStack?.length || 0) > 0;
+					bridgeLog.debug("undo_redo_notify", {
+						source,
+						delay,
+						canUndo,
+						canRedo
+					});
 					if (canUndo !== lastCanUndo || canRedo !== lastCanRedo || source === "query" || source === "undo" || source === "redo" || source === "closeChangeSet" || source === "hook") {
 						lastCanUndo = canUndo;
 						lastCanRedo = canRedo;
+						bridgeLog.debug("undo_redo_posting_state", {
+							canUndo,
+							canRedo
+						});
 						bridgePostMessage({
 							namespace: NAMESPACE,
 							type: "UNDO_REDO_STATE",
@@ -1966,7 +2917,7 @@ function hookUndoRedoManager(urm) {
 						});
 					}
 				} catch (e) {
-					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] notify async handler failed:`, getErrorMessage(e));
+					bridgeLog.warn("undo_redo_notify_failed", { reason: getErrorMessage(e) });
 				}
 			}, delay);
 		});
@@ -1981,15 +2932,17 @@ function hookUndoRedoManager(urm) {
 						if (extracted) forwardCatalogResponse(extracted, "", source);
 					}
 				} catch (e) {
-					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Undo/Redo Ember scrape failed:`, getErrorMessage(e));
+					bridgeLog.warn("undo_redo_scrape_failed", { reason: getErrorMessage(e) });
 				}
 			}, 150);
 		}
+		if (source === "closeChangeSet" || source === "undo" || source === "redo") scheduleReconcileSummaryBroadcast(`urm_${source}`);
 	};
 	notifyUndoRedoState = (source) => notify(source, currentUrm);
 	const wrap = (methodName) => {
 		const orig = proto[methodName];
 		if (typeof orig === "function") proto[methodName] = function(...args) {
+			bridgeLog.debug("urm_method_called", { methodName });
 			if (methodName === "undo") {
 				markNativeUndoStart();
 				isInsideUrmUndo = true;
@@ -2032,10 +2985,11 @@ function hookUndoRedoManager(urm) {
 			}
 			if (res && typeof res.then === "function") res.then(() => {
 				if (methodName === "undo") isInsideUrmUndo = false;
+				bridgeLog.debug("urm_method_resolved", { methodName });
 				notify(methodName, this);
 			}, (err) => {
 				if (methodName === "undo") isInsideUrmUndo = false;
-				console.error(`[${getTimestamp()}] [Advanced Plan Bridge] urm.${methodName} rejected:`, getErrorMessage(err), getErrorStack(err));
+				bridgeLog.error("urm_method_rejected", err, { methodName });
 				notify(methodName, this);
 			});
 			else {
@@ -2061,6 +3015,7 @@ function hookRouterTransitions() {
 			router.on("routeDidChange", () => {
 				const currentBudget = extractBudgetVersionFromPage();
 				if (currentBudget && capturedBudgetId && currentBudget !== capturedBudgetId) {
+					bridgeLog.debug("route_did_change_budget_switch");
 					resetBudgetPartitionBridgeState(currentBudget);
 					bridgePostMessage({
 						namespace: NAMESPACE,
@@ -2090,11 +3045,13 @@ function hookRouterTransitions() {
 					});
 					notifyUndoRedoState?.("routeDidChange");
 				}
+				scheduleReconcileSummaryBroadcast("route_did_change");
 			});
 			routerHooked = true;
+			bridgeLog.debug("router_route_did_change_hooked");
 		}
 	} catch (e) {
-		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] hookRouterTransitions error:`, getErrorMessage(e));
+		bridgeLog.error("hook_router_transitions_error", e);
 	}
 }
 function tryHookUndoRedo() {
@@ -2103,13 +3060,215 @@ function tryHookUndoRedo() {
 		if (!owner) return;
 		hookRouterTransitions();
 		const em = (owner.lookup("service:budget")?.budgetViewModel)?.getEntityManager();
-		if (!em) return;
+		if (!em) {
+			bridgeLog.debug("try_hook_undo_redo_no_em");
+			return;
+		}
+		probeEmberCapabilities(owner);
 		const urm = em._sharedLibInstance?.getUndoRedoManager ? em._sharedLibInstance.getUndoRedoManager() : em._sharedLibInstance?.undoRedoManager;
-		if (!urm) return;
+		if (!urm) {
+			bridgeLog.debug("try_hook_undo_redo_no_urm");
+			return;
+		}
 		hookUndoRedoManager(urm);
 	} catch (e) {
-		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] tryHookUndoRedo error:`, getErrorMessage(e), getErrorStack(e));
+		bridgeLog.error("try_hook_undo_redo_error", e);
 	}
+}
+var cachedUtcDateTime = null;
+function getUtcDateTimeCtor() {
+	if (cachedUtcDateTime) return cachedUtcDateTime;
+	const win = window;
+	const direct = win.ynab?.utilities?.UTCDateTime || win.UTCDateTime;
+	if (direct && (typeof direct.now === "function" || typeof direct.createFromISOString === "function" || typeof direct.createFromDate === "function")) {
+		cachedUtcDateTime = direct;
+		return cachedUtcDateTime;
+	}
+	try {
+		const req = getWebpackRequire();
+		if (req && req.c) for (const modId of Object.keys(req.c)) {
+			const exp = req.c[modId]?.exports;
+			const candidate = exp?.UTCDateTime || exp?.default?.UTCDateTime || exp;
+			if (candidate && candidate !== Date && typeof candidate === "function" && (typeof candidate.now === "function" || typeof candidate.createFromISOString === "function" || typeof candidate.createFromDate === "function")) {
+				cachedUtcDateTime = candidate;
+				return cachedUtcDateTime;
+			}
+		}
+	} catch {}
+	return null;
+}
+function constructTimestampFromSample(sample, isoNow, nowDate) {
+	if (sample === null || sample === void 0) return null;
+	if (typeof sample === "string") return {
+		kind: "string",
+		value: isoNow
+	};
+	if (sample instanceof Date) return {
+		kind: "Date",
+		value: nowDate
+	};
+	if (typeof sample === "object") {
+		if (sample._isAMomentObject) {
+			const winMoment = window.moment;
+			if (typeof winMoment?.utc === "function") return {
+				kind: "moment_utc",
+				value: winMoment.utc()
+			};
+			if (typeof sample.clone === "function") try {
+				const cloned = sample.clone();
+				if (typeof cloned.utc === "function") cloned.utc();
+				return {
+					kind: "moment_clone",
+					value: cloned
+				};
+			} catch {}
+		}
+		const ctor = sample.constructor;
+		if (ctor && ctor !== Object) {
+			const ctorName = ctor.name || "CustomTimestamp";
+			try {
+				if (typeof ctor.now === "function") return {
+					kind: `${ctorName}.now`,
+					value: ctor.now()
+				};
+				if (typeof ctor.createFromISOString === "function") return {
+					kind: `${ctorName}.createFromISOString`,
+					value: ctor.createFromISOString(isoNow)
+				};
+				if (typeof ctor.createFromDate === "function") return {
+					kind: `${ctorName}.createFromDate`,
+					value: ctor.createFromDate(nowDate)
+				};
+				if (typeof ctor.createFromString === "function") try {
+					return {
+						kind: `${ctorName}.createFromString`,
+						value: ctor.createFromString(isoNow)
+					};
+				} catch {
+					return {
+						kind: `${ctorName}.createFromString_ymd`,
+						value: ctor.createFromString(isoNow.slice(0, 10), "YYYY-MM-DD")
+					};
+				}
+			} catch {}
+		}
+	}
+	return null;
+}
+function buildSnoozeTimestampCandidates(em, mcbColl, toDateWithoutTime) {
+	const nowDate = /* @__PURE__ */ new Date();
+	const isoNow = nowDate.toISOString();
+	const todayYmd = isoNow.slice(0, 10);
+	const candidates = [];
+	const seenSigs = /* @__PURE__ */ new Set();
+	const pushCandidate = (cand) => {
+		if (!cand || cand.value === null || cand.value === void 0) return;
+		const val = cand.value;
+		const sig = `${typeof val}:${val?.constructor?.name || ""}:${String(val)}`;
+		if (seenSigs.has(sig)) return;
+		seenSigs.add(sig);
+		candidates.push(cand);
+	};
+	try {
+		const loadedMcbs = getEntitiesFromCollection(mcbColl);
+		for (const existing of loadedMcbs) {
+			const sample = existing?.goalSnoozedAt ?? existing?.get?.("goalSnoozedAt");
+			if (sample !== null && sample !== void 0) {
+				pushCandidate(constructTimestampFromSample(sample, isoNow, nowDate));
+				break;
+			}
+		}
+	} catch {}
+	try {
+		const mmColl = em?.budgetSourceCollections?.map?.moneyMovementsCollection;
+		const movements = getEntitiesFromCollection(mmColl);
+		for (const mm of movements) {
+			const sample = mm?.moveStartedAt ?? mm?.moveAcceptedAt ?? mm?.get?.("moveStartedAt") ?? mm?.get?.("moveAcceptedAt");
+			if (sample !== null && sample !== void 0) {
+				pushCandidate(constructTimestampFromSample(sample, isoNow, nowDate));
+				break;
+			}
+		}
+	} catch {}
+	const UtcDateTime = getUtcDateTimeCtor();
+	if (UtcDateTime) try {
+		if (typeof UtcDateTime.now === "function") pushCandidate({
+			kind: "UTCDateTime.now",
+			value: UtcDateTime.now()
+		});
+		else if (typeof UtcDateTime.createFromISOString === "function") pushCandidate({
+			kind: "UTCDateTime.createFromISOString",
+			value: UtcDateTime.createFromISOString(isoNow)
+		});
+		else if (typeof UtcDateTime.createFromDate === "function") pushCandidate({
+			kind: "UTCDateTime.createFromDate",
+			value: UtcDateTime.createFromDate(nowDate)
+		});
+	} catch {}
+	pushCandidate({
+		kind: "Date",
+		value: nowDate
+	});
+	try {
+		const dwt = toDateWithoutTime(todayYmd);
+		if (dwt) pushCandidate({
+			kind: "DateWithoutTime",
+			value: dwt
+		});
+	} catch {}
+	pushCandidate({
+		kind: "isoString",
+		value: isoNow
+	});
+	return candidates;
+}
+function setMcbGoalSnoozedAt(mcb, value) {
+	if (typeof mcb.setGoalSnoozedAt === "function") mcb.setGoalSnoozedAt(value);
+	else if (typeof mcb.set === "function") mcb.set("goalSnoozedAt", value);
+	else mcb.goalSnoozedAt = value;
+}
+function applySnoozeToMcb(mcb, targetSnoozed, em, mcbColl, toDateWithoutTime) {
+	const prevVal = mcb.goalSnoozedAt ?? null;
+	if (!targetSnoozed) try {
+		setMcbGoalSnoozedAt(mcb, null);
+		if (typeof mcb.toServerObject === "function") {
+			const srv = mcb.toServerObject();
+			if (srv && srv.goal_snoozed_at !== null && srv.goal_snoozed_at !== void 0) throw new Error(`Expected null goal_snoozed_at after unsnooze`);
+		}
+		if (typeof mcb.isGoalSnoozed === "boolean" && mcb.isGoalSnoozed !== false) throw new Error("Expected isGoalSnoozed to be false after unsnooze");
+		bridgeLog.debug("goal_snooze_toggled", {
+			targetSnoozed: false,
+			candidateKind: "null"
+		});
+		return;
+	} catch (err) {
+		try {
+			setMcbGoalSnoozedAt(mcb, prevVal);
+		} catch {}
+		throw err;
+	}
+	const candidates = buildSnoozeTimestampCandidates(em, mcbColl, toDateWithoutTime);
+	for (const cand of candidates) try {
+		setMcbGoalSnoozedAt(mcb, cand.value);
+		if (typeof mcb.toServerObject === "function") {
+			const srv = mcb.toServerObject();
+			if (typeof srv?.goal_snoozed_at !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(srv.goal_snoozed_at)) throw new Error(`Invalid serialized goal_snoozed_at for ${cand.kind}`);
+		}
+		if (typeof mcb.isGoalSnoozed === "boolean" && mcb.isGoalSnoozed !== true) throw new Error(`isGoalSnoozed remained false for ${cand.kind}`);
+		bridgeLog.debug("goal_snooze_toggled", {
+			targetSnoozed: true,
+			candidateKind: cand.kind
+		});
+		return;
+	} catch {
+		try {
+			setMcbGoalSnoozedAt(mcb, prevVal);
+		} catch {}
+	}
+	try {
+		setMcbGoalSnoozedAt(mcb, prevVal);
+	} catch {}
+	throw new Error("Could not apply valid goalSnoozedAt type without breaking entity serialization");
 }
 function handleApplyNativeBatchWrite(payload) {
 	let items = [];
@@ -2124,7 +3283,7 @@ function handleApplyNativeBatchWrite(payload) {
 	try {
 		const owner = getEmberOwner();
 		if (!owner) {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Ember owner not found for native batch write`);
+			bridgeLog.error("bridge.owner_missing", void 0, { op: "native_batch_write" });
 			if (batchId) bridgePostMessage({
 				namespace: NAMESPACE,
 				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
@@ -2137,7 +3296,7 @@ function handleApplyNativeBatchWrite(payload) {
 		}
 		const budgetSvc = owner.lookup("service:budget");
 		if (!budgetSvc) {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Budget service not found for native batch write`);
+			bridgeLog.error("bridge.budget_service_missing", void 0, { op: "native_batch_write" });
 			if (batchId) bridgePostMessage({
 				namespace: NAMESPACE,
 				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
@@ -2151,7 +3310,7 @@ function handleApplyNativeBatchWrite(payload) {
 		const bvm = budgetSvc.budgetViewModel;
 		const em = bvm?.getEntityManager();
 		if (!em) {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] EntityManager not found for native batch write`);
+			bridgeLog.error("bridge.entity_manager_missing", void 0, { op: "native_batch_write" });
 			if (batchId) bridgePostMessage({
 				namespace: NAMESPACE,
 				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
@@ -2265,7 +3424,7 @@ function handleApplyNativeBatchWrite(payload) {
 						const mcbId = `mcb/${monthPrefix}/${categoryId}`;
 						const target = resolveMcbForWrite(categoryId, monthPrefix);
 						if (!target) {
-							console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Target MCB not found for native write:`, mcbId);
+							bridgeLog.error("bridge.target_mcb_not_found");
 							throw new Error(`Target MCB not found: ${mcbId}`);
 						}
 						touchedCategoryIds.add(categoryId);
@@ -2285,7 +3444,7 @@ function handleApplyNativeBatchWrite(payload) {
 							if (deltaMilliunits > 0) bvm.moveMoneyBetweenMonthlySubCategoryBudgets(null, target, deltaMilliunits);
 							else bvm.moveMoneyBetweenMonthlySubCategoryBudgets(target, null, -deltaMilliunits);
 						} catch (e) {
-							console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] moveMoneyBetweenMonthlySubCategoryBudgets failed, falling back to direct assignment:`, getErrorMessage(e));
+							bridgeLog.warn("move_money_helper_fallback", { reason: getErrorMessage(e) });
 						}
 						if (target.budgeted !== targetBudgetedMilliunits) if (typeof target.set === "function") target.set("budgeted", targetBudgetedMilliunits);
 						else target.budgeted = targetBudgetedMilliunits;
@@ -2369,7 +3528,7 @@ function handleApplyNativeBatchWrite(payload) {
 							}
 						} catch (editorErr) {
 							appliedViaEditor = false;
-							console.warn(`[${getTimestamp()}] [Advanced Plan] Category editor failed, falling back to direct setters:`, editorErr);
+							bridgeLog.warn("category_editor_fallback", { reason: getErrorMessage(editorErr) });
 						}
 						if (!appliedViaEditor) if (typeof cat.setGoalType === "function") {
 							cat.setGoalType(gType);
@@ -2415,19 +3574,7 @@ function handleApplyNativeBatchWrite(payload) {
 						if (mcb) {
 							const currentlySnoozed = !!(mcb.goal_snoozed_at || mcb.goalSnoozedAt || mcb.isGoalSnoozed || mcb.isSnoozed);
 							const targetSnoozed = !!isSnoozed;
-							if (currentlySnoozed !== targetSnoozed) if (typeof mcb.toggleGoalSnooze === "function") mcb.toggleGoalSnooze();
-							else if (typeof mcb.toggleSnooze === "function") mcb.toggleSnooze();
-							else if (typeof mcb.setGoalSnoozedAt === "function") mcb.setGoalSnoozedAt(targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null);
-							else {
-								const isoString = targetSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null;
-								if (typeof mcb.set === "function") {
-									mcb.set("goal_snoozed_at", isoString);
-									mcb.set("goalSnoozedAt", isoString);
-								} else {
-									mcb.goal_snoozed_at = isoString;
-									mcb.goalSnoozedAt = isoString;
-								}
-							}
+							if (currentlySnoozed !== targetSnoozed) applySnoozeToMcb(mcb, targetSnoozed, em, mcbColl, toDateWithoutTime);
 							touchedCategoryIds.add(categoryId);
 							recordTouchedMonth(monthPrefix);
 							appliedCount++;
@@ -2462,13 +3609,17 @@ function handleApplyNativeBatchWrite(payload) {
 						touchedGroupIds.add(groupId);
 						hasTargetOrCategoryChange = true;
 						appliedCount++;
+						bridgeLog.debug("category_created");
 					} else if (type === "rename_category") {
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (!cat) throw new Error(`Category not found for rename: ${categoryId}`);
 						const targetName = payload.name;
-						if (targetName && cat.name !== targetName) if (typeof cat.setName === "function") cat.setName(targetName);
-						else if (typeof cat.set === "function") cat.set("name", targetName);
-						else cat.name = targetName;
+						if (targetName && cat.name !== targetName) {
+							if (typeof cat.setName === "function") cat.setName(targetName);
+							else if (typeof cat.set === "function") cat.set("name", targetName);
+							else cat.name = targetName;
+							bridgeLog.debug("category_renamed");
+						}
 						touchedCategoryIds.add(categoryId);
 						appliedCount++;
 					} else if (type === "hide_category") {
@@ -2485,6 +3636,7 @@ function handleApplyNativeBatchWrite(payload) {
 						}
 						touchedCategoryIds.add(categoryId);
 						appliedCount++;
+						bridgeLog.debug("category_hidden");
 					} else if (type === "unhide_category") {
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (!cat) throw new Error(`Category not found for unhide: ${categoryId}`);
@@ -2499,13 +3651,14 @@ function handleApplyNativeBatchWrite(payload) {
 						}
 						touchedCategoryIds.add(categoryId);
 						appliedCount++;
+						bridgeLog.debug("category_unhidden");
 					} else if (type === "delete_category") {
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (cat) {
 							if (budgetSvc && typeof budgetSvc.deleteCategory === "function") try {
 								budgetSvc.deleteCategory(cat);
 							} catch (e) {
-								console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed, marking tombstone:`, e);
+								bridgeLog.warn("delete_category_tombstone_fallback", { reason: getErrorMessage(e) });
 								cat.is_tombstone = true;
 								cat.isTombstone = true;
 							}
@@ -2516,14 +3669,21 @@ function handleApplyNativeBatchWrite(payload) {
 							}
 							hasBudgetOrMonthChange = true;
 							appliedCount++;
-						} else appliedCount++;
+							bridgeLog.debug("category_deleted");
+						} else {
+							appliedCount++;
+							bridgeLog.debug("category_delete_idempotent");
+						}
 					} else if (type === "rename_master_category") {
 						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
 						if (!group) throw new Error(`Category group not found for rename: ${categoryId}`);
 						const targetName = payload.name;
-						if (targetName && group.name !== targetName) if (typeof group.setName === "function") group.setName(targetName);
-						else if (typeof group.set === "function") group.set("name", targetName);
-						else group.name = targetName;
+						if (targetName && group.name !== targetName) {
+							if (typeof group.setName === "function") group.setName(targetName);
+							else if (typeof group.set === "function") group.set("name", targetName);
+							else group.name = targetName;
+							bridgeLog.debug("group_renamed");
+						}
 						touchedGroupIds.add(categoryId);
 						appliedCount++;
 					} else if (type === "hide_master_category") {
@@ -2540,6 +3700,7 @@ function handleApplyNativeBatchWrite(payload) {
 						}
 						touchedGroupIds.add(categoryId);
 						appliedCount++;
+						bridgeLog.debug("group_hidden");
 					} else if (type === "unhide_master_category") {
 						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
 						if (!group) throw new Error(`Category group not found for unhide: ${categoryId}`);
@@ -2554,13 +3715,14 @@ function handleApplyNativeBatchWrite(payload) {
 						}
 						touchedGroupIds.add(categoryId);
 						appliedCount++;
+						bridgeLog.debug("group_unhidden");
 					} else if (type === "delete_master_category") {
 						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
 						if (group) {
 							if (budgetSvc && typeof budgetSvc.deleteCategory === "function") try {
 								budgetSvc.deleteCategory(group);
 							} catch (e) {
-								console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] budgetService.deleteCategory failed for group, marking tombstone:`, e);
+								bridgeLog.warn("delete_group_tombstone_fallback", { reason: getErrorMessage(e) });
 								group.is_tombstone = true;
 								group.isTombstone = true;
 							}
@@ -2571,7 +3733,11 @@ function handleApplyNativeBatchWrite(payload) {
 							}
 							hasBudgetOrMonthChange = true;
 							appliedCount++;
-						} else appliedCount++;
+							bridgeLog.debug("group_deleted");
+						} else {
+							appliedCount++;
+							bridgeLog.debug("group_delete_idempotent");
+						}
 					}
 				} catch (itemErr) {
 					const errMsg = getErrorMessage(itemErr);
@@ -2580,12 +3746,23 @@ function handleApplyNativeBatchWrite(payload) {
 						index: itemIndex,
 						error: errMsg
 					});
-					console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Item write error in batch (${payload?.type}):`, errMsg);
+					bridgeLog.warn("batch_item_write_error", {
+						opType: String(payload?.type ?? ""),
+						reason: errMsg
+					});
 				}
 			}
 		});
 		if (appliedCount === 0 && items.length > 0) throw new Error(itemErrors.length > 0 ? itemErrors.join("; ") : "No operations applied in batch");
-		if (itemErrors.length > 0) console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Partial batch write succeeded (${appliedCount}/${items.length}); ${itemErrors.length} item(s) skipped:`, itemErrors);
+		if (itemErrors.length > 0) bridgeLog.warn("batch_partial_write", {
+			appliedCount,
+			totalCount: items.length,
+			errorCount: itemErrors.length
+		});
+		bridgeLog.debug("batch_write_applied", {
+			appliedCount,
+			totalCount: items.length
+		});
 		if (batchId) bridgePostMessage({
 			namespace: NAMESPACE,
 			type: "APPLY_NATIVE_BATCH_WRITE_SUCCESS",
@@ -2665,11 +3842,11 @@ function handleApplyNativeBatchWrite(payload) {
 				});
 			}
 		} catch (ackErr) {
-			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Non-fatal post-write readback warning:`, getErrorMessage(ackErr));
+			bridgeLog.warn("post_write_readback_warning", { reason: getErrorMessage(ackErr) });
 		}
 	} catch (e) {
 		const errMsg = getErrorMessage(e);
-		console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error in handleApplyNativeBatchWrite:`, errMsg, getErrorStack(e));
+		bridgeLog.error("bridge.native_write_error", e, { itemCount: items.length });
 		if (batchId) bridgePostMessage({
 			namespace: NAMESPACE,
 			type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
@@ -2695,9 +3872,13 @@ function autoTombstoneMoneyMovements(reqData) {
 		}
 		return false;
 	}
+	bridgeLog.debug("auto_tombstone_active");
 	try {
 		const em = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
-		if (!em) return false;
+		if (!em) {
+			bridgeLog.debug("auto_tombstone_no_em");
+			return false;
+		}
 		const movementsColl = em.budgetSourceCollections?.map?.moneyMovementsCollection;
 		const activeMovements = extractListFromCollection(movementsColl).filter((m) => {
 			return !(getPropertyValue(m, "isTombstone") === true || getPropertyValue(m, "is_tombstone") === true || m.isTombstone === true || m.isDeleted === true);
@@ -2779,6 +3960,7 @@ function autoTombstoneMoneyMovements(reqData) {
 				if (snakeObj.id && !queuedMovementIds.has(snakeObj.id)) {
 					queuedMovementIds.add(snakeObj.id);
 					movementsToTombstone.push(snakeObj);
+					bridgeLog.debug("auto_tombstone_movement");
 				}
 			}
 		}
@@ -2789,7 +3971,7 @@ function autoTombstoneMoneyMovements(reqData) {
 			return true;
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] Error in autoTombstoneMoneyMovements:`, getErrorMessage(e));
+		bridgeLog.warn("auto_tombstone_error", { reason: getErrorMessage(e) });
 	}
 	return false;
 }
@@ -2805,13 +3987,21 @@ var ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	"TRIGGER_NATIVE_REDO",
 	"GET_RECENT_MOVES",
 	"TRIGGER_NATIVE_REFRESH",
-	"NAVIGATE_TO_TRANSACTION"
+	"NAVIGATE_TO_TRANSACTION",
+	"GET_RECONCILE_SUMMARY",
+	"NAVIGATE_TO_ACCOUNT",
+	"NAVIGATE_TO_ALL_ACCOUNTS",
+	"SET_DEBUG_LOGGING"
 ]);
 window.addEventListener("message", (event) => {
 	if (event.source !== window || event.origin !== window.location.origin) return;
 	if (!event.data || typeof event.data !== "object" || event.data.namespace !== "YNAB_EXT_DELTA_SYNC") return;
 	const { type, payload } = event.data;
 	if (typeof type !== "string" || !ALLOWED_INBOUND_MESSAGE_TYPES.has(type)) return;
+	if (type === "SET_DEBUG_LOGGING") {
+		if (payload && typeof payload === "object" && typeof payload.enabled === "boolean") setBridgeDebugLogging(payload.enabled);
+		return;
+	}
 	if (type === "PING") bridgePostMessage({
 		namespace: NAMESPACE,
 		type: "PAGE_SCRIPT_READY"
@@ -2839,7 +4029,7 @@ window.addEventListener("message", (event) => {
 		const rawBudgetId = payload?.budgetId;
 		if (rawBudgetId !== void 0 && rawBudgetId !== null && rawBudgetId !== "") {
 			if (!isValidBudgetId(rawBudgetId)) {
-				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] FETCH_BUDGET rejected: invalid budgetId`);
+				bridgeLog.warn("fetch_budget_invalid_id");
 				return;
 			}
 			handleFetchBudget(rawBudgetId);
@@ -2848,12 +4038,13 @@ window.addEventListener("message", (event) => {
 		const rawBudgetId = payload?.budgetId;
 		if (rawBudgetId !== void 0 && rawBudgetId !== null && rawBudgetId !== "") {
 			if (!isValidBudgetId(rawBudgetId)) {
-				console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] BUDGET_SWITCH_STARTING rejected: invalid budgetId`);
+				bridgeLog.warn("budget_switch_invalid_id");
 				return;
 			}
 		}
 		const newBudgetId = (isValidBudgetId(rawBudgetId) ? rawBudgetId : "") || extractBudgetVersionFromPage();
 		if (newBudgetId && isValidBudgetId(newBudgetId)) if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
+			bridgeLog.debug("budget_switch_starting");
 			resetBudgetPartitionBridgeState(newBudgetId);
 			setTimeout(() => {
 				handleFetchBudget(newBudgetId);
@@ -2877,13 +4068,15 @@ window.addEventListener("message", (event) => {
 			if (urm && typeof urm.undo === "function") {
 				while (urm._undoStack && urm._undoStack.length > 0) {
 					const latest = urm._undoStack[urm._undoStack.length - 1];
-					if (!latest.changes || latest.changes.length === 0) urm._undoStack.pop();
-					else break;
+					if (!latest.changes || latest.changes.length === 0) {
+						bridgeLog.debug("pop_empty_undo_changeset");
+						urm._undoStack.pop();
+					} else break;
 				}
 				urm.undo();
 			}
 		} catch (e) {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native undo:`, getErrorMessage(e));
+			bridgeLog.error("native_undo_error", e);
 		}
 	} else if (type === "TRIGGER_NATIVE_REDO") {
 		tryHookUndoRedo();
@@ -2895,13 +4088,15 @@ window.addEventListener("message", (event) => {
 			if (urm && typeof urm.redo === "function") {
 				while (urm._redoStack && urm._redoStack.length > 0) {
 					const latest = urm._redoStack[urm._redoStack.length - 1];
-					if (!latest.changes || latest.changes.length === 0) urm._redoStack.pop();
-					else break;
+					if (!latest.changes || latest.changes.length === 0) {
+						bridgeLog.debug("pop_empty_redo_changeset");
+						urm._redoStack.pop();
+					} else break;
 				}
 				urm.redo();
 			}
 		} catch (e) {
-			console.error(`[${getTimestamp()}] [Advanced Plan Bridge] Error triggering native redo:`, getErrorMessage(e));
+			bridgeLog.error("native_redo_error", e);
 		}
 	} else if (type === "GET_RECENT_MOVES") {
 		const data = getRecentMovesData();
@@ -2914,7 +4109,7 @@ window.addEventListener("message", (event) => {
 	} else if (type === "TRIGGER_NATIVE_REFRESH") {
 		const { targetMonth, hasEdits } = payload || {};
 		let safeTargetMonth = "";
-		if (targetMonth !== void 0 && targetMonth !== null && targetMonth !== "") if (!isSafeMonthParam(targetMonth)) console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] TRIGGER_NATIVE_REFRESH rejected invalid targetMonth`);
+		if (targetMonth !== void 0 && targetMonth !== null && targetMonth !== "") if (!isSafeMonthParam(targetMonth)) bridgeLog.warn("trigger_native_refresh_invalid_month");
 		else safeTargetMonth = targetMonth;
 		let transitionSuccess = false;
 		if (safeTargetMonth) transitionSuccess = transitionToNativeMonth(safeTargetMonth);
@@ -2930,11 +4125,19 @@ window.addEventListener("message", (event) => {
 	} else if (type === "NAVIGATE_TO_TRANSACTION") {
 		const { accountId, transactionId } = payload || {};
 		if (!isSafeEntityId(transactionId) || accountId != null && !isSafeEntityId(accountId)) {
-			console.warn(`[${getTimestamp()}] [Advanced Plan Bridge] NAVIGATE_TO_TRANSACTION rejected: invalid payload`);
+			bridgeLog.warn("navigate_to_tx_invalid_payload");
 			return;
 		}
 		navigateToTransaction(accountId ?? "", transactionId);
-	}
+	} else if (type === "GET_RECONCILE_SUMMARY") scheduleReconcileSummaryBroadcast("requested", true);
+	else if (type === "NAVIGATE_TO_ACCOUNT") {
+		const accountId = payload?.accountId;
+		if (!isValidBudgetId(accountId)) {
+			bridgeLog.warn("navigate_to_account_invalid_payload");
+			return;
+		}
+		navigateToAccount(accountId);
+	} else if (type === "NAVIGATE_TO_ALL_ACCOUNTS") navigateToAllAccounts();
 });
 bridgePostMessage({
 	namespace: NAMESPACE,

@@ -2703,6 +2703,18 @@ function create_user_effect(fn) {
 	return create_effect(4 | USER_EFFECT, fn);
 }
 /**
+* Internal representation of `$effect.root(...)`
+* @param {() => void | (() => void)} fn
+* @returns {() => void}
+*/
+function effect_root(fn) {
+	Batch.ensure();
+	const effect = create_effect(64 | EFFECT_PRESERVED, fn);
+	return () => {
+		destroy_effect(effect);
+	};
+}
+/**
 * An effect root whose children can transition out
 * @param {() => void} fn
 * @returns {(options?: { outro?: boolean }) => Promise<void>}
@@ -6197,22 +6209,6 @@ function createBrandMarkSvgElement(options = {}) {
 	return svg;
 }
 //#endregion
-//#region src/lib/services/bridgeBus.ts
-var listeners = /* @__PURE__ */ new Set();
-function emitBridgeMessage(detail) {
-	for (const handler of Array.from(listeners)) try {
-		handler(detail);
-	} catch (err) {
-		console.error("[Advanced Plan] bridgeBus subscriber error:", err);
-	}
-}
-function subscribeBridgeMessage(handler) {
-	listeners.add(handler);
-	return () => {
-		listeners.delete(handler);
-	};
-}
-//#endregion
 //#region src/lib/utils.ts
 var DEFAULT_CURRENCY_FORMAT = {
 	iso_code: "USD",
@@ -6646,8 +6642,2292 @@ function getTrailing12Months(monthStr) {
 	return monthsList;
 }
 //#endregion
+//#region src/lib/services/telemetry.ts
+var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+var YNAB_URL_RE = /https:\/\/app\.ynab\.com[^\s)"']*/gi;
+var EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
+var ALLOWED_KINDS = new Set([
+	"error",
+	"warn",
+	"metric",
+	"event"
+]);
+var RATE_WINDOW_MS = 1e4;
+var MAX_EVENTS_PER_WINDOW = 40;
+var DEDUPE_WINDOW_MS = 5e3;
+var MAX_META_KEYS = 12;
+var MAX_RING_BUFFER = 200;
+var BATCH_FLUSH_SIZE = 10;
+var BATCH_FLUSH_MS = 2e3;
+var MAX_LONG_TASKS_PER_SESSION = 30;
+function scrubTelemetryText(input, maxLen = 300) {
+	const scrubbed = String(input).replace(UUID_RE, "<uuid>").replace(YNAB_URL_RE, "<ynab-url>").replace(EXT_ORIGIN_RE, "ext://");
+	if (scrubbed.length <= maxLen) return scrubbed;
+	return scrubbed.slice(0, maxLen) + "...";
+}
+function sanitizeTelemetryMeta(meta) {
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return void 0;
+	const clean = {};
+	let count = 0;
+	for (const [key, val] of Object.entries(meta)) {
+		if (count >= MAX_META_KEYS) break;
+		if (!key || key.length > 48) continue;
+		if (val === null) {
+			clean[key] = null;
+			count++;
+		} else if (typeof val === "boolean") {
+			clean[key] = val;
+			count++;
+		} else if (typeof val === "number") {
+			if (Number.isFinite(val)) {
+				clean[key] = Math.round(val * 1e3) / 1e3;
+				count++;
+			}
+		} else if (typeof val === "string") {
+			clean[key] = scrubTelemetryText(val, 120);
+			count++;
+		}
+	}
+	return count > 0 ? clean : void 0;
+}
+function sanitizeTelemetryError(err) {
+	if (err instanceof Error) {
+		const name = scrubTelemetryText(err.name || "Error", 64);
+		const message = scrubTelemetryText(err.message || "Unknown error", 300);
+		let stack;
+		if (typeof err.stack === "string" && err.stack.length > 0) {
+			const lines = err.stack.split("\n").slice(0, 5).map((line) => scrubTelemetryText(line.trim(), 200)).filter(Boolean);
+			if (lines.length > 0) stack = lines.join("\n");
+		}
+		return stack ? {
+			name,
+			message,
+			stack
+		} : {
+			name,
+			message
+		};
+	}
+	if (err && typeof err === "object") {
+		const obj = err;
+		const name = typeof obj.name === "string" && obj.name ? scrubTelemetryText(obj.name, 64) : "Error";
+		const message = typeof obj.message === "string" && obj.message ? scrubTelemetryText(obj.message, 300) : scrubTelemetryText(String(err), 300);
+		let stack;
+		if (typeof obj.stack === "string" && obj.stack.length > 0) {
+			const lines = obj.stack.split("\n").slice(0, 5).map((line) => scrubTelemetryText(line.trim(), 200)).filter(Boolean);
+			if (lines.length > 0) stack = lines.join("\n");
+		}
+		return stack ? {
+			name,
+			message,
+			stack
+		} : {
+			name,
+			message
+		};
+	}
+	return {
+		name: "Error",
+		message: scrubTelemetryText(err === void 0 ? "Unknown error" : String(err), 300)
+	};
+}
+function bucketCount(count, thresholds) {
+	if (!Number.isFinite(count) || count < 0 || thresholds.length === 0) return "0";
+	const sorted = [...thresholds].sort((a, b) => a - b);
+	let lower = 0;
+	for (const upper of sorted) {
+		if (count <= upper) return `${lower}-${upper}`;
+		lower = upper + 1;
+	}
+	return `${lower}+`;
+}
+function hasExtensionRuntime() {
+	return typeof chrome !== "undefined" && Boolean(chrome.runtime) && typeof chrome.runtime.sendMessage === "function";
+}
+var DEFAULT_STATUS = {
+	enabled: false,
+	collectorUrl: "http://127.0.0.1:47321/ingest",
+	bufferCount: 0,
+	unsentCount: 0,
+	lastFlushTs: null,
+	lastFlushStatus: "idle"
+};
+var TelemetryService = class {
+	sessionId;
+	extVersion;
+	enabled = false;
+	ringBuffer = [];
+	pendingQueue = [];
+	flushTimer = null;
+	recentWindowTs = [];
+	recentDedupeMap = /* @__PURE__ */ new Map();
+	longTaskObserver = null;
+	longTaskCount = 0;
+	errorListenersInstalled = false;
+	visibilityListenerInstalled = false;
+	constructor() {
+		this.sessionId = generateUUID();
+		this.extVersion = "1.1.0";
+	}
+	setEnabled(enabled) {
+		this.enabled = Boolean(enabled);
+	}
+	isEnabled() {
+		return this.enabled;
+	}
+	getRecentEvents() {
+		return [...this.ringBuffer];
+	}
+	resetForTests() {
+		if (this.flushTimer !== null) {
+			clearTimeout(this.flushTimer);
+			this.flushTimer = null;
+		}
+		this.ringBuffer = [];
+		this.pendingQueue = [];
+		this.recentWindowTs = [];
+		this.recentDedupeMap.clear();
+		this.longTaskCount = 0;
+		this.enabled = true;
+	}
+	allowEvent(scope, name, errorMsg) {
+		const now = Date.now();
+		const dedupeKey = `${scope}:${name}:${errorMsg ?? ""}`;
+		const prevTs = this.recentDedupeMap.get(dedupeKey);
+		if (prevTs !== void 0 && now - prevTs < DEDUPE_WINDOW_MS) return false;
+		this.recentDedupeMap.set(dedupeKey, now);
+		if (this.recentDedupeMap.size > 100) {
+			for (const [k, t] of this.recentDedupeMap.entries()) if (now - t >= DEDUPE_WINDOW_MS) this.recentDedupeMap.delete(k);
+		}
+		while (this.recentWindowTs.length > 0 && now - this.recentWindowTs[0] > RATE_WINDOW_MS) this.recentWindowTs.shift();
+		if (this.recentWindowTs.length >= MAX_EVENTS_PER_WINDOW) return false;
+		this.recentWindowTs.push(now);
+		return true;
+	}
+	record(input) {
+		if (!this.enabled) return null;
+		if (!ALLOWED_KINDS.has(input.kind)) return null;
+		const scope = scrubTelemetryText(input.scope || "unknown", 48);
+		const name = scrubTelemetryText(input.name || "unknown", 80);
+		if (!scope || !name) return null;
+		const cleanError = input.error ? sanitizeTelemetryError(input.error) : void 0;
+		if (!this.allowEvent(scope, name, cleanError?.message)) return null;
+		const event = {
+			id: typeof input.id === "string" && input.id.length <= 64 ? input.id : generateUUID(),
+			ts: typeof input.ts === "number" && Number.isFinite(input.ts) ? input.ts : Date.now(),
+			sessionId: this.sessionId,
+			extVersion: this.extVersion,
+			world: input.world,
+			kind: input.kind,
+			scope,
+			name
+		};
+		if (input.value !== void 0 && Number.isFinite(input.value)) event.value = Math.round(input.value * 1e3) / 1e3;
+		if (cleanError) event.error = cleanError;
+		const cleanMeta = sanitizeTelemetryMeta(input.meta);
+		if (cleanMeta) event.meta = cleanMeta;
+		this.ringBuffer.push(event);
+		if (this.ringBuffer.length > MAX_RING_BUFFER) this.ringBuffer.splice(0, this.ringBuffer.length - MAX_RING_BUFFER);
+		if (hasExtensionRuntime()) {
+			this.ensureVisibilityFlushListener();
+			this.pendingQueue.push(event);
+			if (this.pendingQueue.length >= BATCH_FLUSH_SIZE) this.flushPendingToBackground();
+			else if (this.flushTimer === null) this.flushTimer = setTimeout(() => {
+				this.flushTimer = null;
+				this.flushPendingToBackground();
+			}, BATCH_FLUSH_MS);
+		}
+		return event;
+	}
+	recordFromBridge(rawPayload) {
+		if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) return null;
+		const p = rawPayload;
+		if (typeof p.kind !== "string" || !ALLOWED_KINDS.has(p.kind)) return null;
+		if (typeof p.scope !== "string" || p.scope.length === 0 || p.scope.length > 64) return null;
+		if (typeof p.name !== "string" || p.name.length === 0 || p.name.length > 120) return null;
+		let value;
+		if (p.value !== void 0) {
+			if (typeof p.value !== "number" || !Number.isFinite(p.value)) return null;
+			value = p.value;
+		}
+		let error;
+		if (p.error !== void 0) {
+			if (!p.error || typeof p.error !== "object" || Array.isArray(p.error)) return null;
+			error = sanitizeTelemetryError(p.error);
+		}
+		let meta;
+		if (p.meta !== void 0) {
+			if (!p.meta || typeof p.meta !== "object" || Array.isArray(p.meta)) return null;
+			meta = p.meta;
+		}
+		return this.record({
+			id: typeof p.id === "string" ? p.id : void 0,
+			ts: typeof p.ts === "number" && Number.isFinite(p.ts) ? p.ts : void 0,
+			world: "page",
+			kind: p.kind,
+			scope: p.scope,
+			name: p.name,
+			value,
+			error,
+			meta
+		});
+	}
+	ensureVisibilityFlushListener() {
+		if (this.visibilityListenerInstalled || typeof document === "undefined") return;
+		this.visibilityListenerInstalled = true;
+		document.addEventListener("visibilitychange", () => {
+			if (document.hidden && this.pendingQueue.length > 0) this.flushPendingToBackground();
+		});
+	}
+	async flushPendingToBackground() {
+		if (this.flushTimer !== null) {
+			clearTimeout(this.flushTimer);
+			this.flushTimer = null;
+		}
+		if (this.pendingQueue.length === 0 || !hasExtensionRuntime()) return;
+		const batch = this.pendingQueue.splice(0, this.pendingQueue.length);
+		try {
+			await chrome.runtime.sendMessage({
+				type: "TELEMETRY_BATCH",
+				events: batch
+			});
+		} catch {}
+	}
+	startLongTaskObserver() {
+		if (this.longTaskObserver || typeof PerformanceObserver === "undefined") return;
+		try {
+			const supported = PerformanceObserver.supportedEntryTypes;
+			if (Array.isArray(supported) && !supported.includes("longtask")) return;
+			this.longTaskObserver = new PerformanceObserver((list) => {
+				for (const entry of list.getEntries()) {
+					if (this.longTaskCount >= MAX_LONG_TASKS_PER_SESSION) {
+						this.stopLongTaskObserver();
+						break;
+					}
+					if (entry.duration >= 50) {
+						this.longTaskCount++;
+						this.record({
+							world: "content",
+							kind: "metric",
+							scope: "perf",
+							name: "perf.long_task_ms",
+							value: entry.duration,
+							meta: { entryType: entry.entryType }
+						});
+					}
+				}
+			});
+			this.longTaskObserver.observe({
+				type: "longtask",
+				buffered: false
+			});
+		} catch {
+			this.longTaskObserver = null;
+		}
+	}
+	stopLongTaskObserver() {
+		if (!this.longTaskObserver) return;
+		try {
+			this.longTaskObserver.disconnect();
+		} catch {}
+		this.longTaskObserver = null;
+	}
+	installExtensionErrorListeners() {
+		if (this.errorListenersInstalled || typeof window === "undefined") return;
+		this.errorListenersInstalled = true;
+		window.addEventListener("error", (event) => {
+			const filename = typeof event.filename === "string" ? event.filename : "";
+			const stack = event.error instanceof Error && typeof event.error.stack === "string" ? event.error.stack : "";
+			if (!filename.includes("chrome-extension://") && !stack.includes("chrome-extension://")) return;
+			this.record({
+				world: "content",
+				kind: "error",
+				scope: "runtime",
+				name: "runtime.uncaught_error",
+				error: sanitizeTelemetryError(event.error || event.message),
+				meta: { lineno: typeof event.lineno === "number" ? event.lineno : 0 }
+			});
+		});
+		window.addEventListener("unhandledrejection", (event) => {
+			const reason = event.reason;
+			if (!(reason instanceof Error && typeof reason.stack === "string" ? reason.stack : "").includes("chrome-extension://")) return;
+			this.record({
+				world: "content",
+				kind: "error",
+				scope: "runtime",
+				name: "runtime.unhandled_rejection",
+				error: sanitizeTelemetryError(reason)
+			});
+		});
+	}
+	async getStatus() {
+		if (!hasExtensionRuntime()) return {
+			...DEFAULT_STATUS,
+			enabled: this.enabled,
+			bufferCount: this.ringBuffer.length
+		};
+		try {
+			const res = await chrome.runtime.sendMessage({ type: "TELEMETRY_GET_STATUS" });
+			if (res && typeof res === "object") return res;
+		} catch {}
+		return {
+			...DEFAULT_STATUS,
+			enabled: this.enabled,
+			bufferCount: this.ringBuffer.length
+		};
+	}
+	async flushNow() {
+		await this.flushPendingToBackground();
+		if (!hasExtensionRuntime()) return {
+			ok: false,
+			sent: 0,
+			status: await this.getStatus()
+		};
+		try {
+			const res = await chrome.runtime.sendMessage({ type: "TELEMETRY_FLUSH_NOW" });
+			if (res && typeof res === "object") return {
+				ok: Boolean(res.ok),
+				sent: Number(res.sent ?? 0),
+				status: res.status ?? await this.getStatus()
+			};
+		} catch {}
+		return {
+			ok: false,
+			sent: 0,
+			status: await this.getStatus()
+		};
+	}
+	async exportEvents() {
+		await this.flushPendingToBackground();
+		if (!hasExtensionRuntime()) return this.getRecentEvents();
+		try {
+			const res = await chrome.runtime.sendMessage({ type: "TELEMETRY_EXPORT" });
+			if (res && Array.isArray(res.events)) return res.events;
+		} catch {}
+		return this.getRecentEvents();
+	}
+	async clearBuffer() {
+		this.ringBuffer = [];
+		this.pendingQueue = [];
+		if (!hasExtensionRuntime()) return;
+		try {
+			await chrome.runtime.sendMessage({ type: "TELEMETRY_CLEAR" });
+		} catch {}
+	}
+};
+var telemetryService = new TelemetryService();
+//#endregion
+//#region src/lib/services/logger.ts
+var debugLoggingEnabled = Boolean(false);
+function setDebugLogging(enabled) {
+	debugLoggingEnabled = Boolean(enabled);
+}
+function createLogger(scope) {
+	const prefix = `[Advanced Plan:${scope}]`;
+	return {
+		debug(event, ...args) {
+			if (!debugLoggingEnabled) return;
+			console.debug(`[${getTimestamp()}] ${prefix} ${event}`, ...args);
+		},
+		info(event, ...args) {
+			if (!debugLoggingEnabled) return;
+			console.info(`[${getTimestamp()}] ${prefix} ${event}`, ...args);
+		},
+		warn(event, meta) {
+			if (debugLoggingEnabled) if (meta) console.warn(`[${getTimestamp()}] ${prefix} ${event}`, meta);
+			else console.warn(`[${getTimestamp()}] ${prefix} ${event}`);
+			telemetryService.record({
+				world: "content",
+				kind: "warn",
+				scope,
+				name: event,
+				meta
+			});
+		},
+		error(event, err, meta) {
+			if (debugLoggingEnabled) console.error(`[${getTimestamp()}] ${prefix} ${event}`, err ?? "", meta ?? "");
+			const errorInfo = err !== void 0 ? sanitizeTelemetryError(err) : void 0;
+			telemetryService.record({
+				world: "content",
+				kind: "error",
+				scope,
+				name: event,
+				error: errorInfo,
+				meta
+			});
+		},
+		metric(name, value, meta) {
+			if (!Number.isFinite(value)) return;
+			if (debugLoggingEnabled) console.debug(`[${getTimestamp()}] ${prefix} [metric] ${name}=${value}`, meta ?? "");
+			telemetryService.record({
+				world: "content",
+				kind: "metric",
+				scope,
+				name,
+				value,
+				meta
+			});
+		}
+	};
+}
+//#endregion
+//#region src/lib/services/bridgeBus.ts
+var log$8 = createLogger("bridgeBus");
+var listeners = /* @__PURE__ */ new Set();
+function emitBridgeMessage(detail) {
+	for (const handler of Array.from(listeners)) try {
+		handler(detail);
+	} catch (err) {
+		log$8.error("bridge_bus.subscriber_error", err, { type: detail.type });
+	}
+}
+function subscribeBridgeMessage(handler) {
+	listeners.add(handler);
+	return () => {
+		listeners.delete(handler);
+	};
+}
+//#endregion
+//#region src/extension/app-env-stub.ts
+var browser = typeof window !== "undefined";
+//#endregion
+//#region src/lib/services/settingsService.svelte.ts
+var log$7 = createLogger("settings");
+var DEFAULT_COLLECTOR_URL = "http://127.0.0.1:47321/ingest";
+var BRIDGE_NAMESPACE = "YNAB_EXT_DELTA_SYNC";
+var LOCAL_SETTING_KEYS = new Set([
+	"debugLogging",
+	"telemetryEnabled",
+	"telemetryCollectorUrl"
+]);
+var SettingsService = class {
+	#rtaDisplay = /* @__PURE__ */ state("both");
+	get rtaDisplay() {
+		return get(this.#rtaDisplay);
+	}
+	set rtaDisplay(value) {
+		set(this.#rtaDisplay, value, true);
+	}
+	#enableScheduledInActivity = /* @__PURE__ */ state(false);
+	get enableScheduledInActivity() {
+		return get(this.#enableScheduledInActivity);
+	}
+	set enableScheduledInActivity(value) {
+		set(this.#enableScheduledInActivity, value, true);
+	}
+	#scheduledProjectionMonths = /* @__PURE__ */ state(3);
+	get scheduledProjectionMonths() {
+		return get(this.#scheduledProjectionMonths);
+	}
+	set scheduledProjectionMonths(value) {
+		set(this.#scheduledProjectionMonths, value, true);
+	}
+	#showReconcileIndicator = /* @__PURE__ */ state(true);
+	get showReconcileIndicator() {
+		return get(this.#showReconcileIndicator);
+	}
+	set showReconcileIndicator(value) {
+		set(this.#showReconcileIndicator, value, true);
+	}
+	#enableBulkReconcile = /* @__PURE__ */ state(true);
+	get enableBulkReconcile() {
+		return get(this.#enableBulkReconcile);
+	}
+	set enableBulkReconcile(value) {
+		set(this.#enableBulkReconcile, value, true);
+	}
+	#reconcileIncludeTracking = /* @__PURE__ */ state(false);
+	get reconcileIncludeTracking() {
+		return get(this.#reconcileIncludeTracking);
+	}
+	set reconcileIncludeTracking(value) {
+		set(this.#reconcileIncludeTracking, value, true);
+	}
+	#debugLogging = /* @__PURE__ */ state(false);
+	get debugLogging() {
+		return get(this.#debugLogging);
+	}
+	set debugLogging(value) {
+		set(this.#debugLogging, value, true);
+	}
+	#telemetryEnabled = /* @__PURE__ */ state(false);
+	get telemetryEnabled() {
+		return get(this.#telemetryEnabled);
+	}
+	set telemetryEnabled(value) {
+		set(this.#telemetryEnabled, value, true);
+	}
+	#telemetryCollectorUrl = /* @__PURE__ */ state(DEFAULT_COLLECTOR_URL);
+	get telemetryCollectorUrl() {
+		return get(this.#telemetryCollectorUrl);
+	}
+	set telemetryCollectorUrl(value) {
+		set(this.#telemetryCollectorUrl, value, true);
+	}
+	#isLoaded = /* @__PURE__ */ state(false);
+	get isLoaded() {
+		return get(this.#isLoaded);
+	}
+	set isLoaded(value) {
+		set(this.#isLoaded, value, true);
+	}
+	constructor() {
+		if (browser) {
+			this.load();
+			this.listen();
+		}
+	}
+	applyDiagnosticsState() {
+		const isDev = Boolean(false);
+		setDebugLogging(this.debugLogging || isDev);
+		telemetryService.setEnabled(this.telemetryEnabled);
+	}
+	notifyBridgeDebugLogging(enabled) {
+		if (typeof window === "undefined" || !window.location?.origin || window.location.origin === "null") return;
+		window.postMessage({
+			namespace: BRIDGE_NAMESPACE,
+			type: "SET_DEBUG_LOGGING",
+			originator: "content",
+			payload: { enabled }
+		}, window.location.origin);
+	}
+	async load() {
+		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.sync) try {
+			const result = await chrome.storage.sync.get({
+				rtaDisplay: "both",
+				enableScheduledInActivity: false,
+				scheduledProjectionMonths: 3,
+				showReconcileIndicator: true,
+				enableBulkReconcile: true,
+				reconcileIncludeTracking: false
+			});
+			this.rtaDisplay = result.rtaDisplay;
+			this.enableScheduledInActivity = !!result.enableScheduledInActivity;
+			this.scheduledProjectionMonths = Number(result.scheduledProjectionMonths ?? 3);
+			this.showReconcileIndicator = result.showReconcileIndicator !== false;
+			this.enableBulkReconcile = result.enableBulkReconcile !== false;
+			this.reconcileIncludeTracking = Boolean(result.reconcileIncludeTracking);
+		} catch (e) {
+			log$7.error("settings.sync_load_failed", e);
+			this.loadSyncFallback();
+		}
+		else this.loadSyncFallback();
+		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) try {
+			const localResult = await chrome.storage.local.get({
+				debugLogging: false,
+				telemetryEnabled: false,
+				telemetryCollectorUrl: DEFAULT_COLLECTOR_URL
+			});
+			this.debugLogging = Boolean(localResult.debugLogging);
+			this.telemetryEnabled = Boolean(localResult.telemetryEnabled);
+			this.telemetryCollectorUrl = typeof localResult.telemetryCollectorUrl === "string" && localResult.telemetryCollectorUrl.length > 0 ? localResult.telemetryCollectorUrl : DEFAULT_COLLECTOR_URL;
+		} catch (e) {
+			log$7.error("settings.local_load_failed", e);
+			this.loadLocalFallback();
+		}
+		else this.loadLocalFallback();
+		this.applyDiagnosticsState();
+		this.isLoaded = true;
+	}
+	loadSyncFallback() {
+		if (typeof localStorage === "undefined") return;
+		const rta = localStorage.getItem("ynab_settings_rta_display");
+		if (rta) this.rtaDisplay = rta;
+		const sched = localStorage.getItem("ynab_settings_scheduled_activity");
+		if (sched) this.enableScheduledInActivity = sched === "true";
+		const proj = localStorage.getItem("ynab_settings_scheduled_projection_months");
+		if (proj) this.scheduledProjectionMonths = Number(proj);
+		const showRec = localStorage.getItem("ynab_settings_show_reconcile_indicator");
+		if (showRec !== null) this.showReconcileIndicator = showRec === "true";
+		const bulkRec = localStorage.getItem("ynab_settings_enable_bulk_reconcile");
+		if (bulkRec !== null) this.enableBulkReconcile = bulkRec === "true";
+		const incTracking = localStorage.getItem("ynab_settings_reconcile_include_tracking");
+		if (incTracking !== null) this.reconcileIncludeTracking = incTracking === "true";
+	}
+	loadLocalFallback() {
+		if (typeof localStorage === "undefined") return;
+		const debug = localStorage.getItem("ynab_settings_debug_logging");
+		if (debug !== null) this.debugLogging = debug === "true";
+		const telemetry = localStorage.getItem("ynab_settings_telemetry_enabled");
+		if (telemetry !== null) this.telemetryEnabled = telemetry === "true";
+		const collectorUrl = localStorage.getItem("ynab_settings_telemetry_collector_url");
+		if (collectorUrl) this.telemetryCollectorUrl = collectorUrl;
+	}
+	listen() {
+		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) chrome.storage.onChanged.addListener((changes, areaName) => {
+			if (areaName === "sync") {
+				if (changes.rtaDisplay) this.rtaDisplay = changes.rtaDisplay.newValue;
+				if (changes.enableScheduledInActivity) this.enableScheduledInActivity = Boolean(changes.enableScheduledInActivity.newValue);
+				if (changes.scheduledProjectionMonths) this.scheduledProjectionMonths = Number(changes.scheduledProjectionMonths.newValue);
+				if (changes.showReconcileIndicator) this.showReconcileIndicator = changes.showReconcileIndicator.newValue !== false;
+				if (changes.enableBulkReconcile) this.enableBulkReconcile = changes.enableBulkReconcile.newValue !== false;
+				if (changes.reconcileIncludeTracking) this.reconcileIncludeTracking = Boolean(changes.reconcileIncludeTracking.newValue);
+			} else if (areaName === "local") {
+				let diagnosticsChanged = false;
+				if (changes.debugLogging) {
+					this.debugLogging = Boolean(changes.debugLogging.newValue);
+					diagnosticsChanged = true;
+					this.notifyBridgeDebugLogging(this.debugLogging || Boolean(false));
+				}
+				if (changes.telemetryEnabled) {
+					this.telemetryEnabled = Boolean(changes.telemetryEnabled.newValue);
+					diagnosticsChanged = true;
+				}
+				if (changes.telemetryCollectorUrl) this.telemetryCollectorUrl = typeof changes.telemetryCollectorUrl.newValue === "string" && changes.telemetryCollectorUrl.newValue.length > 0 ? changes.telemetryCollectorUrl.newValue : DEFAULT_COLLECTOR_URL;
+				if (diagnosticsChanged) this.applyDiagnosticsState();
+			}
+		});
+	}
+	async saveSetting(key, value) {
+		if (key === "rtaDisplay") this.rtaDisplay = value;
+		else if (key === "enableScheduledInActivity") this.enableScheduledInActivity = value;
+		else if (key === "scheduledProjectionMonths") this.scheduledProjectionMonths = Number(value);
+		else if (key === "showReconcileIndicator") this.showReconcileIndicator = Boolean(value);
+		else if (key === "enableBulkReconcile") this.enableBulkReconcile = Boolean(value);
+		else if (key === "reconcileIncludeTracking") this.reconcileIncludeTracking = Boolean(value);
+		else if (key === "debugLogging") {
+			this.debugLogging = Boolean(value);
+			const effectiveDebug = this.debugLogging || Boolean(false);
+			setDebugLogging(effectiveDebug);
+			this.notifyBridgeDebugLogging(effectiveDebug);
+		} else if (key === "telemetryEnabled") {
+			this.telemetryEnabled = Boolean(value);
+			telemetryService.setEnabled(this.telemetryEnabled);
+		} else if (key === "telemetryCollectorUrl") this.telemetryCollectorUrl = String(value || DEFAULT_COLLECTOR_URL);
+		const isLocalKey = LOCAL_SETTING_KEYS.has(key);
+		const storageArea = typeof chrome !== "undefined" && chrome.storage ? isLocalKey ? chrome.storage.local : chrome.storage.sync : void 0;
+		if (storageArea) try {
+			await storageArea.set({ [key]: value });
+		} catch (e) {
+			log$7.error("settings.save_failed", e, { key });
+			this.saveFallback(key, value);
+		}
+		else this.saveFallback(key, value);
+	}
+	saveFallback(key, value) {
+		if (typeof localStorage === "undefined") return;
+		if (key === "rtaDisplay") localStorage.setItem("ynab_settings_rta_display", String(value));
+		else if (key === "enableScheduledInActivity") localStorage.setItem("ynab_settings_scheduled_activity", String(value));
+		else if (key === "scheduledProjectionMonths") localStorage.setItem("ynab_settings_scheduled_projection_months", String(value));
+		else if (key === "showReconcileIndicator") localStorage.setItem("ynab_settings_show_reconcile_indicator", String(value));
+		else if (key === "enableBulkReconcile") localStorage.setItem("ynab_settings_enable_bulk_reconcile", String(value));
+		else if (key === "reconcileIncludeTracking") localStorage.setItem("ynab_settings_reconcile_include_tracking", String(value));
+		else if (key === "debugLogging") localStorage.setItem("ynab_settings_debug_logging", String(value));
+		else if (key === "telemetryEnabled") localStorage.setItem("ynab_settings_telemetry_enabled", String(value));
+		else if (key === "telemetryCollectorUrl") localStorage.setItem("ynab_settings_telemetry_collector_url", String(value));
+	}
+};
+var settingsService = new SettingsService();
+//#endregion
+//#region src/lib/services/reconcileStore.svelte.ts
+var log$6 = createLogger("reconcileStore");
+var NAMESPACE$2 = "YNAB_EXT_DELTA_SYNC";
+function isRecord(value) {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function parseAccountItem(raw) {
+	if (!isRecord(raw) || typeof raw.accountId !== "string" || !raw.accountId) return null;
+	return {
+		accountId: raw.accountId,
+		name: typeof raw.name === "string" ? raw.name : "Unnamed Account",
+		onBudget: raw.onBudget !== false,
+		closed: Boolean(raw.closed),
+		accountType: typeof raw.accountType === "string" ? raw.accountType : "",
+		isLoan: Boolean(raw.isLoan),
+		sortableIndex: typeof raw.sortableIndex === "number" ? raw.sortableIndex : 0,
+		clearedUnreconciledCount: typeof raw.clearedUnreconciledCount === "number" ? raw.clearedUnreconciledCount : 0,
+		unclearedCount: typeof raw.unclearedCount === "number" ? raw.unclearedCount : 0,
+		unapprovedCount: typeof raw.unapprovedCount === "number" ? raw.unapprovedCount : 0,
+		clearedBalance: typeof raw.clearedBalance === "number" ? raw.clearedBalance : null,
+		isLinked: Boolean(raw.isLinked),
+		isDirectImportError: Boolean(raw.isDirectImportError),
+		directImportBalance: typeof raw.directImportBalance === "number" ? raw.directImportBalance : null,
+		directImportBalanceUpdatedRecently: Boolean(raw.directImportBalanceUpdatedRecently),
+		bankBalanceMatchesCleared: Boolean(raw.bankBalanceMatchesCleared),
+		lastReconciledAt: typeof raw.lastReconciledAt === "string" ? raw.lastReconciledAt : null
+	};
+}
+function formatRelativeReconciled(iso) {
+	if (!iso) return "never reconciled";
+	const ts = Date.parse(iso);
+	if (Number.isNaN(ts)) return "reconciled previously";
+	const diffMs = Math.max(0, Date.now() - ts);
+	const diffHours = Math.floor(diffMs / 36e5);
+	if (diffHours < 24) return diffHours <= 1 ? "reconciled today" : `reconciled ${diffHours}h ago`;
+	const diffDays = Math.floor(diffHours / 24);
+	if (diffDays < 14) return `reconciled ${diffDays}d ago`;
+	const diffWeeks = Math.floor(diffDays / 7);
+	if (diffWeeks < 8) return `reconciled ${diffWeeks}w ago`;
+	return `reconciled ${Math.floor(diffDays / 30)}mo ago`;
+}
+function formatAccountTooltip(acc) {
+	const countLabel = acc.clearedUnreconciledCount === 1 ? "1 cleared, unreconciled transaction" : `${acc.clearedUnreconciledCount} cleared, unreconciled transactions`;
+	const bankStatus = acc.bankBalanceMatchesCleared ? "Bank balance matches" : acc.isLinked ? acc.isDirectImportError ? "Bank link needs attention" : "Bank balance differs or pending update" : "Unlinked account";
+	const recText = formatRelativeReconciled(acc.lastReconciledAt);
+	return `${countLabel} · ${bankStatus} · ${recText.charAt(0).toUpperCase() + recText.slice(1)}`;
+}
+function isAccountEligibleForReconcile(acc, includeTracking) {
+	if (acc.closed || acc.isLoan) return false;
+	if (!acc.onBudget && !includeTracking) return false;
+	return acc.clearedUnreconciledCount > 0;
+}
+var ReconcileStore = class {
+	#budgetId = /* @__PURE__ */ state("");
+	get budgetId() {
+		return get(this.#budgetId);
+	}
+	set budgetId(value) {
+		set(this.#budgetId, value, true);
+	}
+	#accountList = /* @__PURE__ */ state(proxy([]));
+	get accountList() {
+		return get(this.#accountList);
+	}
+	set accountList(value) {
+		set(this.#accountList, value, true);
+	}
+	#accountsById = /* @__PURE__ */ state(proxy({}));
+	get accountsById() {
+		return get(this.#accountsById);
+	}
+	set accountsById(value) {
+		set(this.#accountsById, value, true);
+	}
+	#checklistOpen = /* @__PURE__ */ state(false);
+	get checklistOpen() {
+		return get(this.#checklistOpen);
+	}
+	set checklistOpen(value) {
+		set(this.#checklistOpen, value, true);
+	}
+	#checklistAnchorRect = /* @__PURE__ */ state(null);
+	get checklistAnchorRect() {
+		return get(this.#checklistAnchorRect);
+	}
+	set checklistAnchorRect(value) {
+		set(this.#checklistAnchorRect, value, true);
+	}
+	#walkthroughStatus = /* @__PURE__ */ state("idle");
+	get walkthroughStatus() {
+		return get(this.#walkthroughStatus);
+	}
+	set walkthroughStatus(value) {
+		set(this.#walkthroughStatus, value, true);
+	}
+	#queue = /* @__PURE__ */ state(proxy([]));
+	get queue() {
+		return get(this.#queue);
+	}
+	set queue(value) {
+		set(this.#queue, value, true);
+	}
+	#currentIndex = /* @__PURE__ */ state(0);
+	get currentIndex() {
+		return get(this.#currentIndex);
+	}
+	set currentIndex(value) {
+		set(this.#currentIndex, value, true);
+	}
+	#reconciledIds = /* @__PURE__ */ state(proxy([]));
+	get reconciledIds() {
+		return get(this.#reconciledIds);
+	}
+	set reconciledIds(value) {
+		set(this.#reconciledIds, value, true);
+	}
+	#skippedIds = /* @__PURE__ */ state(proxy([]));
+	get skippedIds() {
+		return get(this.#skippedIds);
+	}
+	set skippedIds(value) {
+		set(this.#skippedIds, value, true);
+	}
+	#pauseReason = /* @__PURE__ */ state("");
+	get pauseReason() {
+		return get(this.#pauseReason);
+	}
+	set pauseReason(value) {
+		set(this.#pauseReason, value, true);
+	}
+	#completionSummary = /* @__PURE__ */ state(null);
+	get completionSummary() {
+		return get(this.#completionSummary);
+	}
+	set completionSummary(value) {
+		set(this.#completionSummary, value, true);
+	}
+	#eligibleAccounts = /* @__PURE__ */ user_derived(() => this.accountList.filter((acc) => isAccountEligibleForReconcile(acc, settingsService.reconcileIncludeTracking)));
+	get eligibleAccounts() {
+		return get(this.#eligibleAccounts);
+	}
+	set eligibleAccounts(value) {
+		set(this.#eligibleAccounts, value);
+	}
+	#eligibleCashAccounts = /* @__PURE__ */ user_derived(() => this.eligibleAccounts.filter((acc) => acc.onBudget));
+	get eligibleCashAccounts() {
+		return get(this.#eligibleCashAccounts);
+	}
+	set eligibleCashAccounts(value) {
+		set(this.#eligibleCashAccounts, value);
+	}
+	#eligibleTrackingAccounts = /* @__PURE__ */ user_derived(() => this.eligibleAccounts.filter((acc) => !acc.onBudget));
+	get eligibleTrackingAccounts() {
+		return get(this.#eligibleTrackingAccounts);
+	}
+	set eligibleTrackingAccounts(value) {
+		set(this.#eligibleTrackingAccounts, value);
+	}
+	#eligibleCount = /* @__PURE__ */ user_derived(() => this.eligibleAccounts.length);
+	get eligibleCount() {
+		return get(this.#eligibleCount);
+	}
+	set eligibleCount(value) {
+		set(this.#eligibleCount, value);
+	}
+	#currentAccountId = /* @__PURE__ */ user_derived(() => this.currentIndex >= 0 && this.currentIndex < this.queue.length ? this.queue[this.currentIndex] : null);
+	get currentAccountId() {
+		return get(this.#currentAccountId);
+	}
+	set currentAccountId(value) {
+		set(this.#currentAccountId, value);
+	}
+	#currentAccount = /* @__PURE__ */ user_derived(() => this.currentAccountId ? this.accountsById[this.currentAccountId] ?? null : null);
+	get currentAccount() {
+		return get(this.#currentAccount);
+	}
+	set currentAccount(value) {
+		set(this.#currentAccount, value);
+	}
+	isInitialized = false;
+	unsubscribeBridge = null;
+	onDeactivateAdvancedPlan = null;
+	pendingOpenChecklist = false;
+	stepGeneration = 0;
+	baseline = null;
+	navTimer = null;
+	modalTimer = null;
+	graceTimer = null;
+	advanceTimer = null;
+	completionDismissTimer = null;
+	clickRafId = null;
+	initialize(options) {
+		if (options?.onDeactivateAdvancedPlan) this.onDeactivateAdvancedPlan = options.onDeactivateAdvancedPlan;
+		if (this.isInitialized) return;
+		this.isInitialized = true;
+		this.unsubscribeBridge = subscribeBridgeMessage((detail) => {
+			this.handleBridgeMessage(detail);
+		});
+		this.requestSummary();
+	}
+	destroy() {
+		this.unsubscribeBridge?.();
+		this.unsubscribeBridge = null;
+		this.clearStepWatchers();
+		this.isInitialized = false;
+	}
+	requestSummary() {
+		if (typeof window === "undefined" || !window.location?.origin) return;
+		window.postMessage({
+			namespace: NAMESPACE$2,
+			type: "GET_RECONCILE_SUMMARY"
+		}, window.location.origin);
+	}
+	handleBridgeMessage(detail) {
+		const type = detail?.type;
+		if (type === "PAGE_SCRIPT_READY") {
+			this.requestSummary();
+			return;
+		}
+		if (type === "BUDGET_SWITCH_STARTING") {
+			this.stopWalkthrough();
+			this.closeChecklist();
+			this.budgetId = "";
+			this.accountList = [];
+			this.accountsById = {};
+			this.pendingOpenChecklist = false;
+			return;
+		}
+		if (type === "ACCOUNT_RECONCILE_SUMMARY") {
+			const payload = detail.payload;
+			if (!isRecord(payload)) return;
+			const incomingBudgetId = typeof payload.budgetId === "string" ? payload.budgetId : "";
+			const rawAccounts = Array.isArray(payload.accounts) ? payload.accounts : [];
+			const nextList = [];
+			const nextMap = {};
+			for (const raw of rawAccounts) {
+				const parsed = parseAccountItem(raw);
+				if (parsed) {
+					nextList.push(parsed);
+					nextMap[parsed.accountId] = parsed;
+				}
+			}
+			this.budgetId = incomingBudgetId;
+			this.accountList = nextList;
+			this.accountsById = nextMap;
+			if (this.walkthroughStatus === "awaiting_reconcile" || this.walkthroughStatus === "paused") this.checkCurrentStepCompletion(this.stepGeneration);
+		}
+	}
+	toAnchorRect(rect) {
+		return {
+			top: rect.top,
+			left: rect.left,
+			right: rect.right,
+			bottom: rect.bottom,
+			width: rect.width,
+			height: rect.height
+		};
+	}
+	openChecklist(rect) {
+		if (rect) this.checklistAnchorRect = this.toAnchorRect(rect);
+		this.checklistOpen = true;
+	}
+	closeChecklist() {
+		this.checklistOpen = false;
+	}
+	toggleChecklist(rect) {
+		if (this.checklistOpen) this.closeChecklist();
+		else this.openChecklist(rect);
+	}
+	consumePendingOpenChecklist() {
+		if (!this.pendingOpenChecklist) return false;
+		this.pendingOpenChecklist = false;
+		return true;
+	}
+	openAllAccountsAndChecklist() {
+		this.onDeactivateAdvancedPlan?.();
+		if (/^\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/accounts\/?$/i.test(window.location.pathname)) {
+			const btn = document.querySelector("[data-ap-bulk-reconcile-btn=\"true\"]");
+			if (btn) {
+				this.openChecklist(btn.getBoundingClientRect());
+				return;
+			}
+		}
+		this.pendingOpenChecklist = true;
+		window.postMessage({
+			namespace: NAMESPACE$2,
+			type: "NAVIGATE_TO_ALL_ACCOUNTS"
+		}, window.location.origin);
+	}
+	navigateToAllAccountsPage() {
+		this.onDeactivateAdvancedPlan?.();
+		window.postMessage({
+			namespace: NAMESPACE$2,
+			type: "NAVIGATE_TO_ALL_ACCOUNTS"
+		}, window.location.origin);
+	}
+	startWalkthrough(accountIds) {
+		const validQueue = [];
+		const seen = /* @__PURE__ */ new Set();
+		for (const id of accountIds) if (typeof id === "string" && id && !seen.has(id) && this.accountsById[id]) {
+			seen.add(id);
+			validQueue.push(id);
+		}
+		if (validQueue.length === 0) return;
+		this.closeChecklist();
+		if (typeof document !== "undefined") document.querySelectorAll("[data-ap-bulk-reconcile-btn=\"true\"]").forEach((el) => el.remove());
+		this.queue = validQueue;
+		this.currentIndex = 0;
+		this.reconciledIds = [];
+		this.skippedIds = [];
+		this.pauseReason = "";
+		this.completionSummary = null;
+		log$6.debug("reconcile.walkthrough_started", { count: validQueue.length });
+		this.enterStep(0);
+	}
+	stopWalkthrough() {
+		this.stepGeneration++;
+		this.clearStepWatchers();
+		this.walkthroughStatus = "idle";
+		this.queue = [];
+		this.currentIndex = 0;
+		this.reconciledIds = [];
+		this.skippedIds = [];
+		this.pauseReason = "";
+		this.completionSummary = null;
+		this.baseline = null;
+	}
+	dismissCompletion() {
+		this.stopWalkthrough();
+	}
+	skipCurrent() {
+		const id = this.currentAccountId;
+		if (id && !this.skippedIds.includes(id)) this.skippedIds = [...this.skippedIds, id];
+		this.enterStep(this.currentIndex + 1);
+	}
+	goPrevious() {
+		if (this.currentIndex <= 0) return;
+		this.enterStep(this.currentIndex - 1);
+	}
+	reopenNativeReconcile() {
+		if (!this.currentAccountId) return;
+		const reconcileBtn = document.querySelector("button.accounts-header-reconcile");
+		if (window.location.pathname.includes(`/accounts/${this.currentAccountId}`) && reconcileBtn && reconcileBtn.offsetParent !== null) {
+			if (!document.querySelector(".modal-overlay.active.modal-account-reconcile")) reconcileBtn.click();
+			this.walkthroughStatus = "awaiting_reconcile";
+			this.pauseReason = "";
+			this.startReconcileModalWatcher(this.stepGeneration);
+			return;
+		}
+		this.enterStep(this.currentIndex);
+	}
+	dismissNativeReconcileModal() {
+		if (typeof document === "undefined") return;
+		if (!document.querySelector(".modal-overlay.active.modal-account-reconcile")) return;
+		document.dispatchEvent(new KeyboardEvent("keydown", {
+			key: "Escape",
+			code: "Escape",
+			keyCode: 27,
+			bubbles: true,
+			cancelable: true
+		}));
+		const stillOpen = document.querySelector(".modal-overlay.active.modal-account-reconcile");
+		if (stillOpen) stillOpen.click();
+	}
+	clearStepWatchers() {
+		if (this.navTimer) {
+			clearInterval(this.navTimer);
+			this.navTimer = null;
+		}
+		if (this.modalTimer) {
+			clearInterval(this.modalTimer);
+			this.modalTimer = null;
+		}
+		if (this.graceTimer) {
+			clearTimeout(this.graceTimer);
+			this.graceTimer = null;
+		}
+		if (this.advanceTimer) {
+			clearTimeout(this.advanceTimer);
+			this.advanceTimer = null;
+		}
+		if (this.completionDismissTimer) {
+			clearTimeout(this.completionDismissTimer);
+			this.completionDismissTimer = null;
+		}
+		if (this.clickRafId !== null && typeof window !== "undefined") {
+			window.cancelAnimationFrame(this.clickRafId);
+			this.clickRafId = null;
+		}
+	}
+	enterStep(index) {
+		this.clearStepWatchers();
+		const gen = ++this.stepGeneration;
+		if (index >= this.queue.length) {
+			this.dismissNativeReconcileModal();
+			this.walkthroughStatus = "completed";
+			this.completionSummary = {
+				reconciled: this.reconciledIds.length,
+				total: this.queue.length
+			};
+			this.baseline = null;
+			log$6.debug("reconcile.walkthrough_completed", this.completionSummary);
+			if (typeof window !== "undefined" && window.location?.origin) window.postMessage({
+				namespace: NAMESPACE$2,
+				type: "NAVIGATE_TO_ALL_ACCOUNTS"
+			}, window.location.origin);
+			this.completionDismissTimer = setTimeout(() => {
+				this.completionDismissTimer = null;
+				if (this.walkthroughStatus === "completed") this.dismissCompletion();
+			}, 4500);
+			return;
+		}
+		const accountId = this.queue[index];
+		const acc = this.accountsById[accountId];
+		this.currentIndex = index;
+		this.walkthroughStatus = "navigating";
+		this.pauseReason = "";
+		this.baseline = {
+			accountId,
+			clearedCount: acc?.clearedUnreconciledCount ?? 0,
+			lastReconciledAt: acc?.lastReconciledAt ?? null
+		};
+		this.onDeactivateAdvancedPlan?.();
+		window.postMessage({
+			namespace: NAMESPACE$2,
+			type: "NAVIGATE_TO_ACCOUNT",
+			payload: { accountId }
+		}, window.location.origin);
+		const startedAt = Date.now();
+		let routeArrivedAt = null;
+		this.navTimer = setInterval(() => {
+			if (gen !== this.stepGeneration || this.walkthroughStatus !== "navigating") {
+				if (this.navTimer) clearInterval(this.navTimer);
+				this.navTimer = null;
+				return;
+			}
+			const isAtRoute = window.location.pathname.includes(`/accounts/${accountId}`);
+			if (isAtRoute && routeArrivedAt === null) routeArrivedAt = Date.now();
+			const reconcileBtn = document.querySelector("button.accounts-header-reconcile");
+			if (isAtRoute && reconcileBtn && reconcileBtn.offsetParent !== null) {
+				document.querySelectorAll("[data-ap-bulk-reconcile-btn=\"true\"]").forEach((el) => el.remove());
+				if (document.querySelector(".modal-overlay.active.modal-account-reconcile")) {
+					this.dismissNativeReconcileModal();
+					return;
+				}
+				if (this.navTimer) clearInterval(this.navTimer);
+				this.navTimer = null;
+				const clickWhenSettled = () => {
+					if (gen !== this.stepGeneration || this.walkthroughStatus !== "navigating") return;
+					const freshBtn = document.querySelector("button.accounts-header-reconcile") || reconcileBtn;
+					if (freshBtn && freshBtn.offsetParent !== null && !document.querySelector(".modal-overlay.active.modal-account-reconcile")) freshBtn.click();
+					this.walkthroughStatus = "awaiting_reconcile";
+					this.startReconcileModalWatcher(gen);
+				};
+				if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") this.clickRafId = window.requestAnimationFrame(() => {
+					if (gen !== this.stepGeneration || this.walkthroughStatus !== "navigating") return;
+					this.clickRafId = window.requestAnimationFrame(() => {
+						this.clickRafId = null;
+						clickWhenSettled();
+					});
+				});
+				else clickWhenSettled();
+				return;
+			}
+			const elapsed = Date.now() - startedAt;
+			const sinceRoute = routeArrivedAt !== null ? Date.now() - routeArrivedAt : 0;
+			if (elapsed >= 4e3 || routeArrivedAt !== null && sinceRoute >= 1500) {
+				if (this.navTimer) clearInterval(this.navTimer);
+				this.navTimer = null;
+				this.walkthroughStatus = "paused";
+				this.pauseReason = "Reconcile button was not found on this account view.";
+				this.startReconcileModalWatcher(gen);
+			}
+		}, 60);
+	}
+	startReconcileModalWatcher(gen) {
+		if (this.modalTimer) {
+			clearInterval(this.modalTimer);
+			this.modalTimer = null;
+		}
+		if (this.graceTimer) {
+			clearTimeout(this.graceTimer);
+			this.graceTimer = null;
+		}
+		let sawModalOpen = Boolean(document.querySelector(".modal-overlay.active.modal-account-reconcile"));
+		this.modalTimer = setInterval(() => {
+			if (gen !== this.stepGeneration || this.walkthroughStatus !== "awaiting_reconcile" && this.walkthroughStatus !== "paused") {
+				if (this.modalTimer) clearInterval(this.modalTimer);
+				this.modalTimer = null;
+				return;
+			}
+			if (this.checkCurrentStepCompletion(gen)) return;
+			if (Boolean(document.querySelector(".modal-overlay.active.modal-account-reconcile"))) {
+				sawModalOpen = true;
+				if (this.graceTimer) {
+					clearTimeout(this.graceTimer);
+					this.graceTimer = null;
+				}
+				if (this.walkthroughStatus === "paused") {
+					this.walkthroughStatus = "awaiting_reconcile";
+					this.pauseReason = "";
+				}
+			} else if (sawModalOpen && this.walkthroughStatus === "awaiting_reconcile" && !this.graceTimer) this.graceTimer = setTimeout(() => {
+				this.graceTimer = null;
+				if (gen !== this.stepGeneration || this.walkthroughStatus !== "awaiting_reconcile") return;
+				if (this.checkCurrentStepCompletion(gen)) return;
+				if (!document.querySelector(".modal-overlay.active.modal-account-reconcile")) {
+					this.walkthroughStatus = "paused";
+					this.pauseReason = "Paused — finish editing or click Reconcile / Skip";
+				}
+			}, 450);
+		}, 80);
+	}
+	isCelebrationModalVisible() {
+		if (typeof document === "undefined") return false;
+		const modal = document.querySelector(".modal-overlay.active.modal-account-reconcile");
+		if (!modal) return false;
+		if (modal.querySelector("button, input")) return false;
+		return (modal.textContent || "").toLowerCase().includes("account reconciled");
+	}
+	checkCurrentStepCompletion(gen) {
+		if (gen !== this.stepGeneration || !this.baseline) return false;
+		if (this.walkthroughStatus !== "awaiting_reconcile" && this.walkthroughStatus !== "paused") return false;
+		const acc = this.accountsById[this.baseline.accountId];
+		if (!acc) return false;
+		if (!(acc.clearedUnreconciledCount === 0 || acc.lastReconciledAt !== null && acc.lastReconciledAt !== this.baseline.lastReconciledAt || this.isCelebrationModalVisible())) return false;
+		this.clearStepWatchers();
+		if (!this.reconciledIds.includes(this.baseline.accountId)) this.reconciledIds = [...this.reconciledIds, this.baseline.accountId];
+		this.dismissNativeReconcileModal();
+		const waitStart = Date.now();
+		const tryAdvance = () => {
+			if (gen !== this.stepGeneration) return;
+			if (Boolean(document.querySelector(".modal-overlay.active.modal-account-reconcile")) && Date.now() - waitStart < 240) {
+				this.dismissNativeReconcileModal();
+				this.advanceTimer = setTimeout(tryAdvance, 50);
+				return;
+			}
+			this.enterStep(this.currentIndex + 1);
+		};
+		this.advanceTimer = setTimeout(tryAdvance, 60);
+		return true;
+	}
+};
+var reconcileStore = new ReconcileStore();
+//#endregion
 //#region node_modules/svelte/src/internal/disclose-version.js
 if (typeof window !== "undefined") ((window.__svelte ??= {}).v ??= /* @__PURE__ */ new Set()).add("5");
+//#endregion
+//#region node_modules/@lucide/svelte/dist/defaultAttributes.js
+/**
+* @file
+* @license @lucide/svelte v1.16.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var defaultAttributes = {
+	xmlns: "http://www.w3.org/2000/svg",
+	width: 24,
+	height: 24,
+	viewBox: "0 0 24 24",
+	fill: "none",
+	stroke: "currentColor",
+	"stroke-width": 2,
+	"stroke-linecap": "round",
+	"stroke-linejoin": "round"
+};
+//#endregion
+//#region node_modules/@lucide/svelte/dist/utils/hasA11yProp.js
+/**
+* @file
+* @license @lucide/svelte v1.16.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+/**
+* Check if a component has an accessibility prop
+*
+* @param {object} props
+* @returns {boolean} Whether the component has an accessibility prop
+*/
+var hasA11yProp = (props) => {
+	for (const prop in props) if (prop.startsWith("aria-") || prop === "role" || prop === "title") return true;
+	return false;
+};
+//#endregion
+//#region node_modules/@lucide/svelte/dist/context.js
+/**
+* @file
+* @license @lucide/svelte v1.16.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var LucideContext = Symbol("lucide-context");
+var getLucideContext = () => getContext(LucideContext);
+//#endregion
+//#region node_modules/@lucide/svelte/dist/Icon.svelte
+var root$15 = /* @__PURE__ */ from_svg(`<svg><!><!></svg>`);
+function Icon($$anchor, $$props) {
+	push($$props, true);
+	const globalProps = getLucideContext() ?? {};
+	const color = prop($$props, "color", 19, () => globalProps.color ?? "currentColor"), size = prop($$props, "size", 19, () => globalProps.size ?? 24), strokeWidth = prop($$props, "strokeWidth", 19, () => globalProps.strokeWidth ?? 2), absoluteStrokeWidth = prop($$props, "absoluteStrokeWidth", 19, () => globalProps.absoluteStrokeWidth ?? false), iconNode = prop($$props, "iconNode", 19, () => []), props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy",
+		"name",
+		"color",
+		"size",
+		"strokeWidth",
+		"absoluteStrokeWidth",
+		"iconNode",
+		"children"
+	]);
+	const calculatedStrokeWidth = /* @__PURE__ */ user_derived(() => absoluteStrokeWidth() ? Number(strokeWidth()) * 24 / Number(size()) : strokeWidth());
+	var svg = root$15();
+	attribute_effect(svg, ($0) => ({
+		...defaultAttributes,
+		...$0,
+		...props,
+		width: size(),
+		height: size(),
+		stroke: color(),
+		"stroke-width": get(calculatedStrokeWidth),
+		class: [
+			"lucide-icon lucide",
+			globalProps.class,
+			$$props.name && `lucide-${$$props.name}`,
+			$$props.class
+		]
+	}), [() => !$$props.children && !hasA11yProp(props) && { "aria-hidden": "true" }]);
+	var node = child(svg);
+	each(node, 17, iconNode, index, ($$anchor, $$item) => {
+		var $$array = /* @__PURE__ */ user_derived(() => to_array(get($$item), 2));
+		let tag = () => get($$array)[0];
+		let attrs = () => get($$array)[1];
+		var fragment = comment();
+		element(first_child(fragment), tag, true, ($$element, $$anchor) => {
+			attribute_effect($$element, () => ({ ...attrs() }));
+		});
+		append($$anchor, fragment);
+	});
+	snippet(sibling(node), () => $$props.children ?? noop);
+	reset(svg);
+	append($$anchor, svg);
+	pop();
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/activity.svelte
+function Activity($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" }]];
+	Icon($$anchor, spread_props({ name: "activity" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/arrow-left.svelte
+function Arrow_left($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "m12 19-7-7 7-7" }], ["path", { "d": "M19 12H5" }]];
+	Icon($$anchor, spread_props({ name: "arrow-left" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/arrow-right.svelte
+function Arrow_right($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M5 12h14" }], ["path", { "d": "m12 5 7 7-7 7" }]];
+	Icon($$anchor, spread_props({ name: "arrow-right" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/calendar.svelte
+function Calendar($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["path", { "d": "M8 2v4" }],
+		["path", { "d": "M16 2v4" }],
+		["rect", {
+			"width": "18",
+			"height": "18",
+			"x": "3",
+			"y": "4",
+			"rx": "2"
+		}],
+		["path", { "d": "M3 10h18" }]
+	];
+	Icon($$anchor, spread_props({ name: "calendar" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/check.svelte
+function Check($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M20 6 9 17l-5-5" }]];
+	Icon($$anchor, spread_props({ name: "check" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/chevron-down.svelte
+function Chevron_down($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "m6 9 6 6 6-6" }]];
+	Icon($$anchor, spread_props({ name: "chevron-down" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/chevron-left.svelte
+function Chevron_left($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "m15 18-6-6 6-6" }]];
+	Icon($$anchor, spread_props({ name: "chevron-left" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/chevron-right.svelte
+function Chevron_right($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "m9 18 6-6-6-6" }]];
+	Icon($$anchor, spread_props({ name: "chevron-right" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/chevron-up.svelte
+function Chevron_up($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "m18 15-6-6-6 6" }]];
+	Icon($$anchor, spread_props({ name: "chevron-up" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/circle-check-big.svelte
+function Circle_check_big($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M21.801 10A10 10 0 1 1 17 3.335" }], ["path", { "d": "m9 11 3 3L22 4" }]];
+	Icon($$anchor, spread_props({ name: "circle-check-big" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/circle-check.svelte
+function Circle_check($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["circle", {
+		"cx": "12",
+		"cy": "12",
+		"r": "10"
+	}], ["path", { "d": "m9 12 2 2 4-4" }]];
+	Icon($$anchor, spread_props({ name: "circle-check" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/circle-question-mark.svelte
+function Circle_question_mark($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["circle", {
+			"cx": "12",
+			"cy": "12",
+			"r": "10"
+		}],
+		["path", { "d": "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" }],
+		["path", { "d": "M12 17h.01" }]
+	];
+	Icon($$anchor, spread_props({ name: "circle-question-mark" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/download.svelte
+function Download($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["path", { "d": "M12 15V3" }],
+		["path", { "d": "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }],
+		["path", { "d": "m7 10 5 5 5-5" }]
+	];
+	Icon($$anchor, spread_props({ name: "download" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/file-text.svelte
+function File_text($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["path", { "d": "M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" }],
+		["path", { "d": "M14 2v5a1 1 0 0 0 1 1h5" }],
+		["path", { "d": "M10 9H8" }],
+		["path", { "d": "M16 13H8" }],
+		["path", { "d": "M16 17H8" }]
+	];
+	Icon($$anchor, spread_props({ name: "file-text" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/link.svelte
+function Link($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }], ["path", { "d": "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }]];
+	Icon($$anchor, spread_props({ name: "link" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/lock.svelte
+function Lock($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["rect", {
+		"width": "18",
+		"height": "11",
+		"x": "3",
+		"y": "11",
+		"rx": "2",
+		"ry": "2"
+	}], ["path", { "d": "M7 11V7a5 5 0 0 1 10 0v4" }]];
+	Icon($$anchor, spread_props({ name: "lock" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/play.svelte
+function Play($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" }]];
+	Icon($$anchor, spread_props({ name: "play" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/refresh-cw.svelte
+function Refresh_cw($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["path", { "d": "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" }],
+		["path", { "d": "M21 3v5h-5" }],
+		["path", { "d": "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" }],
+		["path", { "d": "M8 16H3v5" }]
+	];
+	Icon($$anchor, spread_props({ name: "refresh-cw" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/search.svelte
+function Search($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "m21 21-4.34-4.34" }], ["circle", {
+		"cx": "11",
+		"cy": "11",
+		"r": "8"
+	}]];
+	Icon($$anchor, spread_props({ name: "search" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/settings.svelte
+function Settings($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" }], ["circle", {
+		"cx": "12",
+		"cy": "12",
+		"r": "3"
+	}]];
+	Icon($$anchor, spread_props({ name: "settings" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/skip-forward.svelte
+function Skip_forward($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M21 4v16" }], ["path", { "d": "M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z" }]];
+	Icon($$anchor, spread_props({ name: "skip-forward" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/sparkles.svelte
+function Sparkles($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["path", { "d": "M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z" }],
+		["path", { "d": "M20 2v4" }],
+		["path", { "d": "M22 4h-4" }],
+		["circle", {
+			"cx": "4",
+			"cy": "20",
+			"r": "2"
+		}]
+	];
+	Icon($$anchor, spread_props({ name: "sparkles" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/target.svelte
+function Target($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["circle", {
+			"cx": "12",
+			"cy": "12",
+			"r": "10"
+		}],
+		["circle", {
+			"cx": "12",
+			"cy": "12",
+			"r": "6"
+		}],
+		["circle", {
+			"cx": "12",
+			"cy": "12",
+			"r": "2"
+		}]
+	];
+	Icon($$anchor, spread_props({ name: "target" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/trash-2.svelte
+function Trash_2($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["path", { "d": "M10 11v6" }],
+		["path", { "d": "M14 11v6" }],
+		["path", { "d": "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" }],
+		["path", { "d": "M3 6h18" }],
+		["path", { "d": "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }]
+	];
+	Icon($$anchor, spread_props({ name: "trash-2" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/triangle-alert.svelte
+function Triangle_alert($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["path", { "d": "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" }],
+		["path", { "d": "M12 9v4" }],
+		["path", { "d": "M12 17h.01" }]
+	];
+	Icon($$anchor, spread_props({ name: "triangle-alert" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/unlink.svelte
+function Unlink($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [
+		["path", { "d": "m18.84 12.25 1.72-1.71h-.02a5.004 5.004 0 0 0-.12-7.07 5.006 5.006 0 0 0-6.95 0l-1.72 1.71" }],
+		["path", { "d": "m5.17 11.75-1.71 1.71a5.004 5.004 0 0 0 .12 7.07 5.006 5.006 0 0 0 6.95 0l1.71-1.71" }],
+		["line", {
+			"x1": "8",
+			"x2": "8",
+			"y1": "2",
+			"y2": "5"
+		}],
+		["line", {
+			"x1": "2",
+			"x2": "5",
+			"y1": "8",
+			"y2": "8"
+		}],
+		["line", {
+			"x1": "16",
+			"x2": "16",
+			"y1": "19",
+			"y2": "22"
+		}],
+		["line", {
+			"x1": "19",
+			"x2": "22",
+			"y1": "16",
+			"y2": "16"
+		}]
+	];
+	Icon($$anchor, spread_props({ name: "unlink" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/x.svelte
+function X($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M18 6 6 18" }], ["path", { "d": "m6 6 12 12" }]];
+	Icon($$anchor, spread_props({ name: "x" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region node_modules/@lucide/svelte/dist/icons/zap.svelte
+function Zap($$anchor, $$props) {
+	let props = /* @__PURE__ */ rest_props($$props, [
+		"$$slots",
+		"$$events",
+		"$$legacy"
+	]);
+	const iconNode = [["path", { "d": "M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" }]];
+	Icon($$anchor, spread_props({ name: "zap" }, () => props, { get iconNode() {
+		return iconNode;
+	} }));
+}
+//#endregion
+//#region src/lib/components/ReconcileOverlayHost.svelte
+var root_3$11 = /* @__PURE__ */ from_html(`<span class="ap-rec-sep svelte-19t1rxa">·</span> <button type="button" class="ap-rec-link-btn svelte-19t1rxa"> </button>`, 1);
+var root_4$10 = /* @__PURE__ */ from_html(`<div class="ap-rec-empty svelte-19t1rxa">No eligible accounts have cleared, unreconciled transactions.</div>`);
+var root_7$9 = /* @__PURE__ */ from_html(`<label class="ap-rec-row svelte-19t1rxa"><span class="ap-rec-checkbox-wrap svelte-19t1rxa"><input type="checkbox" class="svelte-19t1rxa"/> <span class="ap-rec-checkbox-box svelte-19t1rxa" aria-hidden="true"><!></span></span> <span class="ap-rec-dot svelte-19t1rxa" aria-hidden="true"></span> <span class="ap-rec-row-info svelte-19t1rxa"><span class="ap-rec-row-name svelte-19t1rxa"> </span> <span class="ap-rec-row-meta svelte-19t1rxa"> </span></span></label>`);
+var root_6$11 = /* @__PURE__ */ from_html(`<div class="ap-rec-group-label svelte-19t1rxa">Cash &amp; Credit</div> <!>`, 1);
+var root_10$5 = /* @__PURE__ */ from_html(`<label class="ap-rec-row svelte-19t1rxa"><span class="ap-rec-checkbox-wrap svelte-19t1rxa"><input type="checkbox" class="svelte-19t1rxa"/> <span class="ap-rec-checkbox-box svelte-19t1rxa" aria-hidden="true"><!></span></span> <span class="ap-rec-dot svelte-19t1rxa" aria-hidden="true"></span> <span class="ap-rec-row-info svelte-19t1rxa"><span class="ap-rec-row-name svelte-19t1rxa"> </span> <span class="ap-rec-row-meta svelte-19t1rxa"> </span></span></label>`);
+var root_9$7 = /* @__PURE__ */ from_html(`<div class="ap-rec-group-label svelte-19t1rxa">Tracking</div> <!>`, 1);
+var root_5$8 = /* @__PURE__ */ from_html(`<!> <!>`, 1);
+var root_2$11 = /* @__PURE__ */ from_html(`<div data-ap-reconcile-popover="true" class="ap-rec-popover svelte-19t1rxa" role="dialog" aria-modal="false" aria-labelledby="ap-rec-popover-title" tabindex="-1"><div class="ap-rec-header svelte-19t1rxa"><div class="ap-rec-header-text svelte-19t1rxa"><h2 id="ap-rec-popover-title" class="ap-rec-title svelte-19t1rxa">Bulk Reconcile</h2> <p class="ap-rec-subtitle svelte-19t1rxa"> </p></div> <button type="button" class="ap-rec-icon-btn svelte-19t1rxa" aria-label="Close bulk reconcile checklist"><!></button></div> <div class="ap-rec-toolbar svelte-19t1rxa"><div class="ap-rec-toolbar-actions svelte-19t1rxa"><button type="button" class="ap-rec-link-btn svelte-19t1rxa">All</button> <span class="ap-rec-sep svelte-19t1rxa">·</span> <button type="button" class="ap-rec-link-btn svelte-19t1rxa">None</button> <!></div> <label class="ap-rec-tracking-toggle svelte-19t1rxa"><input type="checkbox" class="svelte-19t1rxa"/> <span>Tracking</span></label></div> <div class="ap-rec-list svelte-19t1rxa"><!></div> <div class="ap-rec-footer svelte-19t1rxa"><div class="ap-rec-legend svelte-19t1rxa"><span class="ap-rec-legend-item svelte-19t1rxa"><span class="ap-rec-dot svelte-19t1rxa" data-status="matched"></span> <span>Bank matches</span></span> <span class="ap-rec-legend-item svelte-19t1rxa"><span class="ap-rec-dot svelte-19t1rxa" data-status="attention"></span> <span>Review / Unlinked</span></span></div> <button type="button" class="ap-rec-primary-btn svelte-19t1rxa"><!> <span> </span></button></div></div>`);
+var root_14$4 = /* @__PURE__ */ from_html(`<span class="ap-rec-hud-pill svelte-19t1rxa">Opening…</span>`);
+var root_15$4 = /* @__PURE__ */ from_html(`<span class="ap-rec-hud-pill ap-rec-hud-pill-paused svelte-19t1rxa">Paused</span>`);
+var root_13$5 = /* @__PURE__ */ from_html(`<span class="ap-rec-dot svelte-19t1rxa" aria-hidden="true"></span> <span class="ap-rec-hud-name svelte-19t1rxa"> </span> <!>`, 1);
+var root_16$5 = /* @__PURE__ */ from_html(`<button type="button" class="ap-rec-hud-btn ap-rec-hud-btn-primary svelte-19t1rxa"><!> <span>Reconcile</span></button> <span class="ap-rec-hud-divider svelte-19t1rxa" aria-hidden="true"></span>`, 1);
+var root_12$5 = /* @__PURE__ */ from_html(`<div data-ap-reconcile-hud="true" class="ap-rec-hud svelte-19t1rxa" style="pointer-events: auto; z-index: 10005;" role="status" aria-live="polite"><div class="ap-rec-hud-body svelte-19t1rxa"><button type="button" class="ap-rec-hud-close svelte-19t1rxa" title="Stop bulk reconcile" aria-label="Stop bulk reconcile"><!></button> <div class="ap-rec-hud-left svelte-19t1rxa"><span class="ap-rec-hud-step svelte-19t1rxa"> </span> <!></div> <span class="ap-rec-hud-divider svelte-19t1rxa" aria-hidden="true"></span> <div class="ap-rec-hud-actions svelte-19t1rxa"><!> <button type="button" class="ap-rec-hud-btn svelte-19t1rxa" title="Previous account"><!> <span>Prev</span></button> <button type="button" class="ap-rec-hud-btn svelte-19t1rxa" title="Skip to next account"><span>Skip</span> <!></button></div></div> <div class="ap-rec-hud-progress-track svelte-19t1rxa" aria-hidden="true"><div class="ap-rec-hud-progress-fill svelte-19t1rxa"></div></div></div>`);
+var root_18$4 = /* @__PURE__ */ from_html(`<div data-ap-reconcile-celebration="true" class="ap-rec-celebrate svelte-19t1rxa" style="pointer-events: auto; z-index: 10005;" role="status" aria-live="polite"><button type="button" class="ap-rec-celebrate-close svelte-19t1rxa" aria-label="Dismiss"><!></button> <svg class="ap-rec-celebrate-art svelte-19t1rxa" viewBox="0 0 96 88" width="84" height="77" fill="none" aria-hidden="true"><g stroke="var(--statusPositive, #77ba21)" stroke-width="2" stroke-linecap="round"><line x1="20" y1="14" x2="20" y2="22"></line><line x1="16" y1="18" x2="24" y2="18"></line><line x1="17" y1="15" x2="23" y2="21"></line><line x1="23" y1="15" x2="17" y2="21"></line><line x1="75" y1="22" x2="75" y2="28"></line><line x1="72" y1="25" x2="78" y2="25"></line><line x1="15" y1="36" x2="15" y2="42"></line><line x1="12" y1="39" x2="18" y2="39"></line></g><path d="M35 37V25a13 13 0 0 1 26 0v12" stroke="var(--actionPrimary, #545bfe)" stroke-width="4.5" stroke-linecap="round"></path><rect x="27" y="36" width="42" height="38" rx="7" fill="var(--actionPrimary, #545bfe)"></rect><circle cx="48" cy="55" r="12" fill="var(--statusPositive, #77ba21)" stroke="var(--backgroundPrimary, #ffffff)" stroke-width="2"></circle><path d="M42.5 55.2l3.7 3.8 7.3-7.5" stroke="var(--backgroundPrimary, #ffffff)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"></path></svg> <div class="ap-rec-celebrate-title svelte-19t1rxa"> </div> <div class="ap-rec-celebrate-sub svelte-19t1rxa">Time for the reconciliation dance!</div></div>`);
+var root_19$4 = /* @__PURE__ */ from_html(`<div data-ap-reconcile-hud="true" class="ap-rec-hud ap-rec-hud-complete svelte-19t1rxa" style="pointer-events: auto; z-index: 10005;" role="status" aria-live="polite"><div class="ap-rec-hud-body svelte-19t1rxa"><button type="button" class="ap-rec-hud-close svelte-19t1rxa" aria-label="Dismiss" title="Dismiss"><!></button> <div class="ap-rec-hud-left svelte-19t1rxa"><span class="ap-rec-complete-icon svelte-19t1rxa"><!></span> <span class="ap-rec-hud-name svelte-19t1rxa"> </span></div> <span class="ap-rec-hud-divider svelte-19t1rxa" aria-hidden="true"></span> <div class="ap-rec-hud-actions svelte-19t1rxa"><button type="button" class="ap-rec-hud-btn svelte-19t1rxa">All Accounts</button></div></div></div>`);
+var root_1$18 = /* @__PURE__ */ from_html(`<!> <!>`, 1);
+function ReconcileOverlayHost($$anchor, $$props) {
+	push($$props, true);
+	const log = createLogger("reconcileOverlay");
+	let selectedIds = /* @__PURE__ */ state(proxy([]));
+	let popoverEl = /* @__PURE__ */ state(null);
+	let wasChecklistOpen = false;
+	let prevIncludeTracking = settingsService.reconcileIncludeTracking;
+	function sameStringArray(a, b) {
+		if (a.length !== b.length) return false;
+		for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+		return true;
+	}
+	user_effect(() => {
+		const isOpen = reconcileStore.checklistOpen;
+		const eligible = reconcileStore.eligibleAccounts;
+		const includeTracking = settingsService.reconcileIncludeTracking;
+		const currentSelected = untrack(() => get(selectedIds));
+		let nextSelected = currentSelected;
+		if (isOpen && !wasChecklistOpen) nextSelected = eligible.map((a) => a.accountId);
+		else if (isOpen && includeTracking !== prevIncludeTracking) {
+			const eligibleSet = new Set(eligible.map((a) => a.accountId));
+			if (includeTracking) {
+				const merged = new Set(currentSelected.filter((id) => eligibleSet.has(id)));
+				for (const acc of eligible) if (!acc.onBudget) merged.add(acc.accountId);
+				nextSelected = eligible.map((a) => a.accountId).filter((id) => merged.has(id));
+			} else nextSelected = currentSelected.filter((id) => eligibleSet.has(id));
+		} else if (isOpen) {
+			const eligibleSet = new Set(eligible.map((a) => a.accountId));
+			nextSelected = currentSelected.filter((id) => eligibleSet.has(id));
+		}
+		wasChecklistOpen = isOpen;
+		prevIncludeTracking = includeTracking;
+		if (!sameStringArray(currentSelected, nextSelected)) set(selectedIds, nextSelected, true);
+	});
+	const selectedSet = /* @__PURE__ */ user_derived(() => new Set(get(selectedIds)));
+	const selectedOrderedIds = /* @__PURE__ */ user_derived(() => reconcileStore.eligibleAccounts.filter((acc) => get(selectedSet).has(acc.accountId)).map((acc) => acc.accountId));
+	const matchedEligibleIds = /* @__PURE__ */ user_derived(() => reconcileStore.eligibleAccounts.filter((acc) => acc.bankBalanceMatchesCleared).map((acc) => acc.accountId));
+	const popoverStyle = /* @__PURE__ */ user_derived(() => {
+		const rect = reconcileStore.checklistAnchorRect;
+		const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+		const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+		const width = Math.min(352, vw - 24);
+		if (!rect) return `top: 64px; right: 20px; width: ${width}px; pointer-events: auto; z-index: 10005;`;
+		const maxTop = Math.max(12, vh - 480);
+		return `top: ${Math.max(12, Math.min(Math.round(rect.bottom + 8), maxTop))}px; left: ${Math.max(12, Math.min(Math.round(rect.right - width), vw - width - 12))}px; width: ${width}px; pointer-events: auto; z-index: 10005;`;
+	});
+	const progressPct = /* @__PURE__ */ user_derived(() => {
+		const total = reconcileStore.queue.length;
+		if (total === 0) return 0;
+		return Math.round((reconcileStore.currentIndex + 1) / total * 100);
+	});
+	function toggleAccount(accountId) {
+		if (get(selectedSet).has(accountId)) set(selectedIds, get(selectedIds).filter((id) => id !== accountId), true);
+		else set(selectedIds, [...get(selectedIds), accountId], true);
+	}
+	function selectAll() {
+		set(selectedIds, reconcileStore.eligibleAccounts.map((a) => a.accountId), true);
+	}
+	function selectNone() {
+		set(selectedIds, [], true);
+	}
+	function selectMatchedOnly() {
+		set(selectedIds, [...get(matchedEligibleIds)], true);
+	}
+	function handleStart() {
+		if (get(selectedOrderedIds).length === 0) return;
+		reconcileStore.startWalkthrough(get(selectedOrderedIds));
+	}
+	function handleWindowKeydown(e) {
+		if (e.key !== "Escape") return;
+		if (reconcileStore.checklistOpen) {
+			e.preventDefault();
+			e.stopPropagation();
+			reconcileStore.closeChecklist();
+		} else if (reconcileStore.walkthroughStatus === "completed") {
+			e.preventDefault();
+			e.stopPropagation();
+			reconcileStore.dismissCompletion();
+		}
+	}
+	function completionHeading(reconciled, total) {
+		if (reconciled === 1 && total === 1) return "Account reconciled";
+		if (reconciled === total) return `All ${reconciled} accounts reconciled`;
+		return `${reconciled} of ${total} accounts reconciled`;
+	}
+	function isInsideChecklistOrTrigger(e) {
+		const keepSelector = "[data-ap-reconcile-popover=\"true\"], [data-ap-bulk-reconcile-btn=\"true\"], [data-ap-reconcile-badge=\"true\"]";
+		if (typeof e.composedPath === "function") {
+			for (const node of e.composedPath()) if (node instanceof Element && node.matches(keepSelector)) return true;
+		}
+		const targetEl = e.target instanceof Element ? e.target : e.target instanceof Node ? e.target.parentElement : null;
+		if (targetEl && targetEl.closest(keepSelector)) return true;
+		if (get(popoverEl) && e.target instanceof Node && get(popoverEl).contains(e.target)) return true;
+		if (get(popoverEl) && typeof e.clientX === "number" && typeof e.clientY === "number") {
+			const rect = get(popoverEl).getBoundingClientRect();
+			if (rect.width > 0 && rect.height > 0 && e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) return true;
+		}
+		return false;
+	}
+	user_effect(() => {
+		if (!reconcileStore.checklistOpen || typeof window === "undefined") return;
+		let listenerAttached = false;
+		const handleOutsidePointerDown = (e) => {
+			if (!reconcileStore.checklistOpen) return;
+			if (isInsideChecklistOrTrigger(e)) return;
+			reconcileStore.closeChecklist();
+		};
+		const rafId = window.requestAnimationFrame(() => {
+			if (!reconcileStore.checklistOpen) return;
+			window.addEventListener("pointerdown", handleOutsidePointerDown, false);
+			listenerAttached = true;
+		});
+		return () => {
+			window.cancelAnimationFrame(rafId);
+			if (listenerAttached) window.removeEventListener("pointerdown", handleOutsidePointerDown, false);
+		};
+	});
+	user_effect(() => {
+		if (reconcileStore.walkthroughStatus !== "completed" || typeof window === "undefined") return;
+		let listenerAttached = false;
+		const handleCompletionPointerDown = () => {
+			if (reconcileStore.walkthroughStatus === "completed") reconcileStore.dismissCompletion();
+		};
+		const rafId = window.requestAnimationFrame(() => {
+			if (reconcileStore.walkthroughStatus !== "completed") return;
+			window.addEventListener("pointerdown", handleCompletionPointerDown, false);
+			listenerAttached = true;
+		});
+		return () => {
+			window.cancelAnimationFrame(rafId);
+			if (listenerAttached) window.removeEventListener("pointerdown", handleCompletionPointerDown, false);
+		};
+	});
+	function accountSubline(acc) {
+		return `${acc.clearedUnreconciledCount === 1 ? "1 cleared" : `${acc.clearedUnreconciledCount} cleared`} · ${acc.bankBalanceMatchesCleared ? "Bank matches" : acc.isLinked ? acc.isDirectImportError ? "Link needs attention" : "Check bank balance" : "Unlinked"} · ${formatRelativeReconciled(acc.lastReconciledAt)}`;
+	}
+	var fragment = comment();
+	event("keydown", $window, handleWindowKeydown);
+	boundary(first_child(fragment), { onerror: (err) => {
+		log.error("reconcile_overlay.render_error", err);
+		reconcileStore.closeChecklist();
+	} }, ($$anchor) => {
+		var fragment_1 = root_1$18();
+		var node_2 = first_child(fragment_1);
+		var consequent_6 = ($$anchor) => {
+			var div = root_2$11();
+			var div_1 = child(div);
+			var div_2 = child(div_1);
+			var p = sibling(child(div_2), 2);
+			var text = child(p);
+			reset(p);
+			reset(div_2);
+			var button = sibling(div_2, 2);
+			X(child(button), { size: 15 });
+			reset(button);
+			reset(div_1);
+			var div_3 = sibling(div_1, 2);
+			var div_4 = child(div_3);
+			var button_1 = child(div_4);
+			var button_2 = sibling(button_1, 4);
+			var node_4 = sibling(button_2, 2);
+			var consequent = ($$anchor) => {
+				var fragment_2 = root_3$11();
+				var button_3 = sibling(first_child(fragment_2), 2);
+				var text_1 = child(button_3);
+				reset(button_3);
+				template_effect(() => set_text(text_1, `Bank Matched (${get(matchedEligibleIds).length ?? ""})`));
+				delegated("click", button_3, selectMatchedOnly);
+				append($$anchor, fragment_2);
+			};
+			if_block(node_4, ($$render) => {
+				if (get(matchedEligibleIds).length > 0 && get(matchedEligibleIds).length < reconcileStore.eligibleCount) $$render(consequent);
+			});
+			reset(div_4);
+			var label = sibling(div_4, 2);
+			var input = child(label);
+			remove_input_defaults(input);
+			next(2);
+			reset(label);
+			reset(div_3);
+			var div_5 = sibling(div_3, 2);
+			var node_5 = child(div_5);
+			var consequent_1 = ($$anchor) => {
+				append($$anchor, root_4$10());
+			};
+			var alternate = ($$anchor) => {
+				var fragment_3 = root_5$8();
+				var node_6 = first_child(fragment_3);
+				var consequent_3 = ($$anchor) => {
+					var fragment_4 = root_6$11();
+					each(sibling(first_child(fragment_4), 2), 17, () => reconcileStore.eligibleCashAccounts, (acc) => acc.accountId, ($$anchor, acc) => {
+						var label_1 = root_7$9();
+						var span = child(label_1);
+						var input_1 = child(span);
+						remove_input_defaults(input_1);
+						var span_1 = sibling(input_1, 2);
+						var node_8 = child(span_1);
+						var consequent_2 = ($$anchor) => {
+							Check($$anchor, {
+								size: 11,
+								strokeWidth: 3
+							});
+						};
+						var d = /* @__PURE__ */ user_derived(() => get(selectedSet).has(get(acc).accountId));
+						if_block(node_8, ($$render) => {
+							if (get(d)) $$render(consequent_2);
+						});
+						reset(span_1);
+						reset(span);
+						var span_2 = sibling(span, 2);
+						var span_3 = sibling(span_2, 2);
+						var span_4 = child(span_3);
+						var text_2 = child(span_4, true);
+						reset(span_4);
+						var span_5 = sibling(span_4, 2);
+						var text_3 = child(span_5, true);
+						reset(span_5);
+						reset(span_3);
+						reset(label_1);
+						template_effect(($0, $1) => {
+							set_checked(input_1, $0);
+							set_attribute(span_2, "data-status", get(acc).bankBalanceMatchesCleared ? "matched" : "attention");
+							set_text(text_2, get(acc).name);
+							set_text(text_3, $1);
+						}, [() => get(selectedSet).has(get(acc).accountId), () => accountSubline(get(acc))]);
+						delegated("change", input_1, () => toggleAccount(get(acc).accountId));
+						append($$anchor, label_1);
+					});
+					append($$anchor, fragment_4);
+				};
+				if_block(node_6, ($$render) => {
+					if (reconcileStore.eligibleCashAccounts.length > 0) $$render(consequent_3);
+				});
+				var node_9 = sibling(node_6, 2);
+				var consequent_5 = ($$anchor) => {
+					var fragment_6 = root_9$7();
+					each(sibling(first_child(fragment_6), 2), 17, () => reconcileStore.eligibleTrackingAccounts, (acc) => acc.accountId, ($$anchor, acc) => {
+						var label_2 = root_10$5();
+						var span_6 = child(label_2);
+						var input_2 = child(span_6);
+						remove_input_defaults(input_2);
+						var span_7 = sibling(input_2, 2);
+						var node_11 = child(span_7);
+						var consequent_4 = ($$anchor) => {
+							Check($$anchor, {
+								size: 11,
+								strokeWidth: 3
+							});
+						};
+						var d_1 = /* @__PURE__ */ user_derived(() => get(selectedSet).has(get(acc).accountId));
+						if_block(node_11, ($$render) => {
+							if (get(d_1)) $$render(consequent_4);
+						});
+						reset(span_7);
+						reset(span_6);
+						var span_8 = sibling(span_6, 2);
+						var span_9 = sibling(span_8, 2);
+						var span_10 = child(span_9);
+						var text_4 = child(span_10, true);
+						reset(span_10);
+						var span_11 = sibling(span_10, 2);
+						var text_5 = child(span_11, true);
+						reset(span_11);
+						reset(span_9);
+						reset(label_2);
+						template_effect(($0, $1) => {
+							set_checked(input_2, $0);
+							set_attribute(span_8, "data-status", get(acc).bankBalanceMatchesCleared ? "matched" : "attention");
+							set_text(text_4, get(acc).name);
+							set_text(text_5, $1);
+						}, [() => get(selectedSet).has(get(acc).accountId), () => accountSubline(get(acc))]);
+						delegated("change", input_2, () => toggleAccount(get(acc).accountId));
+						append($$anchor, label_2);
+					});
+					append($$anchor, fragment_6);
+				};
+				if_block(node_9, ($$render) => {
+					if (reconcileStore.eligibleTrackingAccounts.length > 0) $$render(consequent_5);
+				});
+				append($$anchor, fragment_3);
+			};
+			if_block(node_5, ($$render) => {
+				if (reconcileStore.eligibleAccounts.length === 0) $$render(consequent_1);
+				else $$render(alternate, -1);
+			});
+			reset(div_5);
+			var div_7 = sibling(div_5, 2);
+			var button_4 = sibling(child(div_7), 2);
+			var node_12 = child(button_4);
+			Play(node_12, { size: 13 });
+			var span_12 = sibling(node_12, 2);
+			var text_6 = child(span_12);
+			reset(span_12);
+			reset(button_4);
+			reset(div_7);
+			reset(div);
+			bind_this(div, ($$value) => set(popoverEl, $$value), () => get(popoverEl));
+			template_effect(() => {
+				set_style(div, get(popoverStyle));
+				set_text(text, `${reconcileStore.eligibleCount ?? ""}
+						${reconcileStore.eligibleCount === 1 ? "account" : "accounts"} with cleared transactions`);
+				set_checked(input, settingsService.reconcileIncludeTracking);
+				button_4.disabled = get(selectedOrderedIds).length === 0;
+				set_text(text_6, `Start Walkthrough (${get(selectedOrderedIds).length ?? ""})`);
+			});
+			delegated("pointerdown", div, (e) => e.stopPropagation());
+			delegated("mousedown", div, (e) => e.stopPropagation());
+			delegated("keydown", div, (e) => e.stopPropagation());
+			delegated("click", button, () => reconcileStore.closeChecklist());
+			delegated("click", button_1, selectAll);
+			delegated("click", button_2, selectNone);
+			delegated("change", input, (e) => settingsService.saveSetting("reconcileIncludeTracking", e.currentTarget.checked));
+			delegated("click", button_4, handleStart);
+			append($$anchor, div);
+		};
+		if_block(node_2, ($$render) => {
+			if (reconcileStore.checklistOpen) $$render(consequent_6);
+		});
+		var node_13 = sibling(node_2, 2);
+		var consequent_11 = ($$anchor) => {
+			var div_8 = root_12$5();
+			var div_9 = child(div_8);
+			var button_5 = child(div_9);
+			X(child(button_5), { size: 14 });
+			reset(button_5);
+			var div_10 = sibling(button_5, 2);
+			var span_13 = child(div_10);
+			var text_7 = child(span_13);
+			reset(span_13);
+			var node_15 = sibling(span_13, 2);
+			var consequent_9 = ($$anchor) => {
+				var fragment_8 = root_13$5();
+				var span_14 = first_child(fragment_8);
+				var span_15 = sibling(span_14, 2);
+				var text_8 = child(span_15, true);
+				reset(span_15);
+				var node_16 = sibling(span_15, 2);
+				var consequent_7 = ($$anchor) => {
+					append($$anchor, root_14$4());
+				};
+				var consequent_8 = ($$anchor) => {
+					var span_17 = root_15$4();
+					template_effect(() => set_attribute(span_17, "title", reconcileStore.pauseReason || "Paused"));
+					append($$anchor, span_17);
+				};
+				if_block(node_16, ($$render) => {
+					if (reconcileStore.walkthroughStatus === "navigating") $$render(consequent_7);
+					else if (reconcileStore.walkthroughStatus === "paused") $$render(consequent_8, 1);
+				});
+				template_effect(() => {
+					set_attribute(span_14, "data-status", reconcileStore.currentAccount.bankBalanceMatchesCleared ? "matched" : "attention");
+					set_attribute(span_15, "title", reconcileStore.currentAccount.name);
+					set_text(text_8, reconcileStore.currentAccount.name);
+				});
+				append($$anchor, fragment_8);
+			};
+			if_block(node_15, ($$render) => {
+				if (reconcileStore.currentAccount) $$render(consequent_9);
+			});
+			reset(div_10);
+			var div_11 = sibling(div_10, 4);
+			var node_17 = child(div_11);
+			var consequent_10 = ($$anchor) => {
+				var fragment_9 = root_16$5();
+				var button_6 = first_child(fragment_9);
+				Refresh_cw(child(button_6), { size: 13 });
+				next(2);
+				reset(button_6);
+				next(2);
+				delegated("click", button_6, () => reconcileStore.reopenNativeReconcile());
+				append($$anchor, fragment_9);
+			};
+			if_block(node_17, ($$render) => {
+				if (reconcileStore.walkthroughStatus === "paused") $$render(consequent_10);
+			});
+			var button_7 = sibling(node_17, 2);
+			Chevron_left(child(button_7), { size: 14 });
+			next(2);
+			reset(button_7);
+			var button_8 = sibling(button_7, 2);
+			Skip_forward(sibling(child(button_8), 2), { size: 13 });
+			reset(button_8);
+			reset(div_11);
+			reset(div_9);
+			var div_12 = sibling(div_9, 2);
+			var div_13 = child(div_12);
+			reset(div_12);
+			reset(div_8);
+			template_effect(() => {
+				set_text(text_7, `${reconcileStore.currentIndex + 1} of ${reconcileStore.queue.length ?? ""}`);
+				button_7.disabled = reconcileStore.currentIndex === 0;
+				set_style(div_13, `width: ${get(progressPct) ?? ""}%`);
+			});
+			delegated("click", button_5, () => reconcileStore.stopWalkthrough());
+			delegated("click", button_7, () => reconcileStore.goPrevious());
+			delegated("click", button_8, () => reconcileStore.skipCurrent());
+			append($$anchor, div_8);
+		};
+		var consequent_13 = ($$anchor) => {
+			var fragment_10 = comment();
+			var node_21 = first_child(fragment_10);
+			var consequent_12 = ($$anchor) => {
+				var div_14 = root_18$4();
+				var button_9 = child(div_14);
+				X(child(button_9), { size: 14 });
+				reset(button_9);
+				var div_15 = sibling(button_9, 4);
+				var text_9 = child(div_15, true);
+				reset(div_15);
+				next(2);
+				reset(div_14);
+				template_effect(($0) => set_text(text_9, $0), [() => completionHeading(reconcileStore.completionSummary.reconciled, reconcileStore.completionSummary.total)]);
+				delegated("click", button_9, () => reconcileStore.dismissCompletion());
+				append($$anchor, div_14);
+			};
+			var alternate_1 = ($$anchor) => {
+				var div_16 = root_19$4();
+				var div_17 = child(div_16);
+				var button_10 = child(div_17);
+				X(child(button_10), { size: 14 });
+				reset(button_10);
+				var div_18 = sibling(button_10, 2);
+				var span_18 = child(div_18);
+				Circle_check(child(span_18), { size: 15 });
+				reset(span_18);
+				var span_19 = sibling(span_18, 2);
+				var text_10 = child(span_19);
+				reset(span_19);
+				reset(div_18);
+				var div_19 = sibling(div_18, 4);
+				var button_11 = child(div_19);
+				reset(div_19);
+				reset(div_17);
+				reset(div_16);
+				template_effect(() => set_text(text_10, `0 of ${reconcileStore.completionSummary.total ?? ""} reconciled`));
+				delegated("click", button_10, () => reconcileStore.dismissCompletion());
+				delegated("click", button_11, () => {
+					reconcileStore.navigateToAllAccountsPage();
+					reconcileStore.dismissCompletion();
+				});
+				append($$anchor, div_16);
+			};
+			if_block(node_21, ($$render) => {
+				if (reconcileStore.completionSummary.reconciled > 0) $$render(consequent_12);
+				else $$render(alternate_1, -1);
+			});
+			append($$anchor, fragment_10);
+		};
+		if_block(node_13, ($$render) => {
+			if (reconcileStore.walkthroughStatus === "navigating" || reconcileStore.walkthroughStatus === "awaiting_reconcile" || reconcileStore.walkthroughStatus === "paused") $$render(consequent_11);
+			else if (reconcileStore.walkthroughStatus === "completed" && reconcileStore.completionSummary) $$render(consequent_13, 1);
+		});
+		append($$anchor, fragment_1);
+	});
+	append($$anchor, fragment);
+	pop();
+}
+delegate([
+	"pointerdown",
+	"mousedown",
+	"keydown",
+	"click",
+	"change"
+]);
 //#endregion
 //#region node_modules/dexie/import-wrapper-prod.mjs
 var import_dexie_min = /* @__PURE__ */ __toESM((/* @__PURE__ */ __commonJSMin(((exports, module) => {
@@ -10440,8 +12720,7 @@ var DexieSymbol = Symbol.for("Dexie");
 var Dexie = globalThis[DexieSymbol] || (globalThis[DexieSymbol] = import_dexie_min.default);
 if (import_dexie_min.default.semVer !== Dexie.semVer) throw new Error(`Two different versions of Dexie loaded in the same app: ${import_dexie_min.default.semVer} and ${Dexie.semVer}`);
 var { liveQuery, mergeRanges, rangesOverlap, RangeSet, cmp, Entity, PropModification, replacePrefix, add, remove, DexieYProvider } = Dexie;
-//#endregion
-//#region src/lib/db.ts
+createLogger("db");
 function isBudgetAssignmentItem(item) {
 	if (!item) return false;
 	return item.operation_type ? item.operation_type === "budget" : /^\d{4}-\d{2}-\d{2}$/.test(item.month);
@@ -10530,9 +12809,6 @@ if (typeof localStorage !== "undefined" && !localStorage.getItem("ynab_cleaned_c
 		localStorage.setItem("ynab_cleaned_companion_db", "true");
 	} catch {}
 });
-//#endregion
-//#region src/extension/app-env-stub.ts
-var browser = typeof window !== "undefined";
 //#endregion
 //#region node_modules/svelte/src/reactivity/set.js
 /** @import { Source } from '#client' */
@@ -11689,7 +13965,26 @@ function calculateAutoAssignEngine(catId, monthStr, option, categories, budgetLo
 }
 //#endregion
 //#region src/lib/services/emberSync.svelte.ts
+var log$4 = createLogger("emberSync");
 var NAMESPACE$1 = "YNAB_EXT_DELTA_SYNC";
+var RECENT_EDIT_TTL_MS = 6e3;
+function normalizeSnoozedAt(val) {
+	if (val === null || val === void 0 || val === "") return null;
+	if (typeof val === "string") return val;
+	if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.toISOString() : null;
+	if (typeof val === "object") {
+		const obj = val;
+		if (typeof obj.toISOString === "function") try {
+			const iso = obj.toISOString();
+			if (typeof iso === "string" && iso) return iso;
+		} catch {}
+		if (typeof obj.toString === "function" && obj.toString !== Object.prototype.toString) try {
+			const str = obj.toString();
+			if (typeof str === "string" && str && str !== "[object Object]") return str;
+		} catch {}
+	}
+	return null;
+}
 function parseMonthFromId(id) {
 	if (!id) return "";
 	const parts = id.split("/");
@@ -11711,8 +14006,33 @@ var EmberSyncManager = class {
 	pendingOrphanPruneBudgetId = null;
 	activeSwitchPromise = null;
 	unsubscribeBridge = null;
+	ingestChain = Promise.resolve();
+	maxDeviceKnowledgeByBudget = /* @__PURE__ */ new Map();
+	startedWithExtensionRuntime = typeof chrome !== "undefined" && Boolean(chrome.runtime?.id);
+	boundCheckExtensionContext = null;
 	status = "idle";
 	errorMessage = "";
+	#extensionUpdateRequired = /* @__PURE__ */ state(false);
+	get extensionUpdateRequired() {
+		return get(this.#extensionUpdateRequired);
+	}
+	set extensionUpdateRequired(value) {
+		set(this.#extensionUpdateRequired, value, true);
+	}
+	hasActiveExtensionRuntime() {
+		return typeof chrome !== "undefined" && Boolean(chrome.runtime?.id);
+	}
+	isContextInvalidatedError(err) {
+		if ((err instanceof Error ? err.message : String(err ?? "")).toLowerCase().includes("extension context invalidated")) return true;
+		return this.startedWithExtensionRuntime && !this.hasActiveExtensionRuntime();
+	}
+	checkExtensionContext() {
+		if (this.startedWithExtensionRuntime && !this.hasActiveExtensionRuntime()) {
+			this.extensionUpdateRequired = true;
+			return true;
+		}
+		return this.extensionUpdateRequired;
+	}
 	onStatusChange;
 	onBatchAcknowledged;
 	onBudgetSwitched;
@@ -11722,21 +14042,38 @@ var EmberSyncManager = class {
 	* Records a local user budget edit to prevent in-flight or delayed syncs
 	* from reverting the UI during the settlement window.
 	*/
-	recordRecentEdit(categoryId, month, budgeted, budgetId) {
+	recordRecentEdit(categoryId, month, budgeted, budgetId, editTimestamp) {
 		const key = `${budgetId || this.activeBudgetId || ""}_${categoryId}_${month}`;
+		const now = Date.now();
 		this.recentlyEditedBudgets.set(key, {
 			budgeted,
-			timestamp: Date.now()
+			timestamp: now,
+			editTimestamp: editTimestamp ?? now
 		});
 	}
 	/**
-	* Returns the recently edited budgeted amount if within the 4-second TTL window.
+	* Updates the TTL shield only if no newer local edit has already been recorded for this cell.
+	*/
+	recordRecentEditIfNotStale(categoryId, month, budgeted, editTimestamp, budgetId) {
+		const key = `${budgetId || this.activeBudgetId || ""}_${categoryId}_${month}`;
+		const now = Date.now();
+		const existing = this.recentlyEditedBudgets.get(key);
+		if (existing && now - existing.timestamp <= RECENT_EDIT_TTL_MS && existing.editTimestamp > editTimestamp) return false;
+		this.recentlyEditedBudgets.set(key, {
+			budgeted,
+			timestamp: now,
+			editTimestamp
+		});
+		return true;
+	}
+	/**
+	* Returns the recently edited budgeted amount if within the 6-second TTL window.
 	*/
 	getRecentEdit(categoryId, month, budgetId) {
 		const key = `${budgetId || this.activeBudgetId || ""}_${categoryId}_${month}`;
 		const item = this.recentlyEditedBudgets.get(key);
 		if (!item) return null;
-		if (Date.now() - item.timestamp > 4e3) {
+		if (Date.now() - item.timestamp > RECENT_EDIT_TTL_MS) {
 			this.recentlyEditedBudgets.delete(key);
 			return null;
 		}
@@ -11751,7 +14088,7 @@ var EmberSyncManager = class {
 		const now = Date.now();
 		const active = [];
 		for (const [key, item] of this.recentlyEditedBudgets.entries()) {
-			if (now - item.timestamp > 4e3) {
+			if (now - item.timestamp > RECENT_EDIT_TTL_MS) {
 				this.recentlyEditedBudgets.delete(key);
 				continue;
 			}
@@ -11818,7 +14155,7 @@ var EmberSyncManager = class {
 		if (this.activeSwitchPromise?.budgetId === targetId) return this.activeSwitchPromise.promise;
 		if (this._activeBudgetId === targetId) return false;
 		const { requestFreshData = true, setLoadingStatus = true } = options;
-		this._activeBudgetId;
+		const previousId = this._activeBudgetId;
 		this._activeBudgetId = targetId;
 		this.accounts = {};
 		this.accountMeta = {};
@@ -11827,11 +14164,16 @@ var EmberSyncManager = class {
 		this.hasIngestedRealData = false;
 		this.isInitialBackfillComplete = false;
 		this.recentlyEditedBudgets.clear();
+		this.maxDeviceKnowledgeByBudget.delete(targetId);
 		this.pendingOrphanPruneBudgetId = targetId;
 		if (this.backfillTimeout) {
 			clearTimeout(this.backfillTimeout);
 			this.backfillTimeout = null;
 		}
+		log$4.debug("ember_sync.switch_active_budget", {
+			previousId: previousId || "(none)",
+			targetId
+		});
 		const switchWork = (async () => {
 			try {
 				await this.loadSessionState(targetId);
@@ -11893,14 +14235,23 @@ var EmberSyncManager = class {
 		const payeesKey = `ynab_payees_${bId}`;
 		const backfillKey = `ynab_initial_backfill_complete_${bId}`;
 		const ingestedKey = `ynab_has_ingested_real_data_${bId}`;
-		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) chrome.storage.local.set({
-			[accountsKey]: this.accounts,
-			[accountMetaKey]: this.accountMeta,
-			[payeesKey]: this.payees,
-			[backfillKey]: this.isInitialBackfillComplete,
-			[ingestedKey]: this.hasIngestedRealData,
-			ynab_last_visited_budget_id: bId
-		});
+		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) if (this.checkExtensionContext()) {} else try {
+			const maybePromise = chrome.storage.local.set({
+				[accountsKey]: this.accounts,
+				[accountMetaKey]: this.accountMeta,
+				[payeesKey]: this.payees,
+				[backfillKey]: this.isInitialBackfillComplete,
+				[ingestedKey]: this.hasIngestedRealData,
+				ynab_last_visited_budget_id: bId
+			});
+			if (maybePromise && typeof maybePromise.catch === "function") maybePromise.catch((err) => {
+				if (this.isContextInvalidatedError(err)) this.extensionUpdateRequired = true;
+				else log$4.warn("ember_sync.save_session_chrome_failed", { reason: err instanceof Error ? err.message : String(err) });
+			});
+		} catch (err) {
+			if (this.isContextInvalidatedError(err)) this.extensionUpdateRequired = true;
+			else log$4.warn("ember_sync.save_session_chrome_failed", { reason: err instanceof Error ? err.message : String(err) });
+		}
 		if (typeof localStorage !== "undefined") try {
 			localStorage.setItem(accountsKey, JSON.stringify(this.accounts));
 			localStorage.setItem(accountMetaKey, JSON.stringify(this.accountMeta));
@@ -11909,7 +14260,7 @@ var EmberSyncManager = class {
 			localStorage.setItem(ingestedKey, String(this.hasIngestedRealData));
 			localStorage.setItem("ynab_last_visited_budget_id", bId);
 		} catch (e) {
-			console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to save session state to localStorage:`, e);
+			log$4.warn("ember_sync.save_session_localstorage_failed", { reason: e instanceof Error ? e.message : String(e) });
 		}
 	}
 	loadSessionState(targetBudgetId) {
@@ -11923,7 +14274,8 @@ var EmberSyncManager = class {
 			const payeesKey = currentId ? `ynab_payees_${currentId}` : "ynab_payees";
 			const backfillKey = currentId ? `ynab_initial_backfill_complete_${currentId}` : "ynab_initial_backfill_complete";
 			const ingestedKey = currentId ? `ynab_has_ingested_real_data_${currentId}` : "ynab_has_ingested_real_data";
-			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+			let loadedFromChromeStorage = false;
+			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local && !this.checkExtensionContext()) try {
 				const data = await chrome.storage.local.get([
 					accountsKey,
 					accountMetaKey,
@@ -11944,7 +14296,17 @@ var EmberSyncManager = class {
 				this.payees = currentId ? data[payeesKey] || {} : data[payeesKey] || data.ynab_payees || {};
 				this.hasIngestedRealData = !!(currentId ? data[ingestedKey] : data[ingestedKey] ?? data.ynab_has_ingested_real_data);
 				this.isInitialBackfillComplete = !!(currentId ? data[backfillKey] : data[backfillKey] ?? data.ynab_initial_backfill_complete);
-			} else if (typeof localStorage !== "undefined") {
+				loadedFromChromeStorage = true;
+				log$4.debug("ember_sync.loaded_session_chrome", {
+					hasIngestedRealData: this.hasIngestedRealData,
+					accountsCount: Object.keys(this.accounts).length,
+					payeesCount: Object.keys(this.payees).length
+				});
+			} catch (err) {
+				if (this.isContextInvalidatedError(err)) this.extensionUpdateRequired = true;
+				else log$4.warn("ember_sync.load_session_chrome_failed", { reason: err instanceof Error ? err.message : String(err) });
+			}
+			if (!loadedFromChromeStorage && typeof localStorage !== "undefined") {
 				if (!this._activeBudgetId) this._activeBudgetId = localStorage.getItem("ynab_last_visited_budget_id") || "";
 				this.hasIngestedRealData = (currentId ? localStorage.getItem(ingestedKey) : localStorage.getItem(ingestedKey) ?? localStorage.getItem("ynab_has_ingested_real_data")) === "true";
 				this.isInitialBackfillComplete = (currentId ? localStorage.getItem(backfillKey) : localStorage.getItem(backfillKey) ?? localStorage.getItem("ynab_initial_backfill_complete")) === "true";
@@ -11966,6 +14328,11 @@ var EmberSyncManager = class {
 				} catch (e) {
 					this.payees = {};
 				}
+				log$4.debug("ember_sync.loaded_session_localstorage", {
+					hasIngestedRealData: this.hasIngestedRealData,
+					accountsCount: Object.keys(this.accounts).length,
+					payeesCount: Object.keys(this.payees).length
+				});
 			}
 		})();
 		return this.initPromise;
@@ -11973,18 +14340,34 @@ var EmberSyncManager = class {
 	initialize() {
 		if (this.isInitialized) return;
 		this.isInitialized = true;
+		if (this.hasActiveExtensionRuntime()) this.startedWithExtensionRuntime = true;
 		this.loadSessionState();
 		this.unsubscribeBridge = subscribeBridgeMessage((detail) => {
 			this.handleExtensionMessage(detail);
 		});
+		if (typeof window !== "undefined") {
+			this.boundCheckExtensionContext = () => {
+				this.checkExtensionContext();
+			};
+			window.addEventListener("focus", this.boundCheckExtensionContext);
+			window.addEventListener("ynab-ext-context-invalidated", this.boundCheckExtensionContext);
+			if (typeof document !== "undefined") document.addEventListener("visibilitychange", this.boundCheckExtensionContext);
+		}
 		window.postMessage({
 			namespace: "YNAB_EXT_DELTA_SYNC",
 			type: "PING"
 		}, window.location.origin);
+		log$4.debug("ember_sync.ping_sent");
 	}
 	destroy() {
 		this.unsubscribeBridge?.();
 		this.unsubscribeBridge = null;
+		if (this.boundCheckExtensionContext && typeof window !== "undefined") {
+			window.removeEventListener("focus", this.boundCheckExtensionContext);
+			window.removeEventListener("ynab-ext-context-invalidated", this.boundCheckExtensionContext);
+			if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.boundCheckExtensionContext);
+			this.boundCheckExtensionContext = null;
+		}
 		if (this.backfillTimeout) {
 			clearTimeout(this.backfillTimeout);
 			this.backfillTimeout = null;
@@ -12046,6 +14429,7 @@ var EmberSyncManager = class {
 		const error = typeof detail?.error === "string" ? detail.error : "";
 		const requestId = typeof detail?.requestId === "string" ? detail.requestId : void 0;
 		try {
+			this.checkExtensionContext();
 			if (type === "BUDGET_SWITCH_STARTING") {
 				const budgetId = typeof payload?.budgetId === "string" ? payload.budgetId : "";
 				if (budgetId) await this.switchActiveBudget(budgetId, {
@@ -12070,6 +14454,10 @@ var EmberSyncManager = class {
 				return;
 			}
 			if (this.initPromise) await this.initPromise;
+			log$4.debug("ember_sync.message_received", {
+				type: String(type),
+				payloadKeyCount: payload ? Object.keys(payload).length : 0
+			});
 			if (type === "PAGE_SCRIPT_READY") {
 				if (!this.hasSentFetchBudget) {
 					this.hasSentFetchBudget = true;
@@ -12100,7 +14488,7 @@ var EmberSyncManager = class {
 				} else this.setStatus("ready");
 			} else if (type === "BUDGET_DATA_ERROR") {
 				this.setStatus("error", this.friendlyError(error));
-				console.error(`[${getTimestamp()}] [Advanced Plan] Budget data error:`, error);
+				log$4.error("sync.budget_data_error", new Error(error || "BUDGET_DATA_ERROR"));
 			} else if (type === "GET_RECENT_MOVES_RESPONSE") {
 				if (requestId && this.recentMovesPending.has(requestId)) {
 					const entry = this.recentMovesPending.get(requestId);
@@ -12122,8 +14510,13 @@ var EmberSyncManager = class {
 				if (batchId && this.onBatchAcknowledged) this.onBatchAcknowledged(batchId, false, batchError);
 			}
 		} catch (err) {
+			if (this.isContextInvalidatedError(err)) {
+				this.extensionUpdateRequired = true;
+				log$4.warn("ember_sync.extension_context_invalidated", { type: String(type ?? "") });
+				return;
+			}
 			const errMsg = err instanceof Error ? err.message : String(err);
-			console.error(`[${getTimestamp()}] [Advanced Plan] Extension message handler failed:`, err);
+			log$4.error("ember_sync.message_handler_failed", err, { type: String(type ?? "") });
 			if (this.status === "loading" || type === "BUDGET_DATA_RESPONSE" || type === "BUDGET_SWITCH_STARTING") this.setStatus("error", this.friendlyError(errMsg));
 		}
 	}
@@ -12133,16 +14526,45 @@ var EmberSyncManager = class {
 		if (errorCode?.includes("BOOTSTRAP_FAILED")) return "Could not load budget data from YNAB. Please refresh the page and try again.";
 		return "Your Advanced Plan data could not be loaded. Please refresh the page and try again.";
 	}
-	async ingestCatalogData(payload) {
-		if (payload?.source === "xhr_request_intercept") return;
+	ingestCatalogData(payload) {
+		const run = this.ingestChain.then(() => this.ingestCatalogDataImpl(payload));
+		this.ingestChain = run.catch(() => {});
+		return run;
+	}
+	async ingestCatalogDataImpl(payload) {
+		const ingestStart = performance.now();
+		if (payload?.source === "xhr_request_intercept") {
+			log$4.debug("ingest.skip_xhr_request_intercept");
+			return;
+		}
 		const incomingCheckId = payload?.budgetVersionId || payload?.budgetId;
 		const isSameBudget = !incomingCheckId || incomingCheckId === this.activeBudgetId;
-		if (payload?.source === "ember_memory_ingest" && this.hasIngestedRealData && this.isInitialBackfillComplete && isSameBudget) return;
+		if (payload?.source === "ember_memory_ingest" && this.hasIngestedRealData && this.isInitialBackfillComplete && isSameBudget) {
+			log$4.debug("ingest.skip_post_hydration_ember_memory");
+			return;
+		}
 		const { masterCategories = [], subcategories = [], mcbs = [], mcbcs = [], monthlyBudgets = [], monthlyBudgetCalculations = [], transactions = [], subtransactions = [], payees = [], accounts = [], budgetVersionId = "", budgetId = "", activeUserId = "", serverKnowledge = 0, deviceKnowledge = void 0, syncType = "delta", source = "", scheduledTransactions = [], scheduledSubtransactions = [] } = payload;
+		log$4.debug("ingest.start", {
+			syncType,
+			masterCategories: masterCategories.length,
+			subcategories: subcategories.length,
+			mcbs: mcbs.length,
+			mcbcs: mcbcs.length,
+			monthlyBudgets: monthlyBudgets.length,
+			monthlyBudgetCalculations: monthlyBudgetCalculations.length,
+			transactions: transactions.length,
+			subtransactions: subtransactions.length,
+			serverKnowledge,
+			deviceKnowledge
+		});
 		const incomingId = budgetVersionId || budgetId;
 		const pendingSwitch = this.activeSwitchPromise;
 		if (incomingId && pendingSwitch && pendingSwitch.budgetId === incomingId) await pendingSwitch.promise;
 		const isBudgetSwitch = !!(this._activeBudgetId && incomingId && this._activeBudgetId !== incomingId);
+		log$4.debug("ingest.switch_check", {
+			isBudgetSwitch,
+			hasIngestedRealData: this.hasIngestedRealData
+		});
 		if (isBudgetSwitch) await this.switchActiveBudget(incomingId, {
 			requestFreshData: false,
 			setLoadingStatus: false
@@ -12161,7 +14583,10 @@ var EmberSyncManager = class {
 			this.saveSessionState(idToStore || incomingId);
 		}
 		const isFullScheduledSnapshot = Boolean(payload.isFullScheduledSnapshot);
-		if (!(masterCategories.length > 0 || subcategories.length > 0 || mcbs.length > 0 || mcbcs.length > 0 || monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0 || transactions.length > 0 || subtransactions.length > 0 || payees.length > 0 || accounts.length > 0 || scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0 || isFullScheduledSnapshot)) return;
+		if (!(masterCategories.length > 0 || subcategories.length > 0 || mcbs.length > 0 || mcbcs.length > 0 || monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0 || transactions.length > 0 || subtransactions.length > 0 || payees.length > 0 || accounts.length > 0 || scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0 || isFullScheduledSnapshot)) {
+			log$4.debug("ingest.skip_empty_entities");
+			return;
+		}
 		const hasCategoryDefinitions = masterCategories.length > 0 || subcategories.length > 0;
 		if (!this.hasIngestedRealData && hasCategoryDefinitions) {
 			this.hasIngestedRealData = true;
@@ -12324,8 +14749,29 @@ var EmberSyncManager = class {
 			});
 		}
 		const isDelta = syncType === "delta";
+		const isUndoRedoSource = source === "undo" || source === "redo";
+		let isStaleDeviceKnowledge = false;
+		if (incomingId && typeof deviceKnowledge === "number" && Number.isFinite(deviceKnowledge) && deviceKnowledge > 0) {
+			const prevMaxDk = this.maxDeviceKnowledgeByBudget.get(incomingId) ?? 0;
+			if (source !== "native_write_ack" && !isUndoRedoSource && isDelta && deviceKnowledge < prevMaxDk) {
+				isStaleDeviceKnowledge = true;
+				log$4.debug("ingest.stale_device_knowledge_skipped", {
+					deviceKnowledge,
+					prevMaxDk,
+					source
+				});
+			} else if (isUndoRedoSource || deviceKnowledge > prevMaxDk) this.maxDeviceKnowledgeByBudget.set(incomingId, isUndoRedoSource ? deviceKnowledge : Math.max(prevMaxDk, deviceKnowledge));
+		}
 		const shouldPruneOrphans = (!isDelta && (syncType === "bootstrap" || syncType === "backfill") || source === "ember_memory_ingest") && masterCategories.length > 0 && subcategories.length > 0 && (isBudgetSwitch || Boolean(incomingId) && this.pendingOrphanPruneBudgetId === incomingId);
 		let hasDBChanges = false;
+		const changedScopes = {
+			categories: false,
+			groups: false,
+			budgets: false,
+			metadata: false,
+			transactions: false,
+			scheduled: false
+		};
 		let clearedUndoQueueItems = false;
 		const existingSchedTxsMap = /* @__PURE__ */ new Map();
 		const existingSchedSubTxsMap = /* @__PURE__ */ new Map();
@@ -12520,11 +14966,11 @@ var EmberSyncManager = class {
 		const addTable = (t) => {
 			if (!transactionTables.includes(t)) transactionTables.push(t);
 		};
-		if (mcbs.length > 0 || mcbcs.length > 0) {
+		if (!isStaleDeviceKnowledge && (mcbs.length > 0 || mcbcs.length > 0)) {
 			addTable(db.monthly_budgets);
 			addTable(db.sync_queue);
 		}
-		if (monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0) {
+		if (!isStaleDeviceKnowledge && (monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0)) {
 			addTable(db.monthly_metadata);
 			addTable(db.sync_queue);
 		}
@@ -12664,6 +15110,7 @@ var EmberSyncManager = class {
 				if (scopedGroupIds.length > 0) {
 					await db.category_groups.bulkDelete(scopedGroupIds);
 					hasDBChanges = true;
+					changedScopes.groups = true;
 				}
 			}
 			const categoriesToPut = [];
@@ -12742,281 +15189,334 @@ var EmberSyncManager = class {
 				if (scopedCatIds.length > 0) {
 					await db.categories.bulkDelete(scopedCatIds);
 					hasDBChanges = true;
+					changedScopes.categories = true;
 				}
 			}
 			if (groupsToPut.length > 0) {
 				if (shouldPruneOrphans) {
 					const incomingGroupIds = new Set(groupsToPut.map((g) => g.group_id));
 					const orphanedGroupIds = (await db.category_groups.where("budget_id").equals(incomingId).toArray()).filter((g) => !incomingGroupIds.has(g.group_id)).map((g) => g.group_id);
-					if (orphanedGroupIds.length > 0) await db.category_groups.bulkDelete(orphanedGroupIds);
+					if (orphanedGroupIds.length > 0) {
+						log$4.debug("ingest.purge_orphaned_groups", { count: orphanedGroupIds.length });
+						await db.category_groups.bulkDelete(orphanedGroupIds);
+					}
 				}
 				await db.category_groups.bulkPut(groupsToPut);
 				hasDBChanges = true;
+				changedScopes.groups = true;
 			}
 			if (categoriesToPut.length > 0) {
 				if (shouldPruneOrphans) {
 					const incomingCatIds = new Set(categoriesToPut.map((c) => c.category_id));
 					const orphanedCatIds = (await db.categories.where("budget_id").equals(incomingId).toArray()).filter((c) => !incomingCatIds.has(c.category_id) && !pendingCatCreatedSet.has(c.category_id)).map((c) => c.category_id);
 					if (orphanedCatIds.length > 0) {
+						log$4.debug("ingest.purge_orphaned_categories", { count: orphanedCatIds.length });
 						await db.categories.bulkDelete(orphanedCatIds);
 						await db.monthly_budgets.where("category_id").anyOf(orphanedCatIds).filter((b) => !b.budget_id || b.budget_id === incomingId).delete();
+						changedScopes.budgets = true;
 					}
 					if (shouldPruneOrphans && groupsToPut.length > 0 && this.pendingOrphanPruneBudgetId === incomingId) this.pendingOrphanPruneBudgetId = null;
 				}
 				await db.categories.bulkPut(categoriesToPut);
 				hasDBChanges = true;
+				changedScopes.categories = true;
 			}
-			const budgetUpdatesMap = /* @__PURE__ */ new Map();
-			for (const mcb of mcbs) {
-				const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
-				if (!id || mcb.is_tombstone) continue;
-				const parts = id.split("/");
-				if (parts.length < 3) continue;
-				const month = parseMonthFromId(id);
-				const catId = parts[2];
-				const key = `${catId}_${month}`;
-				budgetUpdatesMap.set(key, {
-					catId,
-					month,
-					budgeted: (mcb.budgeted || 0) / 1e3,
-					goal_snoozed_at: mcb.goal_snoozed_at || mcb.goalSnoozedAt || null
-				});
-			}
-			for (const calc of mcbcs) {
-				const id = calc?.id || calc?.entity_id || calc?.entityId;
-				if (!id || calc.is_tombstone) continue;
-				const parts = id.split("/");
-				if (parts.length < 3) continue;
-				const month = parseMonthFromId(id);
-				const catId = parts[2];
-				const key = `${catId}_${month}`;
-				const existingUpdate = budgetUpdatesMap.get(key);
-				if (existingUpdate) existingUpdate.calc = calc;
-				else budgetUpdatesMap.set(key, {
-					catId,
-					month,
-					calc
-				});
-			}
-			const sortedUpdates = Array.from(budgetUpdatesMap.values()).sort((a, b) => a.catId === b.catId ? a.month.localeCompare(b.month) : a.catId.localeCompare(b.catId));
 			const unresolvedBudgetDiffByMonth = new SvelteMap();
-			const budgetsToPut = [];
-			let activeRolloverCatId = "";
-			let catRolloverDelta = 0;
-			for (const update of sortedUpdates) {
-				const { catId, month, budgeted, calc, goal_snoozed_at: mcbSnoozedAt } = update;
-				if (catId !== activeRolloverCatId) {
-					activeRolloverCatId = catId;
-					catRolloverDelta = 0;
+			const confirmedMcbKeys = /* @__PURE__ */ new Set();
+			if (!isStaleDeviceKnowledge) {
+				const budgetUpdatesMap = /* @__PURE__ */ new Map();
+				for (const mcb of mcbs) {
+					const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
+					if (!id || mcb.is_tombstone) continue;
+					const parts = id.split("/");
+					if (parts.length < 3) continue;
+					const month = parseMonthFromId(id);
+					const catId = parts[2];
+					const key = `${catId}_${month}`;
+					budgetUpdatesMap.set(key, {
+						catId,
+						month,
+						budgeted: (mcb.budgeted || 0) / 1e3,
+						goal_snoozed_at: normalizeSnoozedAt(mcb.goal_snoozed_at ?? mcb.goalSnoozedAt)
+					});
 				}
-				const existing = existingBudgetsMap.get(`${catId}_${month}`);
-				const pendingQueueItem = pendingQueueMap.get(`${catId}_${month}`);
-				const pendingTargetItem = pendingTargetMap.get(catId);
-				let recentEdit = !isUndoRedo ? this.getRecentEdit(catId, month, incomingId) : null;
-				if (!pendingQueueItem && recentEdit !== null && budgeted !== void 0 && Math.abs(budgeted - recentEdit) <= .005) {
-					this.clearRecentEdit(catId, month, incomingId);
-					recentEdit = null;
+				for (const calc of mcbcs) {
+					const id = calc?.id || calc?.entity_id || calc?.entityId;
+					if (!id || calc.is_tombstone) continue;
+					const parts = id.split("/");
+					if (parts.length < 3) continue;
+					const month = parseMonthFromId(id);
+					const catId = parts[2];
+					const key = `${catId}_${month}`;
+					const existingUpdate = budgetUpdatesMap.get(key);
+					if (existingUpdate) existingUpdate.calc = calc;
+					else budgetUpdatesMap.set(key, {
+						catId,
+						month,
+						calc
+					});
 				}
-				let finalBudgeted = existing ? existing.budgeted : 0;
-				if (!isUndoRedo && pendingQueueItem && pendingQueueItem.budgeted !== void 0) finalBudgeted = pendingQueueItem.budgeted;
-				else if (recentEdit !== null && recentEdit !== void 0) finalBudgeted = recentEdit;
-				else if (budgeted !== void 0) finalBudgeted = budgeted;
-				const staleBudgetDiff = budgeted !== void 0 && Math.abs(finalBudgeted - budgeted) > .005 ? roundToCent(finalBudgeted - budgeted) : 0;
-				if (Math.abs(staleBudgetDiff) > .005) unresolvedBudgetDiffByMonth.set(month, roundToCent((unresolvedBudgetDiffByMonth.get(month) || 0) + staleBudgetDiff));
-				const hasUnverifiedCalcOnlyWhilePending = budgeted === void 0 && !isUndoRedo && (pendingQueueItem !== void 0 || recentEdit !== null && source !== "native_write_ack");
-				let activity = existing ? existing.activity : 0;
-				if (calc) {
-					if (calc.activity !== void 0) activity = (calc.activity ?? 0) / 1e3;
-					else if (calc.cash_outflows !== void 0) activity = (calc.cash_outflows ?? 0) / 1e3;
-					else if (calc.cashOutflows !== void 0) activity = (calc.cashOutflows ?? 0) / 1e3;
-				}
-				let cash_outflows = existing ? existing.cash_outflows ?? null : null;
-				if (calc) {
-					if (calc.cash_outflows !== void 0) cash_outflows = calc.cash_outflows !== null ? calc.cash_outflows / 1e3 : null;
-					else if (calc.cashOutflows !== void 0) cash_outflows = calc.cashOutflows !== null ? calc.cashOutflows / 1e3 : null;
-				}
-				let credit_outflows = existing ? existing.credit_outflows ?? null : null;
-				if (calc) {
-					if (calc.credit_outflows !== void 0) credit_outflows = calc.credit_outflows !== null ? calc.credit_outflows / 1e3 : null;
-					else if (calc.creditOutflows !== void 0) credit_outflows = calc.creditOutflows !== null ? calc.creditOutflows / 1e3 : null;
-				}
-				const totalStaleCatDelta = roundToCent(staleBudgetDiff + catRolloverDelta);
-				let balance = existing ? existing.balance : 0;
-				let goal_under_funded = existing ? existing.goal_under_funded : null;
-				let goal_overall_left = existing ? existing.goal_overall_left : null;
-				let goal_percentage_complete = existing ? existing.goal_percentage_complete : null;
-				let goal_target = existing ? existing.goal_target : null;
-				let goal_overall_funded = existing ? existing.goal_overall_funded : null;
-				if (Math.abs(totalStaleCatDelta) > .005) {
-					if (calc && calc.balance !== void 0) {
-						const rawBal = (calc.balance ?? 0) / 1e3;
-						const adjustedBal = roundToCent(rawBal + totalStaleCatDelta);
-						balance = adjustedBal;
-						catRolloverDelta = roundToCent(Math.max(0, adjustedBal) - Math.max(0, rawBal));
-					} else balance = existing ? existing.balance : finalBudgeted;
-					if (calc && calc.goal_target !== void 0 && !pendingTargetItem) goal_target = calc.goal_target !== null ? calc.goal_target / 1e3 : null;
-					goal_under_funded = null;
-					goal_overall_left = null;
-					goal_percentage_complete = null;
-					goal_overall_funded = null;
-				} else if (hasUnverifiedCalcOnlyWhilePending) {
-					catRolloverDelta = 0;
-					goal_overall_left = null;
-					goal_percentage_complete = null;
-					goal_overall_funded = null;
-				} else {
-					catRolloverDelta = 0;
-					if (calc && calc.balance !== void 0) balance = (calc.balance ?? 0) / 1e3;
-					if (!isUndoRedo && pendingTargetItem) {
-						goal_target = null;
+				const sortedUpdates = Array.from(budgetUpdatesMap.values()).sort((a, b) => a.catId === b.catId ? a.month.localeCompare(b.month) : a.catId.localeCompare(b.catId));
+				const budgetsToPut = [];
+				let activeRolloverCatId = "";
+				let catRolloverDelta = 0;
+				for (const update of sortedUpdates) {
+					const { catId, month, budgeted, calc, goal_snoozed_at: mcbSnoozedAt } = update;
+					if (budgeted !== void 0) confirmedMcbKeys.add(`${catId}_${month}`);
+					if (catId !== activeRolloverCatId) {
+						activeRolloverCatId = catId;
+						catRolloverDelta = 0;
+					}
+					const existing = existingBudgetsMap.get(`${catId}_${month}`);
+					const pendingQueueItem = pendingQueueMap.get(`${catId}_${month}`);
+					const pendingTargetItem = pendingTargetMap.get(catId);
+					let recentEdit = !isUndoRedo ? this.getRecentEdit(catId, month, incomingId) : null;
+					if (source !== "native_write_ack" && !pendingQueueItem && recentEdit !== null && budgeted !== void 0 && Math.abs(budgeted - recentEdit) <= .005) {
+						this.clearRecentEdit(catId, month, incomingId);
+						recentEdit = null;
+					}
+					let finalBudgeted = existing ? existing.budgeted : 0;
+					if (!isUndoRedo && pendingQueueItem && pendingQueueItem.budgeted !== void 0) finalBudgeted = pendingQueueItem.budgeted;
+					else if (recentEdit !== null && recentEdit !== void 0) finalBudgeted = recentEdit;
+					else if (budgeted !== void 0) finalBudgeted = budgeted;
+					const staleBudgetDiff = budgeted !== void 0 && Math.abs(finalBudgeted - budgeted) > .005 ? roundToCent(finalBudgeted - budgeted) : 0;
+					if (Math.abs(staleBudgetDiff) > .005) unresolvedBudgetDiffByMonth.set(month, roundToCent((unresolvedBudgetDiffByMonth.get(month) || 0) + staleBudgetDiff));
+					const hasUnverifiedCalcOnlyWhilePending = budgeted === void 0 && !isUndoRedo && (pendingQueueItem !== void 0 || recentEdit !== null && source !== "native_write_ack");
+					let activity = existing ? existing.activity : 0;
+					if (calc) {
+						if (calc.activity !== void 0) activity = (calc.activity ?? 0) / 1e3;
+						else if (calc.cash_outflows !== void 0) activity = (calc.cash_outflows ?? 0) / 1e3;
+						else if (calc.cashOutflows !== void 0) activity = (calc.cashOutflows ?? 0) / 1e3;
+					}
+					let cash_outflows = existing ? existing.cash_outflows ?? null : null;
+					if (calc) {
+						if (calc.cash_outflows !== void 0) cash_outflows = calc.cash_outflows !== null ? calc.cash_outflows / 1e3 : null;
+						else if (calc.cashOutflows !== void 0) cash_outflows = calc.cashOutflows !== null ? calc.cashOutflows / 1e3 : null;
+					}
+					let credit_outflows = existing ? existing.credit_outflows ?? null : null;
+					if (calc) {
+						if (calc.credit_outflows !== void 0) credit_outflows = calc.credit_outflows !== null ? calc.credit_outflows / 1e3 : null;
+						else if (calc.creditOutflows !== void 0) credit_outflows = calc.creditOutflows !== null ? calc.creditOutflows / 1e3 : null;
+					}
+					const totalStaleCatDelta = roundToCent(staleBudgetDiff + catRolloverDelta);
+					let balance = existing ? existing.balance : 0;
+					let goal_under_funded = existing ? existing.goal_under_funded : null;
+					let goal_overall_left = existing ? existing.goal_overall_left : null;
+					let goal_percentage_complete = existing ? existing.goal_percentage_complete : null;
+					let goal_target = existing ? existing.goal_target : null;
+					let goal_overall_funded = existing ? existing.goal_overall_funded : null;
+					if (Math.abs(totalStaleCatDelta) > .005) {
+						if (calc && calc.balance !== void 0) {
+							const rawBal = (calc.balance ?? 0) / 1e3;
+							const adjustedBal = roundToCent(rawBal + totalStaleCatDelta);
+							balance = adjustedBal;
+							catRolloverDelta = roundToCent(Math.max(0, adjustedBal) - Math.max(0, rawBal));
+						} else balance = existing ? existing.balance : finalBudgeted;
+						if (calc && calc.goal_target !== void 0 && !pendingTargetItem) goal_target = calc.goal_target !== null ? calc.goal_target / 1e3 : null;
 						goal_under_funded = null;
 						goal_overall_left = null;
 						goal_percentage_complete = null;
 						goal_overall_funded = null;
+					} else if (hasUnverifiedCalcOnlyWhilePending) {
+						catRolloverDelta = 0;
+						goal_overall_left = null;
+						goal_percentage_complete = null;
+						goal_overall_funded = null;
 					} else {
-						if (calc && calc.goal_under_funded !== void 0) goal_under_funded = calc.goal_under_funded !== null ? calc.goal_under_funded / 1e3 : null;
-						if (calc && calc.goal_overall_left !== void 0) goal_overall_left = calc.goal_overall_left !== null ? calc.goal_overall_left / 1e3 : null;
-						if (calc && calc.goal_percentage_complete !== void 0) goal_percentage_complete = calc.goal_percentage_complete;
-						if (calc && calc.goal_target !== void 0) goal_target = calc.goal_target !== null ? calc.goal_target / 1e3 : null;
-						if (calc && calc.goal_overall_funded !== void 0) goal_overall_funded = calc.goal_overall_funded !== null ? calc.goal_overall_funded / 1e3 : null;
+						catRolloverDelta = 0;
+						if (calc && calc.balance !== void 0) balance = (calc.balance ?? 0) / 1e3;
+						if (!isUndoRedo && pendingTargetItem) {
+							goal_target = null;
+							goal_under_funded = null;
+							goal_overall_left = null;
+							goal_percentage_complete = null;
+							goal_overall_funded = null;
+						} else {
+							if (calc && calc.goal_under_funded !== void 0) goal_under_funded = calc.goal_under_funded !== null ? calc.goal_under_funded / 1e3 : null;
+							if (calc && calc.goal_overall_left !== void 0) goal_overall_left = calc.goal_overall_left !== null ? calc.goal_overall_left / 1e3 : null;
+							if (calc && calc.goal_percentage_complete !== void 0) goal_percentage_complete = calc.goal_percentage_complete;
+							if (calc && calc.goal_target !== void 0) goal_target = calc.goal_target !== null ? calc.goal_target / 1e3 : null;
+							if (calc && calc.goal_overall_funded !== void 0) goal_overall_funded = calc.goal_overall_funded !== null ? calc.goal_overall_funded / 1e3 : null;
+						}
+					}
+					let goal_snoozed_at = mcbSnoozedAt !== void 0 ? mcbSnoozedAt : calc && calc.goal_snoozed_at !== void 0 ? normalizeSnoozedAt(calc.goal_snoozed_at) : calc && calc.goalSnoozedAt !== void 0 ? normalizeSnoozedAt(calc.goalSnoozedAt) : existing ? existing.goal_snoozed_at : null;
+					const pendingSnooze = pendingSnoozeMap.get(`${catId}_${month}`);
+					if (!isUndoRedo && pendingSnooze !== void 0) goal_snoozed_at = pendingSnooze;
+					if (!existing || existing.budgeted !== finalBudgeted || existing.activity !== activity || existing.balance !== balance || existing.goal_under_funded !== goal_under_funded || existing.goal_overall_left !== goal_overall_left || existing.goal_percentage_complete !== goal_percentage_complete || existing.goal_target !== goal_target || existing.goal_overall_funded !== goal_overall_funded || existing.goal_snoozed_at !== goal_snoozed_at || existing.cash_outflows !== cash_outflows || existing.credit_outflows !== credit_outflows) budgetsToPut.push({
+						category_id: catId,
+						budget_id: incomingId,
+						month,
+						budgeted: finalBudgeted,
+						activity,
+						balance,
+						goal_under_funded,
+						goal_overall_left,
+						goal_percentage_complete,
+						goal_target,
+						goal_overall_funded,
+						goal_snoozed_at,
+						cash_outflows,
+						credit_outflows
+					});
+				}
+				if (budgetsToPut.length > 0) {
+					for (let i = 0; i < budgetsToPut.length; i += 1e3) await db.monthly_budgets.bulkPut(budgetsToPut.slice(i, i + 1e3));
+					hasDBChanges = true;
+					changedScopes.budgets = true;
+				}
+			}
+			if (!isStaleDeviceKnowledge) {
+				const metadataToPut = [];
+				let earliestUnconfirmedEditMonth = null;
+				if (!isUndoRedo && source !== "native_write_ack" && isDelta) {
+					for (const [key, item] of pendingQueueMap.entries()) if (!confirmedMcbKeys.has(key) && item.month) {
+						if (!earliestUnconfirmedEditMonth || item.month < earliestUnconfirmedEditMonth) earliestUnconfirmedEditMonth = item.month;
+					}
+					for (const edit of this.getActiveRecentEdits(incomingId)) {
+						const key = `${edit.categoryId}_${edit.month}`;
+						if (!confirmedMcbKeys.has(key) && edit.month) {
+							if (!earliestUnconfirmedEditMonth || edit.month < earliestUnconfirmedEditMonth) earliestUnconfirmedEditMonth = edit.month;
+						}
 					}
 				}
-				let goal_snoozed_at = mcbSnoozedAt !== void 0 ? mcbSnoozedAt : calc && calc.goal_snoozed_at !== void 0 ? calc.goal_snoozed_at : calc && calc.goalSnoozedAt !== void 0 ? calc.goalSnoozedAt : existing ? existing.goal_snoozed_at : null;
-				const pendingSnooze = pendingSnoozeMap.get(`${catId}_${month}`);
-				if (!isUndoRedo && pendingSnooze !== void 0) goal_snoozed_at = pendingSnooze;
-				if (!existing || existing.budgeted !== finalBudgeted || existing.activity !== activity || existing.balance !== balance || existing.goal_under_funded !== goal_under_funded || existing.goal_overall_left !== goal_overall_left || existing.goal_percentage_complete !== goal_percentage_complete || existing.goal_target !== goal_target || existing.goal_overall_funded !== goal_overall_funded || existing.goal_snoozed_at !== goal_snoozed_at || existing.cash_outflows !== cash_outflows || existing.credit_outflows !== credit_outflows) budgetsToPut.push({
-					category_id: catId,
-					budget_id: incomingId,
-					month,
-					budgeted: finalBudgeted,
-					activity,
-					balance,
-					goal_under_funded,
-					goal_overall_left,
-					goal_percentage_complete,
-					goal_target,
-					goal_overall_funded,
-					goal_snoozed_at,
-					cash_outflows,
-					credit_outflows
-				});
-			}
-			if (budgetsToPut.length > 0) {
-				for (let i = 0; i < budgetsToPut.length; i += 1e3) await db.monthly_budgets.bulkPut(budgetsToPut.slice(i, i + 1e3));
-				hasDBChanges = true;
-			}
-			const metadataToPut = [];
-			const mbcalMap = /* @__PURE__ */ new Map();
-			for (const cal of monthlyBudgetCalculations) {
-				const id = cal?.id || cal?.entity_id || cal?.entityId;
-				if (!id || cal.is_tombstone) continue;
-				const month = parseMonthFromId(id);
-				if (month) mbcalMap.set(month, cal);
-			}
-			const mbMap = /* @__PURE__ */ new Map();
-			for (const mb of monthlyBudgets) {
-				if (!mb || mb.is_tombstone) continue;
-				let month = "";
-				const mbId = mb.id || mb.entity_id || mb.entityId;
-				if (mbId) month = parseMonthFromId(mbId);
-				if (!month && mb.month) month = mb.month.slice(0, 7) + "-01";
-				if (month) mbMap.set(month, mb);
-			}
-			const sortedMetaMonths = Array.from(new Set([
-				...mbcalMap.keys(),
-				...mbMap.keys(),
-				...unresolvedBudgetDiffByMonth.keys()
-			])).sort((a, b) => a.localeCompare(b));
-			let cumulativeUnresolvedDiff = 0;
-			for (const month of sortedMetaMonths) {
-				const mb = mbMap.get(month);
-				const cal = mbcalMap.get(month);
-				const monthUnresolvedDiff = unresolvedBudgetDiffByMonth.get(month) || 0;
-				cumulativeUnresolvedDiff = roundToCent(cumulativeUnresolvedDiff + monthUnresolvedDiff);
-				if (!mb && !cal) continue;
-				const existing = existingMetadataMap.get(month);
-				let income = existing ? existing.income : 0;
-				if (mb && mb.income !== void 0) income = (mb.income ?? 0) / 1e3;
-				let to_be_budgeted = existing ? existing.to_be_budgeted : 0;
-				if (mb) {
-					const val = mb.to_be_budgeted !== void 0 ? mb.to_be_budgeted : mb.toBeBudgeted;
-					if (val !== void 0) to_be_budgeted = roundToCent((val ?? 0) / 1e3 - cumulativeUnresolvedDiff);
+				const mbcalMap = /* @__PURE__ */ new Map();
+				for (const cal of monthlyBudgetCalculations) {
+					const id = cal?.id || cal?.entity_id || cal?.entityId;
+					if (!id || cal.is_tombstone) continue;
+					const month = parseMonthFromId(id);
+					if (month) mbcalMap.set(month, cal);
 				}
-				if (cal && cal.available_to_budget !== void 0) to_be_budgeted = roundToCent((cal.available_to_budget ?? 0) / 1e3 - cumulativeUnresolvedDiff);
-				let immediate_income = existing ? existing.immediate_income : void 0;
-				if (cal && cal.immediate_income !== void 0) immediate_income = (cal.immediate_income ?? 0) / 1e3;
-				let budgeted = existing ? existing.budgeted : void 0;
-				if (cal && cal.budgeted !== void 0) budgeted = roundToCent((cal.budgeted ?? 0) / 1e3 + monthUnresolvedDiff);
-				let cash_outflows = existing ? existing.cash_outflows : void 0;
-				if (cal && cal.cash_outflows !== void 0) cash_outflows = (cal.cash_outflows ?? 0) / 1e3;
-				let balance = existing ? existing.balance : void 0;
-				if (cal && cal.balance !== void 0) balance = roundToCent((cal.balance ?? 0) / 1e3 + cumulativeUnresolvedDiff);
-				let over_spent = existing ? existing.over_spent : void 0;
-				if (cal && cal.over_spent !== void 0) over_spent = (cal.over_spent ?? 0) / 1e3;
-				let available_to_budget = existing ? existing.available_to_budget : void 0;
-				if (cal && cal.available_to_budget !== void 0) available_to_budget = roundToCent((cal.available_to_budget ?? 0) / 1e3 - cumulativeUnresolvedDiff);
-				let note = existing ? existing.note : null;
-				if (mb && mb.note !== void 0) note = mb.note || null;
-				if (!isUndoRedo && pendingMonthNoteMap.has(month)) note = pendingMonthNoteMap.get(month) ?? null;
-				if (!existing || existing.income !== income || existing.to_be_budgeted !== to_be_budgeted || existing.immediate_income !== immediate_income || existing.budgeted !== budgeted || existing.cash_outflows !== cash_outflows || existing.balance !== balance || existing.over_spent !== over_spent || existing.available_to_budget !== available_to_budget || existing.note !== note) metadataToPut.push({
-					id: `${incomingId}_${month}`,
-					budget_id: incomingId,
-					month,
-					income,
-					to_be_budgeted,
-					immediate_income,
-					budgeted,
-					cash_outflows,
-					balance,
-					over_spent,
-					available_to_budget,
-					note
-				});
-			}
-			if (metadataToPut.length > 0) {
-				for (let i = 0; i < metadataToPut.length; i += 1e3) await db.monthly_metadata.bulkPut(metadataToPut.slice(i, i + 1e3));
-				hasDBChanges = true;
+				const mbMap = /* @__PURE__ */ new Map();
+				for (const mb of monthlyBudgets) {
+					if (!mb || mb.is_tombstone) continue;
+					let month = "";
+					const mbId = mb.id || mb.entity_id || mb.entityId;
+					if (mbId) month = parseMonthFromId(mbId);
+					if (!month && mb.month) month = mb.month.slice(0, 7) + "-01";
+					if (month) mbMap.set(month, mb);
+				}
+				const sortedMetaMonths = Array.from(new Set([
+					...mbcalMap.keys(),
+					...mbMap.keys(),
+					...unresolvedBudgetDiffByMonth.keys()
+				])).sort((a, b) => a.localeCompare(b));
+				let cumulativeUnresolvedDiff = 0;
+				for (const month of sortedMetaMonths) {
+					const mb = mbMap.get(month);
+					const cal = mbcalMap.get(month);
+					const monthUnresolvedDiff = unresolvedBudgetDiffByMonth.get(month) || 0;
+					cumulativeUnresolvedDiff = roundToCent(cumulativeUnresolvedDiff + monthUnresolvedDiff);
+					if (!mb && !cal) continue;
+					const existing = existingMetadataMap.get(month);
+					const preserveFinancialMeta = Boolean(existing) && earliestUnconfirmedEditMonth !== null && month >= earliestUnconfirmedEditMonth;
+					let income = existing ? existing.income : 0;
+					if (mb && mb.income !== void 0) income = (mb.income ?? 0) / 1e3;
+					let to_be_budgeted = existing ? existing.to_be_budgeted : 0;
+					let immediate_income = existing ? existing.immediate_income : void 0;
+					if (cal && cal.immediate_income !== void 0) immediate_income = (cal.immediate_income ?? 0) / 1e3;
+					let budgeted = existing ? existing.budgeted : void 0;
+					let cash_outflows = existing ? existing.cash_outflows : void 0;
+					if (cal && cal.cash_outflows !== void 0) cash_outflows = (cal.cash_outflows ?? 0) / 1e3;
+					let balance = existing ? existing.balance : void 0;
+					let over_spent = existing ? existing.over_spent : void 0;
+					let available_to_budget = existing ? existing.available_to_budget : void 0;
+					if (!preserveFinancialMeta) {
+						if (mb) {
+							const val = mb.to_be_budgeted !== void 0 ? mb.to_be_budgeted : mb.toBeBudgeted;
+							if (val !== void 0) to_be_budgeted = roundToCent((val ?? 0) / 1e3 - cumulativeUnresolvedDiff);
+						}
+						if (cal && cal.available_to_budget !== void 0) to_be_budgeted = roundToCent((cal.available_to_budget ?? 0) / 1e3 - cumulativeUnresolvedDiff);
+						if (cal && cal.budgeted !== void 0) budgeted = roundToCent((cal.budgeted ?? 0) / 1e3 + monthUnresolvedDiff);
+						if (cal && cal.balance !== void 0) balance = roundToCent((cal.balance ?? 0) / 1e3 + cumulativeUnresolvedDiff);
+						if (cal && cal.over_spent !== void 0) over_spent = (cal.over_spent ?? 0) / 1e3;
+						if (cal && cal.available_to_budget !== void 0) available_to_budget = roundToCent((cal.available_to_budget ?? 0) / 1e3 - cumulativeUnresolvedDiff);
+					}
+					let note = existing ? existing.note : null;
+					if (mb && mb.note !== void 0) note = mb.note || null;
+					if (!isUndoRedo && pendingMonthNoteMap.has(month)) note = pendingMonthNoteMap.get(month) ?? null;
+					if (!existing || existing.income !== income || existing.to_be_budgeted !== to_be_budgeted || existing.immediate_income !== immediate_income || existing.budgeted !== budgeted || existing.cash_outflows !== cash_outflows || existing.balance !== balance || existing.over_spent !== over_spent || existing.available_to_budget !== available_to_budget || existing.note !== note) metadataToPut.push({
+						id: `${incomingId}_${month}`,
+						budget_id: incomingId,
+						month,
+						income,
+						to_be_budgeted,
+						immediate_income,
+						budgeted,
+						cash_outflows,
+						balance,
+						over_spent,
+						available_to_budget,
+						note
+					});
+				}
+				if (metadataToPut.length > 0) {
+					for (let i = 0; i < metadataToPut.length; i += 1e3) await db.monthly_metadata.bulkPut(metadataToPut.slice(i, i + 1e3));
+					hasDBChanges = true;
+					changedScopes.metadata = true;
+				}
 			}
 			if (txsToDelete.length > 0) {
 				await Promise.all([db.transactions.bulkDelete(txsToDelete), db.subtransactions.where("transaction_id").anyOf(txsToDelete).filter((st) => !st.budget_id || st.budget_id === incomingId).delete()]);
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 			if (txsToPut.length > 0) {
 				for (let i = 0; i < txsToPut.length; i += 1e3) await db.transactions.bulkPut(txsToPut.slice(i, i + 1e3));
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 			if (subTxsToDelete.length > 0) {
 				await db.subtransactions.bulkDelete(subTxsToDelete);
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 			if (subTxsToPut.length > 0) {
 				for (let i = 0; i < subTxsToPut.length; i += 1e3) await db.subtransactions.bulkPut(subTxsToPut.slice(i, i + 1e3));
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 			if (schedTxsToDelete.length > 0) {
 				await Promise.all([db.scheduled_transactions.bulkDelete(schedTxsToDelete), db.scheduled_subtransactions.where("transaction_id").anyOf(schedTxsToDelete).delete()]);
 				hasDBChanges = true;
+				changedScopes.scheduled = true;
 			}
 			if (schedTxsToPut.length > 0) {
 				await db.scheduled_transactions.bulkPut(schedTxsToPut);
 				hasDBChanges = true;
+				changedScopes.scheduled = true;
 			}
 			if (convertedSchedTxIds.length > 0) {
 				await Promise.all([db.transactions.bulkDelete(convertedSchedTxIds), db.subtransactions.where("transaction_id").anyOf(convertedSchedTxIds).delete()]);
 				hasDBChanges = true;
+				changedScopes.transactions = true;
 			}
 			if (schedSubTxsToDelete.length > 0) {
 				await db.scheduled_subtransactions.bulkDelete(schedSubTxsToDelete);
 				hasDBChanges = true;
+				changedScopes.scheduled = true;
 			}
 			if (schedSubTxsToPut.length > 0) {
 				await db.scheduled_subtransactions.bulkPut(schedSubTxsToPut);
 				hasDBChanges = true;
+				changedScopes.scheduled = true;
 			}
 		});
 		if (hasDBChanges) {
-			if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("ynab-db-mutated"));
-		}
+			log$4.debug("ingest.db_transaction_complete", { syncType });
+			if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("ynab-db-mutated", { detail: {
+				scopes: changedScopes,
+				immediate: source === "native_write_ack" || isUndoRedoSource
+			} }));
+		} else log$4.debug("ingest.db_transaction_no_changes", { syncType });
+		const ingestMs = performance.now() - ingestStart;
+		const scaleMeta = {
+			syncType: String(syncType),
+			cats: bucketCount(subcategories.length || budgetRepository.categories.length, [50, 150]),
+			txns: bucketCount(transactions.length, [1e3, 1e4]),
+			months: bucketCount(budgetRepository.allMonths.length, [12, 36])
+		};
+		if (syncType === "bootstrap" || syncType === "backfill") log$4.metric("perf.initial_hydrate_ms", ingestMs, scaleMeta);
+		else log$4.metric("perf.delta_sync_ms", ingestMs, scaleMeta);
 		if (clearedUndoQueueItems) (this.onQueueChanged ?? this.onBudgetSwitched)?.();
 		else if (isBudgetSwitch) this.onBudgetSwitched?.();
 		this.hasIngestedRealData = true;
@@ -13025,97 +15525,102 @@ var EmberSyncManager = class {
 };
 var emberSync = new EmberSyncManager();
 //#endregion
-//#region src/lib/services/settingsService.svelte.ts
-var SettingsService = class {
-	#rtaDisplay = /* @__PURE__ */ state("both");
-	get rtaDisplay() {
-		return get(this.#rtaDisplay);
+//#region src/lib/services/ynabInvariantMonitor.ts
+var log$3 = createLogger("invariant");
+var reportedInvariantKeys = /* @__PURE__ */ new Set();
+function reportOnce(key, event, meta) {
+	if (reportedInvariantKeys.has(key)) return;
+	reportedInvariantKeys.add(key);
+	log$3.warn(event, meta);
+}
+function bucketDollarDelta(absDelta) {
+	if (!Number.isFinite(absDelta) || absDelta <= 1) return "$0.01-$1";
+	if (absDelta <= 50) return "$1-$50";
+	return "$50+";
+}
+function monthOffsetFrom(monthStr, currentMonthStr) {
+	const [y1, m1] = monthStr.split("-").map((n) => parseInt(n, 10));
+	const [y2, m2] = currentMonthStr.split("-").map((n) => parseInt(n, 10));
+	if (!Number.isFinite(y1) || !Number.isFinite(m1) || !Number.isFinite(y2) || !Number.isFinite(m2)) return 0;
+	return (y1 - y2) * 12 + (m1 - m2);
+}
+function checkBudgetInvariants(params) {
+	const { budgetId, currentMonthStr, activeCutoff, categories, budgets, metadataList, budgetedTotals } = params;
+	const budgetFields = [
+		"budgeted",
+		"activity",
+		"balance",
+		"goal_under_funded"
+	];
+	const nonFiniteBudgetCounts = /* @__PURE__ */ new Map();
+	for (const row of budgets) for (const field of budgetFields) {
+		const val = row[field];
+		if (val !== void 0 && val !== null && !Number.isFinite(val)) nonFiniteBudgetCounts.set(field, (nonFiniteBudgetCounts.get(field) ?? 0) + 1);
 	}
-	set rtaDisplay(value) {
-		set(this.#rtaDisplay, value, true);
+	for (const [field, count] of nonFiniteBudgetCounts.entries()) reportOnce(`nan:monthly_budgets:${field}`, "invariant.non_finite_value", {
+		table: "monthly_budgets",
+		field,
+		count: bucketCount(count, [1, 10])
+	});
+	const metaFields = [
+		"income",
+		"to_be_budgeted",
+		"budgeted",
+		"available_to_budget"
+	];
+	const nonFiniteMetaCounts = /* @__PURE__ */ new Map();
+	for (const row of metadataList) for (const field of metaFields) {
+		const val = row[field];
+		if (val !== void 0 && val !== null && !Number.isFinite(val)) nonFiniteMetaCounts.set(field, (nonFiniteMetaCounts.get(field) ?? 0) + 1);
 	}
-	#enableScheduledInActivity = /* @__PURE__ */ state(false);
-	get enableScheduledInActivity() {
-		return get(this.#enableScheduledInActivity);
-	}
-	set enableScheduledInActivity(value) {
-		set(this.#enableScheduledInActivity, value, true);
-	}
-	#scheduledProjectionMonths = /* @__PURE__ */ state(3);
-	get scheduledProjectionMonths() {
-		return get(this.#scheduledProjectionMonths);
-	}
-	set scheduledProjectionMonths(value) {
-		set(this.#scheduledProjectionMonths, value, true);
-	}
-	#isLoaded = /* @__PURE__ */ state(false);
-	get isLoaded() {
-		return get(this.#isLoaded);
-	}
-	set isLoaded(value) {
-		set(this.#isLoaded, value, true);
-	}
-	constructor() {
-		if (browser) {
-			this.load();
-			this.listen();
-		}
-	}
-	async load() {
-		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.sync) try {
-			const result = await chrome.storage.sync.get({
-				rtaDisplay: "both",
-				enableScheduledInActivity: false,
-				scheduledProjectionMonths: 3
+	for (const [field, count] of nonFiniteMetaCounts.entries()) reportOnce(`nan:monthly_metadata:${field}`, "invariant.non_finite_value", {
+		table: "monthly_metadata",
+		field,
+		count: bucketCount(count, [1, 10])
+	});
+	for (const meta of metadataList) {
+		if (meta.budgeted === void 0 || meta.budgeted === null || !Number.isFinite(meta.budgeted)) continue;
+		if (meta.month < activeCutoff || meta.month > currentMonthStr) continue;
+		const sumBudgeted = budgetedTotals[meta.month] ?? 0;
+		const diff = Math.abs(sumBudgeted - meta.budgeted);
+		if (diff > .02) {
+			const offset = monthOffsetFrom(meta.month, currentMonthStr);
+			reportOnce(`sum:${budgetId}:${offset}`, "invariant.budgeted_sum_mismatch", {
+				monthOffset: offset,
+				deltaBucket: bucketDollarDelta(diff)
 			});
-			this.rtaDisplay = result.rtaDisplay;
-			this.enableScheduledInActivity = !!result.enableScheduledInActivity;
-			this.scheduledProjectionMonths = Number(result.scheduledProjectionMonths ?? 3);
-		} catch (e) {
-			console.error("[SettingsService] Failed to load settings from chrome.storage.sync:", e);
-			this.loadFallback();
 		}
-		else this.loadFallback();
-		this.isLoaded = true;
 	}
-	loadFallback() {
-		const rta = localStorage.getItem("ynab_settings_rta_display");
-		if (rta) this.rtaDisplay = rta;
-		const sched = localStorage.getItem("ynab_settings_scheduled_activity");
-		if (sched) this.enableScheduledInActivity = sched === "true";
-		const proj = localStorage.getItem("ynab_settings_scheduled_projection_months");
-		if (proj) this.scheduledProjectionMonths = Number(proj);
+	const knownCatIds = /* @__PURE__ */ new Set();
+	for (const cat of categories) knownCatIds.add(cat.category_id);
+	const orphanCatIds = /* @__PURE__ */ new Set();
+	for (const b of budgets) {
+		if (knownCatIds.has(b.category_id)) continue;
+		if (Math.abs(b.budgeted || 0) > .005 || Math.abs(b.activity || 0) > .005 || Math.abs(b.balance || 0) > .005) orphanCatIds.add(b.category_id);
 	}
-	listen() {
-		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) chrome.storage.onChanged.addListener((changes, areaName) => {
-			if (areaName === "sync") {
-				if (changes.rtaDisplay) this.rtaDisplay = changes.rtaDisplay.newValue;
-				if (changes.enableScheduledInActivity) this.enableScheduledInActivity = Boolean(changes.enableScheduledInActivity.newValue);
-				if (changes.scheduledProjectionMonths) this.scheduledProjectionMonths = Number(changes.scheduledProjectionMonths.newValue);
-			}
-		});
-	}
-	async saveSetting(key, value) {
-		if (key === "rtaDisplay") this.rtaDisplay = value;
-		else if (key === "enableScheduledInActivity") this.enableScheduledInActivity = value;
-		else if (key === "scheduledProjectionMonths") this.scheduledProjectionMonths = Number(value);
-		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.sync) try {
-			await chrome.storage.sync.set({ [key]: value });
-		} catch (e) {
-			console.error(`[SettingsService] Failed to save setting ${key} to chrome.storage.sync:`, e);
-			this.saveFallback(key, value);
+	if (orphanCatIds.size > 0) reportOnce(`orphan:${budgetId}`, "invariant.orphan_category_budgets", { orphanCats: bucketCount(orphanCatIds.size, [
+		1,
+		5,
+		20
+	]) });
+	let activeCurrentRows = 0;
+	let missingNativeCalcsRows = 0;
+	for (const b of budgets) {
+		if (b.month !== currentMonthStr) continue;
+		if (Math.abs(b.budgeted || 0) > .005 || Math.abs(b.activity || 0) > .005) {
+			activeCurrentRows++;
+			if (b.cash_outflows == null && b.credit_outflows == null) missingNativeCalcsRows++;
 		}
-		else this.saveFallback(key, value);
 	}
-	saveFallback(key, value) {
-		if (key === "rtaDisplay") localStorage.setItem("ynab_settings_rta_display", String(value));
-		else if (key === "enableScheduledInActivity") localStorage.setItem("ynab_settings_scheduled_activity", String(value));
-		else if (key === "scheduledProjectionMonths") localStorage.setItem("ynab_settings_scheduled_projection_months", String(value));
-	}
-};
-var settingsService = new SettingsService();
+	if (activeCurrentRows >= 3 && missingNativeCalcsRows / activeCurrentRows > .5) reportOnce(`missing_calcs:${budgetId}`, "invariant.missing_native_calcs", { activeRows: bucketCount(activeCurrentRows, [
+		5,
+		25,
+		100
+	]) });
+}
 //#endregion
 //#region src/lib/services/budgetRepository.svelte.ts
+var log$2 = createLogger("budgetRepository");
 function setEmberSyncMode(enabled) {
 	budgetRepository.isEmberSyncMode = enabled;
 	if (enabled && browser) {
@@ -13305,6 +15810,10 @@ function synthesizeFutureRolloverBudgets(budgets, allMonthsSorted, minSyntheticM
 	}
 	return synthesized;
 }
+function computeCashOverspending(balance, creditOutflows) {
+	if (balance >= -.005) return 0;
+	return Math.max(0, roundToCent(Math.abs(balance) - Math.abs(creditOutflows ?? 0)));
+}
 function adjustOptimisticGoalUnderFunded(target, oldBudgeted, newBudgeted) {
 	target.goal_percentage_complete = null;
 	target.goal_overall_funded = null;
@@ -13319,13 +15828,37 @@ function adjustOptimisticGoalUnderFunded(target, oldBudgeted, newBudgeted) {
 		else target.goal_under_funded = 0;
 	}
 }
-function applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth, allMonthsSorted, activeBudgetId, categoryId, month, newBudgeted, budgetedTotals, overspendingTotals) {
+function applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth, allMonthsSorted, activeBudgetId, categoryId, month, newBudgeted, budgetedTotals, overspendingTotals, budgetsIdxMap, metadataList, metadataIdxMap) {
 	const roundedNew = roundToCent(newBudgeted);
 	const key = `${categoryId}_${month}`;
 	let target = budgetsMap.get(key);
 	const oldBudgeted = target ? roundToCent(target.budgeted) : 0;
 	const diff = roundToCent(roundedNew - oldBudgeted);
 	if (Math.abs(diff) < .001) return false;
+	const cloneBudgetInPlace = (bKey, existing) => {
+		const cloned = { ...existing };
+		budgetsMap.set(bKey, cloned);
+		if (budgetsIdxMap) {
+			const idx = budgetsIdxMap.get(bKey);
+			if (idx !== void 0) budgetsList[idx] = cloned;
+		} else {
+			const idx = budgetsList.indexOf(existing);
+			if (idx !== -1) budgetsList[idx] = cloned;
+		}
+		return cloned;
+	};
+	const cloneMetaInPlace = (mKey, existing) => {
+		const cloned = { ...existing };
+		metadataByMonth.set(mKey, cloned);
+		if (metadataList) if (metadataIdxMap) {
+			const idx = metadataIdxMap.get(mKey);
+			if (idx !== void 0) metadataList[idx] = cloned;
+		} else {
+			const idx = metadataList.indexOf(existing);
+			if (idx !== -1) metadataList[idx] = cloned;
+		}
+		return cloned;
+	};
 	if (!target) {
 		const prevMonth = adjustMonthStr(month, -1);
 		const prevB = budgetsMap.get(`${categoryId}_${prevMonth}`);
@@ -13339,18 +15872,27 @@ function applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth,
 			balance: rollover,
 			goal_under_funded: null
 		};
+		const newIdx = budgetsList.length;
 		budgetsList.push(target);
 		budgetsMap.set(key, target);
+		budgetsIdxMap?.set(key, newIdx);
 	} else {
+		target = cloneBudgetInPlace(key, target);
 		adjustOptimisticGoalUnderFunded(target, oldBudgeted, roundedNew);
 		target.budgeted = roundedNew;
 		delete target._syntheticFutureRollover;
 	}
+	const cashOverDeltaByMonth = /* @__PURE__ */ new Map();
+	const recordCashOverDelta = (mStr, oldBal, newBal, creditOutflows) => {
+		const cashOverDelta = roundToCent(computeCashOverspending(newBal, creditOutflows) - computeCashOverspending(oldBal, creditOutflows));
+		if (Math.abs(cashOverDelta) >= .005) cashOverDeltaByMonth.set(mStr, roundToCent((cashOverDeltaByMonth.get(mStr) || 0) + cashOverDelta));
+	};
 	const editMonthIdx = allMonthsSorted.indexOf(month);
 	if (editMonthIdx === -1) {
 		const oldBal = roundToCent(target.balance);
 		const newBal = roundToCent(oldBal + diff);
 		target.balance = newBal;
+		recordCashOverDelta(month, oldBal, newBal, target.credit_outflows);
 		if (overspendingTotals) {
 			const overDiff = roundToCent((newBal < -.005 ? Math.abs(newBal) : 0) - (oldBal < -.005 ? Math.abs(oldBal) : 0));
 			if (Math.abs(overDiff) >= .005) overspendingTotals[month] = Math.max(0, roundToCent((overspendingTotals[month] || 0) + overDiff));
@@ -13361,6 +15903,8 @@ function applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth,
 			const m = allMonthsSorted[i];
 			const bKey = `${categoryId}_${m}`;
 			let b = budgetsMap.get(bKey);
+			const needsGoalClear = i > editMonthIdx && b && (b.goal_under_funded !== null || b.goal_percentage_complete !== null || b.goal_overall_funded !== null || b.goal_overall_left !== null);
+			if (b && i > editMonthIdx && (needsGoalClear || Math.abs(incomingDelta) >= .001)) b = cloneBudgetInPlace(bKey, b);
 			if (i > editMonthIdx && b) {
 				b.goal_under_funded = null;
 				b.goal_percentage_complete = null;
@@ -13372,6 +15916,7 @@ function applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth,
 				const oldBal = roundToCent(b.balance);
 				const newBal = roundToCent(oldBal + incomingDelta);
 				b.balance = newBal;
+				recordCashOverDelta(m, oldBal, newBal, b.credit_outflows);
 				if (overspendingTotals) {
 					const overDiff = roundToCent((newBal < -.005 ? Math.abs(newBal) : 0) - (oldBal < -.005 ? Math.abs(oldBal) : 0));
 					if (Math.abs(overDiff) >= .005) overspendingTotals[m] = Math.max(0, roundToCent((overspendingTotals[m] || 0) + overDiff));
@@ -13391,19 +15936,37 @@ function applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth,
 					balance: newBal,
 					goal_under_funded: null
 				};
+				const newIdx = budgetsList.length;
 				budgetsList.push(b);
 				budgetsMap.set(bKey, b);
+				budgetsIdxMap?.set(bKey, newIdx);
 				incomingDelta = roundToCent(Math.max(0, newBal) - Math.max(0, oldBal));
 			}
 		}
 	}
-	for (const [m, meta] of metadataByMonth.entries()) if (m === month) {
+	for (const [m, rawMeta] of Array.from(metadataByMonth.entries())) if (m === month) {
+		const meta = cloneMetaInPlace(m, rawMeta);
 		meta.budgeted = roundToCent((meta.budgeted || 0) + diff);
 		meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - diff);
 		if (meta.available_to_budget !== void 0) meta.available_to_budget = roundToCent((meta.available_to_budget || 0) - diff);
 	} else if (m > month) {
+		const meta = cloneMetaInPlace(m, rawMeta);
 		meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - diff);
 		if (meta.available_to_budget !== void 0) meta.available_to_budget = roundToCent((meta.available_to_budget || 0) - diff);
+	}
+	for (const [overMonth, overDelta] of cashOverDeltaByMonth.entries()) {
+		if (Math.abs(overDelta) < .005) continue;
+		const existingOverMeta = metadataByMonth.get(overMonth);
+		if (existingOverMeta && existingOverMeta.over_spent !== void 0) {
+			const overMeta = cloneMetaInPlace(overMonth, existingOverMeta);
+			const nextAbs = Math.max(0, roundToCent(Math.abs(overMeta.over_spent || 0) + overDelta));
+			overMeta.over_spent = nextAbs < .005 ? 0 : -nextAbs;
+		}
+		for (const [k, rawMeta] of Array.from(metadataByMonth.entries())) if (k > overMonth) {
+			const meta = cloneMetaInPlace(k, rawMeta);
+			meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - overDelta);
+			if (meta.available_to_budget !== void 0) meta.available_to_budget = roundToCent((meta.available_to_budget || 0) - overDelta);
+		}
 	}
 	if (budgetedTotals) budgetedTotals[month] = roundToCent((budgetedTotals[month] || 0) + diff);
 	return true;
@@ -13526,6 +16089,7 @@ var BudgetRepository = class {
 		this._loadedActiveCutoff = null;
 		this._loadedBudgetId = null;
 		this._pendingRefreshAgain = false;
+		this._pendingRefreshScopes = { full: true };
 		this._categories = [];
 		this._groups = [];
 		this._monthlyBudgets = [];
@@ -13541,16 +16105,27 @@ var BudgetRepository = class {
 	_hydrationTimer = null;
 	_isRefreshing = false;
 	_pendingRefreshAgain = false;
+	_pendingRefreshScopes = { full: true };
 	constructor() {
-		console.warn(`[${getTimestamp()}] [Advanced Plan] BudgetRepository constructor entered!`);
+		log$2.debug("repository.constructor");
 		if (browser) {
 			this.initialize();
-			window.addEventListener("ynab-db-mutated", () => {
-				const d = /* @__PURE__ */ new Date();
-				const time = d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
-				console.warn(`[${time}] [Advanced Plan] ynab-db-mutated event received in Svelte budgetRepository!`);
+			window.addEventListener("ynab-db-mutated", (e) => {
+				log$2.debug("repository.db_mutated_event");
 				this._dbVersion++;
-				this.scheduleRefresh(60);
+				const detail = e.detail;
+				if (detail?.scopes) {
+					const s = detail.scopes;
+					if (!this._pendingRefreshScopes.full) {
+						this._pendingRefreshScopes.categories ||= Boolean(s.categories);
+						this._pendingRefreshScopes.groups ||= Boolean(s.groups);
+						this._pendingRefreshScopes.budgets ||= Boolean(s.budgets);
+						this._pendingRefreshScopes.metadata ||= Boolean(s.metadata);
+						this._pendingRefreshScopes.transactions ||= Boolean(s.transactions);
+						this._pendingRefreshScopes.scheduled ||= Boolean(s.scheduled);
+					}
+				} else this._pendingRefreshScopes.full = true;
+				this.scheduleRefresh(detail?.immediate ? 10 : 60);
 			});
 		}
 	}
@@ -13580,29 +16155,39 @@ var BudgetRepository = class {
 			return;
 		}
 		this._isRefreshing = true;
+		const refreshStart = performance.now();
+		const isInitialLoad = this._loading;
+		const scopes = this._pendingRefreshScopes;
+		this._pendingRefreshScopes = {};
 		try {
 			const today = /* @__PURE__ */ new Date();
 			const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-01`;
 			const activeCutoff = adjustMonthStr(currentMonthStr, -24);
 			const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 			if (!activeBudgetId) {
-				console.warn(`[${getTimestamp()}] [Advanced Plan DB Refresh] No activeBudgetId available; skipping query.`);
+				this._pendingRefreshScopes = scopes;
+				log$2.debug("repository.refresh_skipped_no_budget_id");
 				return;
 			}
+			const isFullRefresh = !Boolean(scopes.full || scopes.categories || scopes.groups || scopes.budgets || scopes.metadata || scopes.transactions || scopes.scheduled) || Boolean(scopes.full) || isInitialLoad || this._loadedBudgetId !== activeBudgetId || this._loadedActiveCutoff !== activeCutoff;
+			const needCats = isFullRefresh || Boolean(scopes.categories);
+			const needGroups = isFullRefresh || Boolean(scopes.groups);
+			const needTxRefresh = isFullRefresh || Boolean(scopes.transactions);
+			const needSchedRefresh = isFullRefresh || Boolean(scopes.scheduled);
 			const [rawCats, rawGroups, rawBudgets, rawMetadata, rawQueue, schedTxs, schedSubtxs, activeWindowTxs] = await Promise.all([
-				db.categories.where("budget_id").equals(activeBudgetId).toArray(),
-				db.category_groups.where("budget_id").equals(activeBudgetId).toArray(),
+				needCats ? db.categories.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._categories),
+				needGroups ? db.category_groups.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._groups),
 				db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray(),
 				db.monthly_metadata.where("budget_id").equals(activeBudgetId).toArray(),
 				db.sync_queue.filter((item) => !item.budget_id || item.budget_id === activeBudgetId).toArray(),
-				db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray(),
-				db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray(),
-				db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray()
+				needSchedRefresh ? db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
+				needSchedRefresh ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
+				needTxRefresh ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve([])
 			]);
 			const currentActiveBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 			if (currentActiveBudgetId && currentActiveBudgetId !== activeBudgetId) return;
 			const activeParentIdSet = /* @__PURE__ */ new Set();
-			for (const t of activeWindowTxs) {
+			if (needTxRefresh) for (const t of activeWindowTxs) {
 				if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import") continue;
 				activeParentIdSet.add(t.id);
 				if (t.id.includes("_")) activeParentIdSet.add(t.id.split("_")[0]);
@@ -13613,7 +16198,7 @@ var BudgetRepository = class {
 			}
 			const activeParentIds = Array.from(activeParentIdSet);
 			const activeWindowSubtxs = [];
-			if (activeParentIds.length > 0) {
+			if (needTxRefresh && activeParentIds.length > 0) {
 				const SUBTX_CHUNK_SIZE = 2e3;
 				const subtxChunks = [];
 				for (let i = 0; i < activeParentIds.length; i += SUBTX_CHUNK_SIZE) {
@@ -13625,18 +16210,18 @@ var BudgetRepository = class {
 				const postSubtxBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 				if (postSubtxBudgetId && postSubtxBudgetId !== activeBudgetId) return;
 			}
-			const cats = rawCats;
-			const groups = rawGroups;
+			const cats = needCats ? rawCats : [...rawCats];
+			const groups = needGroups ? rawGroups : [...rawGroups];
 			const allBudgets = rawBudgets;
 			const metadataList = rawMetadata;
 			const queue = rawQueue;
-			cats.sort((a, b) => {
+			if (needCats) cats.sort((a, b) => {
 				const sa = a.sort_order ?? 0;
 				const sb = b.sort_order ?? 0;
 				if (sa !== sb) return sa - sb;
 				return a.name.localeCompare(b.name);
 			});
-			groups.sort((a, b) => {
+			if (needGroups) groups.sort((a, b) => {
 				const sa = a.sort_order ?? 0;
 				const sb = b.sort_order ?? 0;
 				if (sa !== sb) return sa - sb;
@@ -13775,9 +16360,10 @@ var BudgetRepository = class {
 					}
 				}
 			}
-			const d = /* @__PURE__ */ new Date();
-			const time = d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
-			console.warn(`[${time}] [Advanced Plan DB Refresh] Loaded ${allBudgets.length} active budgets (gte ${activeCutoff}).`);
+			log$2.debug("repository.loaded_active_budgets", {
+				count: allBudgets.length,
+				cutoff: activeCutoff
+			});
 			const budgetedTotals = {};
 			const overspendingTotals = {};
 			for (const b of allBudgets) {
@@ -13785,152 +16371,160 @@ var BudgetRepository = class {
 				if (b.balance < -.005) overspendingTotals[b.month] = roundToCent((overspendingTotals[b.month] || 0) + Math.abs(b.balance));
 			}
 			const hasTxsKeys = /* @__PURE__ */ new Set();
-			const activeWindowTxMap = /* @__PURE__ */ new Map();
-			const uncatCandidates = [];
-			for (const t of activeWindowTxs) {
-				activeWindowTxMap.set(t.id, t);
-				if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import") continue;
-				if (!t.category_id && !t.transfer_account_id) uncatCandidates.push(t);
-				if (t.category_id && t.date) {
-					const month = t.date.slice(0, 7) + "-01";
-					hasTxsKeys.add(`${t.category_id}_${month}`);
-				}
-			}
-			const splitParentIds = /* @__PURE__ */ new Set();
-			const uncatSubtxs = [];
-			for (const st of activeWindowSubtxs) {
-				if (st.transaction_id) splitParentIds.add(st.transaction_id);
-				if (!st.category_id) uncatSubtxs.push(st);
-				else if (st.transaction_id) {
-					const parent = activeWindowTxMap.get(st.transaction_id);
-					if (parent && !parent.deleted && !parent.is_pending && parent.source !== "matched_pending" && parent.source !== "matched_import" && parent.date) {
-						const month = parent.date.slice(0, 7) + "-01";
-						hasTxsKeys.add(`${st.category_id}_${month}`);
+			let computedUncategorizedTransactions = this._uncategorizedTransactions;
+			if (needTxRefresh) {
+				const activeWindowTxMap = /* @__PURE__ */ new Map();
+				const uncatCandidates = [];
+				for (const t of activeWindowTxs) {
+					activeWindowTxMap.set(t.id, t);
+					if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import") continue;
+					if (!t.category_id && !t.transfer_account_id) uncatCandidates.push(t);
+					if (t.category_id && t.date) {
+						const month = t.date.slice(0, 7) + "-01";
+						hasTxsKeys.add(`${t.category_id}_${month}`);
 					}
 				}
-			}
-			let computedUncategorizedTransactions = [];
-			if (uncatCandidates.length > 0 || uncatSubtxs.length > 0) {
-				const parentIds = [...new Set(uncatSubtxs.map((st) => st.transaction_id))];
-				const matchedIds = uncatCandidates.map((t) => t.matched_transaction_id).filter((id) => Boolean(id));
-				const idsToFetch = [...new Set([...parentIds, ...matchedIds])].filter((id) => !activeWindowTxMap.has(id));
-				const fetchedTxsRaw = idsToFetch.length > 0 ? await db.transactions.bulkGet(idsToFetch) : [];
-				if (idsToFetch.length > 0 && (emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || activeBudgetId) !== activeBudgetId) return;
-				const txsMap = new Map(activeWindowTxMap);
-				for (const t of fetchedTxsRaw) if (t && (!t.budget_id || t.budget_id === activeBudgetId)) txsMap.set(t.id, t);
-				const validUncatTxs = uncatCandidates.filter((t) => {
-					if (splitParentIds.has(t.id) || t.id.includes("_") && splitParentIds.has(t.id.split("_")[0])) return false;
-					const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
-					if (meta && !meta.onBudget) return false;
-					if (t.matched_transaction_id) {
-						const matched = txsMap.get(t.matched_transaction_id);
-						if (matched && (matched.category_id || matched.transfer_account_id || splitParentIds.has(matched.id) || matched.id.includes("_") && splitParentIds.has(matched.id.split("_")[0]))) return false;
+				const splitParentIds = /* @__PURE__ */ new Set();
+				const uncatSubtxs = [];
+				for (const st of activeWindowSubtxs) {
+					if (st.transaction_id) splitParentIds.add(st.transaction_id);
+					if (!st.category_id) uncatSubtxs.push(st);
+					else if (st.transaction_id) {
+						const parent = activeWindowTxMap.get(st.transaction_id);
+						if (parent && !parent.deleted && !parent.is_pending && parent.source !== "matched_pending" && parent.source !== "matched_import" && parent.date) {
+							const month = parent.date.slice(0, 7) + "-01";
+							hasTxsKeys.add(`${st.category_id}_${month}`);
+						}
 					}
-					return true;
-				});
-				const validUncatSubtxs = [];
-				for (const st of uncatSubtxs) {
-					const parent = txsMap.get(st.transaction_id);
-					if (!parent || !parent.date || parent.deleted || parent.is_pending || parent.source === "matched_pending" || parent.source === "matched_import") continue;
-					const meta = parent.account_id ? emberSync.accountMeta[parent.account_id] : null;
-					if (meta && !meta.onBudget) continue;
-					validUncatSubtxs.push({
-						id: st.id,
-						date: parent.date,
-						amount: st.amount,
-						payee: parent.payee || "Split Transaction",
-						memo: st.memo || parent.memo || "",
-						parentDeleted: parent.deleted,
-						parentPending: parent.is_pending,
-						accountId: parent.account_id
+				}
+				computedUncategorizedTransactions = [];
+				if (uncatCandidates.length > 0 || uncatSubtxs.length > 0) {
+					const parentIds = [...new Set(uncatSubtxs.map((st) => st.transaction_id))];
+					const matchedIds = uncatCandidates.map((t) => t.matched_transaction_id).filter((id) => Boolean(id));
+					const idsToFetch = [...new Set([...parentIds, ...matchedIds])].filter((id) => !activeWindowTxMap.has(id));
+					const fetchedTxsRaw = idsToFetch.length > 0 ? await db.transactions.bulkGet(idsToFetch) : [];
+					if (idsToFetch.length > 0 && (emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || activeBudgetId) !== activeBudgetId) return;
+					const txsMap = new Map(activeWindowTxMap);
+					for (const t of fetchedTxsRaw) if (t && (!t.budget_id || t.budget_id === activeBudgetId)) txsMap.set(t.id, t);
+					const validUncatTxs = uncatCandidates.filter((t) => {
+						if (splitParentIds.has(t.id) || t.id.includes("_") && splitParentIds.has(t.id.split("_")[0])) return false;
+						const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
+						if (meta && !meta.onBudget) return false;
+						if (t.matched_transaction_id) {
+							const matched = txsMap.get(t.matched_transaction_id);
+							if (matched && (matched.category_id || matched.transfer_account_id || splitParentIds.has(matched.id) || matched.id.includes("_") && splitParentIds.has(matched.id.split("_")[0]))) return false;
+						}
+						return true;
+					});
+					const validUncatSubtxs = [];
+					for (const st of uncatSubtxs) {
+						const parent = txsMap.get(st.transaction_id);
+						if (!parent || !parent.date || parent.deleted || parent.is_pending || parent.source === "matched_pending" || parent.source === "matched_import") continue;
+						const meta = parent.account_id ? emberSync.accountMeta[parent.account_id] : null;
+						if (meta && !meta.onBudget) continue;
+						validUncatSubtxs.push({
+							id: st.id,
+							date: parent.date,
+							amount: st.amount,
+							payee: parent.payee || "Split Transaction",
+							memo: st.memo || parent.memo || "",
+							parentDeleted: parent.deleted,
+							parentPending: parent.is_pending,
+							accountId: parent.account_id
+						});
+					}
+					computedUncategorizedTransactions = [...validUncatTxs.map((t) => ({
+						id: t.id,
+						date: t.date,
+						amount: t.amount,
+						payee: t.payee || "Transaction",
+						memo: t.memo || ""
+					})), ...validUncatSubtxs];
+				}
+			}
+			for (const u of computedUncategorizedTransactions) {
+				if (!u.date) continue;
+				const month = u.date.slice(0, 7) + "-01";
+				if (u.amount < 0) overspendingTotals[month] = roundToCent((overspendingTotals[month] || 0) + Math.abs(u.amount));
+			}
+			let computedScheduledTransactions = this._scheduledTransactions;
+			if (needSchedRefresh) {
+				const schedParentMap = new Map(schedTxs.map((p) => [p.id, p]));
+				const projMonths = settingsService.scheduledProjectionMonths;
+				let horizonMonthStr = "";
+				if (projMonths === 0) {
+					const lastAllMonth = computedAllMonths.length > 0 ? computedAllMonths[computedAllMonths.length - 1] : "";
+					if (lastAllMonth) {
+						const [lyStr, lmStr] = lastAllMonth.split("-");
+						const lastDay = new Date(parseInt(lyStr, 10), parseInt(lmStr, 10), 0).getDate();
+						horizonMonthStr = `${lyStr}-${lmStr}-${String(lastDay).padStart(2, "0")}`;
+					}
+				} else {
+					const todayDate = /* @__PURE__ */ new Date();
+					const endOfTargetMonth = new Date(todayDate.getFullYear(), todayDate.getMonth() + projMonths, 0);
+					horizonMonthStr = `${endOfTargetMonth.getFullYear()}-${String(endOfTargetMonth.getMonth() + 1).padStart(2, "0")}-${String(endOfTargetMonth.getDate()).padStart(2, "0")}`;
+				}
+				if (!horizonMonthStr) {
+					const nowRef = /* @__PURE__ */ new Date();
+					const endOfFallbackMonth = new Date(nowRef.getFullYear(), nowRef.getMonth() + 3, 0);
+					horizonMonthStr = `${endOfFallbackMonth.getFullYear()}-${String(endOfFallbackMonth.getMonth() + 1).padStart(2, "0")}-${String(endOfFallbackMonth.getDate()).padStart(2, "0")}`;
+				}
+				const nowDate = /* @__PURE__ */ new Date();
+				const todayStr = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}-${String(nowDate.getDate()).padStart(2, "0")}`;
+				const mappedSchedTxs = [];
+				for (const t of schedTxs) {
+					if (t.deleted || !t.date) continue;
+					const occDates = generateScheduledOccurrences(t.date, t.frequency, todayStr, currentMonthStr, horizonMonthStr);
+					for (const occDate of occDates) mappedSchedTxs.push({
+						...t,
+						date: occDate,
+						occurrence_id: `${t.id}_${occDate}`
 					});
 				}
-				computedUncategorizedTransactions = [...validUncatTxs.map((t) => ({
-					id: t.id,
-					date: t.date,
-					amount: t.amount,
-					payee: t.payee || "Transaction",
-					memo: t.memo || ""
-				})), ...validUncatSubtxs];
-				for (const u of computedUncategorizedTransactions) {
-					if (!u.date) continue;
-					const month = u.date.slice(0, 7) + "-01";
-					if (u.amount < 0) overspendingTotals[month] = roundToCent((overspendingTotals[month] || 0) + Math.abs(u.amount));
+				const mappedSchedSubTxs = [];
+				const orphanedSchedSubtxIds = [];
+				for (const st of schedSubtxs) {
+					if (st.deleted) {
+						orphanedSchedSubtxIds.push(st.id);
+						continue;
+					}
+					const parent = schedParentMap.get(st.transaction_id);
+					if (!parent || parent.deleted) {
+						orphanedSchedSubtxIds.push(st.id);
+						continue;
+					}
+					if (!parent.date) continue;
+					const occDates = generateScheduledOccurrences(parent.date, parent.frequency, todayStr, currentMonthStr, horizonMonthStr);
+					for (const occDate of occDates) mappedSchedSubTxs.push({
+						id: st.id,
+						occurrence_id: `${st.id}_${occDate}`,
+						transaction_id: st.transaction_id,
+						category_id: st.category_id,
+						date: occDate,
+						amount: st.amount,
+						payee: parent.payee,
+						memo: st.memo || parent.memo || "",
+						account_id: parent.account_id,
+						isSubtransaction: true
+					});
 				}
-			}
-			const schedParentMap = new Map(schedTxs.map((p) => [p.id, p]));
-			const projMonths = settingsService.scheduledProjectionMonths;
-			let horizonMonthStr = "";
-			if (projMonths === 0) {
-				const lastAllMonth = computedAllMonths.length > 0 ? computedAllMonths[computedAllMonths.length - 1] : "";
-				if (lastAllMonth) {
-					const [lyStr, lmStr] = lastAllMonth.split("-");
-					const lastDay = new Date(parseInt(lyStr, 10), parseInt(lmStr, 10), 0).getDate();
-					horizonMonthStr = `${lyStr}-${lmStr}-${String(lastDay).padStart(2, "0")}`;
+				if (orphanedSchedSubtxIds.length > 0) db.scheduled_subtransactions.bulkDelete(orphanedSchedSubtxIds).catch((err) => {
+					log$2.warn("repository.prune_orphaned_sched_subtx_failed", { reason: err instanceof Error ? err.message : String(err) });
+				});
+				if (needTxRefresh && activeWindowTxs.length > 0) {
+					const schedTxIdSet = new Set(schedTxs.filter((p) => !p.deleted).map((p) => p.id));
+					const staleConvertedTxIds = activeWindowTxs.filter((t) => schedTxIdSet.has(t.id)).map((t) => t.id);
+					if (staleConvertedTxIds.length > 0) {
+						db.transactions.bulkDelete(staleConvertedTxIds).catch((err) => {
+							log$2.warn("repository.prune_converted_tx_failed", { reason: err instanceof Error ? err.message : String(err) });
+						});
+						db.subtransactions.where("transaction_id").anyOf(staleConvertedTxIds).delete().catch((err) => {
+							log$2.warn("repository.prune_converted_subtx_failed", { reason: err instanceof Error ? err.message : String(err) });
+						});
+					}
 				}
-			} else {
-				const todayDate = /* @__PURE__ */ new Date();
-				const endOfTargetMonth = new Date(todayDate.getFullYear(), todayDate.getMonth() + projMonths, 0);
-				horizonMonthStr = `${endOfTargetMonth.getFullYear()}-${String(endOfTargetMonth.getMonth() + 1).padStart(2, "0")}-${String(endOfTargetMonth.getDate()).padStart(2, "0")}`;
+				computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
 			}
-			if (!horizonMonthStr) {
-				const nowRef = /* @__PURE__ */ new Date();
-				const endOfFallbackMonth = new Date(nowRef.getFullYear(), nowRef.getMonth() + 3, 0);
-				horizonMonthStr = `${endOfFallbackMonth.getFullYear()}-${String(endOfFallbackMonth.getMonth() + 1).padStart(2, "0")}-${String(endOfFallbackMonth.getDate()).padStart(2, "0")}`;
-			}
-			const nowDate = /* @__PURE__ */ new Date();
-			const todayStr = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}-${String(nowDate.getDate()).padStart(2, "0")}`;
-			const mappedSchedTxs = [];
-			for (const t of schedTxs) {
-				if (t.deleted || !t.date) continue;
-				const occDates = generateScheduledOccurrences(t.date, t.frequency, todayStr, currentMonthStr, horizonMonthStr);
-				for (const occDate of occDates) mappedSchedTxs.push({
-					...t,
-					date: occDate,
-					occurrence_id: `${t.id}_${occDate}`
-				});
-			}
-			const mappedSchedSubTxs = [];
-			const orphanedSchedSubtxIds = [];
-			for (const st of schedSubtxs) {
-				if (st.deleted) {
-					orphanedSchedSubtxIds.push(st.id);
-					continue;
-				}
-				const parent = schedParentMap.get(st.transaction_id);
-				if (!parent || parent.deleted) {
-					orphanedSchedSubtxIds.push(st.id);
-					continue;
-				}
-				if (!parent.date) continue;
-				const occDates = generateScheduledOccurrences(parent.date, parent.frequency, todayStr, currentMonthStr, horizonMonthStr);
-				for (const occDate of occDates) mappedSchedSubTxs.push({
-					id: st.id,
-					occurrence_id: `${st.id}_${occDate}`,
-					transaction_id: st.transaction_id,
-					category_id: st.category_id,
-					date: occDate,
-					amount: st.amount,
-					payee: parent.payee,
-					memo: st.memo || parent.memo || "",
-					account_id: parent.account_id,
-					isSubtransaction: true
-				});
-			}
-			if (orphanedSchedSubtxIds.length > 0) db.scheduled_subtransactions.bulkDelete(orphanedSchedSubtxIds).catch((err) => {
-				console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to prune orphaned scheduled subtransactions:`, err);
-			});
-			const schedTxIdSet = new Set(schedTxs.filter((p) => !p.deleted).map((p) => p.id));
-			const staleConvertedTxIds = activeWindowTxs.filter((t) => schedTxIdSet.has(t.id)).map((t) => t.id);
-			if (staleConvertedTxIds.length > 0) {
-				db.transactions.bulkDelete(staleConvertedTxIds).catch((err) => {
-					console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to prune converted transactions:`, err);
-				});
-				db.subtransactions.where("transaction_id").anyOf(staleConvertedTxIds).delete().catch((err) => {
-					console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to prune converted transaction subtransactions:`, err);
-				});
-			}
-			const computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
 			const existingHistorical = this._monthlyBudgets.filter((b) => b.month < activeCutoff && (!b.budget_id || b.budget_id === activeBudgetId));
 			const combinedBudgets = existingHistorical.length > 0 ? [...existingHistorical, ...allBudgets] : allBudgets;
 			for (const hb of existingHistorical) {
@@ -13944,17 +16538,19 @@ var BudgetRepository = class {
 				this._loadedBudgetId = activeBudgetId;
 			}
 			this._loadedActiveCutoff = activeCutoff;
-			this._categories = cats;
-			this._groups = groups;
+			if (needCats) this._categories = cats;
+			if (needGroups) this._groups = groups;
 			this._monthlyBudgets = combinedBudgets;
 			this._monthlyBudgetedTotals = budgetedTotals;
 			this._monthlyOverspendingTotals = overspendingTotals;
-			this._allMonths = computedAllMonths;
+			if (computedAllMonths.length !== this._allMonths.length || computedAllMonths[0] !== this._allMonths[0] || computedAllMonths[computedAllMonths.length - 1] !== this._allMonths[this._allMonths.length - 1]) this._allMonths = computedAllMonths;
 			this._monthlyMetadataList = metadataList;
 			this._syncQueue = queue;
-			this._scheduledTransactions = computedScheduledTransactions;
-			this._uncategorizedTransactions = computedUncategorizedTransactions;
-			this._activityHasTransactions = new SvelteSet(hasTxsKeys);
+			if (needSchedRefresh) this._scheduledTransactions = computedScheduledTransactions;
+			if (needTxRefresh) {
+				this._uncategorizedTransactions = computedUncategorizedTransactions;
+				this._activityHasTransactions = new SvelteSet(hasTxsKeys);
+			}
 			this._loading = false;
 			if (this._hasHydratedHistoryForBudget !== activeBudgetId) {
 				if (this._hydrationTimer) clearTimeout(this._hydrationTimer);
@@ -13962,8 +16558,23 @@ var BudgetRepository = class {
 					this.hydrateHistoricalBudgetsInBackground(activeCutoff);
 				}, 2e3);
 			}
+			const refreshMs = performance.now() - refreshStart;
+			if (isInitialLoad || refreshMs >= 50) log$2.metric("perf.refresh_from_db_ms", refreshMs, {
+				initial: isInitialLoad,
+				cats: bucketCount(cats.length, [50, 150]),
+				months: bucketCount(computedAllMonths.length, [12, 36])
+			});
+			if (this.isEmberSyncMode && emberSync.isInitialBackfillComplete && activeQueueItems.length === 0 && activeRecentEdits.length === 0 && cats.length > 0 && allBudgets.length > 0) checkBudgetInvariants({
+				budgetId: activeBudgetId,
+				currentMonthStr,
+				activeCutoff,
+				categories: cats,
+				budgets: allBudgets,
+				metadataList,
+				budgetedTotals
+			});
 		} catch (err) {
-			console.error(`[${getTimestamp()}] [Advanced Plan] refreshAllFromDB error:`, err);
+			log$2.error("repository.refresh_failed", err);
 		} finally {
 			this._isRefreshing = false;
 			if (this._pendingRefreshAgain) {
@@ -14026,17 +16637,28 @@ var BudgetRepository = class {
 		const activeBudgetId = emberSync.activeBudgetId || "";
 		const budgetsList = [...this._monthlyBudgets];
 		const budgetsMap = new SvelteMap();
-		for (const b of budgetsList) budgetsMap.set(`${b.category_id}_${b.month}`, b);
+		const budgetsIdxMap = /* @__PURE__ */ new Map();
+		for (let i = 0; i < budgetsList.length; i++) {
+			const b = budgetsList[i];
+			const key = `${b.category_id}_${b.month}`;
+			budgetsMap.set(key, b);
+			budgetsIdxMap.set(key, i);
+		}
 		const metadataList = [...this._monthlyMetadataList];
 		const metadataByMonth = new SvelteMap();
-		for (const meta of metadataList) metadataByMonth.set(meta.month, meta);
+		const metadataIdxMap = /* @__PURE__ */ new Map();
+		for (let i = 0; i < metadataList.length; i++) {
+			const meta = metadataList[i];
+			metadataByMonth.set(meta.month, meta);
+			metadataIdxMap.set(meta.month, i);
+		}
 		const budgetedTotals = { ...this._monthlyBudgetedTotals };
 		const overspendingTotals = { ...this._monthlyOverspendingTotals };
 		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
 		let anyChanged = false;
 		for (const u of sortedUpdates) {
 			const parsed = isNaN(u.newBudgeted) ? 0 : roundToCent(u.newBudgeted);
-			if (applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth, this._allMonths, activeBudgetId, u.categoryId, u.month, parsed, budgetedTotals, overspendingTotals)) anyChanged = true;
+			if (applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth, this._allMonths, activeBudgetId, u.categoryId, u.month, parsed, budgetedTotals, overspendingTotals, budgetsIdxMap, metadataList, metadataIdxMap)) anyChanged = true;
 		}
 		if (!anyChanged) return;
 		this._monthlyBudgets = budgetsList;
@@ -14277,12 +16899,10 @@ var BudgetRepository = class {
 				this._monthlyBudgets = [...this._monthlyBudgets, ...missingHistorical];
 				this._monthlyBudgetedTotals = newBudgetedTotals;
 				this._monthlyOverspendingTotals = newOverspendingTotals;
-				const d = /* @__PURE__ */ new Date();
-				const time = d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
-				console.warn(`[${time}] [Advanced Plan DB Refresh] Background hydration complete: +${missingHistorical.length} historical budgets merged.`);
+				log$2.debug("repository.background_hydration_complete", { addedCount: missingHistorical.length });
 			}
 		} catch (err) {
-			console.error(`[${getTimestamp()}] [Advanced Plan] hydrateHistoricalBudgetsInBackground error:`, err);
+			log$2.error("repository.background_hydration_failed", err);
 		} finally {
 			this._isHydratingHistory = false;
 		}
@@ -14297,6 +16917,7 @@ var BudgetRepository = class {
 		if (this._loadedBudgetId === activeBudgetId) {
 			if (this._hasHydratedHistoryForBudget === activeBudgetId || this._loadedActiveCutoff !== null && month >= this._loadedActiveCutoff || this._loadedHistoricalMonths.has(month)) return;
 		}
+		const ensureStart = performance.now();
 		try {
 			const monthBudgets = await db.monthly_budgets.where("[budget_id+month]").equals([activeBudgetId, month]).toArray();
 			const postAwaitBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
@@ -14321,8 +16942,10 @@ var BudgetRepository = class {
 				this._loadedBudgetId = activeBudgetId;
 			}
 			this._loadedHistoricalMonths.add(month);
+			const ensureMs = performance.now() - ensureStart;
+			if (ensureMs >= 50) log$2.metric("perf.ensure_month_ms", ensureMs);
 		} catch (err) {
-			console.error(`[${getTimestamp()}] [Advanced Plan] ensureMonthLoaded(${month}) error:`, err);
+			log$2.error("repository.ensure_month_failed", err, { month });
 		}
 	}
 	destroy() {
@@ -14458,6 +17081,9 @@ async function ingestYnabBudget(payload) {
 		await db.monthly_metadata.bulkPut(metadataToPut);
 	});
 }
+//#endregion
+//#region src/lib/services/syncQueue.svelte.ts
+var log$1 = createLogger("syncQueue");
 var syncManager = new class SyncManager {
 	#_isOnline = /* @__PURE__ */ state(true);
 	get _isOnline() {
@@ -14613,6 +17239,10 @@ var syncManager = new class SyncManager {
 			msg,
 			type
 		}, ...this._logs.slice(0, 49)];
+		log$1.debug("queue.log", {
+			type,
+			msg
+		});
 	}
 	/**
 	* Clears the sync console logs.
@@ -14664,6 +17294,7 @@ var syncManager = new class SyncManager {
 	* or enqueueing sync_queue mutations inside a single atomic transaction.
 	*/
 	async persistBudgetUpdatesToDexie(updates, currentBudgetId, logIndividual) {
+		const persistStart = performance.now();
 		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
 		const uniqueCategoryIds = [...new Set(sortedUpdates.map((u) => u.categoryId))];
 		await db.transaction("rw", [
@@ -14709,10 +17340,18 @@ var syncManager = new class SyncManager {
 					adjustOptimisticGoalUnderFunded(target, oldBudgeted, parsedBudgeted);
 					target.budgeted = parsedBudgeted;
 				}
+				const cashOverDeltaByMonth = /* @__PURE__ */ new Map();
+				const recordCashOverDelta = (mStr, oldBal, newBal, creditOutflows) => {
+					const cashOverDelta = roundToCent(computeCashOverspending(newBal, creditOutflows) - computeCashOverspending(oldBal, creditOutflows));
+					if (Math.abs(cashOverDelta) >= .005) cashOverDeltaByMonth.set(mStr, roundToCent((cashOverDeltaByMonth.get(mStr) || 0) + cashOverDelta));
+				};
 				const monthTimeline = allMonthsInRepo.length > 0 && allMonthsInRepo.includes(u.month) ? allMonthsInRepo : Array.from(new Set([...byMonth.keys(), u.month])).sort((a, b) => a.localeCompare(b));
 				const editIdx = monthTimeline.indexOf(u.month);
 				if (editIdx === -1) {
-					target.balance = roundToCent((target.balance ?? 0) + movementAmount);
+					const oldBal = roundToCent(target.balance ?? 0);
+					const newBal = roundToCent(oldBal + movementAmount);
+					target.balance = newBal;
+					recordCashOverDelta(u.month, oldBal, newBal, target.credit_outflows);
 					dirtyBudgets.set(`${u.categoryId}_${u.month}`, target);
 				} else {
 					let incomingDelta = movementAmount;
@@ -14751,6 +17390,7 @@ var syncManager = new class SyncManager {
 							const oldBal = roundToCent(b.balance ?? 0);
 							const newBal = roundToCent(oldBal + incomingDelta);
 							b.balance = newBal;
+							recordCashOverDelta(m, oldBal, newBal, b.credit_outflows);
 							dirtyBudgets.set(`${u.categoryId}_${m}`, b);
 							incomingDelta = roundToCent(Math.max(0, newBal) - Math.max(0, oldBal));
 						} else if (i === editIdx) dirtyBudgets.set(`${u.categoryId}_${m}`, b);
@@ -14766,6 +17406,20 @@ var syncManager = new class SyncManager {
 						meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - movementAmount);
 						if (meta.available_to_budget !== void 0) meta.available_to_budget = roundToCent((meta.available_to_budget || 0) - movementAmount);
 						dirtyMetaMonths.add(m);
+					}
+				}
+				for (const [overMonth, overDelta] of cashOverDeltaByMonth.entries()) {
+					if (Math.abs(overDelta) < .005) continue;
+					const overMeta = metaByMonth.get(overMonth);
+					if (overMeta && overMeta.over_spent !== void 0) {
+						const nextAbs = Math.max(0, roundToCent(Math.abs(overMeta.over_spent || 0) + overDelta));
+						overMeta.over_spent = nextAbs < .005 ? 0 : -nextAbs;
+						dirtyMetaMonths.add(overMonth);
+					}
+					for (const [k, meta] of metaByMonth.entries()) if (k > overMonth) {
+						meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - overDelta);
+						if (meta.available_to_budget !== void 0) meta.available_to_budget = roundToCent((meta.available_to_budget || 0) - overDelta);
+						dirtyMetaMonths.add(k);
 					}
 				}
 				let prevVal = 0;
@@ -14798,6 +17452,8 @@ var syncManager = new class SyncManager {
 				if (metasToPut.length > 0) await db.monthly_metadata.bulkPut(metasToPut);
 			}
 		});
+		const persistMs = performance.now() - persistStart;
+		if (updates.length > 1 || persistMs >= 30) log$1.metric("perf.persist_budget_ms", persistMs, { updateCount: updates.length });
 	}
 	/**
 	* Instantly updates the local IndexedDB database, propagates the balance changes
@@ -15452,7 +18108,7 @@ var syncManager = new class SyncManager {
 		if (this._isWorkerRunning) return;
 		this._isWorkerRunning = true;
 		this.runWorkerLoop().catch((err) => {
-			console.error("Error in sync worker loop:", err);
+			log$1.error("sync.worker_error", err);
 			this.addLog(`Sync worker error: ${err.message}`, "error");
 			this._status = "error";
 			this._isWorkerRunning = false;
@@ -15580,12 +18236,14 @@ var syncManager = new class SyncManager {
 					});
 				}, 8e3);
 			});
+			const batchStart = performance.now();
 			try {
 				await emberSync.applyNativeBatchWrite({
 					batchId,
 					items: batchPayloads
 				});
 				const result = await Promise.race([ackPromise, timeoutPromise]);
+				const batchDurationMs = Math.round(performance.now() - batchStart);
 				if (timeoutId) clearTimeout(timeoutId);
 				this.inFlightBatchResolvers.delete(batchId);
 				if (!this._isOnline) {
@@ -15659,7 +18317,10 @@ var syncManager = new class SyncManager {
 						emberSync.reconcileCreatedCategoryId(tempCategoryId, realCategoryId);
 						budgetRepository.scheduleRefresh(20);
 					}
-					for (const item of succeededItems) if (isBudgetAssignmentItem(item) && item.budgeted !== void 0 && item.category_id && item.month) emberSync.recordRecentEdit(item.category_id, item.month, item.budgeted, item.budget_id ?? emberSync.activeBudgetId);
+					const stillPendingItems = await db.sync_queue.where("status").equals("pending").toArray();
+					const pendingBudgetKeys = /* @__PURE__ */ new Set();
+					for (const pi of stillPendingItems) if ((!currentBudgetId || !pi.budget_id || pi.budget_id === currentBudgetId) && isBudgetAssignmentItem(pi) && (pi.id === void 0 || !succeededIdSet.has(pi.id))) pendingBudgetKeys.add(`${pi.category_id}_${pi.month}`);
+					for (const item of succeededItems) if (isBudgetAssignmentItem(item) && item.budgeted !== void 0 && item.category_id && item.month && !pendingBudgetKeys.has(`${item.category_id}_${item.month}`)) emberSync.recordRecentEditIfNotStale(item.category_id, item.month, item.budgeted, item.timestamp ?? 0, item.budget_id ?? emberSync.activeBudgetId);
 					if (succeededIds.length > 0) {
 						await db.sync_queue.bulkDelete(succeededIds);
 						for (const id of succeededIds) this.failedRetryCounts.delete(id);
@@ -15675,6 +18336,13 @@ var syncManager = new class SyncManager {
 						const exhausted = this.recordRetryFailure(failedBatchItems.map((f) => f.item));
 						this._lastRequestTimestamp = Date.now();
 						await this.updateQueueLength();
+						log$1.metric("sync.batch_result", batchDurationMs, {
+							ok: false,
+							itemCount: pendingItems.length,
+							failedCount: failedBatchItems.length
+						});
+						if (exhausted > 0) log$1.error("sync.retry_exhausted", /* @__PURE__ */ new Error("Partial batch retry exhausted"), { exhausted });
+						else log$1.warn("sync.partial_batch_failed", { failedCount: failedBatchItems.length });
 						const errSummary = failedBatchItems.map((f) => f.error).join("; ");
 						this.addLog(exhausted > 0 ? `Partial batch sync: ${succeededItems.length} succeeded, ${failedBatchItems.length} failed (${exhausted} reached auto-retry limit of ${SyncManager.MAX_AUTO_RETRIES}): ${errSummary}` : `Partial batch sync: ${succeededItems.length} succeeded, ${failedBatchItems.length} failed: ${errSummary}`, "error");
 						this._status = "error";
@@ -15682,6 +18350,10 @@ var syncManager = new class SyncManager {
 					}
 					this._lastRequestTimestamp = Date.now();
 					await this.updateQueueLength();
+					log$1.metric("sync.batch_result", batchDurationMs, {
+						ok: true,
+						itemCount: pendingItems.length
+					});
 					if (pendingItems.length === 1) {
 						const cat = await db.categories.get(pendingItems[0].category_id);
 						const catName = cat ? cat.name : pendingItems[0].category_id;
@@ -15696,6 +18368,12 @@ var syncManager = new class SyncManager {
 						}
 					});
 					const exhausted = this.recordRetryFailure(pendingItems);
+					log$1.metric("sync.batch_result", batchDurationMs, {
+						ok: false,
+						itemCount: pendingItems.length
+					});
+					if (exhausted > 0) log$1.error("sync.retry_exhausted", new Error(result.error || "Batch failed"), { exhausted });
+					else log$1.warn("sync.batch_failed", { reason: result.error || "Batch failed" });
 					this.addLog(exhausted > 0 ? `Sync batch patch failed (${exhausted} item(s) reached auto-retry limit of ${SyncManager.MAX_AUTO_RETRIES}): ${result.error}` : `Sync batch patch failed: ${result.error}`, "error");
 					this._status = "error";
 					break;
@@ -15711,6 +18389,11 @@ var syncManager = new class SyncManager {
 					}
 				});
 				const exhausted = this.recordRetryFailure(pendingItems);
+				log$1.metric("sync.batch_result", Math.round(performance.now() - batchStart), {
+					ok: false,
+					itemCount: pendingItems.length
+				});
+				log$1.error("sync.batch_exception", err, { exhausted });
 				this.addLog(exhausted > 0 ? `Sync batch patch failed (${exhausted} item(s) reached auto-retry limit of ${SyncManager.MAX_AUTO_RETRIES}): ${errMsg}` : `Sync batch patch failed: ${errMsg}`, "error");
 				this._status = "error";
 				break;
@@ -16054,7 +18737,7 @@ var syncManager = new class SyncManager {
 //#endregion
 //#region src/lib/components/GoalProgressBar.svelte
 var root_2$10 = /* @__PURE__ */ from_html(`<div></div>`);
-var root_1$15 = /* @__PURE__ */ from_html(`<div class="ynab-new-budget-bar-v2-section ynab-new-budget-bar-v2-section-funded h-full"></div>`);
+var root_1$17 = /* @__PURE__ */ from_html(`<div class="ynab-new-budget-bar-v2-section ynab-new-budget-bar-v2-section-funded h-full"></div>`);
 var root_4$9 = /* @__PURE__ */ from_html(`<span> </span>`);
 var root_6$10 = /* @__PURE__ */ from_html(`<strong> </strong>`);
 var root_7$8 = /* @__PURE__ */ from_html(`<span> </span>`);
@@ -16070,10 +18753,10 @@ var root_16$4 = /* @__PURE__ */ from_html(`<strong class="font-bold text-[var(--
 var root_17$3 = /* @__PURE__ */ from_html(`<span> </span>`);
 var root_18$3 = /* @__PURE__ */ from_html(`<div class="mt-0.5 text-[9px] text-[var(--ynab-color-text-secondary)] opacity-80"> </div>`);
 var root_15$3 = /* @__PURE__ */ from_html(`<div class="mt-1.5 border-t border-[var(--ynab-border-default)] pt-1.5 text-[10px] leading-normal font-semibold text-[var(--ynab-color-text-secondary)]"><div><span> </span><!><!></div> <!></div>`);
-var root_19$2 = /* @__PURE__ */ from_html(`<div class="absolute bottom-full left-1/2 -translate-x-1/2 border-4 border-transparent border-b-ynab-bg-popover/95"></div> <div class="absolute bottom-full left-1/2 -z-10 mb-[1px] -translate-x-1/2 border-4 border-transparent border-b-[var(--ynab-border-default)]"></div>`, 1);
+var root_19$3 = /* @__PURE__ */ from_html(`<div class="absolute bottom-full left-1/2 -translate-x-1/2 border-4 border-transparent border-b-ynab-bg-popover/95"></div> <div class="absolute bottom-full left-1/2 -z-10 mb-[1px] -translate-x-1/2 border-4 border-transparent border-b-[var(--ynab-border-default)]"></div>`, 1);
 var root_20$1 = /* @__PURE__ */ from_html(`<div class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-ynab-bg-popover/95"></div> <div class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent border-t-[var(--ynab-border-default)]"></div>`, 1);
 var root_3$10 = /* @__PURE__ */ from_html(`<div role="tooltip"><div class="flex items-center justify-between text-[9px] font-extrabold tracking-widest text-[var(--ynab-color-text-secondary)] uppercase"><span>Category Status</span> <!></div> <!> <!> <!> <!></div>`);
-var root$15 = /* @__PURE__ */ from_html(`<div class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px] focus-visible:z-50 focus-visible:h-[5.5px] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"><figure class="ynab-new-budget-bar-v2 is-visuals-refresh h-full" role="group"></figure> <!></div>`);
+var root$14 = /* @__PURE__ */ from_html(`<div class="group/tbar absolute bottom-0 left-0 z-[15] h-[3px] cursor-help overflow-visible transition-[height] duration-150 ease-out hover:z-50 hover:h-[5.5px] focus-visible:z-50 focus-visible:h-[5.5px] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"><figure class="ynab-new-budget-bar-v2 is-visuals-refresh h-full" role="group"></figure> <!></div>`);
 function GoalProgressBar($$anchor, $$props) {
 	push($$props, true);
 	const effectiveGoalType = /* @__PURE__ */ user_derived(() => $$props.isSnoozed ? "NONE" : $$props.tStatus.goal_type);
@@ -16496,10 +19179,10 @@ function GoalProgressBar($$anchor, $$props) {
 			set(isHovered, false);
 		}
 	}
-	var div = root$15();
+	var div = root$14();
 	var figure = child(div);
 	each(figure, 21, () => get(sections), index, ($$anchor, section) => {
-		var div_1 = root_1$15();
+		var div_1 = root_1$17();
 		each(div_1, 23, () => get(section).segments, (seg, segIdx) => seg.cls + "_" + segIdx, ($$anchor, seg) => {
 			var div_2 = root_2$10();
 			template_effect(() => {
@@ -16695,7 +19378,7 @@ function GoalProgressBar($$anchor, $$props) {
 		});
 		var node_16 = sibling(node_12, 2);
 		var consequent_15 = ($$anchor) => {
-			var fragment = root_19$2();
+			var fragment = root_19$3();
 			next(2);
 			append($$anchor, fragment);
 		};
@@ -16720,7 +19403,7 @@ function GoalProgressBar($$anchor, $$props) {
 	template_effect(() => {
 		set_attribute(div, "tabindex", get(shouldShowTooltip) ? 0 : void 0);
 		set_attribute(div, "aria-label", get(shouldShowTooltip) ? "Category target progress" : void 0);
-		set_style(div, `width: ${$$props.width ?? ""}px;`);
+		set_style(div, $$props.width !== void 0 ? `width: ${$$props.width}px;` : "width: var(--ap-month-width, 350px);");
 	});
 	event("mouseenter", div, showTooltip);
 	event("mouseleave", div, () => set(isHovered, false));
@@ -16736,473 +19419,11 @@ delegate([
 	"keydown"
 ]);
 //#endregion
-//#region node_modules/@lucide/svelte/dist/defaultAttributes.js
-/**
-* @file
-* @license @lucide/svelte v1.16.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var defaultAttributes = {
-	xmlns: "http://www.w3.org/2000/svg",
-	width: 24,
-	height: 24,
-	viewBox: "0 0 24 24",
-	fill: "none",
-	stroke: "currentColor",
-	"stroke-width": 2,
-	"stroke-linecap": "round",
-	"stroke-linejoin": "round"
-};
-//#endregion
-//#region node_modules/@lucide/svelte/dist/utils/hasA11yProp.js
-/**
-* @file
-* @license @lucide/svelte v1.16.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-/**
-* Check if a component has an accessibility prop
-*
-* @param {object} props
-* @returns {boolean} Whether the component has an accessibility prop
-*/
-var hasA11yProp = (props) => {
-	for (const prop in props) if (prop.startsWith("aria-") || prop === "role" || prop === "title") return true;
-	return false;
-};
-//#endregion
-//#region node_modules/@lucide/svelte/dist/context.js
-/**
-* @file
-* @license @lucide/svelte v1.16.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var LucideContext = Symbol("lucide-context");
-var getLucideContext = () => getContext(LucideContext);
-//#endregion
-//#region node_modules/@lucide/svelte/dist/Icon.svelte
-var root$14 = /* @__PURE__ */ from_svg(`<svg><!><!></svg>`);
-function Icon($$anchor, $$props) {
-	push($$props, true);
-	const globalProps = getLucideContext() ?? {};
-	const color = prop($$props, "color", 19, () => globalProps.color ?? "currentColor"), size = prop($$props, "size", 19, () => globalProps.size ?? 24), strokeWidth = prop($$props, "strokeWidth", 19, () => globalProps.strokeWidth ?? 2), absoluteStrokeWidth = prop($$props, "absoluteStrokeWidth", 19, () => globalProps.absoluteStrokeWidth ?? false), iconNode = prop($$props, "iconNode", 19, () => []), props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy",
-		"name",
-		"color",
-		"size",
-		"strokeWidth",
-		"absoluteStrokeWidth",
-		"iconNode",
-		"children"
-	]);
-	const calculatedStrokeWidth = /* @__PURE__ */ user_derived(() => absoluteStrokeWidth() ? Number(strokeWidth()) * 24 / Number(size()) : strokeWidth());
-	var svg = root$14();
-	attribute_effect(svg, ($0) => ({
-		...defaultAttributes,
-		...$0,
-		...props,
-		width: size(),
-		height: size(),
-		stroke: color(),
-		"stroke-width": get(calculatedStrokeWidth),
-		class: [
-			"lucide-icon lucide",
-			globalProps.class,
-			$$props.name && `lucide-${$$props.name}`,
-			$$props.class
-		]
-	}), [() => !$$props.children && !hasA11yProp(props) && { "aria-hidden": "true" }]);
-	var node = child(svg);
-	each(node, 17, iconNode, index, ($$anchor, $$item) => {
-		var $$array = /* @__PURE__ */ user_derived(() => to_array(get($$item), 2));
-		let tag = () => get($$array)[0];
-		let attrs = () => get($$array)[1];
-		var fragment = comment();
-		element(first_child(fragment), tag, true, ($$element, $$anchor) => {
-			attribute_effect($$element, () => ({ ...attrs() }));
-		});
-		append($$anchor, fragment);
-	});
-	snippet(sibling(node), () => $$props.children ?? noop);
-	reset(svg);
-	append($$anchor, svg);
-	pop();
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/arrow-left.svelte
-function Arrow_left($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "m12 19-7-7 7-7" }], ["path", { "d": "M19 12H5" }]];
-	Icon($$anchor, spread_props({ name: "arrow-left" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/arrow-right.svelte
-function Arrow_right($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "M5 12h14" }], ["path", { "d": "m12 5 7 7-7 7" }]];
-	Icon($$anchor, spread_props({ name: "arrow-right" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/calendar.svelte
-function Calendar($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [
-		["path", { "d": "M8 2v4" }],
-		["path", { "d": "M16 2v4" }],
-		["rect", {
-			"width": "18",
-			"height": "18",
-			"x": "3",
-			"y": "4",
-			"rx": "2"
-		}],
-		["path", { "d": "M3 10h18" }]
-	];
-	Icon($$anchor, spread_props({ name: "calendar" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/chevron-down.svelte
-function Chevron_down($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "m6 9 6 6 6-6" }]];
-	Icon($$anchor, spread_props({ name: "chevron-down" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/chevron-right.svelte
-function Chevron_right($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "m9 18 6-6-6-6" }]];
-	Icon($$anchor, spread_props({ name: "chevron-right" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/chevron-up.svelte
-function Chevron_up($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "m18 15-6-6-6 6" }]];
-	Icon($$anchor, spread_props({ name: "chevron-up" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/circle-check-big.svelte
-function Circle_check_big($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "M21.801 10A10 10 0 1 1 17 3.335" }], ["path", { "d": "m9 11 3 3L22 4" }]];
-	Icon($$anchor, spread_props({ name: "circle-check-big" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/circle-question-mark.svelte
-function Circle_question_mark($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [
-		["circle", {
-			"cx": "12",
-			"cy": "12",
-			"r": "10"
-		}],
-		["path", { "d": "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" }],
-		["path", { "d": "M12 17h.01" }]
-	];
-	Icon($$anchor, spread_props({ name: "circle-question-mark" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/file-text.svelte
-function File_text($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [
-		["path", { "d": "M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" }],
-		["path", { "d": "M14 2v5a1 1 0 0 0 1 1h5" }],
-		["path", { "d": "M10 9H8" }],
-		["path", { "d": "M16 13H8" }],
-		["path", { "d": "M16 17H8" }]
-	];
-	Icon($$anchor, spread_props({ name: "file-text" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/link.svelte
-function Link($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }], ["path", { "d": "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }]];
-	Icon($$anchor, spread_props({ name: "link" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/lock.svelte
-function Lock($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["rect", {
-		"width": "18",
-		"height": "11",
-		"x": "3",
-		"y": "11",
-		"rx": "2",
-		"ry": "2"
-	}], ["path", { "d": "M7 11V7a5 5 0 0 1 10 0v4" }]];
-	Icon($$anchor, spread_props({ name: "lock" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/refresh-cw.svelte
-function Refresh_cw($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [
-		["path", { "d": "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" }],
-		["path", { "d": "M21 3v5h-5" }],
-		["path", { "d": "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" }],
-		["path", { "d": "M8 16H3v5" }]
-	];
-	Icon($$anchor, spread_props({ name: "refresh-cw" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/search.svelte
-function Search($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "m21 21-4.34-4.34" }], ["circle", {
-		"cx": "11",
-		"cy": "11",
-		"r": "8"
-	}]];
-	Icon($$anchor, spread_props({ name: "search" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/settings.svelte
-function Settings($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" }], ["circle", {
-		"cx": "12",
-		"cy": "12",
-		"r": "3"
-	}]];
-	Icon($$anchor, spread_props({ name: "settings" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/sparkles.svelte
-function Sparkles($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [
-		["path", { "d": "M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z" }],
-		["path", { "d": "M20 2v4" }],
-		["path", { "d": "M22 4h-4" }],
-		["circle", {
-			"cx": "4",
-			"cy": "20",
-			"r": "2"
-		}]
-	];
-	Icon($$anchor, spread_props({ name: "sparkles" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/target.svelte
-function Target($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [
-		["circle", {
-			"cx": "12",
-			"cy": "12",
-			"r": "10"
-		}],
-		["circle", {
-			"cx": "12",
-			"cy": "12",
-			"r": "6"
-		}],
-		["circle", {
-			"cx": "12",
-			"cy": "12",
-			"r": "2"
-		}]
-	];
-	Icon($$anchor, spread_props({ name: "target" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/triangle-alert.svelte
-function Triangle_alert($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [
-		["path", { "d": "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" }],
-		["path", { "d": "M12 9v4" }],
-		["path", { "d": "M12 17h.01" }]
-	];
-	Icon($$anchor, spread_props({ name: "triangle-alert" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/unlink.svelte
-function Unlink($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [
-		["path", { "d": "m18.84 12.25 1.72-1.71h-.02a5.004 5.004 0 0 0-.12-7.07 5.006 5.006 0 0 0-6.95 0l-1.72 1.71" }],
-		["path", { "d": "m5.17 11.75-1.71 1.71a5.004 5.004 0 0 0 .12 7.07 5.006 5.006 0 0 0 6.95 0l1.71-1.71" }],
-		["line", {
-			"x1": "8",
-			"x2": "8",
-			"y1": "2",
-			"y2": "5"
-		}],
-		["line", {
-			"x1": "2",
-			"x2": "5",
-			"y1": "8",
-			"y2": "8"
-		}],
-		["line", {
-			"x1": "16",
-			"x2": "16",
-			"y1": "19",
-			"y2": "22"
-		}],
-		["line", {
-			"x1": "19",
-			"x2": "22",
-			"y1": "16",
-			"y2": "16"
-		}]
-	];
-	Icon($$anchor, spread_props({ name: "unlink" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/x.svelte
-function X($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "M18 6 6 18" }], ["path", { "d": "m6 6 12 12" }]];
-	Icon($$anchor, spread_props({ name: "x" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
-//#region node_modules/@lucide/svelte/dist/icons/zap.svelte
-function Zap($$anchor, $$props) {
-	let props = /* @__PURE__ */ rest_props($$props, [
-		"$$slots",
-		"$$events",
-		"$$legacy"
-	]);
-	const iconNode = [["path", { "d": "M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" }]];
-	Icon($$anchor, spread_props({ name: "zap" }, () => props, { get iconNode() {
-		return iconNode;
-	} }));
-}
-//#endregion
 //#region src/lib/components/BudgetCell.svelte
-var root_1$14 = /* @__PURE__ */ from_html(`<div class="flex h-[13px] w-[13px] items-center justify-center"><span class="inline-flex items-center justify-center" title="This category is managed at the group level."><!></span></div>`);
+var root_1$16 = /* @__PURE__ */ from_html(`<div class="flex h-[13px] w-[13px] items-center justify-center"><span class="inline-flex items-center justify-center" title="This category is managed at the group level."><!></span></div>`);
 var root_2$9 = /* @__PURE__ */ from_html(`<button class="ynab-checkbox ynab-checkbox-button" role="checkbox" type="button" title="Select category"><svg width="13" height="13"><use href="#icon_sprite_check"></use></svg></button>`);
 var root_3$9 = /* @__PURE__ */ from_html(`<div class="animate-in fade-in slide-in-from-bottom-2 pointer-events-auto absolute bottom-full left-1/2 z-30 mb-3.5 flex w-64 -translate-x-1/2 flex-col space-y-2 rounded-xl border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-4 font-sans text-[var(--ynab-color-text-primary)] shadow-lg transition-all duration-150 select-none"><div class="flex items-center justify-between"><span class="text-[9px] font-extrabold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Calculator</span></div> <div class="max-w-full truncate py-0.5 text-left font-mono text-xs text-[var(--ynab-color-text-secondary)] tabular-nums"> </div> <div class="flex items-center justify-between border-t border-[var(--ynab-border-default)] pt-2"><span class="text-xs font-semibold text-[var(--ynab-color-text-secondary)]">=</span> <span class="font-mono text-sm font-bold text-[var(--ynab-color-text-primary)] tabular-nums"> </span></div> <div class="flex justify-end gap-2 border-t border-[var(--ynab-border-default)] pt-2" style="pointer-events: auto;"><button type="button" class="ynab-button secondary cursor-pointer">Cancel</button> <button type="button" class="ynab-button primary cursor-pointer">Save</button></div> <div class="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent" style="border-top-color: var(--ynab-color-surface);"></div> <div class="absolute top-full left-1/2 -z-10 mt-[1px] -translate-x-1/2 border-4 border-transparent" style="border-top-color: var(--ynab-border-default);"></div></div>`);
-var root$13 = /* @__PURE__ */ from_html(`<td><div class="flex w-full min-w-[110px] items-center"><div class="budget-table-cell-checkbox mr-1.5 flex-shrink-0"><!></div> <div class="budget-table-cell-budgeted flex-1"><div><div class="input-wrapper relative w-full rounded border border-transparent hover:border-[color:var(--inputBorderActive)]"><input type="text" placeholder="0.00"/> <button type="button" tabindex="-1"> </button></div> <!></div></div> <!></div></td>`);
+var root$13 = /* @__PURE__ */ from_html(`<td><div class="flex w-full min-w-[110px] items-center"><div class="budget-table-cell-checkbox mr-1.5 flex-shrink-0"><!></div> <div class="budget-table-cell-budgeted flex-1"><div><div><input type="text" placeholder="0.00"/> <button type="button" tabindex="-1"> </button></div> <!></div></div> <!></div></td>`);
 function BudgetCell($$anchor, $$props) {
 	push($$props, true);
 	let disabled = prop($$props, "disabled", 3, false), currentExpression = prop($$props, "currentExpression", 3, ""), isMathModeActive = prop($$props, "isMathModeActive", 3, false), liveCalculationResult = prop($$props, "liveCalculationResult", 3, null);
@@ -17228,7 +19449,7 @@ function BudgetCell($$anchor, $$props) {
 	var div_1 = child(div);
 	var node = child(div_1);
 	var consequent = ($$anchor) => {
-		var div_2 = root_1$14();
+		var div_2 = root_1$16();
 		var span = child(div_2);
 		Lock(child(span), {
 			class: "h-3 w-3 text-[var(--ynab-color-text-secondary)]",
@@ -17316,6 +19537,7 @@ function BudgetCell($$anchor, $$props) {
 	template_effect(($0, $1) => {
 		set_class(td, 1, `group/cell relative px-1.5 py-1.5 align-middle ${(get(isSelected) ? "bg-[color-mix(in_srgb,var(--ynab-color-accent)_4%,transparent)]" : $$props.bgClass) ?? ""} ${$$props.hoverClass ?? ""} border-standard-b cursor-pointer transition-colors duration-200 ease-out has-[.group\\/tbar:hover]:z-50`);
 		set_class(div_4, 1, `ynab-new-currency-input w-full ${disabled() ? "is-disabled" : ""}`);
+		set_class(div_5, 1, `input-wrapper relative w-full rounded border border-transparent transition-colors duration-150 ${disabled() ? "" : "focus-within:bg-[var(--inputBackground,var(--ynab-color-surface))] hover:border-[color:var(--inputBorderActive)] hover:bg-[var(--inputBackground,var(--ynab-color-surface))]"} ${get(isEditingThis) ? "bg-[var(--inputBackground,var(--ynab-color-surface))]" : ""}`);
 		set_value(input, $0);
 		set_attribute(input, "data-category-id", $$props.categoryId);
 		set_attribute(input, "data-month", $$props.month);
@@ -17384,7 +19606,7 @@ delegate([
 ]);
 //#endregion
 //#region src/lib/components/RecentMovesModal.svelte
-var root_1$13 = /* @__PURE__ */ from_html(`<option> </option>`);
+var root_1$15 = /* @__PURE__ */ from_html(`<option> </option>`);
 var root_2$8 = /* @__PURE__ */ from_html(`<div class="flex flex-col items-center justify-center gap-2 py-12 text-[var(--ynab-color-text-secondary)]"><div class="h-5 w-5 animate-spin rounded-full border-2 border-[var(--ynab-color-accent)] border-t-transparent"></div> <div class="text-xs">Loading budget movements...</div></div>`);
 var root_3$8 = /* @__PURE__ */ from_html(`<div class="p-4 py-12 text-center text-xs text-[var(--ynab-color-negative)]"> </div>`);
 var root_4$8 = /* @__PURE__ */ from_html(`<div class="py-16 text-center text-xs text-[var(--ynab-color-text-secondary)]">No recent money movements found matching filters.</div>`);
@@ -17397,6 +19619,7 @@ var root_6$9 = /* @__PURE__ */ from_html(`<div class="recent-moves-day-section-r
 var root$12 = /* @__PURE__ */ from_html(`<div class="custom-modal-overlay svelte-1o7kzb4" role="presentation"><div class="custom-modal svelte-1o7kzb4" role="dialog" aria-modal="true" aria-labelledby="recent-moves-modal-title" tabindex="-1"><div class="modal-content"><div class="recent-moves-refreshed"><div class="recent-moves-header"><div><h2 id="recent-moves-modal-title">Recent Moves</h2> <div class="recent-moves-member-filter-wrapper"><select name="recent-moves-member-filter" aria-label="Filter recent moves by member" class="recent-moves-member-filter ghost-button primary"><option>Everyone</option><!></select> <svg class="ynab-new-icon recent-moves-member-filter-icon" width="8" height="8"><use href="#icon_sprite_caret_down"></use></svg></div></div> <div class="segmented-control textOnlyOption refreshed-recent-moves-filter-options" role="tablist"><button role="tab" tabindex="0" type="button">All</button> <button role="tab" tabindex="0" type="button">Moved</button> <button role="tab" tabindex="0" type="button">Assigned</button></div></div> <div id="js-recent-moves-day-sections"><!></div></div></div></div></div>`);
 function RecentMovesModal($$anchor, $$props) {
 	push($$props, true);
+	const log = createLogger("RecentMovesModal");
 	let loading = /* @__PURE__ */ state(true);
 	let error = /* @__PURE__ */ state("");
 	let rawMovements = /* @__PURE__ */ state(proxy([]));
@@ -17431,7 +19654,7 @@ function RecentMovesModal($$anchor, $$props) {
 			});
 			set(categoryNameMap, maps, true);
 		} catch (e) {
-			console.error("[RecentMovesModal] Error loading category names:", e);
+			log.error("recent_moves.load_categories_failed", e);
 		}
 	}
 	onMount(() => {
@@ -17622,7 +19845,7 @@ function RecentMovesModal($$anchor, $$props) {
 			}
 			$$props.onClose();
 		} catch (e) {
-			console.error("[RecentMovesModal] Error reverting money movement:", e);
+			log.error("recent_moves.revert_failed", e);
 		} finally {
 			set(isReverting, false);
 		}
@@ -17641,7 +19864,7 @@ function RecentMovesModal($$anchor, $$props) {
 		var $$array = /* @__PURE__ */ user_derived(() => to_array(get($$item), 2));
 		let id = () => get($$array)[0];
 		let member = () => get($$array)[1];
-		var option_1 = root_1$13();
+		var option_1 = root_1$15();
 		var text = child(option_1, true);
 		reset(option_1);
 		var option_1_value = {};
@@ -17840,12 +20063,13 @@ var root_2$7 = /* @__PURE__ */ from_html(`<li class="user-data section-item" rol
 var root_4$7 = /* @__PURE__ */ from_html(`<li class="user-data" role="option"><div><div class="category-item-container"><div class="category-name truncate"> </div> <div class="category-available"><span> </span></div></div></div></li>`);
 var root_3$7 = /* @__PURE__ */ from_html(`<li class="user-data section-item" role="presentation"> </li> <!>`, 1);
 var root_5$6 = /* @__PURE__ */ from_html(`<li class="dropdown-empty-message">No matching categories</li>`);
-var root_1$12 = /* @__PURE__ */ from_html(`<div id="move-money-categories-menu" class="dropdown-modal" role="listbox"><div class="dropdown-modal-header">Plan Categories</div> <div class="dropdown-modal-body"><ul class="dropdown-list"><!> <!> <!></ul></div></div>`);
+var root_1$14 = /* @__PURE__ */ from_html(`<div id="move-money-categories-menu" class="dropdown-modal" role="listbox"><div class="dropdown-modal-header">Plan Categories</div> <div class="dropdown-modal-body"><ul class="dropdown-list"><!> <!> <!></ul></div></div>`);
 var root_6$8 = /* @__PURE__ */ from_svg(`<svg class="modal-arrow arrow-top" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z" fill="currentColor"></path></svg>`);
 var root_7$6 = /* @__PURE__ */ from_svg(`<svg class="modal-arrow arrow-bottom" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z" fill="currentColor"></path></svg>`);
 var root$11 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u modal-popup modal-budget modal-budget-move-money" role="presentation" style="pointer-events: auto;"><div class="modal" role="dialog" aria-modal="true" tabindex="-1"><form class="modal-content"><div class="move-header-row"><label for="move-money-amount-input" title="Move money between categories">Move</label> <div class="move-direction-toggle" role="group" aria-label="Transfer Direction"><button type="button">To...</button> <button type="button">From...</button></div></div> <div class="ynab-new-currency-input is-editing move-money-amount legacy-currency-input"><div class="input-wrapper"><input id="move-money-amount-input" class="ember-text-field ember-view" placeholder="enter an amount" type="text" autocomplete="off"/></div></div> <label for="move-money-category-input"> </label> <div class="dropdown-container categories-dropdown-container"><div class="dropdown-textbox-container"><input id="move-money-category-input" class="ember-text-field ember-view query user-data" autocomplete="off" role="combobox" aria-controls="move-money-categories-menu" type="text" placeholder=""/> <button type="button" class="dropdown-textbox-button" aria-label="Toggle category list" title="Toggle category list" tabindex="-1"><svg class="ynab-new-icon dropdown-textbox-icon" width="10" height="10" viewBox="0 0 10 10"><path d="M 1 3.5 L 5 7.5 L 9 3.5 Z" fill="currentColor"></path></svg></button></div> <!></div> <div class="modal-actions"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button primary" type="submit">OK</button></div></form> <!></div></div>`);
 function MoveMoneyModal($$anchor, $$props) {
 	push($$props, true);
+	const log = createLogger("MoveMoneyModal");
 	let direction = /* @__PURE__ */ state("to");
 	let amountInput = /* @__PURE__ */ state("");
 	let selectedTargetId = /* @__PURE__ */ state(null);
@@ -18000,7 +20224,7 @@ function MoveMoneyModal($$anchor, $$props) {
 			}
 			$$props.onClose();
 		} catch (e) {
-			console.error("[MoveMoneyModal] Error moving money:", e);
+			log.error("move_money.failed", e);
 		} finally {
 			set(isSubmitting, false);
 		}
@@ -18102,7 +20326,7 @@ function MoveMoneyModal($$anchor, $$props) {
 	reset(div_7);
 	var node = sibling(div_7, 2);
 	var consequent_2 = ($$anchor) => {
-		var div_8 = root_1$12();
+		var div_8 = root_1$14();
 		var div_9 = sibling(child(div_8), 2);
 		var ul = child(div_9);
 		var node_1 = child(ul);
@@ -18286,7 +20510,7 @@ delegate([
 ]);
 //#endregion
 //#region src/lib/components/EditCategoryModal.svelte
-var root_1$11 = /* @__PURE__ */ from_html(`<div class="delete-confirm-banner svelte-1ipreyx" role="alert"><p class="delete-confirm-title svelte-1ipreyx"> </p> <p class="delete-confirm-message svelte-1ipreyx"><!></p></div> <div class="modal-actions modal-actions-confirm svelte-1ipreyx"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button destructive button-delete" type="button">Confirm Delete</button></div>`, 1);
+var root_1$13 = /* @__PURE__ */ from_html(`<div class="delete-confirm-banner svelte-1ipreyx" role="alert"><p class="delete-confirm-title svelte-1ipreyx"> </p> <p class="delete-confirm-message svelte-1ipreyx"><!></p></div> <div class="modal-actions modal-actions-confirm svelte-1ipreyx"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button destructive button-delete" type="button">Confirm Delete</button></div>`, 1);
 var root_5$5 = /* @__PURE__ */ from_html(`<button class="ynab-button secondary button-unhide" type="button">Unhide</button>`);
 var root_6$7 = /* @__PURE__ */ from_html(`<button class="ynab-button secondary button-hide" type="button">Hide</button>`);
 var root_4$6 = /* @__PURE__ */ from_html(`<div class="modal-actions svelte-1ipreyx"><div class="modal-actions-left svelte-1ipreyx"><!> <button class="ynab-button destructive button-delete" type="button">Delete</button></div> <div class="modal-actions-right svelte-1ipreyx"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button primary" type="button">OK</button></div></div>`);
@@ -18295,6 +20519,7 @@ var root_8$5 = /* @__PURE__ */ from_svg(`<path d="M 0 0 L 50 100 L 100 0 L 0 0 Z
 var root$10 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u modal-popup modal-budget-edit-category svelte-1ipreyx" role="presentation" style="pointer-events: auto;"><div class="modal" role="dialog" aria-modal="true" tabindex="-1"><form class="modal-content"><div class="fieldset"><div class="field-with-error"><div><input class="modal-budget-edit-category-name user-data js-focus-on-start svelte-1ipreyx" autocomplete="off"/></div></div></div></form> <!> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><!></svg></div></div>`);
 function EditCategoryModal($$anchor, $$props) {
 	push($$props, true);
+	const log = createLogger("EditCategoryModal");
 	let isGroup = prop($$props, "isGroup", 3, false), isHidden = prop($$props, "isHidden", 3, false);
 	let nameInput = /* @__PURE__ */ state(proxy(untrack(() => $$props.categoryName)));
 	let isSubmitting = /* @__PURE__ */ state(false);
@@ -18357,20 +20582,20 @@ function EditCategoryModal($$anchor, $$props) {
 		if (!trimmed) return;
 		set(isSubmitting, true);
 		$$props.onClose();
-		if (trimmed !== $$props.categoryName) (isGroup() ? syncManager.renameCategoryGroup($$props.categoryId, trimmed) : syncManager.renameCategory($$props.categoryId, trimmed)).then(() => $$props.onRenamed?.($$props.categoryId, trimmed)).catch((err) => console.error("[EditCategoryModal] Error renaming category/group:", err)).finally(() => set(isSubmitting, false));
+		if (trimmed !== $$props.categoryName) (isGroup() ? syncManager.renameCategoryGroup($$props.categoryId, trimmed) : syncManager.renameCategory($$props.categoryId, trimmed)).then(() => $$props.onRenamed?.($$props.categoryId, trimmed)).catch((err) => log.error("category.rename_failed", err, { isGroup: isGroup() })).finally(() => set(isSubmitting, false));
 		else set(isSubmitting, false);
 	}
 	function handleHide() {
 		if (get(isSubmitting)) return;
 		set(isSubmitting, true);
 		$$props.onClose();
-		(isGroup() ? syncManager.hideCategoryGroup($$props.categoryId) : syncManager.hideCategory($$props.categoryId)).then(() => $$props.onHidden?.($$props.categoryId)).catch((err) => console.error("[EditCategoryModal] Error hiding category/group:", err)).finally(() => set(isSubmitting, false));
+		(isGroup() ? syncManager.hideCategoryGroup($$props.categoryId) : syncManager.hideCategory($$props.categoryId)).then(() => $$props.onHidden?.($$props.categoryId)).catch((err) => log.error("category.hide_failed", err, { isGroup: isGroup() })).finally(() => set(isSubmitting, false));
 	}
 	function handleUnhide() {
 		if (get(isSubmitting)) return;
 		set(isSubmitting, true);
 		$$props.onClose();
-		(isGroup() ? syncManager.unhideCategoryGroup($$props.categoryId) : syncManager.unhideCategory($$props.categoryId)).then(() => $$props.onUnhidden?.($$props.categoryId)).catch((err) => console.error("[EditCategoryModal] Error unhiding category/group:", err)).finally(() => set(isSubmitting, false));
+		(isGroup() ? syncManager.unhideCategoryGroup($$props.categoryId) : syncManager.unhideCategory($$props.categoryId)).then(() => $$props.onUnhidden?.($$props.categoryId)).catch((err) => log.error("category.unhide_failed", err, { isGroup: isGroup() })).finally(() => set(isSubmitting, false));
 	}
 	function requestDelete() {
 		if (get(isSubmitting)) return;
@@ -18386,7 +20611,7 @@ function EditCategoryModal($$anchor, $$props) {
 		if (get(isSubmitting)) return;
 		set(isSubmitting, true);
 		$$props.onClose();
-		(isGroup() ? syncManager.deleteCategoryGroup($$props.categoryId) : syncManager.deleteCategory($$props.categoryId)).then(() => $$props.onDeleted?.($$props.categoryId)).catch((err) => console.error("[EditCategoryModal] Error deleting category/group:", err)).finally(() => set(isSubmitting, false));
+		(isGroup() ? syncManager.deleteCategoryGroup($$props.categoryId) : syncManager.deleteCategory($$props.categoryId)).then(() => $$props.onDeleted?.($$props.categoryId)).catch((err) => log.error("category.delete_failed", err, { isGroup: isGroup() })).finally(() => set(isSubmitting, false));
 	}
 	function handleKeyDown(e) {
 		if (e.key === "Escape") {
@@ -18422,7 +20647,7 @@ function EditCategoryModal($$anchor, $$props) {
 	reset(form);
 	var node = sibling(form, 2);
 	var consequent_1 = ($$anchor) => {
-		var fragment = root_1$11();
+		var fragment = root_1$13();
 		var div_5 = first_child(fragment);
 		var p = child(div_5);
 		var text$2 = child(p);
@@ -18545,11 +20770,12 @@ function EditCategoryModal($$anchor, $$props) {
 delegate(["click", "keydown"]);
 //#endregion
 //#region src/lib/components/AddCategoryModal.svelte
-var root_1$10 = /* @__PURE__ */ from_svg(`<path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path>`);
+var root_1$12 = /* @__PURE__ */ from_svg(`<path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path>`);
 var root_2$6 = /* @__PURE__ */ from_svg(`<path d="M 0 0 L 50 100 L 100 0 L 0 0 Z"></path>`);
 var root$9 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u modal-popup modal-add-sub-category svelte-vkcid0" role="presentation" style="pointer-events: auto;"><div class="modal svelte-vkcid0" role="dialog" aria-modal="true" aria-label="Add category" tabindex="-1"><form class="modal-content"><div class="fieldset"><div class="field-with-error"><div><input aria-label="Category name" placeholder="New Category" class="modal-budget-edit-category-name user-data js-focus-on-start svelte-vkcid0" autocomplete="off"/></div></div></div></form> <div class="modal-actions svelte-vkcid0"><div class="modal-actions-right svelte-vkcid0"><button class="ynab-button secondary button-cancel" type="button">Cancel</button> <button class="ynab-button primary" type="button">OK</button></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><!></svg></div></div>`);
 function AddCategoryModal($$anchor, $$props) {
 	push($$props, true);
+	const log = createLogger("AddCategoryModal");
 	let nameInput = /* @__PURE__ */ state("New Category");
 	let isSubmitting = /* @__PURE__ */ state(false);
 	let modalHeight = /* @__PURE__ */ state(0);
@@ -18612,7 +20838,7 @@ function AddCategoryModal($$anchor, $$props) {
 		syncManager.createCategory($$props.groupId, trimmed).then((createdCat) => {
 			$$props.onCreated?.(createdCat);
 		}).catch((err) => {
-			console.error("[AddCategoryModal] Error creating category:", err);
+			log.error("category.create_failed", err);
 		}).finally(() => {
 			set(isSubmitting, false);
 		});
@@ -18657,7 +20883,7 @@ function AddCategoryModal($$anchor, $$props) {
 	var svg = sibling(div_5, 2);
 	var node = child(svg);
 	var consequent = ($$anchor) => {
-		append($$anchor, root_1$10());
+		append($$anchor, root_1$12());
 	};
 	var alternate = ($$anchor) => {
 		append($$anchor, root_2$6());
@@ -18732,7 +20958,7 @@ function handleModalTableWheel(e) {
 }
 //#endregion
 //#region src/lib/components/ActivityModal.svelte
-var root_1$9 = /* @__PURE__ */ from_html(`<div class="flex animate-pulse flex-col items-center justify-center py-12 text-center select-none"><!> <p class="text-xs font-semibold text-[color:var(--labelSecondary)]">Loading transactions...</p></div>`);
+var root_1$11 = /* @__PURE__ */ from_html(`<div class="flex animate-pulse flex-col items-center justify-center py-12 text-center select-none"><!> <p class="text-xs font-semibold text-[color:var(--labelSecondary)]">Loading transactions...</p></div>`);
 var root_2$5 = /* @__PURE__ */ from_html(`<div class="flex flex-col items-center justify-center py-8 text-center select-none"><!> <p class="text-sm font-semibold text-[color:var(--labelSecondary)]">No Activity This Month</p></div>`);
 var root_4$5 = /* @__PURE__ */ from_html(`<tr><td class="ynab-table-col user-data account-column"> </td><td class="ynab-table-col user-data date-column"> </td><td class="ynab-table-col user-data"> </td><td class="ynab-table-col user-data"> </td><td> </td></tr>`);
 var root_3$6 = /* @__PURE__ */ from_html(`<div class="ynab-table-wrapper"><table class="ynab-table ynab-table-5-col"><colgroup><col style="width: 20%;"/><col style="width: 20%;"/><col style="width: 20%;"/><col style="width: 20%;"/><col style="width: 20%;"/></colgroup><thead class="ynab-table-head"><tr class="ynab-table-row"><th class="ynab-table-col user-data">Account</th><th class="ynab-table-col user-data is-sorting">Date</th><th class="ynab-table-col user-data">Payee</th><th class="ynab-table-col user-data">Memo</th><th class="ynab-table-col user-data amount-column">Amount</th></tr></thead><tbody class="ynab-table-body"></tbody></table></div>`);
@@ -18750,7 +20976,7 @@ function ActivityModal($$anchor, $$props) {
 	reset(div_3);
 	var node = sibling(div_3, 2);
 	var consequent = ($$anchor) => {
-		var div_4 = root_1$9();
+		var div_4 = root_1$11();
 		Refresh_cw(child(div_4), { class: "mb-3 h-8 w-8 animate-spin text-[color:var(--labelSecondary)]" });
 		next(2);
 		reset(div_4);
@@ -18874,9 +21100,90 @@ function ActivityModal($$anchor, $$props) {
 delegate(["click", "keydown"]);
 //#endregion
 //#region src/lib/components/SettingsModal.svelte
-var root$7 = /* @__PURE__ */ from_html(`<div class="settings-modal-overlay" role="presentation"><div class="settings-modal-card flex w-full max-w-[420px] flex-col gap-5 rounded-2xl p-6" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" tabindex="-1"><div class="flex items-center justify-between border-b border-[var(--ynab-border-default)] pb-3"><span id="settings-modal-title" class="flex items-center gap-2 font-sans text-sm font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase"><!> <span>Advanced Plan Settings</span></span> <button type="button" aria-label="Close settings" class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]" style="min-width: unset; padding: 4px;"><!></button></div> <div class="flex flex-col gap-2"><span class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Ready to Assign Display</span> <div class="flex flex-col gap-2 select-none"><label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="both" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Both</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Ready to Assign & Rollover RTA cards</span></div></label> <label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="rta-only" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Only Ready to Assign</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Hides Rollover RTA card and popup details</span></div></label> <label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="rollover-only" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Only Rollover RTA</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Hides Ready to Assign card and popup details</span></div></label></div></div> <div class="flex flex-col gap-2"><span class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Activity List Options</span> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><label for="settings-scheduled-in-activity" class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]">Scheduled Transactions</label> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Include scheduled transactions in Activity</span></div> <label class="toggle-switch"><input id="settings-scheduled-in-activity" type="checkbox" aria-label="Include scheduled transactions in Activity"/> <span class="toggle-slider"></span></label></div> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><label for="settings-projection-horizon" class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Projection Horizon</label> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">How far to project future scheduled occurrences</span></div> <select id="settings-projection-horizon" class="rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-xs text-[var(--ynab-color-text-primary)] focus:border-[var(--ynab-color-accent)] focus:outline-none"><option>1 Month (Current Only)</option><option>2 Months</option><option>3 Months (Recommended)</option><option>6 Months</option><option>12 Months (1 Year)</option><option>Max Available</option></select></div></div> <div class="flex items-center justify-between pt-2 select-none"><a href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB#user-guide--documentation" target="_blank" rel="noreferrer" class="flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--ynab-color-accent)] transition hover:opacity-80"><!> <span>Help & Documentation</span></a> <span class="text-[11px] font-medium text-[var(--ynab-color-text-secondary)] tabular-nums"></span></div></div></div>`);
+var root_1$10 = /* @__PURE__ */ from_html(`<span class="font-medium text-[var(--ynab-color-accent)]"> </span>`);
+var root$7 = /* @__PURE__ */ from_html(`<div class="settings-modal-overlay" role="presentation"><div class="settings-modal-card flex max-h-[85vh] w-full max-w-[420px] flex-col gap-5 overflow-y-auto rounded-2xl p-6" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" tabindex="-1"><div class="flex items-center justify-between border-b border-[var(--ynab-border-default)] pb-3"><span id="settings-modal-title" class="flex items-center gap-2 font-sans text-sm font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase"><!> <span>Advanced Plan Settings</span></span> <button type="button" aria-label="Close settings" class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]" style="min-width: unset; padding: 4px;"><!></button></div> <div class="flex flex-col gap-2"><span class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Ready to Assign Display</span> <div class="flex flex-col gap-2 select-none"><label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="both" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Both</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Ready to Assign & Rollover RTA cards</span></div></label> <label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="rta-only" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Only Ready to Assign</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Hides Rollover RTA card and popup details</span></div></label> <label class="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 transition hover:border-[var(--ynab-color-accent)]"><input type="radio" name="rtaDisplay" value="rollover-only" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <div class="flex flex-col"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Display Only Rollover RTA</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Hides Ready to Assign card and popup details</span></div></label></div></div> <div class="flex flex-col gap-2"><span class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Activity List Options</span> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><label for="settings-scheduled-in-activity" class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]">Scheduled Transactions</label> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Include scheduled transactions in Activity</span></div> <label class="toggle-switch"><input id="settings-scheduled-in-activity" type="checkbox" aria-label="Include scheduled transactions in Activity"/> <span class="toggle-slider"></span></label></div> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><label for="settings-projection-horizon" class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Projection Horizon</label> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">How far to project future scheduled occurrences</span></div> <select id="settings-projection-horizon" class="rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-xs text-[var(--ynab-color-text-primary)] focus:border-[var(--ynab-color-accent)] focus:outline-none"><option>1 Month (Current Only)</option><option>2 Months</option><option>3 Months (Recommended)</option><option>6 Months</option><option>12 Months (1 Year)</option><option>Max Available</option></select></div></div> <div class="flex flex-col gap-2"><span class="text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Account Reconciliation</span> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><label for="settings-reconcile-indicator" class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]">Sidebar Reconcile Indicators</label> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Show green/amber dot for cleared, unreconciled accounts</span></div> <label class="toggle-switch"><input id="settings-reconcile-indicator" type="checkbox" aria-label="Sidebar Reconcile Indicators"/> <span class="toggle-slider"></span></label></div> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><label for="settings-bulk-reconcile" class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]">Bulk Reconcile Walkthrough</label> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Add All Accounts badge & sequential reconcile walkthrough</span></div> <label class="toggle-switch"><input id="settings-bulk-reconcile" type="checkbox" aria-label="Bulk Reconcile Walkthrough"/> <span class="toggle-slider"></span></label></div> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><label for="settings-reconcile-tracking" class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]">Include Tracking Accounts</label> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Show indicators & include tracking accounts in bulk reconcile</span></div> <label class="toggle-switch"><input id="settings-reconcile-tracking" type="checkbox" aria-label="Include Tracking Accounts"/> <span class="toggle-slider"></span></label></div></div> <div class="flex flex-col gap-2"><div class="flex items-center justify-between"><span class="flex items-center gap-1.5 text-[12px] font-bold tracking-wider text-[var(--ynab-color-text-secondary)] uppercase"><!> <span>Diagnostics & Telemetry</span></span> <span class="rounded-full border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] px-2 py-0.5 text-[10px] font-bold tabular-nums"> </span></div> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><label for="settings-debug-logging" class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]">Verbose Debug Logging</label> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Print detailed logs to browser DevTools console</span></div> <label class="toggle-switch"><input id="settings-debug-logging" type="checkbox" aria-label="Verbose Debug Logging"/> <span class="toggle-slider"></span></label></div> <div class="flex items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><label for="settings-telemetry-enabled" class="cursor-pointer text-xs font-bold text-[var(--ynab-color-text-primary)]">Developer Diagnostics (Local Only)</label> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Opt-in: buffer sanitized errors & perf metrics for local collector / JSON export</span></div> <label class="toggle-switch"><input id="settings-telemetry-enabled" type="checkbox" aria-label="Developer Diagnostics (Local Only)"/> <span class="toggle-slider"></span></label></div> <div class="flex flex-col gap-2 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex items-center justify-between text-[11px] text-[var(--ynab-color-text-secondary)] tabular-nums"><span>Buffered: <strong class="text-[var(--ynab-color-text-primary)]"> </strong> · Unsent: <strong class="text-[var(--ynab-color-text-primary)]"> </strong></span> <!></div> <div class="flex items-center gap-2"><button type="button" class="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-[11px] font-semibold text-[var(--ynab-color-text-primary)] transition hover:border-[var(--ynab-color-accent)] disabled:opacity-50"><!> <span>Flush Now</span></button> <button type="button" class="flex flex-1 cursor-pointer items-center justify-center gap-1 rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-[11px] font-semibold text-[var(--ynab-color-text-primary)] transition hover:border-[var(--ynab-color-accent)] disabled:opacity-50"><!> <span>Export JSON</span></button> <button type="button" class="flex cursor-pointer items-center justify-center gap-1 rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-[11px] font-semibold text-[var(--ynab-color-text-secondary)] transition hover:border-[var(--ynab-color-negative)] hover:text-[var(--ynab-color-negative)] disabled:opacity-50" aria-label="Clear telemetry buffer"><!> <span>Clear</span></button></div></div></div> <div class="flex items-center justify-between pt-2 select-none"><a href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB#user-guide--documentation" target="_blank" rel="noreferrer" class="flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--ynab-color-accent)] transition hover:opacity-80"><!> <span>Help & Documentation</span></a> <span class="text-[11px] font-medium text-[var(--ynab-color-text-secondary)] tabular-nums"></span></div></div></div>`);
 function SettingsModal($$anchor, $$props) {
 	push($$props, true);
+	let telemetryStatus = /* @__PURE__ */ state(null);
+	let busyAction = /* @__PURE__ */ state(null);
+	let actionNote = /* @__PURE__ */ state("");
+	async function refreshTelemetryStatus() {
+		set(telemetryStatus, await telemetryService.getStatus(), true);
+	}
+	user_effect(() => {
+		refreshTelemetryStatus();
+	});
+	async function handleFlushNow() {
+		set(busyAction, "flush");
+		set(actionNote, "");
+		try {
+			const res = await telemetryService.flushNow();
+			set(telemetryStatus, res.status, true);
+			set(actionNote, res.ok ? `Flushed ${res.sent} event(s)` : "Collector offline", true);
+		} finally {
+			set(busyAction, null);
+		}
+	}
+	async function handleExportJson() {
+		set(busyAction, "export");
+		set(actionNote, "");
+		try {
+			const events = await telemetryService.exportEvents();
+			const payload = JSON.stringify({
+				exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+				extVersion: "1.1.0",
+				count: events.length,
+				events
+			}, null, 2);
+			const blob = new Blob([payload], { type: "application/json" });
+			const url = URL.createObjectURL(blob);
+			const a = document.createElement("a");
+			const dateStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+			a.href = url;
+			a.download = `advanced-plan-telemetry-${dateStr}.json`;
+			document.body.appendChild(a);
+			a.click();
+			a.remove();
+			URL.revokeObjectURL(url);
+			set(actionNote, `Exported ${events.length} event(s)`);
+			await refreshTelemetryStatus();
+		} finally {
+			set(busyAction, null);
+		}
+	}
+	async function handleClearBuffer() {
+		set(busyAction, "clear");
+		set(actionNote, "");
+		try {
+			await telemetryService.clearBuffer();
+			await refreshTelemetryStatus();
+			set(actionNote, "Buffer cleared");
+		} finally {
+			set(busyAction, null);
+		}
+	}
+	const statusBadge = /* @__PURE__ */ user_derived(() => {
+		if (!settingsService.telemetryEnabled) return {
+			label: "Disabled",
+			color: "var(--ynab-color-text-secondary)"
+		};
+		if (!get(telemetryStatus) || get(telemetryStatus).lastFlushStatus === "idle") return {
+			label: "Ready",
+			color: "var(--ynab-color-accent)"
+		};
+		if (get(telemetryStatus).lastFlushStatus === "ok") return {
+			label: "Connected",
+			color: "var(--ynab-color-positive)"
+		};
+		if (get(telemetryStatus).lastFlushStatus === "disabled") return {
+			label: "Disabled",
+			color: "var(--ynab-color-text-secondary)"
+		};
+		return {
+			label: "Collector Offline",
+			color: "var(--ynab-color-warning)"
+		};
+	});
 	var div = root$7();
 	var div_1 = child(div);
 	var div_2 = child(div_1);
@@ -18935,13 +21242,98 @@ function SettingsModal($$anchor, $$props) {
 	reset(div_7);
 	reset(div_5);
 	var div_8 = sibling(div_5, 2);
-	var a = child(div_8);
-	Circle_question_mark(child(a), { class: "h-3.5 w-3.5" });
+	var div_9 = sibling(child(div_8), 2);
+	var label_4 = sibling(child(div_9), 2);
+	var input_4 = child(label_4);
+	remove_input_defaults(input_4);
 	next(2);
-	reset(a);
-	var span_1 = sibling(a, 2);
-	span_1.textContent = `v1.0.6`;
+	reset(label_4);
+	reset(div_9);
+	var div_10 = sibling(div_9, 2);
+	var label_5 = sibling(child(div_10), 2);
+	var input_5 = child(label_5);
+	remove_input_defaults(input_5);
+	next(2);
+	reset(label_5);
+	reset(div_10);
+	var div_11 = sibling(div_10, 2);
+	var label_6 = sibling(child(div_11), 2);
+	var input_6 = child(label_6);
+	remove_input_defaults(input_6);
+	next(2);
+	reset(label_6);
+	reset(div_11);
 	reset(div_8);
+	var div_12 = sibling(div_8, 2);
+	var div_13 = child(div_12);
+	var span_1 = child(div_13);
+	Activity(child(span_1), { class: "h-3.5 w-3.5" });
+	next(2);
+	reset(span_1);
+	var span_2 = sibling(span_1, 2);
+	var text = child(span_2, true);
+	reset(span_2);
+	reset(div_13);
+	var div_14 = sibling(div_13, 2);
+	var label_7 = sibling(child(div_14), 2);
+	var input_7 = child(label_7);
+	remove_input_defaults(input_7);
+	next(2);
+	reset(label_7);
+	reset(div_14);
+	var div_15 = sibling(div_14, 2);
+	var label_8 = sibling(child(div_15), 2);
+	var input_8 = child(label_8);
+	remove_input_defaults(input_8);
+	next(2);
+	reset(label_8);
+	reset(div_15);
+	var div_16 = sibling(div_15, 2);
+	var div_17 = child(div_16);
+	var span_3 = child(div_17);
+	var strong = sibling(child(span_3));
+	var text_1 = child(strong, true);
+	reset(strong);
+	var strong_1 = sibling(strong, 2);
+	var text_2 = child(strong_1, true);
+	reset(strong_1);
+	reset(span_3);
+	var node_3 = sibling(span_3, 2);
+	var consequent = ($$anchor) => {
+		var span_4 = root_1$10();
+		var text_3 = child(span_4, true);
+		reset(span_4);
+		template_effect(() => set_text(text_3, get(actionNote)));
+		append($$anchor, span_4);
+	};
+	if_block(node_3, ($$render) => {
+		if (get(actionNote)) $$render(consequent);
+	});
+	reset(div_17);
+	var div_18 = sibling(div_17, 2);
+	var button_1 = child(div_18);
+	Refresh_cw(child(button_1), { class: "h-3 w-3" });
+	next(2);
+	reset(button_1);
+	var button_2 = sibling(button_1, 2);
+	Download(child(button_2), { class: "h-3 w-3" });
+	next(2);
+	reset(button_2);
+	var button_3 = sibling(button_2, 2);
+	Trash_2(child(button_3), { class: "h-3 w-3" });
+	next(2);
+	reset(button_3);
+	reset(div_18);
+	reset(div_16);
+	reset(div_12);
+	var div_19 = sibling(div_12, 2);
+	var a_1 = child(div_19);
+	Circle_question_mark(child(a_1), { class: "h-3.5 w-3.5" });
+	next(2);
+	reset(a_1);
+	var span_5 = sibling(a_1, 2);
+	span_5.textContent = `v1.1.0`;
+	reset(div_19);
 	reset(div_1);
 	reset(div);
 	template_effect(() => {
@@ -18950,6 +21342,18 @@ function SettingsModal($$anchor, $$props) {
 		set_checked(input_2, settingsService.rtaDisplay === "rollover-only");
 		set_checked(input_3, settingsService.enableScheduledInActivity);
 		if (select_value !== (select_value = settingsService.scheduledProjectionMonths)) select.value = (select.__value = settingsService.scheduledProjectionMonths) ?? "", select_option(select, settingsService.scheduledProjectionMonths);
+		set_checked(input_4, settingsService.showReconcileIndicator);
+		set_checked(input_5, settingsService.enableBulkReconcile);
+		set_checked(input_6, settingsService.reconcileIncludeTracking);
+		set_style(span_2, `color: ${get(statusBadge).color ?? ""};`);
+		set_text(text, get(statusBadge).label);
+		set_checked(input_7, settingsService.debugLogging);
+		set_checked(input_8, settingsService.telemetryEnabled);
+		set_text(text_1, get(telemetryStatus)?.bufferCount ?? 0);
+		set_text(text_2, get(telemetryStatus)?.unsentCount ?? 0);
+		button_1.disabled = get(busyAction) !== null;
+		button_2.disabled = get(busyAction) !== null;
+		button_3.disabled = get(busyAction) !== null;
 	});
 	delegated("click", div, function(...$$args) {
 		$$props.onClose?.apply(this, $$args);
@@ -18973,6 +21377,17 @@ function SettingsModal($$anchor, $$props) {
 		await settingsService.saveSetting("scheduledProjectionMonths", Number(e.currentTarget.value));
 		budgetRepository.refreshAllFromDB();
 	});
+	delegated("change", input_4, (e) => settingsService.saveSetting("showReconcileIndicator", e.currentTarget.checked));
+	delegated("change", input_5, (e) => settingsService.saveSetting("enableBulkReconcile", e.currentTarget.checked));
+	delegated("change", input_6, (e) => settingsService.saveSetting("reconcileIncludeTracking", e.currentTarget.checked));
+	delegated("change", input_7, (e) => settingsService.saveSetting("debugLogging", e.currentTarget.checked));
+	delegated("change", input_8, async (e) => {
+		await settingsService.saveSetting("telemetryEnabled", e.currentTarget.checked);
+		await refreshTelemetryStatus();
+	});
+	delegated("click", button_1, handleFlushNow);
+	delegated("click", button_2, handleExportJson);
+	delegated("click", button_3, handleClearBuffer);
 	append($$anchor, div);
 	pop();
 }
@@ -19037,7 +21452,7 @@ function slide(node, { delay = 0, duration = 400, easing = cubic_out, axis = "y"
 //#endregion
 //#region src/lib/components/ReadyToAssignBanner.svelte
 var root_2$4 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
-var root_1$8 = /* @__PURE__ */ from_html(`<div role="button" tabindex="0" aria-haspopup="dialog"><!> <div class="to-be-budgeted-heading-wrapper"><div class="to-be-budgeted-heading"><span class="to-be-budgeted-amount select-none"><span> </span> <svg class="ynab-new-icon" width="10" height="10" aria-hidden="true"><use href="#icon_sprite_info_circle_fill"></use></svg></span> <span class="to-be-budgeted-label select-none">Ready to Assign</span></div></div></div>`);
+var root_1$9 = /* @__PURE__ */ from_html(`<div role="button" tabindex="0" aria-haspopup="dialog"><!> <div class="to-be-budgeted-heading-wrapper"><div class="to-be-budgeted-heading"><span class="to-be-budgeted-amount select-none"><span> </span> <svg class="ynab-new-icon" width="10" height="10" aria-hidden="true"><use href="#icon_sprite_info_circle_fill"></use></svg></span> <span class="to-be-budgeted-label select-none">Ready to Assign</span></div></div></div>`);
 var root_4$4 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
 var root_3$5 = /* @__PURE__ */ from_html(`<div role="button" tabindex="0" aria-haspopup="dialog"><!> <div class="to-be-budgeted-heading-wrapper"><div class="to-be-budgeted-heading"><span class="to-be-budgeted-amount select-none"><span> </span> <svg class="ynab-new-icon" width="10" height="10" aria-hidden="true"><use href="#icon_sprite_info_circle_fill"></use></svg></span> <span class="to-be-budgeted-label select-none">Rollover RTA</span></div></div></div>`);
 var root_6$5 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot" style="top: 4px !important; right: 0px !important;"></span>`);
@@ -19060,7 +21475,7 @@ function ReadyToAssignBanner($$anchor, $$props) {
 	var div_2 = child(div_1);
 	var node = child(div_2);
 	var consequent_1 = ($$anchor) => {
-		var div_3 = root_1$8();
+		var div_3 = root_1$9();
 		var node_1 = child(div_3);
 		var consequent = ($$anchor) => {
 			append($$anchor, root_2$4());
@@ -19404,7 +21819,7 @@ delegate(["click", "keydown"]);
 //#endregion
 //#region src/lib/components/BudgetHeaderToolbar.svelte
 var root_2$3 = /* @__PURE__ */ from_html(`<button type="button"> </button>`);
-var root_1$7 = /* @__PURE__ */ from_html(`<div class="modal absolute top-full left-1/2 z-50 mt-3 -translate-x-1/2 select-none" role="dialog" aria-modal="true" aria-label="Select budget month" style="display: block; width: 224px; position: absolute !important; opacity: 1 !important; transform: scale(1) !important; pointer-events: auto !important; z-index: 50 !important;"><div class="ynab-calendar"><div class="month-picker"><div class="month-picker-years"><div class="month-picker-years-item month-picker-prev-year"><button class="ghost-button primary is-icon-only type-body month-picker-nav-button" title="Previous Year" type="button"><svg class="ynab-new-icon" width="24" height="24"><use href="#icon_sprite_chevron_left_circle"></use></svg></button></div> <div class="month-picker-years-item month-picker-selected-year tabular-nums"> </div> <div class="month-picker-years-item month-picker-next-year"><button class="ghost-button primary is-icon-only type-body month-picker-nav-button" title="Next Year" type="button"><svg class="ynab-new-icon" width="24" height="24"><use href="#icon_sprite_chevron_right_circle"></use></svg></button></div></div> <div class="month-picker-months"></div></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none" style="left: 50%; transform: translateX(-50%); bottom: 100%; height: 0.9375rem; width: 1.875rem;"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
+var root_1$8 = /* @__PURE__ */ from_html(`<div class="modal absolute top-full left-1/2 z-50 mt-3 -translate-x-1/2 select-none" role="dialog" aria-modal="true" aria-label="Select budget month" style="display: block; width: 224px; position: absolute !important; opacity: 1 !important; transform: scale(1) !important; pointer-events: auto !important; z-index: 50 !important;"><div class="ynab-calendar"><div class="month-picker"><div class="month-picker-years"><div class="month-picker-years-item month-picker-prev-year"><button class="ghost-button primary is-icon-only type-body month-picker-nav-button" title="Previous Year" type="button"><svg class="ynab-new-icon" width="24" height="24"><use href="#icon_sprite_chevron_left_circle"></use></svg></button></div> <div class="month-picker-years-item month-picker-selected-year tabular-nums"> </div> <div class="month-picker-years-item month-picker-next-year"><button class="ghost-button primary is-icon-only type-body month-picker-nav-button" title="Next Year" type="button"><svg class="ynab-new-icon" width="24" height="24"><use href="#icon_sprite_chevron_right_circle"></use></svg></button></div></div> <div class="month-picker-months"></div></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none" style="left: 50%; transform: translateX(-50%); bottom: 100%; height: 0.9375rem; width: 1.875rem;"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
 var root_3$4 = /* @__PURE__ */ from_html(`<div class="flex w-full items-center gap-3"><span class="text-[12px] font-semibold whitespace-nowrap text-[var(--ynab-color-text-primary)] opacity-60 select-none"> </span> <div class="relative flex h-2 flex-1 items-center"><input type="range" aria-label="Scroll budget months" min="0" class="month-scrubber-slider py-1.5 focus:outline-none"/></div> <span class="text-[12px] font-semibold whitespace-nowrap text-[var(--ynab-color-text-primary)] opacity-60 select-none"> </span></div>`);
 var root_4$3 = /* @__PURE__ */ from_html(`<div class="pointer-events-none absolute top-full z-50 mt-2 flex -translate-x-1/2 transform items-center gap-1.5 rounded-md border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap text-[var(--ynab-color-text-primary)] shadow-lg"><!> <span> </span></div>`);
 var root$5 = /* @__PURE__ */ from_html(`<div class="flex flex-col border-b border-[var(--ynab-border-default)] bg-ynab-bg-header-bar"><div class="flex flex-col justify-between gap-5 p-4.5 px-6 select-none lg:flex-row lg:items-center"><div class="flex max-w-3xl flex-1 items-center gap-4 lg:max-w-4xl"><div class="budget-header-item budget-header-calendar relative flex items-center gap-2" style="width: 176px; flex-shrink: 0;" data-month-picker-container=""><button class="budget-header-calendar-prev" aria-label="previous month budget" type="button"><svg class="ynab-new-icon" width="30" height="30"><use href="#icon_sprite_chevron_left_circle"></use></svg></button> <div class="budget-header-calendar-date" style="width: 104px; display: flex; justify-content: center;"><button class="budget-header-calendar-date-button" style="width: 100%; display: flex; justify-content: center; align-items: center; gap: 4px;" type="button"> <svg class="ynab-new-icon" width="12" height="12"><use href="#icon_sprite_caret_down"></use></svg></button></div> <button class="budget-header-calendar-next" aria-label="next month budget" type="button"><svg class="ynab-new-icon" width="30" height="30"><use href="#icon_sprite_chevron_right_circle"></use></svg></button> <!></div> <div style="width: 92px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; margin-right: 8px;"><button type="button" class="ynab-button secondary button budget-header-go-to-today w-full cursor-pointer text-center select-none" title="Jump to Current Month">Today</button></div> <div role="presentation" class="relative hidden h-10 flex-1 items-center rounded-xl border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] px-4 text-xs transition-all duration-150 select-none sm:flex"><!> <!></div></div> <div class="flex items-center justify-end gap-4"><span class="undo-redo-container js-undo-redo-container flex items-center gap-1" style="display: inline-flex !important; align-items: center !important; gap: 4px !important;"><button class="ghost-button primary type-body undo-button" type="button" title="Undo last action (Ctrl+Z)"><svg class="ynab-new-icon" width="12" height="12"><use href="#icon_sprite_undo"></use></svg> Undo</button> <button class="ghost-button primary type-body redo-button" type="button" title="Redo action (Ctrl+Y)"><svg class="ynab-new-icon" width="12" height="12"><use href="#icon_sprite_redo"></use></svg> Redo</button> <button class="ghost-button primary type-body recent-moves-button" type="button" title="Recent Moves"><svg class="ynab-new-icon" width="12" height="12"><use href="#icon_sprite_clock_arrow_back"></use></svg> Recent Moves</button></span> <button type="button" class="ghost-button primary type-body settings-button" title="Settings" style="display: inline-flex !important; align-items: center !important; gap: 6px !important; cursor: pointer;"><!> Settings</button></div></div></div>`);
@@ -19424,7 +21839,7 @@ function BudgetHeaderToolbar($$anchor, $$props) {
 	var button_2 = sibling(div_4, 2);
 	var node = sibling(button_2, 2);
 	var consequent = ($$anchor) => {
-		var div_5 = root_1$7();
+		var div_5 = root_1$8();
 		var div_6 = child(div_5);
 		var div_7 = child(div_6);
 		var div_8 = child(div_7);
@@ -19600,7 +22015,7 @@ delegate([
 ]);
 //#endregion
 //#region src/lib/components/branding/AdvancedPlanMark.svelte
-var root_1$6 = /* @__PURE__ */ from_svg(`<line stroke="black" stroke-width="8.5" stroke-linecap="butt"></line>`);
+var root_1$7 = /* @__PURE__ */ from_svg(`<line stroke="black" stroke-width="8.5" stroke-linecap="butt"></line>`);
 var root_2$2 = /* @__PURE__ */ from_svg(`<path fill="black"></path>`);
 var root_3$3 = /* @__PURE__ */ from_svg(`<line stroke-linecap="butt"></line>`);
 var root$4 = /* @__PURE__ */ from_svg(`<svg fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><mask maskUnits="userSpaceOnUse" x="0" y="0"><rect x="0" y="0" fill="white"></rect><path fill="black" stroke="black" stroke-linejoin="round" stroke-linecap="round"></path><!></mask><mask maskUnits="userSpaceOnUse" x="0" y="0"><rect x="0" y="0" fill="white"></rect><!><path fill="none" stroke="black" stroke-linejoin="round"></path></mask></defs><g><rect stroke-linejoin="round"></rect><rect stroke-linejoin="round"></rect><!></g><g><rect stroke-linejoin="round"></rect></g><path stroke-linejoin="round" stroke-linecap="round"></path></svg>`);
@@ -19628,7 +22043,7 @@ function AdvancedPlanMark($$anchor, $$props) {
 	var path = sibling(rect);
 	var node = sibling(path);
 	var consequent = ($$anchor) => {
-		var line = root_1$6();
+		var line = root_1$7();
 		template_effect(() => {
 			set_attribute(line, "x1", BRAND_GEOMETRY.midDivider.x1);
 			set_attribute(line, "y1", BRAND_GEOMETRY.midDivider.y1 - 5);
@@ -19736,10 +22151,10 @@ function AdvancedPlanMark($$anchor, $$props) {
 }
 //#endregion
 //#region src/lib/components/BudgetStatusOverlays.svelte
-var root_2$1 = /* @__PURE__ */ from_html(`<div><div class="flex h-16 w-16 items-center justify-center rounded-2xl border border-[color-mix(in_srgb,var(--ynab-color-negative)_25%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-negative)_10%,transparent)]"><!></div> <div class="space-y-2"><h1 class="font-sans text-lg font-extrabold tracking-tight text-[var(--ynab-color-text-primary)] transition-colors duration-300">Budget Data Unavailable</h1> <p class="font-sans text-sm leading-relaxed text-[var(--ynab-color-text-secondary)] transition-colors duration-300"> </p></div> <button type="button" class="cursor-pointer rounded-xl bg-[var(--ynab-color-accent)] px-5 py-2.5 text-sm font-bold text-white transition hover:opacity-90">Try Again</button></div>`);
+var root_2$1 = /* @__PURE__ */ from_html(`<div><div class="flex h-16 w-16 items-center justify-center rounded-2xl border border-[color-mix(in_srgb,var(--ynab-color-negative)_25%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-negative)_10%,transparent)]"><!></div> <div class="space-y-2"><h1 class="font-sans text-lg font-extrabold tracking-tight text-[var(--ynab-color-text-primary)] transition-colors duration-300">Budget Data Unavailable</h1> <p class="font-sans text-sm leading-relaxed text-[var(--ynab-color-text-secondary)] transition-colors duration-300"> </p></div> <button type="button" class="ap-overlay-retry-btn cursor-pointer rounded-xl bg-[var(--ynab-color-accent)] px-5 py-2.5 text-sm font-bold text-white transition hover:opacity-90 svelte-enseqm">Try Again</button></div>`);
 var root_4$2 = /* @__PURE__ */ from_svg(`<path stroke-width="3.4" stroke-linecap="round" fill="none"></path>`);
 var root_3$2 = /* @__PURE__ */ from_html(`<div><div class="relative mb-3 flex h-36 w-36 items-center justify-center"><svg class="absolute inset-0 h-full w-full animate-[spin_1.6s_linear_infinite]" viewBox="0 0 120 120" aria-hidden="true"><defs><linearGradient x1="60" y1="8" x2="100" y2="93" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-opacity="1"></stop><stop offset="65%" stop-opacity="0.72"></stop><stop offset="100%" stop-opacity="0"></stop></linearGradient></defs><!><path stroke-width="3.6" stroke-linecap="round" fill="none"></path></svg> <div class="relative z-10 transition-transform duration-300 hover:scale-105"><!></div></div> <div class="space-y-1 px-4 text-center"><h1 class="font-sans text-base font-bold tracking-tight text-[var(--ynab-color-text-primary)] transition-colors duration-300"><!></h1> <p class="font-sans text-xs font-medium text-[var(--ynab-color-text-secondary)] transition-colors duration-300"><!></p></div></div>`);
-var root_1$5 = /* @__PURE__ */ from_html(`<div class="absolute inset-0 z-[9999] flex flex-col items-center justify-center bg-[var(--ynab-color-background)] transition-colors duration-300 select-none"><!></div>`);
+var root_1$6 = /* @__PURE__ */ from_html(`<div class="absolute inset-0 z-[9999] flex flex-col items-center justify-center bg-[var(--ynab-color-background)] transition-colors duration-300 select-none"><!></div>`);
 function BudgetStatusOverlays($$anchor, $$props) {
 	const uid = props_id();
 	push($$props, true);
@@ -19784,7 +22199,7 @@ function BudgetStatusOverlays($$anchor, $$props) {
 	var fragment = comment();
 	var node = first_child(fragment);
 	var consequent_4 = ($$anchor) => {
-		var div = root_1$5();
+		var div = root_1$6();
 		var node_1 = child(div);
 		var consequent = ($$anchor) => {
 			var div_1 = root_2$1();
@@ -19910,7 +22325,7 @@ function BudgetStatusOverlays($$anchor, $$props) {
 delegate(["click"]);
 //#endregion
 //#region src/lib/components/BulkSelectionInspector.svelte
-var root_1$4 = /* @__PURE__ */ from_html(`<!> <span>Assigning...</span>`, 1);
+var root_1$5 = /* @__PURE__ */ from_html(`<!> <span>Assigning...</span>`, 1);
 var root_2 = /* @__PURE__ */ from_html(`<!> <span>Bulk Auto-Assign</span>`, 1);
 var root_6$4 = /* @__PURE__ */ from_html(`<div class="flex flex-col"><button type="button" class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] bg-[var(--ynab-color-accent)] px-3.5 py-2.5 text-[11px] font-black tracking-wider text-white uppercase shadow-sm transition duration-150 hover:scale-[1.01] hover:opacity-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"><span>Underfunded</span> <span class="rounded-md bg-white/15 px-2 py-0.5 font-mono text-white tabular-nums"> </span></button></div>`);
 var root_7$3 = /* @__PURE__ */ from_html(`<button type="button" class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"><span> </span> <span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"> </span></button>`);
@@ -19939,7 +22354,7 @@ function BulkSelectionInspector($$anchor, $$props) {
 	var div_3 = child(button_1);
 	var node_1 = child(div_3);
 	var consequent = ($$anchor) => {
-		var fragment_1 = root_1$4();
+		var fragment_1 = root_1$5();
 		Refresh_cw(first_child(fragment_1), { class: "h-3.5 w-3.5 animate-spin text-[var(--ynab-color-accent)]" });
 		next(2);
 		append($$anchor, fragment_1);
@@ -20098,7 +22513,7 @@ function BulkSelectionInspector($$anchor, $$props) {
 delegate(["click"]);
 //#endregion
 //#region src/lib/components/InspectorCard.svelte
-var root_1$3 = /* @__PURE__ */ from_html(`<button type="button" class="flex w-full cursor-pointer items-center justify-between rounded px-0.5 text-left transition duration-150 focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"><div class="flex items-center space-x-1.5 text-xs font-bold text-[var(--ynab-color-text-primary,var(--labelHeading))]"><!> <span> </span></div> <div class="flex items-center space-x-2"><!> <!></div></button>`);
+var root_1$4 = /* @__PURE__ */ from_html(`<button type="button" class="flex w-full cursor-pointer items-center justify-between rounded px-0.5 text-left transition duration-150 focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"><div class="flex items-center space-x-1.5 text-xs font-bold text-[var(--ynab-color-text-primary,var(--labelHeading))]"><!> <span> </span></div> <div class="flex items-center space-x-2"><!> <!></div></button>`);
 var root_6$3 = /* @__PURE__ */ from_html(`<div class="flex items-center justify-between px-0.5"><div class="flex items-center space-x-1.5 text-xs font-bold text-[var(--ynab-color-text-primary,var(--labelHeading))]"><!> <span> </span></div> <!></div>`);
 var root_9$3 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-3"><!></div>`);
 var root$2 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-border-default,var(--ynab-separator-standard))] bg-[var(--ynab-color-background,var(--backgroundPrimary))] p-3.5 font-sans text-[var(--ynab-color-text-primary,var(--labelPrimary))] shadow-sm"><!> <!></div>`);
@@ -20107,7 +22522,7 @@ function InspectorCard($$anchor, $$props) {
 	var div = root$2();
 	var node = child(div);
 	var consequent_3 = ($$anchor) => {
-		var button = root_1$3();
+		var button = root_1$4();
 		var div_1 = child(button);
 		var node_1 = child(div_1);
 		var consequent = ($$anchor) => {
@@ -20203,7 +22618,7 @@ function InspectorCard($$anchor, $$props) {
 delegate(["click"]);
 //#endregion
 //#region src/lib/components/GroupInspectorPanel.svelte
-var root_1$2 = /* @__PURE__ */ from_html(`<button type="button" class="w-full cursor-pointer border-0 bg-transparent p-0 text-left break-words whitespace-normal" style="font: inherit; color: inherit;"> </button>`);
+var root_1$3 = /* @__PURE__ */ from_html(`<button type="button" class="w-full cursor-pointer border-0 bg-transparent p-0 text-left break-words whitespace-normal" style="font: inherit; color: inherit;"> </button>`);
 var root_3$1 = /* @__PURE__ */ from_html(`<button class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--ynab-color-text-secondary)] transition hover:text-[var(--ynab-color-text-primary)]" type="button"><svg class="ynab-new-icon fill-secondary" width="16" height="16"><use href="#icon_sprite_pencil"></use></svg></button>`);
 var root_7$2 = /* @__PURE__ */ from_html(`<div class="flex flex-col items-center justify-center space-y-2.5 px-2 py-3 text-center"><div class="space-y-1"><h5 class="text-xs font-bold text-[var(--ynab-color-text-primary)]">No Group Target</h5> <p class="text-[11px] leading-normal font-medium text-[var(--ynab-color-text-secondary)]">Set a target to manage this entire group's funding goals together.</p></div> <button type="button" class="cursor-pointer rounded-lg border border-[color-mix(in_srgb,var(--ynab-color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] px-3 py-1.5 text-[10.5px] font-bold text-[var(--ynab-color-accent)] transition hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_20%,transparent)]">+ Set a Group Target</button></div>`);
 var root_9$2 = /* @__PURE__ */ from_html(`<div><label for="groupTargetAmount" class="mb-1 block text-[10px] font-bold text-[var(--ynab-color-text-secondary)]">Amount</label> <input id="groupTargetAmount" type="text" inputmode="decimal" class="w-full rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-1.5 text-xs text-[var(--ynab-color-text-primary)] tabular-nums outline-none focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] disabled:opacity-60" placeholder="0.00"/></div>`);
@@ -20215,7 +22630,7 @@ var root_12$2 = /* @__PURE__ */ from_html(`<!> <span>Assigning...</span>`, 1);
 var root_13$2 = /* @__PURE__ */ from_html(`<!> <span>Auto-Assign</span>`, 1);
 var root_17$2 = /* @__PURE__ */ from_html(`<div class="flex flex-col"><button type="button" class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] bg-[var(--ynab-color-accent)] px-3.5 py-2.5 text-[11px] font-black tracking-wider text-white uppercase shadow-sm transition duration-150 hover:scale-[1.01] hover:opacity-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"><span>Underfunded</span> <span class="rounded-md bg-white/15 px-2 py-0.5 font-mono text-white tabular-nums"> </span></button></div>`);
 var root_18$2 = /* @__PURE__ */ from_html(`<button type="button" class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"><span> </span> <span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"> </span></button>`);
-var root_19$1 = /* @__PURE__ */ from_html(`<button type="button" class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-positive)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-positive)_12%,transparent)] px-3.5 py-2.5 text-left text-[11px] font-extrabold tracking-wider text-[var(--ynab-color-positive)] uppercase shadow-sm transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-positive)_55%,transparent)] hover:bg-[color-mix(in_srgb,var(--ynab-color-positive)_20%,transparent)] disabled:cursor-not-allowed disabled:opacity-50"><span>Reduce Overfunding</span> <span class="rounded-md bg-[color-mix(in_srgb,var(--ynab-color-positive)_15%,transparent)] px-2 py-0.5 font-mono text-[var(--ynab-color-positive)] tabular-nums"> </span></button>`);
+var root_19$2 = /* @__PURE__ */ from_html(`<button type="button" class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-positive)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-positive)_12%,transparent)] px-3.5 py-2.5 text-left text-[11px] font-extrabold tracking-wider text-[var(--ynab-color-positive)] uppercase shadow-sm transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-positive)_55%,transparent)] hover:bg-[color-mix(in_srgb,var(--ynab-color-positive)_20%,transparent)] disabled:cursor-not-allowed disabled:opacity-50"><span>Reduce Overfunding</span> <span class="rounded-md bg-[color-mix(in_srgb,var(--ynab-color-positive)_15%,transparent)] px-2 py-0.5 font-mono text-[var(--ynab-color-positive)] tabular-nums"> </span></button>`);
 var root_16$2 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-3.5 pt-0.5"><!> <div class="flex flex-col space-y-1.5"></div> <div class="flex flex-col space-y-1.5"><!> <button type="button" class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"><span>Reset Available Amount</span> <span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"> </span></button> <button type="button" class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"><span>Reset Assigned Amount</span> <span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"> </span></button></div></div>`);
 var root_21 = /* @__PURE__ */ from_html(`<div class="relative"><textarea placeholder="Add a group note... (Press Enter to save, Shift+Enter for new line)" rows="6" class="w-full resize-none rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] px-3 py-2 font-sans text-xs leading-relaxed font-medium text-[var(--ynab-color-text-primary)] transition outline-none placeholder:text-[var(--ynab-color-text-secondary)] focus:border-[var(--ynab-color-accent)] focus:ring-2 focus:ring-[color-mix(in_srgb,var(--ynab-color-accent)_15%,transparent)]"></textarea></div> <div class="flex items-center justify-end px-0.5 pt-1 text-[10px] font-semibold text-[var(--ynab-color-text-secondary)]"><button type="button" class="cursor-pointer rounded border border-[color-mix(in_srgb,var(--ynab-color-accent)_30%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] px-2.5 py-1 font-bold text-[var(--ynab-color-accent)] transition select-none hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_22%,transparent)] active:scale-95">Save Note</button></div>`, 1);
 var root$1 = /* @__PURE__ */ from_html(`<div class="flex flex-col space-y-1 border-b border-[var(--ynab-border-default)] pb-3"><div class="flex items-center justify-between"><div class="text-[10px] font-bold text-[var(--ynab-color-accent)]">Category Group Inspector</div> <button type="button" class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]" title="Collapse Inspector" aria-label="Collapse Inspector"><!></button></div> <div class="flex items-center justify-between"><div class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 items-center space-x-1.5"><div class="user-entered-text min-w-0 flex-1"><h4 class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-[var(--ynab-color-text-primary)]"><!></h4></div> <!></div></div></div> <div class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-3.5 font-sans"><button type="button" class="flex w-full cursor-pointer items-center justify-between rounded px-0.5 text-left transition duration-150 focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"><div class="flex items-center space-x-1.5 text-xs font-bold text-[var(--ynab-color-text-primary)]"><!> <span>Target Status</span></div> <!></button> <!></div> <div class="flex flex-col space-y-3 rounded-xl border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-3.5 font-sans"><button type="button" class="flex w-full cursor-pointer items-center justify-between rounded px-0.5 text-left transition duration-150 focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"><div class="flex items-center space-x-1.5 text-[9.5px] font-black tracking-widest text-[var(--ynab-color-accent)] uppercase"><!></div> <!></button> <!></div> <!>`, 1);
@@ -20238,7 +22653,7 @@ function GroupInspectorPanel($$anchor, $$props) {
 	var h4 = child(div_4);
 	var node_1 = child(h4);
 	var consequent = ($$anchor) => {
-		var button_1 = root_1$2();
+		var button_1 = root_1$3();
 		var text = child(button_1, true);
 		reset(button_1);
 		template_effect(() => set_text(text, get(currentGroup).name));
@@ -20516,7 +22931,7 @@ function GroupInspectorPanel($$anchor, $$props) {
 		var div_21 = sibling(div_20, 2);
 		var node_15 = child(div_21);
 		var consequent_11 = ($$anchor) => {
-			var button_11 = root_19$1();
+			var button_11 = root_19$2();
 			var span_5 = sibling(child(button_11), 2);
 			var text_7 = child(span_5, true);
 			reset(span_5);
@@ -20615,26 +23030,26 @@ var root_13$1 = /* @__PURE__ */ from_html(`<dl><dt>Every</dt> <dd class="ynab-ne
 var root_15$1 = /* @__PURE__ */ from_html(`<option> </option>`);
 var root_14$1 = /* @__PURE__ */ from_html(`<dl><dt>By</dt> <dd class="ynab-new-inspector-goals-day-of-month goal-options-select user-data"><div class="x-select-container"><select class="js-x-select" aria-label="Select Day of Month"><option>Last Day of Month</option><!></select></div></dd></dl> <dl><dt>Next month I want to</dt> <dd><div class="type-dropdown target-behavior-dropdown"><div class="ynab-new-dropdown js-ynab-new-dropdown"><select class="js-x-select w-full" aria-label="Target Behavior"><option> </option><option> </option><option> </option></select></div></div></dd></dl>`, 1);
 var root_16$1 = /* @__PURE__ */ from_html(`<dl><dt aria-label="By">By</dt> <dd class="ynab-new-inspector-goals-calendar-select"><div class="date-picker"><div class="date-picker-input"><input class="ember-text-field ember-view date-picker-input-field user-data" aria-haspopup="true" aria-expanded="false" title="Date" placeholder="YYYY-MM-DD" type="date"/></div></div></dd></dl> <dl><dt>Next year I want to</dt> <dd><div class="type-dropdown target-behavior-dropdown"><div class="ynab-new-dropdown js-ynab-new-dropdown"><select class="js-x-select w-full" aria-label="Target Behavior"><option> </option><option> </option><option> </option></select></div></div></dd></dl>`, 1);
-var root_19 = /* @__PURE__ */ from_html(`<option> </option>`);
+var root_19$1 = /* @__PURE__ */ from_html(`<option> </option>`);
 var root_18$1 = /* @__PURE__ */ from_html(`<dl><dt>Every</dt> <dd class="ynab-new-inspector-goals-repeats-options user-data flex items-center space-x-2"><div class="x-select-container"><select class="js-x-select cadence-frequency-selector" aria-label="Select Interval"></select></div> <div class="x-select-container"><select class="js-x-select cadence-selector" aria-label="Select Unit of Time"><option>Month</option><option>Year</option></select></div></dd></dl>`);
 var root_17$1 = /* @__PURE__ */ from_html(`<dl><dt>I want to</dt> <dd><div class="type-dropdown target-behavior-dropdown"><div class="ynab-new-dropdown js-ynab-new-dropdown"><select class="js-x-select w-full" aria-label="Target Behavior"><option> </option><option> </option><option> </option></select></div></div></dd></dl> <dl><dt aria-label="Due on">Due on</dt> <dd class="ynab-new-inspector-goals-calendar-select"><div class="date-picker"><div class="date-picker-input"><input class="ember-text-field ember-view date-picker-input-field user-data" aria-haspopup="true" aria-expanded="false" title="Date" placeholder="YYYY-MM-DD" type="date"/></div></div></dd></dl> <div class="frequency-repeat mb-2"><button role="checkbox" type="button"><svg class="switch-toggle" xmlns="http://www.w3.org/2000/svg"><rect></rect><circle></circle></svg> Repeat</button></div> <!>`, 1);
 var root_20 = /* @__PURE__ */ from_html(`<div class="target-start-month-toggle mt-3 border-t border-[var(--ynab-border-default)] pt-2.5"><button role="checkbox" type="button"><svg class="switch-toggle" xmlns="http://www.w3.org/2000/svg"><rect></rect><circle></circle></svg> <span class="text-[11.5px] leading-snug">Start target in <strong> </strong> <span class="block text-[10px] text-[var(--ynab-color-text-secondary)]"><!></span></span></button></div>`);
 var root_23$1 = /* @__PURE__ */ from_html(`<button class="ghost-button destructive type-body-large flex cursor-pointer items-center" type="button"><svg class="ynab-new-icon mr-1" width="16" height="16"><use href="#icon_sprite_trash_can"></use></svg> Delete</button>`);
 var root_12$1 = /* @__PURE__ */ from_html(`<div class="ynab-new-inspector-goals-edit-goal"><div class="budget-inspector-goals-edit-section"><div class="goal-body"><dl><dd><div class="segmented-control textOnlyOption frequency-group" role="tablist"><button role="tab" id="frequency_weekly" type="button">Weekly</button> <button role="tab" id="frequency_monthly" type="button">Monthly</button> <button role="tab" id="frequency_yearly" type="button">Yearly</button> <button role="tab" id="frequency_custom" type="button">Custom</button></div> <dl><dt> </dt> <dd class="user-data"><div class="ynab-new-currency-input mod-left-aligned text-input"><div class="input-wrapper"><span class="currency-symbol mr-1 font-medium text-[var(--ynab-color-text-secondary)] select-none"> </span> <input class="ember-text-field ember-view tabular-nums" title="Target Amount" aria-label="Target Amount" type="text" inputmode="decimal" placeholder="0.00"/></div></div></dd></dl> <!></dd></dl> <!></div> <div class="goal-actions"><div class="actions flex items-center justify-between"><div class="actions-left"><!></div> <div class="actions-right flex items-center space-x-2"><button class="ghost-button primary type-body-large cursor-pointer" type="button">Cancel</button> <button class="ynab-button primary cursor-pointer" type="button">Save Target</button></div></div></div></div></div>`);
 var root_25$1 = /* @__PURE__ */ from_html(`<div class="flex flex-col items-center justify-center space-y-2.5 px-2 py-3 text-center"><div class="space-y-1"><h5 class="text-xs font-bold text-[var(--ynab-color-text-primary)]">No Target Setup</h5> <p class="text-[11px] leading-normal font-medium text-[var(--ynab-color-text-secondary)]">Set a target to keep your budget on track.</p></div> <button type="button" class="ynab-button secondary cursor-pointer !px-3 !py-1.5 !text-[11px] !font-bold">+ Set a Target</button></div>`);
-var root_27 = /* @__PURE__ */ from_html(`<button type="button" class="ynab-button secondary inline-flex cursor-pointer items-center gap-1 !px-2.5 !py-1 !text-[11px] !font-bold"><span> </span> <!></button>`);
+var root_27$1 = /* @__PURE__ */ from_html(`<button type="button" class="ynab-button secondary inline-flex cursor-pointer items-center gap-1 !px-2.5 !py-1 !text-[11px] !font-bold"><span> </span> <!></button>`);
 var root_26$1 = /* @__PURE__ */ from_html(`<div class="flex flex-col items-center justify-center space-y-2.5 px-2 py-3 text-center"><div class="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--fillSecondary,color-mix(in_srgb,var(--ynab-color-text-primary)_6%,transparent))] text-[var(--ynab-color-text-secondary)]"><!></div> <div class="space-y-1"><h5 class="text-xs font-bold text-[var(--ynab-color-text-primary)]"> </h5> <p class="mx-auto max-w-[240px] text-[11px] leading-normal font-medium text-[var(--ynab-color-text-secondary)]"> </p></div> <div class="mt-1 flex items-center justify-center gap-2"><!> <button type="button" class="ghost-button primary cursor-pointer !px-2.5 !py-1 !text-[11px] !font-bold">Edit Target</button></div></div>`);
-var root_29 = /* @__PURE__ */ from_html(`<svg class="ynab-new-icon progress-complete-icon" width="16" height="16"><use href="#icon_sprite_check_circle_fill"></use></svg> <div class="donut" style="clip: rect(auto, auto, auto, auto);"><div class="left half-circle positive" style="transform: rotate(360deg);"></div> <div class="right half-circle positive" style="transform: rotate(180deg);"></div></div>`, 1);
+var root_29$1 = /* @__PURE__ */ from_html(`<svg class="ynab-new-icon progress-complete-icon" width="16" height="16"><use href="#icon_sprite_check_circle_fill"></use></svg> <div class="donut" style="clip: rect(auto, auto, auto, auto);"><div class="left half-circle positive" style="transform: rotate(360deg);"></div> <div class="right half-circle positive" style="transform: rotate(180deg);"></div></div>`, 1);
 var root_30 = /* @__PURE__ */ from_html(`<span class="label tabular-nums"><span class="percent"> </span><span>%</span></span> <div class="donut"><div class="left half-circle positive"></div> <div class="right half-circle positive"></div></div>`, 1);
-var root_31$1 = /* @__PURE__ */ from_html(`<span class="label tabular-nums"><span class="percent"> </span><span>%</span></span> <div class="donut"><div class="left half-circle warning"></div> <div class="right half-circle warning"></div></div>`, 1);
+var root_31 = /* @__PURE__ */ from_html(`<span class="label tabular-nums"><span class="percent"> </span><span>%</span></span> <div class="donut"><div class="left half-circle warning"></div> <div class="right half-circle warning"></div></div>`, 1);
 var root_35$1 = /* @__PURE__ */ from_html(`You need <span class="tabular-nums"> </span> more this month.`, 1);
-var root_42$1 = /* @__PURE__ */ from_html(`<div class="goal-snooze"><button role="checkbox" type="button"><svg class="switch-toggle" xmlns="http://www.w3.org/2000/svg"><rect></rect><circle></circle></svg> Snooze target for this month</button> <span class="info-icon-tooltip" title="Snoozing a target ignores its funding requirement in the budget cell alerts for this month."><a href="#snooze-help" aria-label="About snoozing a target"><svg class="ynab-new-icon" width="16" height="16"><use href="#icon_sprite_question_mark_circle"></use></svg></a></span></div>`);
-var root_28$1 = /* @__PURE__ */ from_html(`<div class="target-inspector-header"><div class="header-bottom"><h2 class="target-behavior"> </h2> <div class="target-by-date"> </div></div></div> <hr/> <div class="donut-container"><div class="donut-wrapper"><!> <div class="shadow"></div></div></div> <div><div class="impact-message-content"><!></div></div> <div class="target-breakdown"><div class="target-breakdown-item"><div class="target-breakdown-item-label"><!></div> <div class="target-breakdown-item-value"><span> </span></div></div> <div class="target-breakdown-item"><div class="target-breakdown-item-label"><!></div> <div class="target-breakdown-item-value"><span> </span></div></div> <hr/> <div class="target-breakdown-item font-bold"><div class="target-breakdown-item-label">To Go</div> <div class="target-breakdown-item-value"><span> </span></div></div></div> <button class="ynab-button secondary w-full cursor-pointer" type="button">Edit Target</button> <!>`, 1);
+var root_42 = /* @__PURE__ */ from_html(`<div class="goal-snooze"><button role="checkbox" type="button"><svg class="switch-toggle" xmlns="http://www.w3.org/2000/svg"><rect></rect><circle></circle></svg> Snooze target for this month</button> <span class="info-icon-tooltip" title="Snoozing a target ignores its funding requirement in the budget cell alerts for this month."><a href="#snooze-help" aria-label="About snoozing a target"><svg class="ynab-new-icon" width="16" height="16"><use href="#icon_sprite_question_mark_circle"></use></svg></a></span></div>`);
+var root_28 = /* @__PURE__ */ from_html(`<div class="target-inspector-header"><div class="header-bottom"><h2 class="target-behavior"> </h2> <div class="target-by-date"> </div></div></div> <hr/> <div class="donut-container"><div class="donut-wrapper"><!> <div class="shadow"></div></div></div> <div><div class="impact-message-content"><!></div></div> <div class="target-breakdown"><div class="target-breakdown-item"><div class="target-breakdown-item-label"><!></div> <div class="target-breakdown-item-value"><span> </span></div></div> <div class="target-breakdown-item"><div class="target-breakdown-item-label"><!></div> <div class="target-breakdown-item-value"><span> </span></div></div> <hr/> <div class="target-breakdown-item font-bold"><div class="target-breakdown-item-label">To Go</div> <div class="target-breakdown-item-value"><span> </span></div></div></div> <button class="ynab-button secondary w-full cursor-pointer" type="button">Edit Target</button> <!>`, 1);
 var root_11$1 = /* @__PURE__ */ from_html(`<div class="card-body" id="controls-target"><div class="target-inspector"><!></div></div>`);
-var root_44 = /* @__PURE__ */ from_html(`<div class="mb-3.5"><button class="budget-inspector-button underfunded" type="button"><div>Underfunded</div> <div><strong class="user-data"><span class="user-data currency warning tabular-nums"> </span></strong></div></button></div>`);
+var root_44$1 = /* @__PURE__ */ from_html(`<div class="mb-3.5"><button class="budget-inspector-button underfunded" type="button"><div>Underfunded</div> <div><strong class="user-data"><span class="user-data currency warning tabular-nums"> </span></strong></div></button></div>`);
 var root_55 = /* @__PURE__ */ from_html(`<button class="budget-inspector-button reduce-overfunding" title="Reduce overassigned categories." type="button"><div>Reduce Overfunding</div> <div><strong class="user-data"><span class="user-data currency negative tabular-nums"> </span></strong></div></button>`);
 var root_43$1 = /* @__PURE__ */ from_html(`<div class="card-body" id="controls-auto-assign"><div class="inspector-quick-budget"><!> <div class="option-groups"><div><button class="budget-inspector-button assigned-last month" type="button"><div>Assigned Last Month</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"><!></span></strong></div></button> <button class="budget-inspector-button spent-last month" type="button"><div>Spent Last Month</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"><!></span></strong></div></button> <button class="budget-inspector-button average-assigned" title="Feeling average? Fund all of your categories with your historical average assigned." type="button"><div>Average Assigned</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"><!></span></strong></div></button> <button class="budget-inspector-button average-spent" title="Assign your historical average spent. Though you're above average in my book." type="button"><div>Average Spent</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"><!></span></strong></div></button></div> <div><button class="budget-inspector-button set-available-amount-to-zero" title="Want to start from zero?" type="button"><div>Reset Available Amount</div> <div><strong class="user-data"><span class="user-data currency zero tabular-nums"><!></span></strong></div></button> <button class="budget-inspector-button reset-assigned-amount" title="Reset all assigned amounts for this month, in case you want a do-over." type="button"><div>Reset Assigned Amount</div> <div><strong class="user-data"><span class="user-data currency zero tabular-nums"> </span></strong></div></button> <!></div></div></div></div>`);
-var root_1$1 = /* @__PURE__ */ from_html(`<div class="budget-breakdown"><div class="budget-inspector-category-header"><div class="budget-inspector-category flex w-full items-center justify-between"><div class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 items-center space-x-1.5"><div class="user-entered-text min-w-0 flex-1"><h1 class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-[var(--labelHeading,var(--ynab-color-text-primary))]"><button type="button" class="w-full cursor-pointer border-0 bg-transparent p-0 text-left break-words whitespace-normal" style="font: inherit; color: inherit;"> </button></h1></div> <button class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--ynab-color-text-secondary)] transition hover:text-[var(--ynab-color-text-primary)]" type="button"><svg class="ynab-new-icon fill-secondary" width="16" height="16"><use href="#icon_sprite_pencil"></use></svg></button></div> <button type="button" class="shrink-0 cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]" title="Collapse Inspector" aria-label="Collapse Inspector"><!></button></div></div> <section class="card budget-breakdown-available-balance"><div class="card-roll-up flex w-full items-center justify-between gap-2"><h2 class="min-w-0 flex-1"><button class="flex w-full cursor-pointer items-center rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]" style="font: inherit; color: inherit;" type="button" aria-controls="controls-available-balance">Available Balance <svg width="12" height="12"><use href="#icon_sprite_chevron_down"></use></svg></button></h2> <button type="button" title="Click to move money"><!> <span> </span></button></div> <!></section> <section class="card target-inspector-card"><div class="ynab-new-inspector-goals"><div class="card-roll-up flex w-full items-center justify-between"><h2 class="min-w-0 flex-1"><button class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]" style="font: inherit; color: inherit;" type="button" aria-controls="controls-target"><span class="flex items-center"><!> <span class="align-middle">Target</span> <svg width="12" height="12"><use href="#icon_sprite_chevron_down"></use></svg></span></button></h2></div> <!></div></section> <section class="card budget-breakdown-auto-assign"><div class="card-roll-up flex w-full items-center justify-between"><h2 class="min-w-0 flex-1"><button class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]" style="font: inherit; color: inherit;" type="button" aria-controls="controls-auto-assign"><span class="flex items-center"><svg class="ynab-new-icon mr-1.5 align-middle" width="16" height="16"><use href="#icon_sprite_lightning"></use></svg> <span class="align-middle">Auto-Assign</span> <svg width="12" height="12"><use href="#icon_sprite_chevron_down"></use></svg></span></button></h2></div> <!></section> <section class="card"><div role="presentation"><h2>Notes</h2> <p class="inspector-category-note user-data"><textarea placeholder="Click to enter a note..."></textarea></p></div></section></div>`);
+var root_1$2 = /* @__PURE__ */ from_html(`<div class="budget-breakdown"><div class="budget-inspector-category-header"><div class="budget-inspector-category flex w-full items-center justify-between"><div class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 items-center space-x-1.5"><div class="user-entered-text min-w-0 flex-1"><h1 class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-[var(--labelHeading,var(--ynab-color-text-primary))]"><button type="button" class="w-full cursor-pointer border-0 bg-transparent p-0 text-left break-words whitespace-normal" style="font: inherit; color: inherit;"> </button></h1></div> <button class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--ynab-color-text-secondary)] transition hover:text-[var(--ynab-color-text-primary)]" type="button"><svg class="ynab-new-icon fill-secondary" width="16" height="16"><use href="#icon_sprite_pencil"></use></svg></button></div> <button type="button" class="shrink-0 cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]" title="Collapse Inspector" aria-label="Collapse Inspector"><!></button></div></div> <section class="card budget-breakdown-available-balance"><div class="card-roll-up flex w-full items-center justify-between gap-2"><h2 class="min-w-0 flex-1"><button class="flex w-full cursor-pointer items-center rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]" style="font: inherit; color: inherit;" type="button" aria-controls="controls-available-balance">Available Balance <svg width="12" height="12"><use href="#icon_sprite_chevron_down"></use></svg></button></h2> <button type="button" title="Click to move money"><!> <span> </span></button></div> <!></section> <section class="card target-inspector-card"><div class="ynab-new-inspector-goals"><div class="card-roll-up flex w-full items-center justify-between"><h2 class="min-w-0 flex-1"><button class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]" style="font: inherit; color: inherit;" type="button" aria-controls="controls-target"><span class="flex items-center"><!> <span class="align-middle">Target</span> <svg width="12" height="12"><use href="#icon_sprite_chevron_down"></use></svg></span></button></h2></div> <!></div></section> <section class="card budget-breakdown-auto-assign"><div class="card-roll-up flex w-full items-center justify-between"><h2 class="min-w-0 flex-1"><button class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]" style="font: inherit; color: inherit;" type="button" aria-controls="controls-auto-assign"><span class="flex items-center"><svg class="ynab-new-icon mr-1.5 align-middle" width="16" height="16"><use href="#icon_sprite_lightning"></use></svg> <span class="align-middle">Auto-Assign</span> <svg width="12" height="12"><use href="#icon_sprite_chevron_down"></use></svg></span></button></h2></div> <!></section> <section class="card"><div role="presentation"><h2>Notes</h2> <p class="inspector-category-note user-data"><textarea placeholder="Click to enter a note..."></textarea></p></div></section></div>`);
 function CategoryInspectorPanel($$anchor, $$props) {
 	push($$props, true);
 	let isAvailableBalanceSectionOpen = prop($$props, "isAvailableBalanceSectionOpen", 15, true), isTargetSectionOpen = prop($$props, "isTargetSectionOpen", 15, true), isTargetEditMode = prop($$props, "isTargetEditMode", 15, false), targetFrequency = prop($$props, "targetFrequency", 11, "monthly"), targetFormAmount = prop($$props, "targetFormAmount", 15, ""), targetFormDayOfWeek = prop($$props, "targetFormDayOfWeek", 15, 6), targetFormDayOfMonth = prop($$props, "targetFormDayOfMonth", 15, null), targetFormDate = prop($$props, "targetFormDate", 15, ""), targetFormBehavior = prop($$props, "targetFormBehavior", 15, "refill"), targetFormRepeat = prop($$props, "targetFormRepeat", 15, true), targetFormCadenceFreq = prop($$props, "targetFormCadenceFreq", 15, 1), targetFormCadenceUnit = prop($$props, "targetFormCadenceUnit", 15, 1), targetFormCreationMonth = prop($$props, "targetFormCreationMonth", 15, null), isAutoAssignSectionOpen = prop($$props, "isAutoAssignSectionOpen", 15, true), isEditingNote = prop($$props, "isEditingNote", 15, false), isMouseOverNotesCard = prop($$props, "isMouseOverNotesCard", 15, false), editingNoteValue = prop($$props, "editingNoteValue", 15, "");
@@ -20647,7 +23062,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 	var fragment = comment();
 	var node = first_child(fragment);
 	var consequent_38 = ($$anchor) => {
-		var div = root_1$1();
+		var div = root_1$2();
 		var div_1 = child(div);
 		var div_2 = child(div_1);
 		var div_3 = child(div_2);
@@ -21096,7 +23511,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 						var div_46 = child(dd_10);
 						var select_6 = child(div_46);
 						each(select_6, 20, () => Array.from({ length: 11 }, (_, i) => i + 1), (freq) => freq, ($$anchor, freq) => {
-							var option_20 = root_19();
+							var option_20 = root_19$1();
 							var text_23 = child(option_20, true);
 							reset(option_20);
 							var option_20_value = {};
@@ -21279,7 +23694,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 					var div_57 = sibling(div_56, 2);
 					var node_18 = child(div_57);
 					var consequent_17 = ($$anchor) => {
-						var button_16 = root_27();
+						var button_16 = root_27$1();
 						var span_11 = child(button_16);
 						var text_29 = child(span_11);
 						reset(span_11);
@@ -21313,7 +23728,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 				};
 				var alternate_7 = ($$anchor) => {
 					const texts = /* @__PURE__ */ user_derived(() => getTargetInspectorTexts$1($$props.status));
-					var fragment_10 = root_28$1();
+					var fragment_10 = root_28();
 					var div_58 = first_child(fragment_10);
 					var div_59 = child(div_58);
 					var h2_2 = child(div_59);
@@ -21328,7 +23743,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 					var div_62 = child(div_61);
 					var node_20 = child(div_62);
 					var consequent_19 = ($$anchor) => {
-						var fragment_11 = root_29();
+						var fragment_11 = root_29$1();
 						next(2);
 						append($$anchor, fragment_11);
 					};
@@ -21353,7 +23768,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 						append($$anchor, fragment_12);
 					};
 					var alternate_3 = ($$anchor) => {
-						var fragment_13 = root_31$1();
+						var fragment_13 = root_31();
 						var span_14 = first_child(fragment_13);
 						var span_15 = child(span_14);
 						var text_33 = child(span_15, true);
@@ -21473,7 +23888,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 					var button_18 = sibling(div_71, 2);
 					var node_24 = sibling(button_18, 2);
 					var consequent_28 = ($$anchor) => {
-						var div_80 = root_42$1();
+						var div_80 = root_42();
 						var button_19 = child(div_80);
 						var span_20 = sibling(button_19, 2);
 						var a_1 = child(span_20);
@@ -21549,7 +23964,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 			var div_83 = child(div_82);
 			var node_26 = child(div_83);
 			var consequent_30 = ($$anchor) => {
-				var div_84 = root_44();
+				var div_84 = root_44$1();
 				var button_21 = child(div_84);
 				var div_85 = sibling(child(button_21), 2);
 				var strong_1 = child(div_85);
@@ -22050,48 +24465,50 @@ var Tween = class Tween {
 };
 //#endregion
 //#region src/routes/+page.svelte
-var root_4 = /* @__PURE__ */ from_html(`<col/> <col/> <col/> <col/>`, 1);
-var root_5 = /* @__PURE__ */ from_html(`<button type="button" aria-label="Clear search" class="absolute top-2.5 right-2 text-[var(--ynab-color-text-secondary)] hover:text-[var(--ynab-color-text-primary)]"><!></button>`);
-var root_7 = /* @__PURE__ */ from_html(`<span class="py-0.2 rounded border border-[color-mix(in_srgb,var(--ynab-color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_18%,transparent)] px-1.5 text-[9px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase shadow-sm">Current</span>`);
-var root_9 = /* @__PURE__ */ from_html(`<div class="modal ynab-assign-modal centered-popover absolute top-full z-30 mt-3.5 w-80 text-left font-sans select-none" role="dialog" aria-modal="true" style="display: block !important; position: absolute !important;"><div class="budget-breakdown-assign-money"><div class="modal-content"><div class="budget-breakdown-assign-money-controls"><button type="button" class="active"><svg class="ynab-new-icon" width="16" height="16"><use href="#icon_sprite_lightning"></use></svg> Auto</button> <button type="button">Cancel</button></div> <div class="inspector-quick-budget"><div class="option-groups"><div><button class="budget-inspector-button js-focus-on-start underfunded" type="button"><div>Underfunded</div> <div><strong class="user-data"><span> </span></strong></div></button></div> <div><button class="budget-inspector-button assigned-last month" type="button"><div>Assigned Last Month</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button spent-last month" type="button"><div>Spent Last Month</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button average-assigned" title="Feeling average? Fund all of your categories with your historical average assigned." type="button"><div>Average Assigned</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button average-spent" title="Assign your historical average spent. Though you're above average in my book." type="button"><div>Average Spent</div> <div><strong class="user-data"><span> </span></strong></div></button></div> <div><button class="budget-inspector-button set-available amount to zero" type="button"><div>Reset Available Amounts</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button reset-assigned amount" title="Reset all assigned amounts for this month, in case you want a do-over." type="button"><div>Reset Assigned Amounts</div> <div><strong class="user-data"><span> </span></strong></div></button></div></div></div></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none" style="left: 50%; transform: translateX(-50%); bottom: 100%; height: 0.9375rem; width: 1.875rem;"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
-var root_10 = /* @__PURE__ */ from_html(`<span class="note-indicator-dot"></span>`);
-var root_11 = /* @__PURE__ */ from_html(`<div class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none" role="dialog" aria-modal="true" style="display: block !important; position: absolute !important;"><div class="modal-content"><textarea class="ember-text-area ember-view user-data h-24 w-full resize-none rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] p-2.5 text-xs text-[var(--ynab-color-text-primary)] transition-colors focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[var(--ynab-color-accent)] focus-visible:outline-none" placeholder="Enter a note..."></textarea></div> <div class="modal-actions flex justify-end"><button class="ynab-button primary rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90" type="button">OK</button></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
-var root_8 = /* @__PURE__ */ from_html(`<!> <div class="month-header-icon-row"><div class="header-icon-wrapper"><button title="Auto-Assign" type="button"><!></button> <!></div> <div class="header-icon-wrapper"><button type="button"><!></button> <!> <!></div></div>`, 1);
-var root_6 = /* @__PURE__ */ from_html(`<th><div class="flex flex-col items-center space-y-2 py-0.5"><div class="flex items-center justify-center space-x-1.5"><span> </span> <!></div> <!></div></th>`);
-var root_13 = /* @__PURE__ */ from_html(`<div class="mt-1.5 w-full pr-2 text-right"><span class="currency text-sm font-bold text-[color:var(--labelHeading)] tabular-nums select-all"> </span></div>`);
-var root_14 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
-var root_15 = /* @__PURE__ */ from_html(`<div class="mt-1.5 flex w-full items-center justify-end pr-[2px] text-right"><span> </span></div>`);
-var root_16 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
-var root_17 = /* @__PURE__ */ from_html(`<div class="flex w-full items-center justify-end pr-1 text-right"><div> </div></div>`);
-var root_18 = /* @__PURE__ */ from_html(`<aside class="budget-inspector absolute top-full left-0 z-20 flex flex-col space-y-4 overflow-y-auto border-r-4 border-b border-[var(--ynab-border-default)] p-4.5 font-sans text-xs leading-normal font-normal text-[var(--ynab-color-text-primary)] !normal-case shadow-2xl select-text"><!></aside>`);
-var root_12 = /* @__PURE__ */ from_html(`<th><div class="mb-1.5 flex w-full items-center justify-between"><div class="budget-table-cell-checkbox"><button class="ynab-checkbox ynab-checkbox-button" role="checkbox" type="button" title="Select all in month"><svg width="13" height="13"><use href="#icon_sprite_check"></use></svg></button></div> <span class="block pr-2 text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase select-none">Assigned</span></div> <!></th> <th><!> <span class="mb-1 block pr-[2px] text-right text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Activity</span> <!></th> <th><!> <span class="mb-1 block pr-3 text-right text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Available</span> <!></th> <th><!></th>`, 1);
-var root_24 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><button class="budget-number user-data" tabindex="0" type="button"><span> </span></button></div>`);
-var root_25 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><div class="budget-number user-data px-1" aria-disabled="true"><span class="user-data currency zero font-medium text-[color:var(--labelTertiary)] tabular-nums"> </span></div></div>`);
-var root_23 = /* @__PURE__ */ from_html(`<td>-</td> <td><!></td> <td><div class="flex w-full items-center justify-end pr-1 text-right"><div> </div></div></td> <td style="padding: 0;"></td>`, 1);
-var root_22 = /* @__PURE__ */ from_html(`<tr class="group is-sub-category transition-colors duration-150"><td class="sticky-border-r-b sticky left-0 z-[30] bg-ynab-sticky-cat px-4 py-1.5 pl-8 text-sm font-normal text-[color:var(--labelPrimary)] transition-colors duration-150 group-hover:bg-ynab-sticky-cat-hover" title="Uncategorized Transactions"><div class="flex w-full min-w-0 items-center overflow-hidden"><div class="budget-table-cell-name w-full min-w-0"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><span title="Uncategorized Transactions" class="block truncate">Uncategorized Transactions</span></div></div></div></div></td><!></tr>`);
-var root_28 = /* @__PURE__ */ from_html(`<button type="button" class="flex h-3.5 w-3.5 items-center justify-center rounded transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_20%,transparent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"><!></button>`);
-var root_31 = /* @__PURE__ */ from_html(`<button type="button" class="budget-table-cell-add-category ml-1 inline-flex shrink-0 cursor-pointer items-center justify-center border-none bg-transparent p-0 opacity-0 shadow-none transition-opacity outline-none group-hover:opacity-100 hover:bg-transparent focus:opacity-100 focus:outline-none" aria-label="Add Category" title="Add Category"><svg class="ynab-new-icon fill-current text-[var(--ynab-color-accent)] hover:opacity-80" width="14" height="14" viewBox="0 0 16 16"><use href="#icon_sprite_plus_circle_fill"></use><path fill-rule="evenodd" d="M8 15A7 7 0 1 0 8 1a7 7 0 0 0 0 14zm.75-10.25a.75.75 0 0 0-1.5 0v2.5h-2.5a.75.75 0 0 0 0 1.5h2.5v2.5a.75.75 0 0 0 1.5 0v-2.5h2.5a.75.75 0 0 0 0-1.5h-2.5v-2.5z" clip-rule="evenodd"></path></svg></button>`);
-var root_33 = /* @__PURE__ */ from_html(`<button type="button" class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-warning)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:opacity-85" title="Deactivate group budget (unlink category edits)"><!></button> <div class="min-w-0 flex-1 pr-1 pl-1.5"><div class="ynab-new-currency-input is-editing w-full"><div class="input-wrapper"><input type="text" class="ember-text-field ember-view is-editing w-full" style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important;"/></div></div></div>`, 1);
-var root_34 = /* @__PURE__ */ from_html(`<button type="button" class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-text-secondary)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:text-[var(--ynab-color-accent)]" title="Activate group-level budgeting (link category edits)"><!></button> <div class="flex-grow text-right"><span style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important;" class="ynab-multimonth-display-val user-data currency font-bold text-[color:var(--labelHeading)] tabular-nums select-all"> </span></div>`, 1);
-var root_35 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
-var root_36 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><button class="budget-number user-data" tabindex="0" type="button"><span> </span></button></div>`);
-var root_37 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><div class="budget-number user-data px-1" aria-disabled="true"><span class="user-data currency zero font-bold text-[color:var(--labelHeading)] tabular-nums"> </span></div></div>`);
-var root_38 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
-var root_32 = /* @__PURE__ */ from_html(`<td><div class="relative flex w-full items-center space-x-1"><div class="budget-table-cell-checkbox"><button class="ynab-checkbox ynab-checkbox-button" role="checkbox" type="button" title="Select entire group"><svg width="13" height="13"><use></use></svg></button></div> <!></div></td> <td><!> <!></td> <td><!> <div class="flex w-full items-center justify-end pr-1 text-right"><div> </div></div></td> <td style="padding: 0;"></td>`, 1);
-var root_40 = /* @__PURE__ */ from_html(`<tr class="border-b border-[color-mix(in_srgb,var(--ynab-border-default)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-surface)_20%,transparent)]"><td class="px-5 py-6 text-center font-medium text-[var(--ynab-color-text-secondary)]"><div class="flex items-center justify-center space-x-3 select-none"><div class="h-4.5 w-4.5 animate-spin rounded-full border-2 border-[var(--ynab-color-accent)] border-t-transparent"></div> <span class="text-[13px] font-bold tracking-wide text-[var(--ynab-color-accent)]">Loading Hidden Categories from database...</span></div></td></tr>`);
-var root_46 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
-var root_47 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><button class="budget-number user-data" tabindex="0" type="button"><span> </span></button></div>`);
-var root_48 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><div class="budget-number user-data px-1" aria-disabled="true"><span class="user-data currency zero font-medium text-[color:var(--labelTertiary)] tabular-nums"> </span></div></div>`);
-var root_49 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
-var root_51 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" viewBox="-1 -1 2 2" class="icon-circle-progress complete" xmlns="http://www.w3.org/2000/svg"><defs><clipPath><path class="checkmark" transform="scale(.015) rotate(90) translate(-35, -28)" d="M62.7217 10.8417L30.1078 58.1502C29.4223 59.1438 28.4948 59.977 27.3909 60.5596C26.2858 61.1429 25.0439 61.454 23.773 61.454C22.5022 61.454 21.2603 61.1429 20.1551 60.5596C19.0513 59.977 18.1247 59.1451 17.4392 58.1515L1.27863 34.7095C0.350892 33.4061 -0.0848857 31.8439 0.0136661 30.2872C0.113302 28.7133 0.756408 27.1933 1.8757 26.0008L1.91649 25.9574L1.95863 25.9151C2.66751 25.2047 3.53559 24.6456 4.50937 24.2916C5.484 23.9373 6.53103 23.8009 7.57331 23.8971C8.61533 23.9933 9.61275 24.3184 10.4957 24.838C11.3768 25.3567 12.1179 26.0535 12.6786 26.8673L23.7732 42.9608L51.3201 3.00222C51.8809 2.18833 52.6235 1.48932 53.5048 0.970699C54.3877 0.451064 55.3851 0.126086 56.4272 0.0299405C57.4695 -0.0662309 58.5165 0.0703119 59.4911 0.424682C60.4648 0.778745 61.3328 1.33782 62.0417 2.04835L62.0837 2.09048L62.1244 2.13382C63.2435 3.32618 63.8866 4.84599 63.9863 6.41967C64.0849 7.97627 63.6493 9.53835 62.7217 10.8417Z"></path></clipPath></defs><circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"></circle><circle r=".65" cx="0" cy="0" class="inner"></circle></svg>`);
-var root_52 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" class="icon-snooze" viewBox="0 0 48 47"><path d="M22.5 14h-20c-1.5 0-2 1.5-2 2.5S1 19 2.5 19h14L.7 41l-.1.2A3 3 0 0 0 0 43v2.5c0 1 .7 1.6 2 1.5h20.5c1.5 0 2-1.5 2-2.5s-.5-2.5-2-2.5h-14s12.7-17.6 15.4-22l.1-.1c.4-.6.5-1.2.5-1.9v-2.5c0-1.1-.6-1.5-2-1.5M46 0H31c-1.1 0-1.5 1.1-1.5 1.9s.4 1.9 1.5 1.9h10.6l-12 16.7v.1c-.3.4-.5.9-.5 1.4v1.9c0 .7.6 1.2 1.5 1H46c1.2 0 1.6-1 1.6-1.8s-.4-1.9-1.6-1.9H35.4S45.1 7.9 47.1 4.5c.3-.5.5-1 .5-1.5V1.1C47.6.3 47 0 46 0"></path></svg>`);
-var root_53 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" viewBox="-1 -1 2 2" class="icon-circle-progress" xmlns="http://www.w3.org/2000/svg"><defs><clipPath><path></path></clipPath></defs><circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"></circle><circle r=".65" cx="0" cy="0" class="inner"></circle></svg>`);
-var root_43 = /* @__PURE__ */ from_html(`<!>  <td><!> <!></td>   <td><!> <div class="flex w-full items-center justify-end pr-1 text-right"><button type="button"><!> <span> </span></button></div></td> <td style="padding: 0;"></td>`, 1);
-var root_42 = /* @__PURE__ */ from_html(`<tr class="group is-sub-category transition-colors duration-150"><td><div class="flex w-full min-w-0 items-center overflow-hidden"><div class="budget-table-cell-name w-full min-w-0"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><button type="button" class="cursor-pointer truncate text-left hover:underline"> </button></div></div></div></div></td><!></tr>`);
-var root_26 = /* @__PURE__ */ from_html(`<tr><td class="sticky-border-r-b sticky left-0 z-[30] cursor-pointer bg-ynab-sticky-group-cat px-4 py-1.5 align-middle text-sm font-bold text-[color:var(--labelHeading)] transition-colors duration-150 select-none group-hover:bg-ynab-sticky-group-cat-hover"><div class="flex w-full min-w-0 items-center space-x-2 overflow-hidden"><!> <div class="budget-table-cell-name flex w-full min-w-0 items-center justify-between"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><button type="button" class="cursor-pointer truncate text-left hover:underline"> </button></div></div> <!></div></div></td><!></tr> <!>`, 1);
-var root_1 = /* @__PURE__ */ from_html(`<div style="display: grid; grid-template-rows: auto minmax(0, 1fr);" role="none"><!> <div class="relative h-full w-full overflow-hidden"><div style="overflow-anchor: none;" class="absolute inset-0 overflow-x-auto overflow-y-scroll"><div><table class="w-full table-fixed border-separate border-spacing-0 text-left"><colgroup><col/><!></colgroup><thead><tr class="bg-ynab-sticky-cat select-none"><th rowspan="2" class="sticky-border-r-b sticky top-0 left-0 z-40 bg-ynab-sticky-cat px-5 py-3.5 align-middle text-[12px] font-bold tracking-wider text-[color:var(--labelHeading)] uppercase select-none"><div class="flex w-full flex-col gap-2"><span class="text-left text-[12px] font-bold tracking-wider text-[color:var(--labelHeading)] uppercase">Categories</span> <div class="relative w-full font-normal text-[var(--ynab-color-text-primary)] normal-case select-text"><!> <input type="text" placeholder="Filter categories..." style="border-color: var(--ynab-color-accent);" class="w-full rounded-lg border bg-[color-mix(in_srgb,var(--ynab-color-surface)_65%,transparent)] py-1.5 pr-7 pl-8 text-[12px] text-[var(--ynab-color-text-primary)] transition placeholder:text-[var(--ynab-color-text-secondary)] focus:border-[var(--ynab-color-accent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"/> <!></div></div></th><!></tr><tr class="border-b border-[var(--ynab-border-default)] bg-ynab-bg-even-header text-[9px] font-bold text-[var(--ynab-color-text-secondary)] uppercase select-none"></tr></thead><tbody class="divide-y divide-[color-mix(in_srgb,var(--ynab-border-default)_45%,transparent)]"><!><!></tbody></table></div></div>  <div class="group/resize absolute top-0 bottom-0 z-40 flex w-2.5 cursor-col-resize items-center justify-center transition-all duration-150 select-none hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] active:bg-[color-mix(in_srgb,var(--ynab-color-accent)_30%,transparent)]" title="Double-click to reset to default (260px)"><div class="h-full w-[1px] bg-[color-mix(in_srgb,var(--ynab-border-default)_80%,transparent)] transition-colors group-hover/resize:bg-[var(--ynab-color-accent)] group-active/resize:bg-[var(--ynab-color-accent)]"></div></div></div> <!> <!> <!> <!> <!> <!> <!></div>`);
+var root_4 = /* @__PURE__ */ from_html(`<div class="ap-ext-update-banner flex items-center justify-between gap-3 border-b px-6 py-2 text-xs font-medium svelte-1uha8ag" role="status" aria-live="polite"><div class="flex min-w-0 items-center gap-2.5"><span class="ap-ext-update-icon flex h-6 w-6 shrink-0 items-center justify-center rounded-md svelte-1uha8ag"><!></span> <span class="truncate">Advanced Plan for YNAB was updated. Refresh this page to load the latest version.</span></div> <div class="flex shrink-0 items-center gap-2"><button type="button" class="ap-ext-update-refresh-btn cursor-pointer rounded-md px-3 py-1 text-xs font-bold transition hover:opacity-90 svelte-1uha8ag">Refresh Now</button> <button type="button" class="ap-ext-update-dismiss-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition svelte-1uha8ag" aria-label="Dismiss update banner"><!></button></div></div>`);
+var root_5 = /* @__PURE__ */ from_html(`<col/> <col/> <col/> <col/>`, 1);
+var root_6 = /* @__PURE__ */ from_html(`<button type="button" aria-label="Clear search" class="absolute top-2.5 right-2 text-[var(--ynab-color-text-secondary)] hover:text-[var(--ynab-color-text-primary)]"><!></button>`);
+var root_8 = /* @__PURE__ */ from_html(`<span class="py-0.2 rounded border border-[color-mix(in_srgb,var(--ynab-color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_18%,transparent)] px-1.5 text-[9px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase shadow-sm">Current</span>`);
+var root_10 = /* @__PURE__ */ from_html(`<div class="modal ynab-assign-modal centered-popover absolute top-full z-30 mt-3.5 w-80 text-left font-sans select-none" role="dialog" aria-modal="true" style="display: block !important; position: absolute !important;"><div class="budget-breakdown-assign-money"><div class="modal-content"><div class="budget-breakdown-assign-money-controls"><button type="button" class="active"><svg class="ynab-new-icon" width="16" height="16"><use href="#icon_sprite_lightning"></use></svg> Auto</button> <button type="button">Cancel</button></div> <div class="inspector-quick-budget"><div class="option-groups"><div><button class="budget-inspector-button js-focus-on-start underfunded" type="button"><div>Underfunded</div> <div><strong class="user-data"><span> </span></strong></div></button></div> <div><button class="budget-inspector-button assigned-last month" type="button"><div>Assigned Last Month</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button spent-last month" type="button"><div>Spent Last Month</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button average-assigned" title="Feeling average? Fund all of your categories with your historical average assigned." type="button"><div>Average Assigned</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button average-spent" title="Assign your historical average spent. Though you're above average in my book." type="button"><div>Average Spent</div> <div><strong class="user-data"><span> </span></strong></div></button></div> <div><button class="budget-inspector-button set-available amount to zero" type="button"><div>Reset Available Amounts</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button reset-assigned amount" title="Reset all assigned amounts for this month, in case you want a do-over." type="button"><div>Reset Assigned Amounts</div> <div><strong class="user-data"><span> </span></strong></div></button></div></div></div></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none" style="left: 50%; transform: translateX(-50%); bottom: 100%; height: 0.9375rem; width: 1.875rem;"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
+var root_11 = /* @__PURE__ */ from_html(`<span class="note-indicator-dot"></span>`);
+var root_12 = /* @__PURE__ */ from_html(`<div class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none" role="dialog" aria-modal="true" style="display: block !important; position: absolute !important;"><div class="modal-content"><textarea class="ember-text-area ember-view user-data h-24 w-full resize-none rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] p-2.5 text-xs text-[var(--ynab-color-text-primary)] transition-colors focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[var(--ynab-color-accent)] focus-visible:outline-none" placeholder="Enter a note..."></textarea></div> <div class="modal-actions flex justify-end"><button class="ynab-button primary rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90" type="button">OK</button></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
+var root_9 = /* @__PURE__ */ from_html(`<!> <div class="month-header-icon-row"><div class="header-icon-wrapper"><button title="Auto-Assign" type="button"><!></button> <!></div> <div class="header-icon-wrapper"><button type="button"><!></button> <!> <!></div></div>`, 1);
+var root_7 = /* @__PURE__ */ from_html(`<th><div class="flex flex-col items-center space-y-2 py-0.5"><div class="flex items-center justify-center space-x-1.5"><span> </span> <!></div> <!></div></th>`);
+var root_14 = /* @__PURE__ */ from_html(`<div class="mt-1.5 w-full pr-2 text-right"><span class="currency text-sm font-bold text-[color:var(--labelHeading)] tabular-nums select-all"> </span></div>`);
+var root_15 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
+var root_16 = /* @__PURE__ */ from_html(`<div class="mt-1.5 flex w-full items-center justify-end pr-[2px] text-right"><span> </span></div>`);
+var root_17 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
+var root_18 = /* @__PURE__ */ from_html(`<div class="flex w-full items-center justify-end pr-1 text-right"><div> </div></div>`);
+var root_19 = /* @__PURE__ */ from_html(`<aside class="budget-inspector absolute top-full left-0 z-20 flex flex-col space-y-4 overflow-y-auto border-r-4 border-b border-[var(--ynab-border-default)] p-4.5 font-sans text-xs leading-normal font-normal text-[var(--ynab-color-text-primary)] !normal-case shadow-2xl select-text"><!></aside>`);
+var root_13 = /* @__PURE__ */ from_html(`<th><div class="mb-1.5 flex w-full items-center justify-between"><div class="budget-table-cell-checkbox"><button class="ynab-checkbox ynab-checkbox-button" role="checkbox" type="button" title="Select all in month"><svg width="13" height="13"><use href="#icon_sprite_check"></use></svg></button></div> <span class="block pr-2 text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase select-none">Assigned</span></div> <!></th> <th><!> <span class="mb-1 block pr-[2px] text-right text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Activity</span> <!></th> <th><!> <span class="mb-1 block pr-3 text-right text-xs font-medium tracking-wider text-[var(--ynab-color-text-secondary)] uppercase">Available</span> <!></th> <th><!></th>`, 1);
+var root_25 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><button class="budget-number user-data" tabindex="0" type="button"><span> </span></button></div>`);
+var root_26 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><div class="budget-number user-data px-1" aria-disabled="true"><span class="user-data currency zero font-medium text-[color:var(--labelTertiary)] tabular-nums"> </span></div></div>`);
+var root_24 = /* @__PURE__ */ from_html(`<td>-</td> <td><!></td> <td><div class="flex w-full items-center justify-end pr-1 text-right"><div> </div></div></td> <td style="padding: 0;"></td>`, 1);
+var root_23 = /* @__PURE__ */ from_html(`<tr class="group is-sub-category transition-colors duration-150"><td class="sticky-border-r-b sticky left-0 z-[30] bg-ynab-sticky-cat px-4 py-1.5 pl-8 text-sm font-normal text-[color:var(--labelPrimary)] transition-colors duration-150 group-hover:bg-ynab-sticky-cat-hover" title="Uncategorized Transactions"><div class="flex w-full min-w-0 items-center overflow-hidden"><div class="budget-table-cell-name w-full min-w-0"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><span title="Uncategorized Transactions" class="block truncate">Uncategorized Transactions</span></div></div></div></div></td><!></tr>`);
+var root_29 = /* @__PURE__ */ from_html(`<button type="button" class="flex h-3.5 w-3.5 items-center justify-center rounded transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_20%,transparent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"><!></button>`);
+var root_32 = /* @__PURE__ */ from_html(`<button type="button" class="budget-table-cell-add-category ml-1 inline-flex shrink-0 cursor-pointer items-center justify-center border-none bg-transparent p-0 opacity-0 shadow-none transition-opacity outline-none group-hover:opacity-100 hover:bg-transparent focus:opacity-100 focus:outline-none" aria-label="Add Category" title="Add Category"><svg class="ynab-new-icon fill-current text-[var(--ynab-color-accent)] hover:opacity-80" width="14" height="14" viewBox="0 0 16 16"><use href="#icon_sprite_plus_circle_fill"></use><path fill-rule="evenodd" d="M8 15A7 7 0 1 0 8 1a7 7 0 0 0 0 14zm.75-10.25a.75.75 0 0 0-1.5 0v2.5h-2.5a.75.75 0 0 0 0 1.5h2.5v2.5a.75.75 0 0 0 1.5 0v-2.5h2.5a.75.75 0 0 0 0-1.5h-2.5v-2.5z" clip-rule="evenodd"></path></svg></button>`);
+var root_34 = /* @__PURE__ */ from_html(`<button type="button" class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-warning)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:opacity-85" title="Deactivate group budget (unlink category edits)"><!></button> <div class="min-w-0 flex-1 pr-1 pl-1.5"><div class="ynab-new-currency-input is-editing w-full"><div class="input-wrapper"><input type="text" class="ember-text-field ember-view is-editing w-full" style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important;"/></div></div></div>`, 1);
+var root_35 = /* @__PURE__ */ from_html(`<button type="button" class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-text-secondary)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:text-[var(--ynab-color-accent)]" title="Activate group-level budgeting (link category edits)"><!></button> <div class="flex-grow text-right"><span style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important;" class="ynab-multimonth-display-val user-data currency font-bold text-[color:var(--labelHeading)] tabular-nums select-all"> </span></div>`, 1);
+var root_36 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
+var root_37 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><button class="budget-number user-data" tabindex="0" type="button"><span> </span></button></div>`);
+var root_38 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><div class="budget-number user-data px-1" aria-disabled="true"><span class="user-data currency zero font-bold text-[color:var(--labelHeading)] tabular-nums"> </span></div></div>`);
+var root_39 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
+var root_33 = /* @__PURE__ */ from_html(`<td><div class="relative flex w-full items-center space-x-1"><div class="budget-table-cell-checkbox"><button class="ynab-checkbox ynab-checkbox-button" role="checkbox" type="button" title="Select entire group"><svg width="13" height="13"><use></use></svg></button></div> <!></div></td> <td><!> <!></td> <td><!> <div class="flex w-full items-center justify-end pr-1 text-right"><div> </div></div></td> <td style="padding: 0;"></td>`, 1);
+var root_41 = /* @__PURE__ */ from_html(`<tr class="border-b border-[color-mix(in_srgb,var(--ynab-border-default)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-surface)_20%,transparent)]"><td class="px-5 py-6 text-center font-medium text-[var(--ynab-color-text-secondary)]"><div class="flex items-center justify-center space-x-3 select-none"><div class="h-4.5 w-4.5 animate-spin rounded-full border-2 border-[var(--ynab-color-accent)] border-t-transparent"></div> <span class="text-[13px] font-bold tracking-wide text-[var(--ynab-color-accent)]">Loading Hidden Categories from database...</span></div></td></tr>`);
+var root_47 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
+var root_48 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><button class="budget-number user-data" tabindex="0" type="button"><span> </span></button></div>`);
+var root_49 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><div class="budget-number user-data px-1" aria-disabled="true"><span class="user-data currency zero font-medium text-[color:var(--labelTertiary)] tabular-nums"> </span></div></div>`);
+var root_50 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
+var root_52 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" viewBox="-1 -1 2 2" class="icon-circle-progress complete" xmlns="http://www.w3.org/2000/svg"><defs><clipPath><path class="checkmark" transform="scale(.015) rotate(90) translate(-35, -28)" d="M62.7217 10.8417L30.1078 58.1502C29.4223 59.1438 28.4948 59.977 27.3909 60.5596C26.2858 61.1429 25.0439 61.454 23.773 61.454C22.5022 61.454 21.2603 61.1429 20.1551 60.5596C19.0513 59.977 18.1247 59.1451 17.4392 58.1515L1.27863 34.7095C0.350892 33.4061 -0.0848857 31.8439 0.0136661 30.2872C0.113302 28.7133 0.756408 27.1933 1.8757 26.0008L1.91649 25.9574L1.95863 25.9151C2.66751 25.2047 3.53559 24.6456 4.50937 24.2916C5.484 23.9373 6.53103 23.8009 7.57331 23.8971C8.61533 23.9933 9.61275 24.3184 10.4957 24.838C11.3768 25.3567 12.1179 26.0535 12.6786 26.8673L23.7732 42.9608L51.3201 3.00222C51.8809 2.18833 52.6235 1.48932 53.5048 0.970699C54.3877 0.451064 55.3851 0.126086 56.4272 0.0299405C57.4695 -0.0662309 58.5165 0.0703119 59.4911 0.424682C60.4648 0.778745 61.3328 1.33782 62.0417 2.04835L62.0837 2.09048L62.1244 2.13382C63.2435 3.32618 63.8866 4.84599 63.9863 6.41967C64.0849 7.97627 63.6493 9.53835 62.7217 10.8417Z"></path></clipPath></defs><circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"></circle><circle r=".65" cx="0" cy="0" class="inner"></circle></svg>`);
+var root_53 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" class="icon-snooze" viewBox="0 0 48 47"><path d="M22.5 14h-20c-1.5 0-2 1.5-2 2.5S1 19 2.5 19h14L.7 41l-.1.2A3 3 0 0 0 0 43v2.5c0 1 .7 1.6 2 1.5h20.5c1.5 0 2-1.5 2-2.5s-.5-2.5-2-2.5h-14s12.7-17.6 15.4-22l.1-.1c.4-.6.5-1.2.5-1.9v-2.5c0-1.1-.6-1.5-2-1.5M46 0H31c-1.1 0-1.5 1.1-1.5 1.9s.4 1.9 1.5 1.9h10.6l-12 16.7v.1c-.3.4-.5.9-.5 1.4v1.9c0 .7.6 1.2 1.5 1H46c1.2 0 1.6-1 1.6-1.8s-.4-1.9-1.6-1.9H35.4S45.1 7.9 47.1 4.5c.3-.5.5-1 .5-1.5V1.1C47.6.3 47 0 46 0"></path></svg>`);
+var root_54 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" viewBox="-1 -1 2 2" class="icon-circle-progress" xmlns="http://www.w3.org/2000/svg"><defs><clipPath><path></path></clipPath></defs><circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"></circle><circle r=".65" cx="0" cy="0" class="inner"></circle></svg>`);
+var root_44 = /* @__PURE__ */ from_html(`<!>  <td><!> <!></td>   <td><!> <div class="flex w-full items-center justify-end pr-1 text-right"><button type="button"><!> <span> </span></button></div></td> <td style="padding: 0;"></td>`, 1);
+var root_43 = /* @__PURE__ */ from_html(`<tr class="group is-sub-category transition-colors duration-150"><td><div class="flex w-full min-w-0 items-center overflow-hidden"><div class="budget-table-cell-name w-full min-w-0"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><button type="button" class="cursor-pointer truncate text-left hover:underline"> </button></div></div></div></div></td><!></tr>`);
+var root_27 = /* @__PURE__ */ from_html(`<tr><td class="sticky-border-r-b sticky left-0 z-[30] cursor-pointer bg-ynab-sticky-group-cat px-4 py-1.5 align-middle text-sm font-bold text-[color:var(--labelHeading)] transition-colors duration-150 select-none group-hover:bg-ynab-sticky-group-cat-hover"><div class="flex w-full min-w-0 items-center space-x-2 overflow-hidden"><!> <div class="budget-table-cell-name flex w-full min-w-0 items-center justify-between"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><button type="button" class="cursor-pointer truncate text-left hover:underline"> </button></div></div> <!></div></div></td><!></tr> <!>`, 1);
+var root_1$1 = /* @__PURE__ */ from_html(`<div style="display: grid; grid-template-rows: auto minmax(0, 1fr);" role="none"><div class="flex flex-col"><!> <!></div> <div class="relative h-full w-full overflow-hidden"><div style="overflow-anchor: none;" class="absolute inset-0 overflow-x-auto overflow-y-scroll"><div><table class="w-full table-fixed border-separate border-spacing-0 text-left"><colgroup><col/><!></colgroup><thead><tr class="bg-ynab-sticky-cat select-none"><th rowspan="2" class="sticky-border-r-b sticky top-0 left-0 z-40 bg-ynab-sticky-cat px-5 py-3.5 align-middle text-[12px] font-bold tracking-wider text-[color:var(--labelHeading)] uppercase select-none"><div class="flex w-full flex-col gap-2"><span class="text-left text-[12px] font-bold tracking-wider text-[color:var(--labelHeading)] uppercase">Categories</span> <div class="relative w-full font-normal text-[var(--ynab-color-text-primary)] normal-case select-text"><!> <input type="text" placeholder="Filter categories..." style="border-color: var(--ynab-color-accent);" class="w-full rounded-lg border bg-[color-mix(in_srgb,var(--ynab-color-surface)_65%,transparent)] py-1.5 pr-7 pl-8 text-[12px] text-[var(--ynab-color-text-primary)] transition placeholder:text-[var(--ynab-color-text-secondary)] focus:border-[var(--ynab-color-accent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"/> <!></div></div></th><!></tr><tr class="border-b border-[var(--ynab-border-default)] bg-ynab-bg-even-header text-[9px] font-bold text-[var(--ynab-color-text-secondary)] uppercase select-none"></tr></thead><tbody class="divide-y divide-[color-mix(in_srgb,var(--ynab-border-default)_45%,transparent)]"><!><!></tbody></table></div></div>  <div class="group/resize absolute top-0 bottom-0 z-40 flex w-2.5 cursor-col-resize items-center justify-center transition-all duration-150 select-none hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] active:bg-[color-mix(in_srgb,var(--ynab-color-accent)_30%,transparent)]" title="Double-click to reset to default (260px)"><div class="h-full w-[1px] bg-[color-mix(in_srgb,var(--ynab-border-default)_80%,transparent)] transition-colors group-hover/resize:bg-[var(--ynab-color-accent)] group-active/resize:bg-[var(--ynab-color-accent)]"></div></div></div> <!> <!> <!> <!> <!> <!> <!></div>`);
 function _page($$anchor, $$props) {
 	push($$props, true);
+	const log = createLogger("budgetPage");
 	function isAdvancedPlanActive() {
 		if (!budgetRepository.isEmberSyncMode) return true;
 		const container = document.getElementById("ynab-advanced-plan-container");
@@ -22189,7 +24606,7 @@ function _page($$anchor, $$props) {
 		const maxScroll = get(allMonths).length * animatedMonthWidth.current + get(categoryColumnWidth) + (targetInspectorMonth ? get(maxInspectorWidth) : 0) - get(tableScrollContainer).clientWidth;
 		const targetScrollLeft = Math.max(0, Math.min(maxScroll, getScrollLeftForMonth(monthStr, targetInspectorWidth)));
 		lastProgrammaticScrollLeft = targetScrollLeft;
-		if (behavior === "smooth") animateScroll(get(tableScrollContainer), targetScrollLeft, 1e3);
+		if (behavior === "smooth") animateScroll(get(tableScrollContainer), targetScrollLeft, 280);
 		else {
 			cancelScrollAnimation();
 			set(isTransitioningView, true);
@@ -22421,6 +24838,8 @@ function _page($$anchor, $$props) {
 	}
 	let allMonths = /* @__PURE__ */ user_derived(() => budgetRepository.allMonths);
 	let isInitialLoading = /* @__PURE__ */ state(true);
+	let isExtensionUpdateBannerDismissed = /* @__PURE__ */ state(false);
+	let showExtensionUpdateBanner = /* @__PURE__ */ user_derived(() => emberSync.extensionUpdateRequired && !get(isExtensionUpdateBannerDismissed));
 	let showMonthPicker = /* @__PURE__ */ state(false);
 	let pickerYear = /* @__PURE__ */ state(2026);
 	let minPickerYear = /* @__PURE__ */ user_derived(() => get(allMonths).length > 0 ? parseInt(get(allMonths)[0].split("-")[0]) : (/* @__PURE__ */ new Date()).getFullYear());
@@ -22892,7 +25311,7 @@ function _page($$anchor, $$props) {
 		}
 	}
 	const animatedInspectorWidth = new Tween(0, {
-		duration: 1e3,
+		duration: 220,
 		easing: cubicOut
 	});
 	const animatedMonthWidth = new Tween(350, {
@@ -22966,7 +25385,7 @@ function _page($$anchor, $$props) {
 		const finalTarget = getScrollLeftForMonth(closestMonth);
 		if (Math.abs(currentScroll - finalTarget) > 2) {
 			set(isTransitioningView, true);
-			animateScroll(get(tableScrollContainer), finalTarget, 800);
+			animateScroll(get(tableScrollContainer), finalTarget, 300);
 		}
 	}
 	function handleScrollEnd() {
@@ -23006,14 +25425,14 @@ function _page($$anchor, $$props) {
 				set(inspectorMonth, get(selectedMonth), true);
 				set(inspectorCategoryIds, new Set(get(selectedCategoryIds)), true);
 				set(inspectorGroupId, get(selectedGroupId), true);
-				const duration = get(isMobileMode) ? 0 : 1e3;
+				const duration = get(isMobileMode) ? 0 : 220;
 				if (get(isMobileMode)) animatedInspectorWidth.set(get(maxInspectorWidth), { duration: 0 });
 				else inspectorOpenTimeout = setTimeout(() => {
 					inspectorOpenTimeout = null;
 					if ((get(selectedCategoryIds).size > 0 || get(selectedGroupId) !== null) && get(selectedMonth)) animatedInspectorWidth.set(get(maxInspectorWidth), { duration });
 				}, 50);
 			} else {
-				const duration = get(isMobileMode) ? 0 : 1e3;
+				const duration = get(isMobileMode) ? 0 : 220;
 				set(isTransitioningView, true);
 				if (get(anchorMonthStr) && get(tableScrollContainer) && !get(isMobileMode)) scrollToMonth(get(anchorMonthStr), "smooth");
 				if (get(isMobileMode)) animatedInspectorWidth.set(0, { duration: 0 }).then(() => {
@@ -23050,7 +25469,7 @@ function _page($$anchor, $$props) {
 		}
 		const activeMonth = get(debouncedAnchorMonthStr);
 		const anchorIdx = get(allMonths).indexOf(activeMonth);
-		const targetSize = get(viewMonthsCount) === 1 ? 25 : Math.min(21, 5 * get(viewMonthsCount));
+		const targetSize = get(viewMonthsCount) === 1 ? 13 : Math.min(11, get(viewMonthsCount) + 4);
 		const maxAvailableSize = Math.min(get(allMonths).length, targetSize);
 		if (anchorIdx === -1) {
 			untrack(() => {
@@ -23061,7 +25480,7 @@ function _page($$anchor, $$props) {
 		untrack(() => {
 			const currentStartIdx = get(loadedMonths).length > 0 ? get(allMonths).indexOf(get(loadedMonths)[0]) : -1;
 			const currentEndIdx = get(loadedMonths).length > 0 ? get(allMonths).indexOf(get(loadedMonths)[get(loadedMonths).length - 1]) : -1;
-			const edgeBuffer = Math.max(3, get(viewMonthsCount));
+			const edgeBuffer = Math.max(2, Math.min(3, get(viewMonthsCount)));
 			if (get(loadedMonths).length !== maxAvailableSize || currentStartIdx === -1 || currentEndIdx === -1 || anchorIdx - currentStartIdx < edgeBuffer && currentStartIdx > 0 || currentEndIdx - anchorIdx < edgeBuffer && currentEndIdx < get(allMonths).length - 1) {
 				const beforeCount = Math.floor((targetSize - 1) / 2);
 				let start = Math.max(0, anchorIdx - beforeCount);
@@ -23340,6 +25759,24 @@ function _page($$anchor, $$props) {
 		}
 		if (get(allMonths).length > 0) set(previousFirstMonth, get(allMonths)[0], true);
 	});
+	const emptyGridBudgetCache = /* @__PURE__ */ new Map();
+	function getStableGridBudget(categoryId, month) {
+		const key = `${categoryId}_${month}`;
+		const found = get(budgetLookupMap).get(key);
+		if (found) return found;
+		let placeholder = emptyGridBudgetCache.get(key);
+		if (!placeholder) {
+			placeholder = {
+				category_id: categoryId,
+				month,
+				budgeted: 0,
+				activity: 0,
+				balance: 0
+			};
+			emptyGridBudgetCache.set(key, placeholder);
+		}
+		return placeholder;
+	}
 	let gridData = /* @__PURE__ */ user_derived(() => {
 		if (get(groups).length === 0) return [];
 		const filteredCats = get(categories).filter((c) => c.name.toLowerCase().includes(get(searchQuery).toLowerCase()));
@@ -23354,13 +25791,7 @@ function _page($$anchor, $$props) {
 		const mappedVisible = visibleGroupsList.map((g) => {
 			const rows = (catsByGroup.get(g.group_id) || []).map((c) => {
 				const rowBudgets = {};
-				for (const m of get(visibleMonths)) rowBudgets[m] = get(budgetLookupMap).get(`${c.category_id}_${m}`) || {
-					category_id: c.category_id,
-					month: m,
-					budgeted: 0,
-					activity: 0,
-					balance: 0
-				};
+				for (const m of get(visibleMonths)) rowBudgets[m] = getStableGridBudget(c.category_id, m);
 				return {
 					category: c,
 					budgets: rowBudgets
@@ -23376,13 +25807,7 @@ function _page($$anchor, $$props) {
 		if (hiddenCats.length > 0) {
 			const hiddenRows = hiddenCats.map((c) => {
 				const rowBudgets = {};
-				for (const m of get(visibleMonths)) rowBudgets[m] = get(budgetLookupMap).get(`${c.category_id}_${m}`) || {
-					category_id: c.category_id,
-					month: m,
-					budgeted: 0,
-					activity: 0,
-					balance: 0
-				};
+				for (const m of get(visibleMonths)) rowBudgets[m] = getStableGridBudget(c.category_id, m);
 				return {
 					category: c,
 					budgets: rowBudgets
@@ -23595,7 +26020,7 @@ function _page($$anchor, $$props) {
 					if (budget_version.date_format) localStorage.setItem("ynab_date_format", typeof budget_version.date_format === "string" ? budget_version.date_format : JSON.stringify(budget_version.date_format));
 					const incomingBudgetId = budget_version.id || budget_version.budget_id;
 					if (incomingBudgetId && emberSync.activeBudgetId !== incomingBudgetId) {
-						console.warn(`[Advanced Plan] Budget switch detected in getInitialUserData: ${emberSync.activeBudgetId} -> ${incomingBudgetId}. Switching active budget partition...`);
+						log.debug("budget_switch_initial_user_data");
 						await emberSync.switchActiveBudget(incomingBudgetId, {
 							requestFreshData: false,
 							setLoadingStatus: false
@@ -23605,7 +26030,7 @@ function _page($$anchor, $$props) {
 			} else if (type === "BUDGET_SWITCH_STARTING") {
 				const budgetId = payload?.budgetId;
 				if (budgetId && emberSync.activeBudgetId !== budgetId) {
-					console.warn(`[Advanced Plan] BUDGET_SWITCH_STARTING in +page.svelte: switching to ${budgetId}`);
+					log.debug("budget_switch_starting");
 					await emberSync.switchActiveBudget(budgetId);
 				}
 			}
@@ -23738,7 +26163,7 @@ function _page($$anchor, $$props) {
 			if (requestSeq !== rtaInflowRequestSeq) return;
 			set(rtaPopupTransactions, combinedRta, true);
 		} catch (err) {
-			console.warn("[Advanced Plan] Failed to load RTA inflow transactions:", err);
+			log.warn("rta_inflow_query_failed", { reason: err instanceof Error ? err.message : String(err) });
 		} finally {
 			if (requestSeq === rtaInflowRequestSeq) set(rtaPopupLoading, false);
 		}
@@ -23972,8 +26397,8 @@ function _page($$anchor, $$props) {
 		].includes(event.key)) {
 			const opKey = event.key;
 			const currentVal = input.value;
-			const isEmptyOrFullySelected = currentVal.trim() === "" || input.selectionStart === 0 && input.selectionEnd === currentVal.length;
-			if (opKey === "-" && isEmptyOrFullySelected) return;
+			const isEmpty = currentVal.trim() === "";
+			if (opKey === "-" && isEmpty) return;
 			event.preventDefault();
 			if (/[+\-*/]\s*$/.test(currentVal)) input.value = currentVal.replace(/[+\-*/]\s*$/, opKey + " ");
 			else if (/[\d)]\s*[+\-*/]\s*[\d(]/.test(currentVal)) {
@@ -24180,7 +26605,7 @@ function _page($$anchor, $$props) {
 				if (requestSeq !== txModalRequestSeq) return;
 				set(modalTransactions, results, true);
 			} catch (err) {
-				console.warn("[Advanced Plan] IndexedDB uncategorized transaction query failed:", err);
+				log.warn("uncat_tx_query_failed", { reason: err instanceof Error ? err.message : String(err) });
 			}
 			if (requestSeq !== txModalRequestSeq) return;
 			if (get(modalTransactions).length === 0 && !budgetRepository.isEmberSyncMode) generateSimulatedTransactions$1(id, name, monthStr, activityVal, false);
@@ -24289,7 +26714,7 @@ function _page($$anchor, $$props) {
 			if (requestSeq !== txModalRequestSeq) return;
 			set(modalTransactions, results, true);
 		} catch (err) {
-			console.warn("[Advanced Plan] IndexedDB transaction query failed:", err);
+			log.warn("tx_query_failed", { reason: err instanceof Error ? err.message : String(err) });
 		}
 		if (requestSeq !== txModalRequestSeq) return;
 		if (get(modalTransactions).length === 0 && !budgetRepository.isEmberSyncMode) generateSimulatedTransactions$1(id, name, monthStr, activityVal, isGroup);
@@ -24308,7 +26733,7 @@ function _page($$anchor, $$props) {
 				}
 			}, window.location.origin);
 		} catch (err) {
-			console.warn("[Advanced Plan] Failed to post navigation message:", err);
+			log.warn("post_nav_message_failed", { reason: err instanceof Error ? err.message : String(err) });
 		}
 	}
 	function generateSimulatedTransactions$1(id, name, monthStr, activityVal, isGroup = false) {
@@ -24361,9 +26786,60 @@ function _page($$anchor, $$props) {
 		for (const [groupId, groupCats] of byGroup) settingsMap.set(groupId, getGroupCompanionSettings(groupCats));
 		return settingsMap;
 	});
+	const cellTargetStatusMemo = /* @__PURE__ */ new Map();
+	function buildCategoryTargetSignature(category, groupTargetType, monthsToScan) {
+		const parts = [
+			category.goal_type ?? "",
+			String(category.goal_target ?? ""),
+			category.goal_creation_month ?? "",
+			category.goal_created_on ?? "",
+			category.goal_target_month ?? "",
+			category.goal_needs_whole_amount ? "1" : "0",
+			String(category.goal_cadence ?? ""),
+			String(category.goal_cadence_frequency ?? ""),
+			String(category.goal_day ?? ""),
+			category.type ?? "",
+			groupTargetType
+		];
+		for (const m of monthsToScan) {
+			const b = get(budgetLookupMap).get(`${category.category_id}_${m}`);
+			if (!b) continue;
+			parts.push(`${m}:${b.budgeted},${b.activity},${b.balance},${b.goal_under_funded ?? ""},${b.goal_overall_left ?? ""},${b.goal_percentage_complete ?? ""},${b.goal_target ?? ""},${b.goal_overall_funded ?? ""},${b.goal_snoozed_at ?? ""},${b._scheduledAdjusted ? 1 : 0}`);
+		}
+		return parts.join("|");
+	}
 	let cellTargetStatusMap = /* @__PURE__ */ user_derived(() => {
 		const map = /* @__PURE__ */ new Map();
-		for (const group of get(gridData)) for (const row of group.rows) for (const mStr of get(visibleMonths)) map.set(`${row.category.category_id}_${mStr}`, computeCellTargetStatusEngine(row.category, mStr, get(categories), get(budgetLookupMap), get(groupCompanionSettingsMap)));
+		const visibleKey = get(visibleMonths).join(",");
+		for (const group of get(gridData)) {
+			if (isGroupCollapsed(group.group.group_id)) continue;
+			const groupTargetType = get(groupCompanionSettingsMap).get(group.group.group_id)?.groupTargetType ?? "";
+			for (const row of group.rows) {
+				const cat = row.category;
+				const catSig = buildCategoryTargetSignature(cat, groupTargetType, Boolean(cat.goal_type || cat.type === "creditCardPayment") ? get(allMonths) : get(visibleMonths));
+				const cached = cellTargetStatusMemo.get(cat.category_id);
+				if (cached && cached.catSig === catSig && cached.visibleKey === visibleKey) {
+					for (const [k, v] of cached.results) map.set(k, v);
+					continue;
+				}
+				const results = /* @__PURE__ */ new Map();
+				for (const mStr of get(visibleMonths)) {
+					const key = `${cat.category_id}_${mStr}`;
+					const status = computeCellTargetStatusEngine(cat, mStr, get(categories), get(budgetLookupMap), get(groupCompanionSettingsMap));
+					results.set(key, status);
+					map.set(key, status);
+				}
+				cellTargetStatusMemo.set(cat.category_id, {
+					catSig,
+					visibleKey,
+					results
+				});
+			}
+		}
+		if (cellTargetStatusMemo.size > get(categories).length + 50) {
+			const activeIds = new Set(get(categories).map((c) => c.category_id));
+			for (const cachedId of cellTargetStatusMemo.keys()) if (!activeIds.has(cachedId)) cellTargetStatusMemo.delete(cachedId);
+		}
 		return map;
 	});
 	function getCellTargetStatus(category, monthStr) {
@@ -24791,7 +27267,7 @@ function _page($$anchor, $$props) {
 			set(isAssigningInProgress, false);
 		}
 	}
-	var div = root_1();
+	var div = root_1$1();
 	head("1uha8ag", ($$anchor) => {
 		var fragment = comment();
 		var node = first_child(fragment);
@@ -24894,8 +27370,31 @@ function _page($$anchor, $$props) {
 			}
 		}
 	});
-	var node_1 = child(div);
-	BudgetHeaderToolbar(node_1, {
+	var div_1 = child(div);
+	var node_1 = child(div_1);
+	var consequent_1 = ($$anchor) => {
+		var div_2 = root_4();
+		var div_3 = child(div_2);
+		var span = child(div_3);
+		Refresh_cw(child(span), { class: "h-3.5 w-3.5" });
+		reset(span);
+		next(2);
+		reset(div_3);
+		var div_4 = sibling(div_3, 2);
+		var button = child(div_4);
+		var button_1 = sibling(button, 2);
+		X(child(button_1), { class: "h-3.5 w-3.5" });
+		reset(button_1);
+		reset(div_4);
+		reset(div_2);
+		delegated("click", button, () => window.location.reload());
+		delegated("click", button_1, () => set(isExtensionUpdateBannerDismissed, true));
+		append($$anchor, div_2);
+	};
+	if_block(node_1, ($$render) => {
+		if (get(showExtensionUpdateBanner)) $$render(consequent_1);
+	});
+	BudgetHeaderToolbar(sibling(node_1, 2), {
 		get anchorMonthStr() {
 			return get(anchorMonthStr);
 		},
@@ -24962,14 +27461,15 @@ function _page($$anchor, $$props) {
 		onTriggerRecentMoves: triggerRecentMoves,
 		onOpenSettings: () => set(showSettingsModal, true)
 	});
-	var div_1 = sibling(node_1, 2);
-	var div_2 = child(div_1);
-	var div_3 = child(div_2);
-	var table = child(div_3);
+	reset(div_1);
+	var div_5 = sibling(div_1, 2);
+	var div_6 = child(div_5);
+	var div_7 = child(div_6);
+	var table = child(div_7);
 	var colgroup = child(table);
 	var col = child(colgroup);
 	each(sibling(col), 16, () => get(visibleMonths), (mDate) => mDate, ($$anchor, mDate) => {
-		var fragment_1 = root_4();
+		var fragment_1 = root_5();
 		var col_1 = first_child(fragment_1);
 		var col_2 = sibling(col_1, 2);
 		var col_3 = sibling(col_2, 2);
@@ -24986,53 +27486,53 @@ function _page($$anchor, $$props) {
 	var thead = sibling(colgroup);
 	var tr = child(thead);
 	var th = child(tr);
-	var div_4 = child(th);
-	var div_5 = sibling(child(div_4), 2);
-	var node_3 = child(div_5);
-	Search(node_3, { class: "absolute top-2.5 left-2.5 h-3.5 w-3.5 text-[var(--ynab-color-text-secondary)]" });
-	var input_1 = sibling(node_3, 2);
+	var div_8 = child(th);
+	var div_9 = sibling(child(div_8), 2);
+	var node_6 = child(div_9);
+	Search(node_6, { class: "absolute top-2.5 left-2.5 h-3.5 w-3.5 text-[var(--ynab-color-text-secondary)]" });
+	var input_1 = sibling(node_6, 2);
 	remove_input_defaults(input_1);
-	var node_4 = sibling(input_1, 2);
-	var consequent_1 = ($$anchor) => {
-		var button = root_5();
-		X(child(button), { class: "h-3.5 w-3.5" });
-		reset(button);
-		delegated("click", button, () => set(searchQuery, ""));
-		append($$anchor, button);
+	var node_7 = sibling(input_1, 2);
+	var consequent_2 = ($$anchor) => {
+		var button_2 = root_6();
+		X(child(button_2), { class: "h-3.5 w-3.5" });
+		reset(button_2);
+		delegated("click", button_2, () => set(searchQuery, ""));
+		append($$anchor, button_2);
 	};
-	if_block(node_4, ($$render) => {
-		if (get(searchQuery)) $$render(consequent_1);
+	if_block(node_7, ($$render) => {
+		if (get(searchQuery)) $$render(consequent_2);
 	});
-	reset(div_5);
-	reset(div_4);
+	reset(div_9);
+	reset(div_8);
 	reset(th);
 	each(sibling(th), 16, () => get(visibleMonths), (mDate) => mDate, ($$anchor, mDate) => {
 		const isCurrent = /* @__PURE__ */ user_derived(() => mDate === currentMonthStr);
 		const isOdd = /* @__PURE__ */ user_derived(() => parseInt(mDate.split("-")[1]) % 2 === 1);
 		const solidBg = /* @__PURE__ */ user_derived(() => get(isCurrent) ? "bg-ynab-bg-current sticky-border-r-b-t-current" : get(isOdd) ? "bg-ynab-bg-odd sticky-border-r-b" : "bg-ynab-bg-even sticky-border-r-b");
 		const monthNoteText = /* @__PURE__ */ user_derived(() => get(monthlyMetadataMap).get(mDate)?.note);
-		var th_1 = root_6();
+		var th_1 = root_7();
 		set_attribute(th_1, "colspan", 4);
-		var div_6 = child(th_1);
-		var div_7 = child(div_6);
-		var span = child(div_7);
-		var text = child(span, true);
-		reset(span);
-		var node_7 = sibling(span, 2);
-		var consequent_2 = ($$anchor) => {
-			append($$anchor, root_7());
+		var div_10 = child(th_1);
+		var div_11 = child(div_10);
+		var span_1 = child(div_11);
+		var text = child(span_1, true);
+		reset(span_1);
+		var node_10 = sibling(span_1, 2);
+		var consequent_3 = ($$anchor) => {
+			append($$anchor, root_8());
 		};
-		if_block(node_7, ($$render) => {
-			if (get(isCurrent)) $$render(consequent_2);
+		if_block(node_10, ($$render) => {
+			if (get(isCurrent)) $$render(consequent_3);
 		});
-		reset(div_7);
-		var node_8 = sibling(div_7, 2);
-		var consequent_6 = ($$anchor) => {
-			var fragment_2 = root_8();
-			var node_9 = first_child(fragment_2);
+		reset(div_11);
+		var node_11 = sibling(div_11, 2);
+		var consequent_7 = ($$anchor) => {
+			var fragment_2 = root_9();
+			var node_12 = first_child(fragment_2);
 			{
 				let $0 = /* @__PURE__ */ user_derived(() => get(activeRtaPopupMonth) === mDate);
-				ReadyToAssignBanner(node_9, {
+				ReadyToAssignBanner(node_12, {
 					get mDate() {
 						return mDate;
 					},
@@ -25058,120 +27558,120 @@ function _page($$anchor, $$props) {
 					onTransactionClick: (tx) => handleRtaTransactionClick(tx)
 				});
 			}
-			var div_8 = sibling(node_9, 2);
-			var div_9 = child(div_8);
-			var button_1 = child(div_9);
-			Zap(child(button_1), { size: 18 });
-			reset(button_1);
-			var node_11 = sibling(button_1, 2);
-			var consequent_3 = ($$anchor) => {
-				var div_10 = root_9();
-				var div_11 = child(div_10);
-				var div_12 = child(div_11);
-				var div_13 = child(div_12);
-				var button_2 = sibling(child(div_13), 2);
-				reset(div_13);
-				var div_14 = sibling(div_13, 2);
+			var div_12 = sibling(node_12, 2);
+			var div_13 = child(div_12);
+			var button_3 = child(div_13);
+			Zap(child(button_3), { size: 18 });
+			reset(button_3);
+			var node_14 = sibling(button_3, 2);
+			var consequent_4 = ($$anchor) => {
+				var div_14 = root_10();
 				var div_15 = child(div_14);
 				var div_16 = child(div_15);
-				var button_3 = child(div_16);
-				var div_17 = sibling(child(button_3), 2);
-				var strong = child(div_17);
-				var span_2 = child(strong);
-				var text_1 = child(span_2, true);
-				reset(span_2);
-				reset(strong);
+				var div_17 = child(div_16);
+				var button_4 = sibling(child(div_17), 2);
 				reset(div_17);
-				reset(button_3);
-				reset(div_16);
-				var div_18 = sibling(div_16, 2);
-				var button_4 = child(div_18);
-				var div_19 = sibling(child(button_4), 2);
-				var strong_1 = child(div_19);
-				var span_3 = child(strong_1);
-				var text_2 = child(span_3, true);
+				var div_18 = sibling(div_17, 2);
+				var div_19 = child(div_18);
+				var div_20 = child(div_19);
+				var button_5 = child(div_20);
+				var div_21 = sibling(child(button_5), 2);
+				var strong = child(div_21);
+				var span_3 = child(strong);
+				var text_1 = child(span_3, true);
 				reset(span_3);
-				reset(strong_1);
-				reset(div_19);
-				reset(button_4);
-				var button_5 = sibling(button_4, 2);
-				var div_20 = sibling(child(button_5), 2);
-				var strong_2 = child(div_20);
-				var span_4 = child(strong_2);
-				var text_3 = child(span_4, true);
-				reset(span_4);
-				reset(strong_2);
-				reset(div_20);
-				reset(button_5);
-				var button_6 = sibling(button_5, 2);
-				var div_21 = sibling(child(button_6), 2);
-				var strong_3 = child(div_21);
-				var span_5 = child(strong_3);
-				var text_4 = child(span_5, true);
-				reset(span_5);
-				reset(strong_3);
+				reset(strong);
 				reset(div_21);
+				reset(button_5);
+				reset(div_20);
+				var div_22 = sibling(div_20, 2);
+				var button_6 = child(div_22);
+				var div_23 = sibling(child(button_6), 2);
+				var strong_1 = child(div_23);
+				var span_4 = child(strong_1);
+				var text_2 = child(span_4, true);
+				reset(span_4);
+				reset(strong_1);
+				reset(div_23);
 				reset(button_6);
 				var button_7 = sibling(button_6, 2);
-				var div_22 = sibling(child(button_7), 2);
-				var strong_4 = child(div_22);
-				var span_6 = child(strong_4);
-				var text_5 = child(span_6, true);
-				reset(span_6);
-				reset(strong_4);
-				reset(div_22);
-				reset(button_7);
-				reset(div_18);
-				var div_23 = sibling(div_18, 2);
-				var button_8 = child(div_23);
-				var div_24 = sibling(child(button_8), 2);
-				var strong_5 = child(div_24);
-				var span_7 = child(strong_5);
-				var text_6 = child(span_7, true);
-				reset(span_7);
-				reset(strong_5);
+				var div_24 = sibling(child(button_7), 2);
+				var strong_2 = child(div_24);
+				var span_5 = child(strong_2);
+				var text_3 = child(span_5, true);
+				reset(span_5);
+				reset(strong_2);
 				reset(div_24);
+				reset(button_7);
+				var button_8 = sibling(button_7, 2);
+				var div_25 = sibling(child(button_8), 2);
+				var strong_3 = child(div_25);
+				var span_6 = child(strong_3);
+				var text_4 = child(span_6, true);
+				reset(span_6);
+				reset(strong_3);
+				reset(div_25);
 				reset(button_8);
 				var button_9 = sibling(button_8, 2);
-				var div_25 = sibling(child(button_9), 2);
-				var strong_6 = child(div_25);
-				var span_8 = child(strong_6);
-				var text_7 = child(span_8, true);
-				reset(span_8);
-				reset(strong_6);
-				reset(div_25);
+				var div_26 = sibling(child(button_9), 2);
+				var strong_4 = child(div_26);
+				var span_7 = child(strong_4);
+				var text_5 = child(span_7, true);
+				reset(span_7);
+				reset(strong_4);
+				reset(div_26);
 				reset(button_9);
-				reset(div_23);
+				reset(div_22);
+				var div_27 = sibling(div_22, 2);
+				var button_10 = child(div_27);
+				var div_28 = sibling(child(button_10), 2);
+				var strong_5 = child(div_28);
+				var span_8 = child(strong_5);
+				var text_6 = child(span_8, true);
+				reset(span_8);
+				reset(strong_5);
+				reset(div_28);
+				reset(button_10);
+				var button_11 = sibling(button_10, 2);
+				var div_29 = sibling(child(button_11), 2);
+				var strong_6 = child(div_29);
+				var span_9 = child(strong_6);
+				var text_7 = child(span_9, true);
+				reset(span_9);
+				reset(strong_6);
+				reset(div_29);
+				reset(button_11);
+				reset(div_27);
+				reset(div_19);
+				reset(div_18);
+				reset(div_16);
 				reset(div_15);
-				reset(div_14);
-				reset(div_12);
-				reset(div_11);
 				next(2);
-				reset(div_10);
+				reset(div_14);
 				template_effect(($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) => {
-					set_attribute(div_10, "id", `assign-modal-${mDate ?? ""}`);
-					set_attribute(div_10, "aria-label", `Auto-Assign for ${$0 ?? ""}`);
+					set_attribute(div_14, "id", `assign-modal-${mDate ?? ""}`);
+					set_attribute(div_14, "aria-label", `Auto-Assign for ${$0 ?? ""}`);
 					set_attribute(strong, "title", $1);
-					set_class(span_2, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).underfunded > 0 ? "positive" : "zero"}`);
+					set_class(span_3, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).underfunded > 0 ? "positive" : "zero"}`);
 					set_text(text_1, $2);
 					set_attribute(strong_1, "title", $3);
-					set_class(span_3, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).assigned_last > 0 ? "positive" : get(headerAutoAssignTotals).assigned_last < 0 ? "negative" : "zero"}`);
+					set_class(span_4, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).assigned_last > 0 ? "positive" : get(headerAutoAssignTotals).assigned_last < 0 ? "negative" : "zero"}`);
 					set_text(text_2, $4);
 					set_attribute(strong_2, "title", $5);
-					set_class(span_4, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).spent_last > 0 ? "positive" : get(headerAutoAssignTotals).spent_last < 0 ? "negative" : "zero"}`);
+					set_class(span_5, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).spent_last > 0 ? "positive" : get(headerAutoAssignTotals).spent_last < 0 ? "negative" : "zero"}`);
 					set_text(text_3, $6);
 					set_attribute(strong_3, "title", $7);
-					set_class(span_5, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).avg_assigned > 0 ? "positive" : get(headerAutoAssignTotals).avg_assigned < 0 ? "negative" : "zero"}`);
+					set_class(span_6, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).avg_assigned > 0 ? "positive" : get(headerAutoAssignTotals).avg_assigned < 0 ? "negative" : "zero"}`);
 					set_text(text_4, $8);
 					set_attribute(strong_4, "title", $9);
-					set_class(span_6, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).avg_spent > 0 ? "positive" : get(headerAutoAssignTotals).avg_spent < 0 ? "negative" : "zero"}`);
+					set_class(span_7, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).avg_spent > 0 ? "positive" : get(headerAutoAssignTotals).avg_spent < 0 ? "negative" : "zero"}`);
 					set_text(text_5, $10);
-					set_attribute(button_8, "title", `Want to start from zero? Set the available amounts of all of your categories to ${$11 ?? ""}, making the funds ready to assign. It's like a mini Fresh Start!`);
+					set_attribute(button_10, "title", `Want to start from zero? Set the available amounts of all of your categories to ${$11 ?? ""}, making the funds ready to assign. It's like a mini Fresh Start!`);
 					set_attribute(strong_5, "title", $12);
-					set_class(span_7, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).reset_available !== 0 ? "negative" : "zero"}`);
+					set_class(span_8, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).reset_available !== 0 ? "negative" : "zero"}`);
 					set_text(text_6, $13);
 					set_attribute(strong_6, "title", $14);
-					set_class(span_8, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).reset_assigned !== 0 ? "negative" : "zero"}`);
+					set_class(span_9, 1, `user-data currency tabular-nums ${get(headerAutoAssignTotals).reset_assigned !== 0 ? "negative" : "zero"}`);
 					set_text(text_7, $15);
 				}, [
 					() => formatMonthHeader(mDate),
@@ -25191,55 +27691,55 @@ function _page($$anchor, $$props) {
 					() => formatCurrencyWithSymbol(get(headerAutoAssignTotals).reset_assigned),
 					() => formatCurrencyWithSymbol(get(headerAutoAssignTotals).reset_assigned)
 				]);
-				event("wheel", div_10, (e) => {
+				event("wheel", div_14, (e) => {
 					e.stopPropagation();
 					e.preventDefault();
 				});
-				delegated("click", button_2, () => {
+				delegated("click", button_4, () => {
 					set(activeAssignModalMonth, null);
 				});
-				delegated("click", button_3, () => runMonthAutoAssign(mDate, "underfunded"));
-				delegated("click", button_4, () => runMonthAutoAssign(mDate, "assigned_last"));
-				delegated("click", button_5, () => runMonthAutoAssign(mDate, "spent_last"));
-				delegated("click", button_6, () => runMonthAutoAssign(mDate, "avg_assigned"));
-				delegated("click", button_7, () => runMonthAutoAssign(mDate, "avg_spent"));
-				delegated("click", button_8, () => runMonthAutoAssign(mDate, "reset_available"));
-				delegated("click", button_9, () => runMonthAutoAssign(mDate, "reset_assigned"));
-				transition(3, div_10, () => fade, () => ({ duration: 100 }));
-				append($$anchor, div_10);
+				delegated("click", button_5, () => runMonthAutoAssign(mDate, "underfunded"));
+				delegated("click", button_6, () => runMonthAutoAssign(mDate, "assigned_last"));
+				delegated("click", button_7, () => runMonthAutoAssign(mDate, "spent_last"));
+				delegated("click", button_8, () => runMonthAutoAssign(mDate, "avg_assigned"));
+				delegated("click", button_9, () => runMonthAutoAssign(mDate, "avg_spent"));
+				delegated("click", button_10, () => runMonthAutoAssign(mDate, "reset_available"));
+				delegated("click", button_11, () => runMonthAutoAssign(mDate, "reset_assigned"));
+				transition(3, div_14, () => fade, () => ({ duration: 100 }));
+				append($$anchor, div_14);
 			};
-			if_block(node_11, ($$render) => {
-				if (get(activeAssignModalMonth) === mDate) $$render(consequent_3);
+			if_block(node_14, ($$render) => {
+				if (get(activeAssignModalMonth) === mDate) $$render(consequent_4);
 			});
-			reset(div_9);
-			var div_26 = sibling(div_9, 2);
-			var button_10 = child(div_26);
-			File_text(child(button_10), { size: 18 });
-			reset(button_10);
-			var node_13 = sibling(button_10, 2);
-			var consequent_4 = ($$anchor) => {
-				append($$anchor, root_10());
-			};
-			if_block(node_13, ($$render) => {
-				if (get(monthNoteText)) $$render(consequent_4);
-			});
-			var node_14 = sibling(node_13, 2);
+			reset(div_13);
+			var div_30 = sibling(div_13, 2);
+			var button_12 = child(div_30);
+			File_text(child(button_12), { size: 18 });
+			reset(button_12);
+			var node_16 = sibling(button_12, 2);
 			var consequent_5 = ($$anchor) => {
-				var div_27 = root_11();
-				var div_28 = child(div_27);
-				var textarea_1 = child(div_28);
+				append($$anchor, root_11());
+			};
+			if_block(node_16, ($$render) => {
+				if (get(monthNoteText)) $$render(consequent_5);
+			});
+			var node_17 = sibling(node_16, 2);
+			var consequent_6 = ($$anchor) => {
+				var div_31 = root_12();
+				var div_32 = child(div_31);
+				var textarea_1 = child(div_32);
 				remove_textarea_child(textarea_1);
-				reset(div_28);
-				var div_29 = sibling(div_28, 2);
-				var button_11 = child(div_29);
-				reset(div_29);
+				reset(div_32);
+				var div_33 = sibling(div_32, 2);
+				var button_13 = child(div_33);
+				reset(div_33);
 				next(2);
-				reset(div_27);
+				reset(div_31);
 				template_effect(($0) => {
-					set_attribute(div_27, "id", `month-note-popup-${mDate ?? ""}`);
-					set_attribute(div_27, "aria-label", `Month note for ${$0 ?? ""}`);
+					set_attribute(div_31, "id", `month-note-popup-${mDate ?? ""}`);
+					set_attribute(div_31, "aria-label", `Month note for ${$0 ?? ""}`);
 				}, [() => formatMonthHeader(mDate)]);
-				event("wheel", div_27, handleNotePopupWheel);
+				event("wheel", div_31, handleNotePopupWheel);
 				delegated("keydown", textarea_1, (e) => {
 					if (e.key === "Enter" && !e.shiftKey) {
 						e.preventDefault();
@@ -25247,27 +27747,27 @@ function _page($$anchor, $$props) {
 					}
 				});
 				bind_value(textarea_1, () => get(editingNoteText), ($$value) => set(editingNoteText, $$value));
-				delegated("click", button_11, () => saveMonthNote(mDate));
-				transition(3, div_27, () => fade, () => ({ duration: 100 }));
-				append($$anchor, div_27);
+				delegated("click", button_13, () => saveMonthNote(mDate));
+				transition(3, div_31, () => fade, () => ({ duration: 100 }));
+				append($$anchor, div_31);
 			};
-			if_block(node_14, ($$render) => {
-				if (get(activeNoteModalMonth) === mDate) $$render(consequent_5);
+			if_block(node_17, ($$render) => {
+				if (get(activeNoteModalMonth) === mDate) $$render(consequent_6);
 			});
-			reset(div_26);
-			reset(div_8);
+			reset(div_30);
+			reset(div_12);
 			template_effect(($0) => {
-				set_class(button_1, 1, `header-icon-button ${get(activeAssignModalMonth) === mDate ? "active" : ""}`);
-				set_class(button_10, 1, `header-icon-button ${get(monthNoteText) || get(activeNoteModalMonth) === mDate ? "active" : ""}`);
-				set_attribute(button_10, "title", $0);
+				set_class(button_3, 1, `header-icon-button ${get(activeAssignModalMonth) === mDate ? "active" : ""}`);
+				set_class(button_12, 1, `header-icon-button ${get(monthNoteText) || get(activeNoteModalMonth) === mDate ? "active" : ""}`);
+				set_attribute(button_12, "title", $0);
 			}, [() => get(monthNoteText) ? get(monthNoteText).length > 120 ? get(monthNoteText).slice(0, 120) + "..." : get(monthNoteText) : "Month Note"]);
-			delegated("click", button_1, (e) => {
+			delegated("click", button_3, (e) => {
 				e.stopPropagation();
 				set(activeRtaPopupMonth, null);
 				set(activeNoteModalMonth, null);
 				set(activeAssignModalMonth, get(activeAssignModalMonth) === mDate ? null : mDate, true);
 			});
-			delegated("click", button_10, (e) => {
+			delegated("click", button_12, (e) => {
 				e.stopPropagation();
 				set(activeRtaPopupMonth, null);
 				set(activeAssignModalMonth, null);
@@ -25279,15 +27779,15 @@ function _page($$anchor, $$props) {
 			});
 			append($$anchor, fragment_2);
 		};
-		if_block(node_8, ($$render) => {
-			if (get(rtaBreakdowns)[mDate]) $$render(consequent_6);
+		if_block(node_11, ($$render) => {
+			if (get(rtaBreakdowns)[mDate]) $$render(consequent_7);
 		});
-		reset(div_6);
+		reset(div_10);
 		reset(th_1);
 		template_effect(($0) => {
 			set_attribute(th_1, "id", `month-header-${mDate ?? ""}`);
-			set_class(th_1, 1, `sticky top-0 ${get(activeRtaPopupMonth) === mDate || get(activeAssignModalMonth) === mDate || get(activeNoteModalMonth) === mDate ? "z-[60]" : "z-20"} px-4 py-3 text-center select-none ${get(solidBg) ?? ""}`);
-			set_class(span, 1, `text-[18px] tracking-wide ${get(isCurrent) ? "text-[var(--ynab-color-accent)]" : "text-[var(--ynab-color-text-primary)]"}`);
+			set_class(th_1, 1, `sticky top-0 ${get(activeRtaPopupMonth) === mDate || get(activeAssignModalMonth) === mDate || get(activeNoteModalMonth) === mDate ? "z-[60]" : "z-20"} px-4 py-3 text-center select-none ${get(solidBg) ?? ""}`, "svelte-1uha8ag");
+			set_class(span_1, 1, `text-[18px] tracking-wide ${get(isCurrent) ? "text-[var(--ynab-color-accent)]" : "text-[var(--ynab-color-text-primary)]"}`);
 			set_text(text, $0);
 		}, [() => formatMonthHeader(mDate)]);
 		append($$anchor, th_1);
@@ -25299,87 +27799,87 @@ function _page($$anchor, $$props) {
 		const isOdd = /* @__PURE__ */ user_derived(() => parseInt(mDate.split("-")[1]) % 2 === 1);
 		const solidBg = /* @__PURE__ */ user_derived(() => get(isCurrent) ? "bg-ynab-bg-current-header" : get(isOdd) ? "bg-ynab-bg-odd-header" : "bg-ynab-bg-even-header");
 		const isInspectorVisible = /* @__PURE__ */ user_derived(() => get(inspectorMonth) === mDate);
-		var fragment_3 = root_12();
+		var fragment_3 = root_13();
 		var th_2 = first_child(fragment_3);
-		var div_30 = child(th_2);
-		var div_31 = child(div_30);
-		var button_12 = child(div_31);
-		var svg = child(button_12);
-		reset(button_12);
-		reset(div_31);
+		var div_34 = child(th_2);
+		var div_35 = child(div_34);
+		var button_14 = child(div_35);
+		var svg = child(button_14);
+		reset(button_14);
+		reset(div_35);
 		next(2);
-		reset(div_30);
-		var node_15 = sibling(div_30, 2);
-		var consequent_7 = ($$anchor) => {
-			var div_32 = root_13();
-			var span_10 = child(div_32);
-			var text_8 = child(span_10, true);
-			reset(span_10);
-			reset(div_32);
+		reset(div_34);
+		var node_18 = sibling(div_34, 2);
+		var consequent_8 = ($$anchor) => {
+			var div_36 = root_14();
+			var span_11 = child(div_36);
+			var text_8 = child(span_11, true);
+			reset(span_11);
+			reset(div_36);
 			template_effect(($0) => set_text(text_8, $0), [() => formatCurrencyWithSymbol(get(monthStats)[mDate].budgeted)]);
-			append($$anchor, div_32);
+			append($$anchor, div_36);
 		};
-		if_block(node_15, ($$render) => {
-			if (get(monthStats)[mDate]) $$render(consequent_7);
+		if_block(node_18, ($$render) => {
+			if (get(monthStats)[mDate]) $$render(consequent_8);
 		});
 		reset(th_2);
 		var th_3 = sibling(th_2, 2);
-		var node_16 = child(th_3);
-		var consequent_8 = ($$anchor) => {
-			append($$anchor, root_14());
-		};
-		if_block(node_16, ($$render) => {
-			if (get(monthStats)[mDate]?.hasScheduledActivity) $$render(consequent_8);
-		});
-		var node_17 = sibling(node_16, 4);
+		var node_19 = child(th_3);
 		var consequent_9 = ($$anchor) => {
-			var div_33 = root_15();
-			var span_12 = child(div_33);
-			var text_9 = child(span_12, true);
-			reset(span_12);
-			reset(div_33);
+			append($$anchor, root_15());
+		};
+		if_block(node_19, ($$render) => {
+			if (get(monthStats)[mDate]?.hasScheduledActivity) $$render(consequent_9);
+		});
+		var node_20 = sibling(node_19, 4);
+		var consequent_10 = ($$anchor) => {
+			var div_37 = root_16();
+			var span_13 = child(div_37);
+			var text_9 = child(span_13, true);
+			reset(span_13);
+			reset(div_37);
 			template_effect(($0) => {
-				set_class(span_12, 1, `currency tabular-nums ${get(monthStats)[mDate].activity < 0 ? "zero" : ""} text-sm font-bold text-[color:var(--labelHeading)]`);
+				set_class(span_13, 1, `currency tabular-nums ${get(monthStats)[mDate].activity < 0 ? "zero" : ""} text-sm font-bold text-[color:var(--labelHeading)]`);
 				set_text(text_9, $0);
 			}, [() => formatCurrencyWithSymbol(get(monthStats)[mDate].activity)]);
-			append($$anchor, div_33);
+			append($$anchor, div_37);
 		};
-		if_block(node_17, ($$render) => {
-			if (get(monthStats)[mDate]) $$render(consequent_9);
+		if_block(node_20, ($$render) => {
+			if (get(monthStats)[mDate]) $$render(consequent_10);
 		});
 		reset(th_3);
 		var th_4 = sibling(th_3, 2);
-		var node_18 = child(th_4);
-		var consequent_10 = ($$anchor) => {
-			append($$anchor, root_16());
-		};
-		if_block(node_18, ($$render) => {
-			if (get(monthStats)[mDate]?.hasScheduledAvailable) $$render(consequent_10);
-		});
-		var node_19 = sibling(node_18, 4);
+		var node_21 = child(th_4);
 		var consequent_11 = ($$anchor) => {
+			append($$anchor, root_17());
+		};
+		if_block(node_21, ($$render) => {
+			if (get(monthStats)[mDate]?.hasScheduledAvailable) $$render(consequent_11);
+		});
+		var node_22 = sibling(node_21, 4);
+		var consequent_12 = ($$anchor) => {
 			const val = /* @__PURE__ */ user_derived(() => get(monthStats)[mDate].available);
-			var div_34 = root_17();
-			var div_35 = child(div_34);
-			var text_10 = child(div_35, true);
-			reset(div_35);
-			reset(div_34);
+			var div_38 = root_18();
+			var div_39 = child(div_38);
+			var text_10 = child(div_39, true);
+			reset(div_39);
+			reset(div_38);
 			template_effect(($0) => {
-				set_class(div_35, 1, `ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none ${get(val) > 0 ? "positive" : get(val) < 0 ? "negative" : "zero"} font-bold`);
+				set_class(div_39, 1, `ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none ${get(val) > 0 ? "positive" : get(val) < 0 ? "negative" : "zero"} font-bold`);
 				set_text(text_10, $0);
 			}, [() => formatCurrencyWithSymbol(get(val))]);
-			append($$anchor, div_34);
+			append($$anchor, div_38);
 		};
-		if_block(node_19, ($$render) => {
-			if (get(monthStats)[mDate]) $$render(consequent_11);
+		if_block(node_22, ($$render) => {
+			if (get(monthStats)[mDate]) $$render(consequent_12);
 		});
 		reset(th_4);
 		var th_5 = sibling(th_4, 2);
-		var node_20 = child(th_5);
-		var consequent_14 = ($$anchor) => {
-			var aside = root_18();
-			var node_21 = child(aside);
-			var consequent_12 = ($$anchor) => {
+		var node_23 = child(th_5);
+		var consequent_15 = ($$anchor) => {
+			var aside = root_19();
+			var node_24 = child(aside);
+			var consequent_13 = ($$anchor) => {
 				GroupInspectorPanel($$anchor, {
 					get inspectorGroupId() {
 						return get(inspectorGroupId);
@@ -25446,7 +27946,7 @@ function _page($$anchor, $$props) {
 					}
 				});
 			};
-			var consequent_13 = ($$anchor) => {
+			var consequent_14 = ($$anchor) => {
 				CategoryInspectorPanel($$anchor, {
 					get status() {
 						return get(selectedTargetStatus);
@@ -25637,34 +28137,34 @@ function _page($$anchor, $$props) {
 					}
 				});
 			};
-			if_block(node_21, ($$render) => {
-				if (get(inspectorGroupId)) $$render(consequent_12);
-				else if (get(inspectorCategoryIds).size === 1) $$render(consequent_13, 1);
+			if_block(node_24, ($$render) => {
+				if (get(inspectorGroupId)) $$render(consequent_13);
+				else if (get(inspectorCategoryIds).size === 1) $$render(consequent_14, 1);
 				else $$render(alternate, -1);
 			});
 			reset(aside);
 			template_effect(($0) => set_style(aside, `width: ${get(maxInspectorWidth) ?? ""}px; max-width: ${get(maxInspectorWidth) ?? ""}px; height: ${get(tableWrapperHeight) - get(tableHeaderHeight)}px; max-height: ${get(tableWrapperHeight) - get(tableHeaderHeight)}px; opacity: ${get(activeInspectorWidth) / get(maxInspectorWidth)}; pointer-events: ${get(selectedCategoryIds).size > 0 || get(selectedGroupId) ? "auto" : "none"}; clip-path: inset(0px ${$0 ?? ""}px 0px 0px); will-change: opacity, clip-path; background-color: var(--backgroundGroupedPrimary, var(--ynab-color-surface));`), [() => Math.max(0, get(maxInspectorWidth) - get(activeInspectorWidth))]);
 			append($$anchor, aside);
 		};
-		if_block(node_20, ($$render) => {
-			if (get(isInspectorVisible)) $$render(consequent_14);
+		if_block(node_23, ($$render) => {
+			if (get(isInspectorVisible)) $$render(consequent_15);
 		});
 		reset(th_5);
 		template_effect(($0, $1) => {
 			set_style(th_2, `top: ${get(monthHeaderRowHeight) ?? ""}px;`);
-			set_class(th_2, 1, `sticky-border-b sticky z-20 w-[135px] px-1.5 py-2 text-right ${get(solidBg) ?? ""}`);
-			set_attribute(button_12, "aria-checked", $0);
+			set_class(th_2, 1, `sticky-border-b sticky z-20 w-[135px] px-1.5 py-2 text-right ${get(solidBg) ?? ""}`, "svelte-1uha8ag");
+			set_attribute(button_14, "aria-checked", $0);
 			set_class(svg, 0, `ynab-new-icon ynab-checkbox-button-square ${$1 ?? ""}`);
 			set_style(th_3, `top: ${get(monthHeaderRowHeight) ?? ""}px;`);
-			set_class(th_3, 1, `sticky-border-b sticky z-20 w-[105px] px-1.5 py-2 text-right ${get(solidBg) ?? ""} relative`);
+			set_class(th_3, 1, `sticky-border-b sticky z-20 w-[105px] px-1.5 py-2 text-right ${get(solidBg) ?? ""} relative`, "svelte-1uha8ag");
 			set_attribute(th_3, "title", get(monthStats)[mDate]?.hasScheduledActivity ? "Includes scheduled transactions (planning)" : "");
 			set_style(th_4, `top: ${get(monthHeaderRowHeight) ?? ""}px;`);
-			set_class(th_4, 1, `sticky-border-r-b sticky z-20 w-[115px] px-1.5 py-2 text-right ${get(solidBg) ?? ""} relative`);
+			set_class(th_4, 1, `sticky-border-r-b sticky z-20 w-[115px] px-1.5 py-2 text-right ${get(solidBg) ?? ""} relative`, "svelte-1uha8ag");
 			set_attribute(th_4, "title", get(monthStats)[mDate]?.hasScheduledAvailable ? "Includes scheduled transactions (planning)" : "");
-			set_class(th_5, 1, `ynab-inspector-cell sticky border-[var(--ynab-border-default)] text-left ${get(solidBg) ?? ""} relative align-middle select-text ${get(isInspectorVisible) ? "z-20 overflow-visible border-r-4 border-r-[var(--ynab-border-default)]" : "z-20 overflow-hidden"}`);
+			set_class(th_5, 1, `ynab-inspector-cell sticky border-[var(--ynab-border-default)] text-left ${get(solidBg) ?? ""} relative align-middle select-text ${get(isInspectorVisible) ? "z-20 overflow-visible border-r-4 border-r-[var(--ynab-border-default)]" : "z-20 overflow-hidden"}`, "svelte-1uha8ag");
 			set_style(th_5, `top: ${get(monthHeaderRowHeight) ?? ""}px; transition: ${get(isMobileMode) ? "none" : "opacity 0.3s cubic-bezier(0.4, 0, 0.2, 1)"}; opacity: ${get(isInspectorVisible) ? 1 : 0}; pointer-events: ${get(isInspectorVisible) ? "auto" : "none"}; width: ${(get(inspectorMonth) === mDate ? get(activeInspectorWidth) : 0) ?? ""}px; min-width: ${(get(inspectorMonth) === mDate ? get(activeInspectorWidth) : 0) ?? ""}px; max-width: ${(get(inspectorMonth) === mDate ? get(activeInspectorWidth) : 0) ?? ""}px; padding: 0;`);
 		}, [() => isMonthChecked(mDate), () => isMonthChecked(mDate) ? "is-checked" : ""]);
-		delegated("click", button_12, (e) => {
+		delegated("click", button_14, (e) => {
 			e.stopPropagation();
 			handleSelectAllMonth(mDate, !isMonthChecked(mDate));
 		});
@@ -25673,9 +28173,9 @@ function _page($$anchor, $$props) {
 	reset(tr_1);
 	reset(thead);
 	var tbody = sibling(thead);
-	var node_22 = child(tbody);
-	var consequent_16 = ($$anchor) => {
-		var tr_2 = root_22();
+	var node_25 = child(tbody);
+	var consequent_17 = ($$anchor) => {
+		var tr_2 = root_23();
 		each(sibling(child(tr_2)), 16, () => get(visibleMonths), (mStr) => mStr, ($$anchor, mStr) => {
 			const stats = /* @__PURE__ */ user_derived(() => get(uncategorizedMonthStats)[mStr] || {
 				activity: 0,
@@ -25686,125 +28186,125 @@ function _page($$anchor, $$props) {
 			const bgClass = /* @__PURE__ */ user_derived(() => get(isCurrent) ? "bg-[color-mix(in_srgb,var(--ynab-color-accent)_2%,transparent)]" : get(isOdd) ? "bg-ynab-cell-odd" : "bg-transparent");
 			const hoverClass = /* @__PURE__ */ user_derived(() => "group-hover:bg-ynab-row-hover");
 			const isInspectorVisible = /* @__PURE__ */ user_derived(() => get(inspectorMonth) === mStr);
-			var fragment_7 = root_23();
+			var fragment_7 = root_24();
 			var td = first_child(fragment_7);
 			var td_1 = sibling(td, 2);
-			var node_24 = child(td_1);
-			var consequent_15 = ($$anchor) => {
-				var div_36 = root_24();
-				var button_13 = child(div_36);
-				var span_14 = child(button_13);
-				var text_11 = child(span_14, true);
-				reset(span_14);
-				reset(button_13);
-				reset(div_36);
+			var node_27 = child(td_1);
+			var consequent_16 = ($$anchor) => {
+				var div_40 = root_25();
+				var button_15 = child(div_40);
+				var span_15 = child(button_15);
+				var text_11 = child(span_15, true);
+				reset(span_15);
+				reset(button_15);
+				reset(div_40);
 				template_effect(($0) => {
-					set_class(span_14, 1, `user-data currency tabular-nums ${get(stats).activity < 0 ? "zero" : ""} font-medium`);
+					set_class(span_15, 1, `user-data currency tabular-nums ${get(stats).activity < 0 ? "zero" : ""} font-medium`);
 					set_text(text_11, $0);
 				}, [() => formatCurrencyWithSymbol(get(stats).activity)]);
-				delegated("click", button_13, (e) => {
+				delegated("click", button_15, (e) => {
 					e.stopPropagation();
 					openTransactionModal("uncategorized", "Uncategorized Transactions", mStr, get(stats).activity, false, e.currentTarget);
 				});
-				append($$anchor, div_36);
+				append($$anchor, div_40);
 			};
 			var alternate_1 = ($$anchor) => {
-				var div_37 = root_25();
-				var div_38 = child(div_37);
-				var span_15 = child(div_38);
-				var text_12 = child(span_15, true);
-				reset(span_15);
-				reset(div_38);
-				reset(div_37);
+				var div_41 = root_26();
+				var div_42 = child(div_41);
+				var span_16 = child(div_42);
+				var text_12 = child(span_16, true);
+				reset(span_16);
+				reset(div_42);
+				reset(div_41);
 				template_effect(($0) => set_text(text_12, $0), [() => formatCurrencyWithSymbol(0)]);
-				append($$anchor, div_37);
+				append($$anchor, div_41);
 			};
-			if_block(node_24, ($$render) => {
-				if (get(stats).activity !== 0) $$render(consequent_15);
+			if_block(node_27, ($$render) => {
+				if (get(stats).activity !== 0) $$render(consequent_16);
 				else $$render(alternate_1, -1);
 			});
 			reset(td_1);
 			var td_2 = sibling(td_1, 2);
-			var div_39 = child(td_2);
-			var div_40 = child(div_39);
-			var text_13 = child(div_40, true);
-			reset(div_40);
-			reset(div_39);
+			var div_43 = child(td_2);
+			var div_44 = child(div_43);
+			var text_13 = child(div_44, true);
+			reset(div_44);
+			reset(div_43);
 			reset(td_2);
 			var td_3 = sibling(td_2, 2);
 			template_effect(($0) => {
-				set_class(td, 1, `border-standard-b relative px-1.5 py-1.5 align-middle transition-colors duration-150 ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} text-center font-medium text-[var(--ynab-color-text-secondary)] select-none`);
-				set_class(td_1, 1, `border-standard-b relative px-1.5 py-1.5 text-right align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`);
-				set_class(td_2, 1, `border-standard-b border-standard-r relative px-1.5 py-1.5 text-right align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`);
-				set_class(div_40, 1, `ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none ${get(stats).balance > 0 ? "positive" : get(stats).balance < 0 ? "negative" : "zero"} font-semibold`);
+				set_class(td, 1, `border-standard-b relative px-1.5 py-1.5 align-middle transition-colors duration-150 ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} text-center font-medium text-[var(--ynab-color-text-secondary)] select-none`, "svelte-1uha8ag");
+				set_class(td_1, 1, `border-standard-b relative px-1.5 py-1.5 text-right align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`, "svelte-1uha8ag");
+				set_class(td_2, 1, `border-standard-b border-standard-r relative px-1.5 py-1.5 text-right align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`, "svelte-1uha8ag");
+				set_class(div_44, 1, `ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none ${get(stats).balance > 0 ? "positive" : get(stats).balance < 0 ? "negative" : "zero"} font-semibold`);
 				set_text(text_13, $0);
-				set_class(td_3, 1, `overflow-hidden bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} border-[var(--ynab-border-default)] ${get(isInspectorVisible) ? "border-r-4 border-r-[var(--ynab-border-default)]" : ""}`);
+				set_class(td_3, 1, `overflow-hidden bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} border-[var(--ynab-border-default)] ${get(isInspectorVisible) ? "border-r-4 border-r-[var(--ynab-border-default)]" : ""}`, "svelte-1uha8ag");
 			}, [() => formatCurrencyWithSymbol(get(stats).balance)]);
 			append($$anchor, fragment_7);
 		});
 		reset(tr_2);
 		append($$anchor, tr_2);
 	};
-	if_block(node_22, ($$render) => {
-		if (get(showUncategorizedRow)) $$render(consequent_16);
+	if_block(node_25, ($$render) => {
+		if (get(showUncategorizedRow)) $$render(consequent_17);
 	});
-	each(sibling(node_22), 17, () => get(gridData), (group) => group.group.group_id, ($$anchor, group) => {
-		var fragment_8 = root_26();
+	each(sibling(node_25), 17, () => get(gridData), (group) => group.group.group_id, ($$anchor, group) => {
+		var fragment_8 = root_27();
 		var tr_3 = first_child(fragment_8);
 		var td_4 = child(tr_3);
-		var div_41 = child(td_4);
-		var node_26 = child(div_41);
-		var consequent_17 = ($$anchor) => {
+		var div_45 = child(td_4);
+		var node_29 = child(div_45);
+		var consequent_18 = ($$anchor) => {
 			Refresh_cw($$anchor, { class: "mr-1 h-3.5 w-3.5 animate-spin text-[color:var(--labelPrimary)]" });
 		};
 		var alternate_3 = ($$anchor) => {
-			var button_14 = root_28();
-			var node_27 = child(button_14);
-			var consequent_18 = ($$anchor) => {
+			var button_16 = root_29();
+			var node_30 = child(button_16);
+			var consequent_19 = ($$anchor) => {
 				Chevron_right($$anchor, { class: "h-3.5 w-3.5" });
 			};
 			var d_1 = /* @__PURE__ */ user_derived(() => isGroupCollapsed(get(group).group.group_id));
 			var alternate_2 = ($$anchor) => {
 				Chevron_down($$anchor, { class: "h-3.5 w-3.5" });
 			};
-			if_block(node_27, ($$render) => {
-				if (get(d_1)) $$render(consequent_18);
+			if_block(node_30, ($$render) => {
+				if (get(d_1)) $$render(consequent_19);
 				else $$render(alternate_2, -1);
 			});
-			reset(button_14);
-			template_effect(($0) => set_attribute(button_14, "title", $0), [() => isGroupCollapsed(get(group).group.group_id) ? "Expand group" : "Collapse group"]);
-			delegated("click", button_14, (e) => {
+			reset(button_16);
+			template_effect(($0) => set_attribute(button_16, "title", $0), [() => isGroupCollapsed(get(group).group.group_id) ? "Expand group" : "Collapse group"]);
+			delegated("click", button_16, (e) => {
 				e.stopPropagation();
 				toggleGroupCollapse(get(group).group.group_id);
 			});
-			append($$anchor, button_14);
+			append($$anchor, button_16);
 		};
-		if_block(node_26, ($$render) => {
-			if (get(group).group.group_id === "hidden_group_virtual" && get(isHiddenGroupLoading)) $$render(consequent_17);
+		if_block(node_29, ($$render) => {
+			if (get(group).group.group_id === "hidden_group_virtual" && get(isHiddenGroupLoading)) $$render(consequent_18);
 			else $$render(alternate_3, -1);
 		});
-		var div_42 = sibling(node_26, 2);
-		var div_43 = child(div_42);
-		var div_44 = child(div_43);
-		var button_15 = child(div_44);
-		var text_14 = child(button_15, true);
-		reset(button_15);
-		reset(div_44);
-		reset(div_43);
-		var node_28 = sibling(div_43, 2);
-		var consequent_19 = ($$anchor) => {
-			var button_16 = root_31();
-			delegated("click", button_16, (e) => {
+		var div_46 = sibling(node_29, 2);
+		var div_47 = child(div_46);
+		var div_48 = child(div_47);
+		var button_17 = child(div_48);
+		var text_14 = child(button_17, true);
+		reset(button_17);
+		reset(div_48);
+		reset(div_47);
+		var node_31 = sibling(div_47, 2);
+		var consequent_20 = ($$anchor) => {
+			var button_18 = root_32();
+			delegated("click", button_18, (e) => {
 				e.stopPropagation();
 				openAddCategoryModal(get(group).group.group_id, get(group).group.name, e.currentTarget);
 			});
-			append($$anchor, button_16);
+			append($$anchor, button_18);
 		};
-		if_block(node_28, ($$render) => {
-			if (get(group).group.group_id !== "hidden_group_virtual") $$render(consequent_19);
+		if_block(node_31, ($$render) => {
+			if (get(group).group.group_id !== "hidden_group_virtual") $$render(consequent_20);
 		});
-		reset(div_42);
-		reset(div_41);
+		reset(div_46);
+		reset(div_45);
 		reset(td_4);
 		each(sibling(td_4), 16, () => get(visibleMonths), (mStr) => mStr, ($$anchor, mStr) => {
 			const isCurrent = /* @__PURE__ */ user_derived(() => mStr === currentMonthStr);
@@ -25819,32 +28319,32 @@ function _page($$anchor, $$props) {
 				hasSchedAvailable: false
 			});
 			const isInspectorVisible = /* @__PURE__ */ user_derived(() => get(inspectorMonth) === mStr);
-			var fragment_12 = root_32();
+			var fragment_12 = root_33();
 			var td_5 = first_child(fragment_12);
-			var div_45 = child(td_5);
-			var div_46 = child(div_45);
-			var button_17 = child(div_46);
-			var svg_1 = child(button_17);
+			var div_49 = child(td_5);
+			var div_50 = child(div_49);
+			var button_19 = child(div_50);
+			var svg_1 = child(button_19);
 			var use = child(svg_1);
 			reset(svg_1);
-			reset(button_17);
-			reset(div_46);
-			var node_30 = sibling(div_46, 2);
-			var consequent_20 = ($$anchor) => {
-				var fragment_13 = root_33();
-				var button_18 = first_child(fragment_13);
-				Link(child(button_18), { class: "h-3.5 w-3.5" });
-				reset(button_18);
-				var div_47 = sibling(button_18, 2);
-				var div_48 = child(div_47);
-				var div_49 = child(div_48);
-				var input_2 = child(div_49);
+			reset(button_19);
+			reset(div_50);
+			var node_33 = sibling(div_50, 2);
+			var consequent_21 = ($$anchor) => {
+				var fragment_13 = root_34();
+				var button_20 = first_child(fragment_13);
+				Link(child(button_20), { class: "h-3.5 w-3.5" });
+				reset(button_20);
+				var div_51 = sibling(button_20, 2);
+				var div_52 = child(div_51);
+				var div_53 = child(div_52);
+				var input_2 = child(div_53);
 				remove_input_defaults(input_2);
-				reset(div_49);
-				reset(div_48);
-				reset(div_47);
+				reset(div_53);
+				reset(div_52);
+				reset(div_51);
 				template_effect(($0) => set_value(input_2, $0), [() => getGroupBudgetAmount(get(group).group.group_id, mStr) === null ? "" : formatCurrency(getGroupBudgetAmount(get(group).group.group_id, mStr))]);
-				delegated("click", button_18, (e) => {
+				delegated("click", button_20, (e) => {
 					e.stopPropagation();
 					handleUnlockGroup(get(group).group.group_id, mStr, get(group).group.name);
 				});
@@ -25862,99 +28362,99 @@ function _page($$anchor, $$props) {
 			};
 			var d_2 = /* @__PURE__ */ user_derived(() => isGroupBudgeted(get(group).group.group_id, mStr));
 			var alternate_4 = ($$anchor) => {
-				var fragment_14 = root_34();
-				var button_19 = first_child(fragment_14);
-				Unlink(child(button_19), { class: "h-3.5 w-3.5" });
-				reset(button_19);
-				var div_50 = sibling(button_19, 2);
-				var span_16 = child(div_50);
-				var text_15 = child(span_16, true);
-				reset(span_16);
-				reset(div_50);
+				var fragment_14 = root_35();
+				var button_21 = first_child(fragment_14);
+				Unlink(child(button_21), { class: "h-3.5 w-3.5" });
+				reset(button_21);
+				var div_54 = sibling(button_21, 2);
+				var span_17 = child(div_54);
+				var text_15 = child(span_17, true);
+				reset(span_17);
+				reset(div_54);
 				template_effect(($0) => set_text(text_15, $0), [() => formatCurrencyWithSymbol(get(groupTotals).budgeted)]);
-				delegated("click", button_19, (e) => {
+				delegated("click", button_21, (e) => {
 					e.stopPropagation();
 					enableGroupBudget(get(group).group.group_id, mStr, get(groupTotals).budgeted, get(group).group.name);
 					handleSelectGroupInspector(get(group).group.group_id, mStr);
 				});
 				append($$anchor, fragment_14);
 			};
-			if_block(node_30, ($$render) => {
-				if (get(d_2)) $$render(consequent_20);
+			if_block(node_33, ($$render) => {
+				if (get(d_2)) $$render(consequent_21);
 				else $$render(alternate_4, -1);
 			});
-			reset(div_45);
+			reset(div_49);
 			reset(td_5);
 			var td_6 = sibling(td_5, 2);
-			var node_33 = child(td_6);
-			var consequent_21 = ($$anchor) => {
-				append($$anchor, root_35());
-			};
-			if_block(node_33, ($$render) => {
-				if (get(groupTotals).hasSchedActivity) $$render(consequent_21);
-			});
-			var node_34 = sibling(node_33, 2);
+			var node_36 = child(td_6);
 			var consequent_22 = ($$anchor) => {
-				var div_51 = root_36();
-				var button_20 = child(div_51);
-				var span_18 = child(button_20);
-				var text_16 = child(span_18, true);
-				reset(span_18);
-				reset(button_20);
-				reset(div_51);
+				append($$anchor, root_36());
+			};
+			if_block(node_36, ($$render) => {
+				if (get(groupTotals).hasSchedActivity) $$render(consequent_22);
+			});
+			var node_37 = sibling(node_36, 2);
+			var consequent_23 = ($$anchor) => {
+				var div_55 = root_37();
+				var button_22 = child(div_55);
+				var span_19 = child(button_22);
+				var text_16 = child(span_19, true);
+				reset(span_19);
+				reset(button_22);
+				reset(div_55);
 				template_effect(($0) => {
-					set_class(span_18, 1, `user-data currency tabular-nums ${get(groupTotals).activity < 0 ? "zero" : ""} font-bold`);
+					set_class(span_19, 1, `user-data currency tabular-nums ${get(groupTotals).activity < 0 ? "zero" : ""} font-bold`);
 					set_text(text_16, $0);
 				}, [() => formatCurrencyWithSymbol(get(groupTotals).activity)]);
-				delegated("click", button_20, (e) => {
+				delegated("click", button_22, (e) => {
 					e.stopPropagation();
 					openTransactionModal(get(group).group.group_id, get(group).group.name, mStr, get(groupTotals).activity, true, e.currentTarget);
 				});
-				append($$anchor, div_51);
+				append($$anchor, div_55);
 			};
 			var alternate_5 = ($$anchor) => {
-				var div_52 = root_37();
-				var div_53 = child(div_52);
-				var span_19 = child(div_53);
-				var text_17 = child(span_19, true);
-				reset(span_19);
-				reset(div_53);
-				reset(div_52);
+				var div_56 = root_38();
+				var div_57 = child(div_56);
+				var span_20 = child(div_57);
+				var text_17 = child(span_20, true);
+				reset(span_20);
+				reset(div_57);
+				reset(div_56);
 				template_effect(($0) => set_text(text_17, $0), [() => formatCurrencyWithSymbol(0)]);
-				append($$anchor, div_52);
+				append($$anchor, div_56);
 			};
-			if_block(node_34, ($$render) => {
-				if (get(groupTotals).activity !== 0 || get(groupTotals).hasSchedActivity) $$render(consequent_22);
+			if_block(node_37, ($$render) => {
+				if (get(groupTotals).activity !== 0 || get(groupTotals).hasSchedActivity) $$render(consequent_23);
 				else $$render(alternate_5, -1);
 			});
 			reset(td_6);
 			var td_7 = sibling(td_6, 2);
-			var node_35 = child(td_7);
-			var consequent_23 = ($$anchor) => {
-				append($$anchor, root_38());
+			var node_38 = child(td_7);
+			var consequent_24 = ($$anchor) => {
+				append($$anchor, root_39());
 			};
-			if_block(node_35, ($$render) => {
-				if (get(groupTotals).hasSchedAvailable) $$render(consequent_23);
+			if_block(node_38, ($$render) => {
+				if (get(groupTotals).hasSchedAvailable) $$render(consequent_24);
 			});
-			var div_54 = sibling(node_35, 2);
-			var div_55 = child(div_54);
-			var text_18 = child(div_55, true);
-			reset(div_55);
-			reset(div_54);
+			var div_58 = sibling(node_38, 2);
+			var div_59 = child(div_58);
+			var text_18 = child(div_59, true);
+			reset(div_59);
+			reset(div_58);
 			reset(td_7);
 			var td_8 = sibling(td_7, 2);
 			template_effect(($0, $1, $2, $3) => {
-				set_class(td_5, 1, `border-standard-b px-1.5 py-1.5 align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`);
-				set_attribute(button_17, "aria-checked", $0);
+				set_class(td_5, 1, `border-standard-b px-1.5 py-1.5 align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`, "svelte-1uha8ag");
+				set_attribute(button_19, "aria-checked", $0);
 				set_class(svg_1, 0, `ynab-new-icon ynab-checkbox-button-square ${$1 ?? ""}`);
 				set_attribute(use, "href", $2);
-				set_class(td_6, 1, `border-standard-b relative px-1.5 py-1.5 text-right align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`);
+				set_class(td_6, 1, `border-standard-b relative px-1.5 py-1.5 text-right align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`, "svelte-1uha8ag");
 				set_attribute(td_6, "title", get(groupTotals).hasSchedActivity ? "Includes scheduled transactions (planning)" : "");
-				set_class(td_7, 1, `border-standard-b border-standard-r relative px-1.5 py-1.5 text-right align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`);
+				set_class(td_7, 1, `border-standard-b border-standard-r relative px-1.5 py-1.5 text-right align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`, "svelte-1uha8ag");
 				set_attribute(td_7, "title", get(groupTotals).hasSchedAvailable ? "Includes scheduled transactions (planning)" : "");
-				set_class(div_55, 1, `ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none ${get(groupTotals).balance > 0 ? "positive" : get(groupTotals).balance < 0 ? "negative" : "zero"} font-bold`);
+				set_class(div_59, 1, `ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none ${get(groupTotals).balance > 0 ? "positive" : get(groupTotals).balance < 0 ? "negative" : "zero"} font-bold`);
 				set_text(text_18, $3);
-				set_class(td_8, 1, `overflow-hidden bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} border-[var(--ynab-border-default)] ${get(isInspectorVisible) ? "border-r-4 border-r-[var(--ynab-border-default)]" : ""}`);
+				set_class(td_8, 1, `overflow-hidden bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle ${get(bgClass) ?? ""} ${get(hoverClass) ?? ""} border-[var(--ynab-border-default)] ${get(isInspectorVisible) ? "border-r-4 border-r-[var(--ynab-border-default)]" : ""}`, "svelte-1uha8ag");
 			}, [
 				() => isGroupChecked(get(group).group.group_id, mStr),
 				() => isGroupChecked(get(group).group.group_id, mStr) ? "is-checked" : isGroupIndeterminate(get(group).group.group_id, mStr) ? "is-partial" : "",
@@ -25974,7 +28474,7 @@ function _page($$anchor, $$props) {
 					}
 				}
 			});
-			delegated("click", button_17, (e) => {
+			delegated("click", button_19, (e) => {
 				e.stopPropagation();
 				handleSelectGroup(get(group).group.group_id, mStr, !isGroupChecked(get(group).group.group_id, mStr));
 			});
@@ -25986,12 +28486,12 @@ function _page($$anchor, $$props) {
 			append($$anchor, fragment_12);
 		});
 		reset(tr_3);
-		var node_36 = sibling(tr_3, 2);
-		var consequent_32 = ($$anchor) => {
+		var node_39 = sibling(tr_3, 2);
+		var consequent_33 = ($$anchor) => {
 			var fragment_15 = comment();
-			var node_37 = first_child(fragment_15);
-			var consequent_24 = ($$anchor) => {
-				var tr_4 = root_40();
+			var node_40 = first_child(fragment_15);
+			var consequent_25 = ($$anchor) => {
+				var tr_4 = root_41();
 				var td_9 = child(tr_4);
 				reset(tr_4);
 				template_effect(() => set_attribute(td_9, "colspan", 1 + get(visibleMonths).length * 4));
@@ -26001,19 +28501,19 @@ function _page($$anchor, $$props) {
 				var fragment_16 = comment();
 				each(first_child(fragment_16), 17, () => get(group).rows, (row) => row.category.category_id, ($$anchor, row) => {
 					const isRowSelected = /* @__PURE__ */ user_derived(() => get(selectedMonth) && get(selectedCategoryIds).has(get(row).category.category_id));
-					var tr_5 = root_42();
+					var tr_5 = root_43();
 					var td_10 = child(tr_5);
-					var div_56 = child(td_10);
-					var div_57 = child(div_56);
-					var div_58 = child(div_57);
-					var div_59 = child(div_58);
-					var button_21 = child(div_59);
-					var text_19 = child(button_21, true);
-					reset(button_21);
-					reset(div_59);
-					reset(div_58);
-					reset(div_57);
-					reset(div_56);
+					var div_60 = child(td_10);
+					var div_61 = child(div_60);
+					var div_62 = child(div_61);
+					var div_63 = child(div_62);
+					var button_23 = child(div_63);
+					var text_19 = child(button_23, true);
+					reset(button_23);
+					reset(div_63);
+					reset(div_62);
+					reset(div_61);
+					reset(div_60);
 					reset(td_10);
 					each(sibling(td_10), 16, () => get(visibleMonths), (mStr) => mStr, ($$anchor, mStr) => {
 						const budget = /* @__PURE__ */ user_derived(() => get(row).budgets[mStr] || {
@@ -26034,15 +28534,15 @@ function _page($$anchor, $$props) {
 						const rawBalance = /* @__PURE__ */ user_derived(() => get(rawB) ? get(rawB).balance : 0);
 						const hasSchedAvailable = /* @__PURE__ */ user_derived(() => settingsService.enableScheduledInActivity && Math.abs(get(budget).balance - get(rawBalance)) > .001);
 						const isInspectorVisible = /* @__PURE__ */ user_derived(() => get(inspectorMonth) === mStr);
-						var fragment_17 = root_43();
-						var node_40 = first_child(fragment_17);
+						var fragment_17 = root_44();
+						var node_43 = first_child(fragment_17);
 						{
 							let $0 = /* @__PURE__ */ user_derived(() => isGroupBudgeted(get(row).category.group_id, mStr));
 							let $1 = /* @__PURE__ */ user_derived(() => get(selectedMonth) === mStr && get(selectedCategoryIds).has(get(row).category.category_id));
 							let $2 = /* @__PURE__ */ user_derived(() => get(isEditingThisCell) ? get(currentExpression) : "");
 							let $3 = /* @__PURE__ */ user_derived(() => get(isEditingThisCell) && get(isMathModeActive));
 							let $4 = /* @__PURE__ */ user_derived(() => get(isEditingThisCell) ? get(liveCalculationResult) : null);
-							BudgetCell(node_40, {
+							BudgetCell(node_43, {
 								get categoryId() {
 									return get(row).category.category_id;
 								},
@@ -26101,8 +28601,8 @@ function _page($$anchor, $$props) {
 								onKeyDown: (e) => handleCellKeyDown(e, get(row).category.category_id, mStr, get(budget).budgeted, get(row).category.name),
 								children: ($$anchor, $$slotProps) => {
 									var fragment_18 = comment();
-									var node_41 = first_child(fragment_18);
-									var consequent_25 = ($$anchor) => {
+									var node_44 = first_child(fragment_18);
+									var consequent_26 = ($$anchor) => {
 										{
 											let $0 = /* @__PURE__ */ user_derived(() => !!get(budget)?.goal_snoozed_at);
 											GoalProgressBar($$anchor, {
@@ -26115,85 +28615,82 @@ function _page($$anchor, $$props) {
 												get isSnoozed() {
 													return get($0);
 												},
-												get width() {
-													return animatedMonthWidth.current;
-												},
 												get category() {
 													return get(row).category;
 												}
 											});
 										}
 									};
-									if_block(node_41, ($$render) => {
-										if (get(tStatus) !== null && !get(tStatus).isGroupTarget) $$render(consequent_25);
+									if_block(node_44, ($$render) => {
+										if (get(tStatus) !== null && !get(tStatus).isGroupTarget) $$render(consequent_26);
 									});
 									append($$anchor, fragment_18);
 								},
 								$$slots: { default: true }
 							});
 						}
-						var td_11 = sibling(node_40, 2);
-						var node_42 = child(td_11);
-						var consequent_26 = ($$anchor) => {
-							append($$anchor, root_46());
-						};
-						if_block(node_42, ($$render) => {
-							if (get(hasSchedActivity)) $$render(consequent_26);
-						});
-						var node_43 = sibling(node_42, 2);
+						var td_11 = sibling(node_43, 2);
+						var node_45 = child(td_11);
 						var consequent_27 = ($$anchor) => {
-							var div_60 = root_47();
-							var button_22 = child(div_60);
-							var span_22 = child(button_22);
-							var text_20 = child(span_22, true);
-							reset(span_22);
-							reset(button_22);
-							reset(div_60);
+							append($$anchor, root_47());
+						};
+						if_block(node_45, ($$render) => {
+							if (get(hasSchedActivity)) $$render(consequent_27);
+						});
+						var node_46 = sibling(node_45, 2);
+						var consequent_28 = ($$anchor) => {
+							var div_64 = root_48();
+							var button_24 = child(div_64);
+							var span_23 = child(button_24);
+							var text_20 = child(span_23, true);
+							reset(span_23);
+							reset(button_24);
+							reset(div_64);
 							template_effect(($0) => {
-								set_class(span_22, 1, `user-data currency tabular-nums ${get(budget).activity <= 0 ? "zero" : ""} font-medium`);
+								set_class(span_23, 1, `user-data currency tabular-nums ${get(budget).activity <= 0 ? "zero" : ""} font-medium`);
 								set_text(text_20, $0);
 							}, [() => formatCurrencyWithSymbol(get(budget).activity)]);
-							delegated("click", button_22, (e) => {
+							delegated("click", button_24, (e) => {
 								e.stopPropagation();
 								openTransactionModal(get(row).category.category_id, get(row).category.name, mStr, get(budget).activity, false, e.currentTarget);
 							});
-							append($$anchor, div_60);
+							append($$anchor, div_64);
 						};
 						var alternate_6 = ($$anchor) => {
-							var div_61 = root_48();
-							var div_62 = child(div_61);
-							var span_23 = child(div_62);
-							var text_21 = child(span_23, true);
-							reset(span_23);
-							reset(div_62);
-							reset(div_61);
+							var div_65 = root_49();
+							var div_66 = child(div_65);
+							var span_24 = child(div_66);
+							var text_21 = child(span_24, true);
+							reset(span_24);
+							reset(div_66);
+							reset(div_65);
 							template_effect(($0) => set_text(text_21, $0), [() => formatCurrencyWithSymbol(0)]);
-							append($$anchor, div_61);
+							append($$anchor, div_65);
 						};
-						if_block(node_43, ($$render) => {
-							if (get(hasTransactions)) $$render(consequent_27);
+						if_block(node_46, ($$render) => {
+							if (get(hasTransactions)) $$render(consequent_28);
 							else $$render(alternate_6, -1);
 						});
 						reset(td_11);
 						var td_12 = sibling(td_11, 2);
-						var node_44 = child(td_12);
-						var consequent_28 = ($$anchor) => {
-							append($$anchor, root_49());
+						var node_47 = child(td_12);
+						var consequent_29 = ($$anchor) => {
+							append($$anchor, root_50());
 						};
-						if_block(node_44, ($$render) => {
-							if (get(hasSchedAvailable)) $$render(consequent_28);
+						if_block(node_47, ($$render) => {
+							if (get(hasSchedAvailable)) $$render(consequent_29);
 						});
-						var div_63 = sibling(node_44, 2);
-						var button_23 = child(div_63);
-						var node_45 = child(button_23);
-						var consequent_31 = ($$anchor) => {
+						var div_67 = sibling(node_47, 2);
+						var button_25 = child(div_67);
+						var node_48 = child(button_25);
+						var consequent_32 = ($$anchor) => {
 							const progressPercent = /* @__PURE__ */ user_derived(() => get(tStatus).percent ?? 0);
 							const isSnoozed = /* @__PURE__ */ user_derived(() => !!get(budget)?.goal_snoozed_at);
 							const isCompleted = /* @__PURE__ */ user_derived(() => !get(isSnoozed) && (get(tStatus).isMet || get(progressPercent) >= 100));
 							var fragment_20 = comment();
-							var node_46 = first_child(fragment_20);
-							var consequent_29 = ($$anchor) => {
-								var svg_2 = root_51();
+							var node_49 = first_child(fragment_20);
+							var consequent_30 = ($$anchor) => {
+								var svg_2 = root_52();
 								var defs = child(svg_2);
 								var clipPath = child(defs);
 								reset(defs);
@@ -26205,11 +28702,11 @@ function _page($$anchor, $$props) {
 								});
 								append($$anchor, svg_2);
 							};
-							var consequent_30 = ($$anchor) => {
-								append($$anchor, root_52());
+							var consequent_31 = ($$anchor) => {
+								append($$anchor, root_53());
 							};
 							var alternate_7 = ($$anchor) => {
-								var svg_4 = root_53();
+								var svg_4 = root_54();
 								var defs_1 = child(svg_4);
 								var clipPath_1 = child(defs_1);
 								var path = child(clipPath_1);
@@ -26224,30 +28721,30 @@ function _page($$anchor, $$props) {
 								}, [() => getProgressPiePath(get(progressPercent))]);
 								append($$anchor, svg_4);
 							};
-							if_block(node_46, ($$render) => {
-								if (get(isCompleted)) $$render(consequent_29);
-								else if (get(isSnoozed)) $$render(consequent_30, 1);
+							if_block(node_49, ($$render) => {
+								if (get(isCompleted)) $$render(consequent_30);
+								else if (get(isSnoozed)) $$render(consequent_31, 1);
 								else $$render(alternate_7, -1);
 							});
 							append($$anchor, fragment_20);
 						};
-						if_block(node_45, ($$render) => {
-							if (get(tStatus) !== null && get(tStatus).hasTarget && get(tStatus).goal_type !== "NONE") $$render(consequent_31);
+						if_block(node_48, ($$render) => {
+							if (get(tStatus) !== null && get(tStatus).hasTarget && get(tStatus).goal_type !== "NONE") $$render(consequent_32);
 						});
-						var span_25 = sibling(node_45, 2);
-						var text_22 = child(span_25, true);
-						reset(span_25);
-						reset(button_23);
-						reset(div_63);
+						var span_26 = sibling(node_48, 2);
+						var text_22 = child(span_26, true);
+						reset(span_26);
+						reset(button_25);
+						reset(div_67);
 						reset(td_12);
 						var td_13 = sibling(td_12, 2);
 						template_effect(($0, $1, $2, $3, $4) => {
-							set_class(td_11, 1, `border-standard-b relative px-1.5 py-1.5 text-right align-middle ${$0 ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`);
+							set_class(td_11, 1, `border-standard-b relative px-1.5 py-1.5 text-right align-middle ${$0 ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`, "svelte-1uha8ag");
 							set_attribute(td_11, "title", get(hasSchedActivity) ? "Includes scheduled transactions (planning)" : "");
-							set_class(td_12, 1, `border-standard-b border-standard-r relative px-1.5 py-1.5 text-right align-middle ${$1 ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`);
+							set_class(td_12, 1, `border-standard-b border-standard-r relative px-1.5 py-1.5 text-right align-middle ${$1 ?? ""} ${get(hoverClass) ?? ""} cursor-pointer transition-colors duration-150`, "svelte-1uha8ag");
 							set_attribute(td_12, "title", get(hasSchedAvailable) ? "Includes scheduled transactions (planning)" : "");
-							set_class(button_23, 1, `ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none ${$2 ?? ""} flex cursor-pointer items-center gap-1 font-semibold`);
-							set_attribute(button_23, "title", $3);
+							set_class(button_25, 1, `ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none ${$2 ?? ""} flex cursor-pointer items-center gap-1 font-semibold`, "svelte-1uha8ag");
+							set_attribute(button_25, "title", $3);
 							set_text(text_22, $4);
 							set_class(td_13, 1, `overflow-hidden border-[var(--ynab-border-default)] bg-[color-mix(in_srgb,var(--ynab-color-background)_15%,transparent)] align-middle ${get(isInspectorVisible) ? "border-r-4 border-r-[var(--ynab-border-default)]" : ""}`);
 						}, [
@@ -26259,7 +28756,7 @@ function _page($$anchor, $$props) {
 						]);
 						delegated("click", td_11, () => handleSelectCellRowClick(get(row).category.category_id, mStr));
 						delegated("click", td_12, () => handleSelectCellRowClick(get(row).category.category_id, mStr));
-						delegated("click", button_23, (e) => {
+						delegated("click", button_25, (e) => {
 							e.stopPropagation();
 							openMoveMoneyModal(get(row).category.category_id, get(row).category.name, mStr, get(budget).balance, e.currentTarget);
 						});
@@ -26269,11 +28766,11 @@ function _page($$anchor, $$props) {
 					template_effect(() => {
 						set_class(td_10, 1, `sticky left-0 z-[30] px-4 py-1.5 pl-8 ${get(isRowSelected) ? "bg-ynab-sticky-cat-selected font-bold text-[var(--ynab-color-accent)] group-hover:bg-ynab-sticky-cat-selected-hover" : "bg-ynab-sticky-cat text-[color:var(--labelPrimary)] group-hover:bg-ynab-sticky-cat-hover"} sticky-border-r-b cursor-pointer text-sm font-normal transition-colors duration-150`);
 						set_attribute(td_10, "title", get(row).category.name);
-						set_attribute(button_21, "title", get(row).category.name);
+						set_attribute(button_23, "title", get(row).category.name);
 						set_text(text_19, get(row).category.name);
 					});
 					delegated("click", td_10, () => handleSelectCellRowClick(get(row).category.category_id, get(anchorMonthStr)));
-					delegated("click", button_21, (e) => {
+					delegated("click", button_23, (e) => {
 						e.stopPropagation();
 						openEditCategoryModal(get(row).category.category_id, get(row).category.name, e.currentTarget, false, !!get(row).category.hidden);
 					});
@@ -26281,24 +28778,24 @@ function _page($$anchor, $$props) {
 				});
 				append($$anchor, fragment_16);
 			};
-			if_block(node_37, ($$render) => {
-				if (get(group).group.group_id === "hidden_group_virtual" && get(isHiddenGroupLoading)) $$render(consequent_24);
+			if_block(node_40, ($$render) => {
+				if (get(group).group.group_id === "hidden_group_virtual" && get(isHiddenGroupLoading)) $$render(consequent_25);
 				else $$render(alternate_8, -1);
 			});
 			append($$anchor, fragment_15);
 		};
 		var d_3 = /* @__PURE__ */ user_derived(() => !isGroupCollapsed(get(group).group.group_id));
-		if_block(node_36, ($$render) => {
-			if (get(d_3)) $$render(consequent_32);
+		if_block(node_39, ($$render) => {
+			if (get(d_3)) $$render(consequent_33);
 		});
 		template_effect(() => {
 			set_class(tr_3, 1, `group is-master-category transition-colors duration-150 ${get(group).group.group_id === "hidden_group_virtual" && get(isHiddenGroupLoading) ? "animate-pulse" : ""}`);
 			set_attribute(td_4, "title", get(group).group.name);
-			set_attribute(button_15, "title", get(group).group.name);
+			set_attribute(button_17, "title", get(group).group.name);
 			set_text(text_14, get(group).group.name);
 		});
 		delegated("click", td_4, () => handleSelectGroupInspector(get(group).group.group_id, get(anchorMonthStr) || currentMonthStr));
-		delegated("click", button_15, (e) => {
+		delegated("click", button_17, (e) => {
 			if (get(group).group.group_id !== "hidden_group_virtual") {
 				e.stopPropagation();
 				openEditCategoryModal(get(group).group.group_id, get(group).group.name, e.currentTarget, true, !!get(group).group.hidden);
@@ -26308,15 +28805,15 @@ function _page($$anchor, $$props) {
 	});
 	reset(tbody);
 	reset(table);
-	reset(div_3);
-	reset(div_2);
-	bind_this(div_2, ($$value) => set(tableScrollContainer, $$value), () => get(tableScrollContainer));
-	var div_64 = sibling(div_2, 2);
-	reset(div_1);
-	var node_47 = sibling(div_1, 2);
+	reset(div_7);
+	reset(div_6);
+	bind_this(div_6, ($$value) => set(tableScrollContainer, $$value), () => get(tableScrollContainer));
+	var div_68 = sibling(div_6, 2);
+	reset(div_5);
+	var node_50 = sibling(div_5, 2);
 	{
 		let $0 = /* @__PURE__ */ user_derived(() => get(emberSyncError) || emberSync.errorMessage);
-		BudgetStatusOverlays(node_47, {
+		BudgetStatusOverlays(node_50, {
 			get isInitialLoading() {
 				return get(isInitialLoading);
 			},
@@ -26338,8 +28835,8 @@ function _page($$anchor, $$props) {
 			}
 		});
 	}
-	var node_48 = sibling(node_47, 2);
-	var consequent_33 = ($$anchor) => {
+	var node_51 = sibling(node_50, 2);
+	var consequent_34 = ($$anchor) => {
 		ActivityModal($$anchor, {
 			get selectedCategoryName() {
 				return get(selectedCategoryName);
@@ -26366,18 +28863,18 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_48, ($$render) => {
-		if (get(showTxModal)) $$render(consequent_33);
+	if_block(node_51, ($$render) => {
+		if (get(showTxModal)) $$render(consequent_34);
 	});
-	var node_49 = sibling(node_48, 2);
-	var consequent_34 = ($$anchor) => {
+	var node_52 = sibling(node_51, 2);
+	var consequent_35 = ($$anchor) => {
 		SettingsModal($$anchor, { onClose: () => set(showSettingsModal, false) });
 	};
-	if_block(node_49, ($$render) => {
-		if (get(showSettingsModal)) $$render(consequent_34);
+	if_block(node_52, ($$render) => {
+		if (get(showSettingsModal)) $$render(consequent_35);
 	});
-	var node_50 = sibling(node_49, 2);
-	var consequent_35 = ($$anchor) => {
+	var node_53 = sibling(node_52, 2);
+	var consequent_36 = ($$anchor) => {
 		RecentMovesModal($$anchor, {
 			get sessionStartTime() {
 				return sessionStartTime;
@@ -26416,11 +28913,11 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_50, ($$render) => {
-		if (get(showRecentMovesModal)) $$render(consequent_35);
+	if_block(node_53, ($$render) => {
+		if (get(showRecentMovesModal)) $$render(consequent_36);
 	});
-	var node_51 = sibling(node_50, 2);
-	var consequent_36 = ($$anchor) => {
+	var node_54 = sibling(node_53, 2);
+	var consequent_37 = ($$anchor) => {
 		{
 			let $0 = /* @__PURE__ */ user_derived(() => get(rtaBreakdowns)[get(moveMoneyMonth)]?.total ?? 0);
 			MoveMoneyModal($$anchor, {
@@ -26455,11 +28952,11 @@ function _page($$anchor, $$props) {
 			});
 		}
 	};
-	if_block(node_51, ($$render) => {
-		if (get(showMoveMoneyModal)) $$render(consequent_36);
+	if_block(node_54, ($$render) => {
+		if (get(showMoveMoneyModal)) $$render(consequent_37);
 	});
-	var node_52 = sibling(node_51, 2);
-	var consequent_37 = ($$anchor) => {
+	var node_55 = sibling(node_54, 2);
+	var consequent_38 = ($$anchor) => {
 		EditCategoryModal($$anchor, {
 			get categoryId() {
 				return get(editCategoryId);
@@ -26489,11 +28986,11 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_52, ($$render) => {
-		if (get(showEditCategoryModal)) $$render(consequent_37);
+	if_block(node_55, ($$render) => {
+		if (get(showEditCategoryModal)) $$render(consequent_38);
 	});
-	var node_53 = sibling(node_52, 2);
-	var consequent_38 = ($$anchor) => {
+	var node_56 = sibling(node_55, 2);
+	var consequent_39 = ($$anchor) => {
 		AddCategoryModal($$anchor, {
 			get groupId() {
 				return get(addCategoryGroupId);
@@ -26510,19 +29007,19 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_53, ($$render) => {
-		if (get(showAddCategoryModal)) $$render(consequent_38);
+	if_block(node_56, ($$render) => {
+		if (get(showAddCategoryModal)) $$render(consequent_39);
 	});
 	reset(div);
 	template_effect(() => {
-		set_class(div, 1, `ynab-advanced-plan-root ${get(targetThemeColor) ?? ""} absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-[var(--ynab-color-text-primary)] ${get(isEditingNote) ? "is-editing-note" : ""}`);
+		set_class(div, 1, `ynab-advanced-plan-root ${get(targetThemeColor) ?? ""} absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-[var(--ynab-color-text-primary)] ${get(isEditingNote) ? "is-editing-note" : ""}`, "svelte-1uha8ag");
 		set_attribute(div, "data-theme", get(targetThemeColor));
-		set_style(div_3, `padding-left: ${get(leftSpacerWidth) ?? ""}px; padding-right: ${get(rightSpacerWidth) ?? ""}px; width: fit-content;`);
-		set_style(table, `min-width: ${get(visibleMonths).length * animatedMonthWidth.current + get(categoryColumnWidth) + (get(inspectorMonth) ? get(activeInspectorWidth) : 0)}px;`);
+		set_style(div_7, `padding-left: ${get(leftSpacerWidth) ?? ""}px; padding-right: ${get(rightSpacerWidth) ?? ""}px; width: fit-content;`);
+		set_style(table, `--ap-month-width: ${animatedMonthWidth.current ?? ""}px; min-width: ${get(visibleMonths).length * animatedMonthWidth.current + get(categoryColumnWidth) + (get(inspectorMonth) ? get(activeInspectorWidth) : 0)}px;`);
 		set_style(col, `width: ${get(categoryColumnWidth) ?? ""}px;`);
 		set_class(thead, 1, `${get(activeRtaPopupMonth) !== null || get(activeAssignModalMonth) !== null || get(activeNoteModalMonth) !== null ? "relative z-[60]" : ""} bg-ynab-sticky-cat`);
 		set_style(th, `width: ${get(categoryColumnWidth) ?? ""}px; min-width: ${get(categoryColumnWidth) ?? ""}px; max-width: ${get(categoryColumnWidth) ?? ""}px;`);
-		set_style(div_64, `left: ${get(categoryColumnWidth) - 5}px;`);
+		set_style(div_68, `left: ${get(categoryColumnWidth) - 5}px;`);
 	});
 	delegated("keydown", div, (e) => {
 		const target = e.target;
@@ -26536,19 +29033,19 @@ function _page($$anchor, $$props) {
 		const target = e.target;
 		if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA") && e.key !== "Escape") e.stopPropagation();
 	});
-	event("scroll", div_2, handleTableScroll);
-	event("scrollend", div_2, handleScrollEnd);
-	delegated("mousedown", div_2, handleManualScrollStart);
-	delegated("touchstart", div_2, handleManualScrollStart, void 0, true);
-	event("wheel", div_2, handleManualScrollStart);
+	event("scroll", div_6, handleTableScroll);
+	event("scrollend", div_6, handleScrollEnd);
+	delegated("mousedown", div_6, handleManualScrollStart);
+	delegated("touchstart", div_6, handleManualScrollStart, void 0, true);
+	event("wheel", div_6, handleManualScrollStart);
 	bind_value(input_1, () => get(searchQuery), ($$value) => set(searchQuery, $$value));
 	bind_element_size(tr, "clientHeight", ($$value) => set(monthHeaderRowHeight, $$value));
 	bind_element_size(thead, "clientHeight", ($$value) => set(tableHeaderHeight, $$value));
-	bind_element_size(div_2, "clientHeight", ($$value) => set(tableWrapperHeight, $$value));
-	bind_element_size(div_2, "clientWidth", ($$value) => set(tableWrapperWidth, $$value));
-	delegated("mousedown", div_64, handleCategoryResizeStart);
-	delegated("touchstart", div_64, handleCategoryResizeTouchStart, void 0, true);
-	delegated("dblclick", div_64, () => {
+	bind_element_size(div_6, "clientHeight", ($$value) => set(tableWrapperHeight, $$value));
+	bind_element_size(div_6, "clientWidth", ($$value) => set(tableWrapperWidth, $$value));
+	delegated("mousedown", div_68, handleCategoryResizeStart);
+	delegated("touchstart", div_68, handleCategoryResizeTouchStart, void 0, true);
+	delegated("dblclick", div_68, () => {
 		set(preferredCategoryColumnWidth, 260);
 		localStorage.setItem("ynab_category_column_width", "260");
 	});
@@ -26558,13 +29055,14 @@ function _page($$anchor, $$props) {
 delegate([
 	"keydown",
 	"keyup",
+	"click",
 	"mousedown",
 	"touchstart",
-	"click",
 	"dblclick"
 ]);
 //#endregion
 //#region src/extension/ExtensionApp.svelte
+var root_1 = /* @__PURE__ */ from_html(`<div class="flex h-full w-full items-center justify-center p-6" style="background-color: var(--ynab-color-background, var(--backgroundPrimary)); color: var(--ynab-color-text-primary, var(--labelPrimary));"><div class="flex max-w-md flex-col gap-3 rounded-xl border p-5" style="background-color: var(--ynab-color-surface); border-color: var(--ynab-border-default);"><h2 class="text-sm font-bold">Advanced Plan encountered an unexpected error</h2> <p class="text-xs" style="color: var(--ynab-color-text-secondary);">The error was recorded in your local diagnostics log. YNAB data remains safe.</p> <div><button type="button" class="cursor-pointer rounded-lg px-3 py-1.5 text-xs font-semibold text-white" style="background-color: var(--ynab-color-accent);">Retry</button></div></div></div>`);
 var root = /* @__PURE__ */ from_html(`<div class="ynab-advanced-plan-root" style="
 		width: 100%;
 		height: 100%;
@@ -26578,6 +29076,7 @@ var root = /* @__PURE__ */ from_html(`<div class="ynab-advanced-plan-root" style
 	"><!></div>`);
 function ExtensionApp($$anchor, $$props) {
 	push($$props, true);
+	const log = createLogger("app");
 	setEmberSyncMode(true);
 	onMount(() => {
 		const STYLE_ID = "ynab-advanced-plan-navlink-styles";
@@ -26608,15 +29107,377 @@ function ExtensionApp($$anchor, $$props) {
 		}
 	});
 	var div = root();
-	_page(child(div), {});
+	var node = child(div);
+	{
+		const failed = ($$anchor, _error = noop, reset$1 = noop) => {
+			var div_1 = root_1();
+			var div_2 = child(div_1);
+			var div_3 = sibling(child(div_2), 4);
+			var button = child(div_3);
+			reset(div_3);
+			reset(div_2);
+			reset(div_1);
+			delegated("click", button, function(...$$args) {
+				reset$1()?.apply(this, $$args);
+			});
+			append($$anchor, div_1);
+		};
+		boundary(node, {
+			onerror: (err) => log.error("ui.boundary_crash", err),
+			failed
+		}, ($$anchor) => {
+			_page($$anchor, {});
+		});
+	}
 	reset(div);
 	append($$anchor, div);
 	pop();
 }
+delegate(["click"]);
+//#endregion
+//#region src/extension/reconcileDom.svelte.ts
+var STYLE_ID = "ynab-ap-reconcile-native-styles";
+var ACCOUNT_HREF_RE = /\/accounts\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i;
+var ALL_ACCOUNTS_PATH_RE = /^\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/accounts\/?$/i;
+function ensureNativeReconcileStyles() {
+	if (typeof document === "undefined" || document.getElementById(STYLE_ID)) return;
+	const style = document.createElement("style");
+	style.id = STYLE_ID;
+	style.textContent = `
+		.nav-account-icons-left:has(> [data-ap-reconcile-dot="true"]) {
+			position: relative;
+			min-height: 16px;
+		}
+
+		.ap-reconcile-dot {
+			position: absolute;
+			top: 50%;
+			left: 50%;
+			transform: translate(-50%, -50%);
+			display: block;
+			width: 8px;
+			height: 8px;
+			border-radius: 9999px;
+			box-shadow: 0 0 0 1px color-mix(in srgb, var(--sidebarBackground, #1c1f58) 65%, transparent);
+			pointer-events: none;
+			transition: opacity 0.15s ease, background-color 0.15s ease;
+		}
+
+		.nav-account-row:hover .nav-account-icons-left > [data-ap-reconcile-dot="true"] {
+			opacity: 0;
+		}
+
+		.ap-reconcile-dot[data-status="matched"] {
+			background-color: var(--statusPositive, #77ba21);
+		}
+
+		.ap-reconcile-dot[data-status="attention"] {
+			background-color: var(--statusWarning, #f6c91d);
+		}
+
+		.sidebar .navlink-accounts a .ap-all-accounts-reconcile-badge {
+			margin-left: auto;
+			margin-right: 8px;
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			gap: 5px;
+			width: auto;
+			min-width: 0;
+			height: 20px;
+			padding: 0 7px;
+			box-sizing: border-box;
+			border-radius: 9999px;
+			border: 1px solid rgba(255, 255, 255, 0.16);
+			background: var(--sidebarButtonSecondaryBackground, rgba(255, 255, 255, 0.12));
+			color: var(--sidebarLabelPrimary, #ffffff);
+			font-family: Figtree, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+			font-size: 11px;
+			font-weight: 700;
+			line-height: 1;
+			font-variant-numeric: tabular-nums;
+			cursor: pointer;
+			flex: 0 0 auto;
+			transition: background-color 0.15s ease, border-color 0.15s ease;
+		}
+
+		.sidebar .navlink-accounts a .ap-all-accounts-reconcile-badge:hover {
+			background: var(--sidebarButtonTertiaryBackground, rgba(255, 255, 255, 0.24));
+			border-color: rgba(255, 255, 255, 0.3);
+		}
+
+		.sidebar .navlink-accounts a .ap-all-accounts-reconcile-badge:focus-visible {
+			outline: 2px solid var(--sidebarLabelPrimary, #ffffff);
+			outline-offset: 1px;
+		}
+
+		.ap-all-accounts-badge-dot {
+			width: 6px;
+			height: 6px;
+			border-radius: 9999px;
+			flex-shrink: 0;
+		}
+
+		.ap-all-accounts-badge-dot[data-status="matched"] {
+			background-color: var(--statusPositive, #77ba21);
+		}
+
+		.ap-all-accounts-badge-dot[data-status="attention"] {
+			background-color: var(--statusWarning, #f6c91d);
+		}
+
+		.ap-bulk-reconcile-btn {
+			display: inline-flex;
+			align-items: center;
+			gap: 6px;
+			font-variant-numeric: tabular-nums;
+			white-space: nowrap;
+		}
+
+		.ap-bulk-reconcile-btn-count {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			min-width: 18px;
+			height: 18px;
+			padding: 0 5px;
+			border-radius: 9999px;
+			background: rgba(255, 255, 255, 0.22);
+			font-size: 11px;
+			font-weight: 700;
+			line-height: 1;
+			font-variant-numeric: tabular-nums;
+		}
+
+		html.ap-bulk-reconcile-active .modal-overlay.active.modal-account-reconcile:not(:has(button, input)) {
+			opacity: 0 !important;
+			pointer-events: none !important;
+			transition: none !important;
+		}
+	`;
+	document.head.appendChild(style);
+}
+function isAllAccountsRoute() {
+	if (typeof window === "undefined") return false;
+	return ALL_ACCOUNTS_PATH_RE.test(window.location.pathname) && !window.location.hash.includes("advanced");
+}
+function isEditAccountControl(el) {
+	if (el.tagName === "BUTTON") return true;
+	const cls = typeof el.className === "string" ? el.className : el.getAttribute("class") || "";
+	if (/\bedit\b|edit-account|account-edit/i.test(cls)) return true;
+	return el.querySelector("button") !== null;
+}
+function hasVisibleNativeLeftIcon(leftSlot) {
+	for (const child of Array.from(leftSlot.children)) {
+		if (child.getAttribute("data-ap-reconcile-dot") === "true") continue;
+		if (isEditAccountControl(child)) continue;
+		const style = window.getComputedStyle(child);
+		if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") <= .01) continue;
+		const rect = child.getBoundingClientRect();
+		if (rect.width > 0 && rect.height > 0) return true;
+	}
+	return false;
+}
+function syncSidebarAccountDots() {
+	const rows = document.querySelectorAll(".nav-account-row");
+	const showIndicator = settingsService.showReconcileIndicator;
+	const includeTracking = settingsService.reconcileIncludeTracking;
+	const accountsById = reconcileStore.accountsById;
+	for (const row of Array.from(rows)) {
+		const existingDot = row.querySelector("[data-ap-reconcile-dot=\"true\"]");
+		const leftSlot = row.querySelector(".nav-account-icons-left");
+		if (!leftSlot) {
+			if (existingDot) existingDot.remove();
+			continue;
+		}
+		const match = (row.getAttribute("href") || row.querySelector("a")?.getAttribute("href") || row.closest("a")?.getAttribute("href") || "").match(ACCOUNT_HREF_RE);
+		const accountId = (match ? match[1] : "") || row.getAttribute("data-account-id") || "";
+		const acc = accountId ? accountsById[accountId] : void 0;
+		if (!(showIndicator && Boolean(acc) && acc !== void 0 && isAccountEligibleForReconcile(acc, includeTracking) && !hasVisibleNativeLeftIcon(leftSlot)) || !acc) {
+			if (existingDot) existingDot.remove();
+			continue;
+		}
+		const status = acc.bankBalanceMatchesCleared ? "matched" : "attention";
+		const tooltip = formatAccountTooltip(acc);
+		const dot = existingDot ?? document.createElement("span");
+		if (!existingDot) {
+			dot.className = "ap-reconcile-dot";
+			dot.setAttribute("data-ap-reconcile-dot", "true");
+			dot.setAttribute("role", "img");
+		}
+		if (dot.parentElement !== leftSlot) leftSlot.appendChild(dot);
+		if (dot.getAttribute("data-status") !== status) dot.setAttribute("data-status", status);
+		if (dot.getAttribute("title") !== tooltip) {
+			dot.setAttribute("title", tooltip);
+			dot.setAttribute("aria-label", tooltip);
+		}
+	}
+}
+function syncAllAccountsSidebarBadge() {
+	const accountsLink = document.querySelector("li.navlink-accounts > a");
+	if (!accountsLink) return;
+	const existingBadge = accountsLink.querySelector("[data-ap-reconcile-badge=\"true\"]");
+	const eligible = reconcileStore.eligibleAccounts;
+	const count = eligible.length;
+	if (!settingsService.enableBulkReconcile || count === 0) {
+		if (existingBadge) existingBadge.remove();
+		return;
+	}
+	const status = eligible.every((acc) => acc.bankBalanceMatchesCleared) ? "matched" : "attention";
+	const tooltip = count === 1 ? "1 account has cleared, unreconciled transactions — click to reconcile" : `${count} accounts have cleared, unreconciled transactions — click to bulk reconcile`;
+	const badge = existingBadge ?? document.createElement("span");
+	if (!existingBadge) {
+		badge.setAttribute("role", "button");
+		badge.setAttribute("tabindex", "0");
+		badge.className = "ap-all-accounts-reconcile-badge";
+		badge.setAttribute("data-ap-reconcile-badge", "true");
+		const dotSpan = document.createElement("span");
+		dotSpan.className = "ap-all-accounts-badge-dot";
+		const countSpan = document.createElement("span");
+		countSpan.className = "ap-all-accounts-badge-count";
+		badge.append(dotSpan, countSpan);
+		badge.addEventListener("click", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+			reconcileStore.openAllAccountsAndChecklist();
+		});
+		badge.addEventListener("keydown", (e) => {
+			if (e.key === "Enter" || e.key === " ") {
+				e.preventDefault();
+				e.stopPropagation();
+				reconcileStore.openAllAccountsAndChecklist();
+			}
+		});
+		accountsLink.appendChild(badge);
+	}
+	const dotEl = badge.querySelector(".ap-all-accounts-badge-dot");
+	const countEl = badge.querySelector(".ap-all-accounts-badge-count");
+	if (dotEl && dotEl.getAttribute("data-status") !== status) dotEl.setAttribute("data-status", status);
+	const countStr = String(count);
+	if (countEl && countEl.textContent !== countStr) countEl.textContent = countStr;
+	if (badge.getAttribute("title") !== tooltip) {
+		badge.setAttribute("title", tooltip);
+		badge.setAttribute("aria-label", tooltip);
+	}
+}
+function syncAllAccountsHeaderButton() {
+	const actionsEl = document.querySelector(".accounts-header-actions");
+	const existingGlobal = document.querySelectorAll("[data-ap-bulk-reconcile-btn=\"true\"]");
+	const count = reconcileStore.eligibleCount;
+	if (!(isAllAccountsRoute() && settingsService.enableBulkReconcile && (reconcileStore.walkthroughStatus === "idle" || reconcileStore.walkthroughStatus === "completed") && count > 0 && Boolean(actionsEl) && !actionsEl?.querySelector(".accounts-header-reconcile")) || !actionsEl) {
+		existingGlobal.forEach((el) => el.remove());
+		return;
+	}
+	let btn = actionsEl.querySelector("[data-ap-bulk-reconcile-btn=\"true\"]");
+	if (!btn) {
+		existingGlobal.forEach((el) => el.remove());
+		btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = "ynab-button primary ap-bulk-reconcile-btn";
+		btn.setAttribute("data-ap-bulk-reconcile-btn", "true");
+		const labelSpan = document.createElement("span");
+		labelSpan.textContent = "Reconcile All";
+		const countSpan = document.createElement("span");
+		countSpan.className = "ap-bulk-reconcile-btn-count";
+		btn.append(labelSpan, countSpan);
+		btn.addEventListener("click", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+			reconcileStore.toggleChecklist(btn.getBoundingClientRect());
+		});
+		actionsEl.appendChild(btn);
+	}
+	const countSpan = btn.querySelector(".ap-bulk-reconcile-btn-count");
+	const countStr = String(count);
+	if (countSpan && countSpan.textContent !== countStr) countSpan.textContent = countStr;
+	const ariaLabel = `Reconcile all (${count} accounts ready)`;
+	if (btn.getAttribute("aria-label") !== ariaLabel) btn.setAttribute("aria-label", ariaLabel);
+	if (reconcileStore.consumePendingOpenChecklist()) reconcileStore.openChecklist(btn.getBoundingClientRect());
+}
+function syncReconcileDom() {
+	if (typeof document === "undefined") return;
+	const isWalkthroughActive = reconcileStore.walkthroughStatus === "navigating" || reconcileStore.walkthroughStatus === "awaiting_reconcile" || reconcileStore.walkthroughStatus === "paused";
+	document.documentElement.classList.toggle("ap-bulk-reconcile-active", isWalkthroughActive);
+	ensureNativeReconcileStyles();
+	syncSidebarAccountDots();
+	syncAllAccountsSidebarBadge();
+	syncAllAccountsHeaderButton();
+}
+var started = false;
+var syncTimer = null;
+var observedSidebar = null;
+var observedHeader = null;
+var sidebarObserver = null;
+var headerObserver = null;
+function scheduleDomSync() {
+	if (syncTimer) return;
+	syncTimer = setTimeout(() => {
+		syncTimer = null;
+		attachDomObservers();
+		syncReconcileDom();
+	}, 60);
+}
+function attachDomObservers() {
+	const sidebar = document.querySelector(".sidebar");
+	if (sidebar && sidebar !== observedSidebar) {
+		sidebarObserver?.disconnect();
+		observedSidebar = sidebar;
+		sidebarObserver = new MutationObserver(() => scheduleDomSync());
+		sidebarObserver.observe(sidebar, {
+			childList: true,
+			subtree: true
+		});
+	}
+	const header = document.querySelector(".accounts-header");
+	if (header !== observedHeader) {
+		headerObserver?.disconnect();
+		observedHeader = header;
+		if (header) {
+			headerObserver = new MutationObserver(() => scheduleDomSync());
+			headerObserver.observe(header, {
+				childList: true,
+				subtree: true
+			});
+		}
+	}
+}
+function startReconcileDomSync() {
+	if (started) return () => {};
+	started = true;
+	ensureNativeReconcileStyles();
+	attachDomObservers();
+	syncReconcileDom();
+	const stopEffects = effect_root(() => {
+		user_effect(() => {
+			reconcileStore.accountList;
+			reconcileStore.eligibleCount;
+			reconcileStore.walkthroughStatus;
+			settingsService.showReconcileIndicator;
+			settingsService.enableBulkReconcile;
+			settingsService.reconcileIncludeTracking;
+			syncReconcileDom();
+		});
+	});
+	return () => {
+		started = false;
+		stopEffects();
+		document.documentElement.classList.remove("ap-bulk-reconcile-active");
+		sidebarObserver?.disconnect();
+		headerObserver?.disconnect();
+		observedSidebar = null;
+		observedHeader = null;
+		if (syncTimer) {
+			clearTimeout(syncTimer);
+			syncTimer = null;
+		}
+	};
+}
 //#endregion
 //#region src/extension/content.ts
+var log = createLogger("content");
 var NAMESPACE = "YNAB_EXT_DELTA_SYNC";
 var CONTAINER_ID = "ynab-advanced-plan-container";
+var RECONCILE_OVERLAY_ID = "ynab-ap-reconcile-overlay";
 var NAV_ID = "ynab-advanced-plan-nav";
 var NAVLINK_CLASS = "navlink-advanced-plan";
 var OTHER_NAVLINK_SELECTOR = `.navlink:not(#${NAV_ID})`;
@@ -26624,6 +29485,19 @@ var YNAB_CONTENT_SELECTOR = ".ynab-u.content";
 var hasEditsInSession = false;
 var originalUrlPath = "";
 var savedNativeDocumentTitle = "";
+var startedWithExtensionRuntime = typeof chrome !== "undefined" && Boolean(chrome.runtime?.id);
+var notifiedContextInvalidated = false;
+function checkExtensionContextInvalidated() {
+	const hasRuntime = typeof chrome !== "undefined" && Boolean(chrome.runtime?.id);
+	if (startedWithExtensionRuntime && !hasRuntime) {
+		if (!notifiedContextInvalidated) {
+			notifiedContextInvalidated = true;
+			window.dispatchEvent(new CustomEvent("ynab-ext-context-invalidated"));
+		}
+		return true;
+	}
+	return false;
+}
 var initialUrlHadHash = window.location.hash.includes("advanced");
 if (initialUrlHadHash) window.history.replaceState(null, "", window.location.pathname + window.location.search);
 function getAdvancedPlanDocumentTitle() {
@@ -26652,21 +29526,31 @@ function updateHash(active, targetHref) {
 	}
 }
 function injectPageScript() {
-	if (document.getElementById("ynab-mm-page-script")) return;
-	const script = document.createElement("script");
-	script.id = "ynab-mm-page-script";
-	script.src = chrome.runtime.getURL("page_script.js");
-	script.type = "module";
-	script.onload = () => script.remove();
-	(document.head || document.documentElement).appendChild(script);
+	if (document.getElementById("ynab-mm-page-script") || checkExtensionContextInvalidated()) return;
+	try {
+		const script = document.createElement("script");
+		script.id = "ynab-mm-page-script";
+		script.src = chrome.runtime.getURL("page_script.js");
+		script.type = "module";
+		script.onload = () => script.remove();
+		(document.head || document.documentElement).appendChild(script);
+	} catch (err) {
+		checkExtensionContextInvalidated();
+		log.warn("inject_page_script_failed", { reason: err instanceof Error ? err.message : String(err) });
+	}
 }
 function injectExtensionCSS() {
-	if (document.getElementById("ynab-mm-styles")) return;
-	const link = document.createElement("link");
-	link.id = "ynab-mm-styles";
-	link.rel = "stylesheet";
-	link.href = chrome.runtime.getURL("content.css");
-	document.head.appendChild(link);
+	if (document.getElementById("ynab-mm-styles") || checkExtensionContextInvalidated()) return;
+	try {
+		const link = document.createElement("link");
+		link.id = "ynab-mm-styles";
+		link.rel = "stylesheet";
+		link.href = chrome.runtime.getURL("content.css");
+		document.head.appendChild(link);
+	} catch (err) {
+		checkExtensionContextInvalidated();
+		log.warn("inject_extension_css_failed", { reason: err instanceof Error ? err.message : String(err) });
+	}
 }
 function injectNavLink() {
 	if (document.getElementById(NAV_ID)) return;
@@ -26696,32 +29580,62 @@ function injectNavLink() {
 	});
 	if (budgetLink.nextSibling) budgetLink.parentNode?.insertBefore(li, budgetLink.nextSibling);
 	else budgetLink.parentNode?.appendChild(li);
+	log.debug("nav_link_injected");
 }
 function injectContentContainer() {
-	if (document.getElementById(CONTAINER_ID)) return;
 	const contentArea = document.querySelector(YNAB_CONTENT_SELECTOR);
 	if (!contentArea) return;
-	if (getComputedStyle(contentArea).position === "static") contentArea.style.position = "relative";
-	const div = document.createElement("div");
-	div.id = CONTAINER_ID;
-	div.style.cssText = "visibility:hidden;position:absolute;top:0;left:0;right:0;bottom:0;overflow:hidden;pointer-events:none;z-index:-1000;";
-	contentArea.appendChild(div);
-	mount(ExtensionApp, { target: div });
+	if (!document.getElementById(CONTAINER_ID)) {
+		const mountStart = performance.now();
+		if (getComputedStyle(contentArea).position === "static") contentArea.style.position = "relative";
+		const div = document.createElement("div");
+		div.id = CONTAINER_ID;
+		div.style.cssText = "visibility:hidden;position:absolute;top:0;left:0;right:0;bottom:0;overflow:hidden;pointer-events:none;z-index:-1000;";
+		contentArea.appendChild(div);
+		mount(ExtensionApp, { target: div });
+		const mountMs = performance.now() - mountStart;
+		log.metric("perf.inject_mount_ms", mountMs);
+		log.debug("container_mounted", { mountMs: Math.round(mountMs) });
+	}
+	if (!document.getElementById(RECONCILE_OVERLAY_ID)) {
+		const overlayDiv = document.createElement("div");
+		overlayDiv.id = RECONCILE_OVERLAY_ID;
+		overlayDiv.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;overflow:visible;z-index:10005;";
+		contentArea.appendChild(overlayDiv);
+		mount(ReconcileOverlayHost, { target: overlayDiv });
+		reconcileStore.initialize({ onDeactivateAdvancedPlan: () => {
+			if (document.getElementById(NAV_ID)?.classList.contains("active")) deactivateMultiMonth(false, false);
+		} });
+		startReconcileDomSync();
+	}
 }
+var boundDeactivationElements = /* @__PURE__ */ new WeakSet();
 function registerDeactivationListeners() {
 	document.querySelectorAll(OTHER_NAVLINK_SELECTOR).forEach((el) => {
-		el.addEventListener("click", handleNativeNavClick, { capture: true });
+		if (!boundDeactivationElements.has(el)) {
+			boundDeactivationElements.add(el);
+			el.addEventListener("click", handleNativeNavClick, { capture: true });
+		}
 	});
 	document.querySelectorAll(".nav-account-row").forEach((el) => {
-		el.addEventListener("click", handleNativeNavClick, { capture: true });
+		if (!boundDeactivationElements.has(el)) {
+			boundDeactivationElements.add(el);
+			el.addEventListener("click", handleNativeNavClick, { capture: true });
+		}
 	});
 }
 function removeDeactivationListeners() {
 	document.querySelectorAll(OTHER_NAVLINK_SELECTOR).forEach((el) => {
-		el.removeEventListener("click", handleNativeNavClick, { capture: true });
+		if (boundDeactivationElements.has(el)) {
+			boundDeactivationElements.delete(el);
+			el.removeEventListener("click", handleNativeNavClick, { capture: true });
+		}
 	});
 	document.querySelectorAll(".nav-account-row").forEach((el) => {
-		el.removeEventListener("click", handleNativeNavClick, { capture: true });
+		if (boundDeactivationElements.has(el)) {
+			boundDeactivationElements.delete(el);
+			el.removeEventListener("click", handleNativeNavClick, { capture: true });
+		}
 	});
 }
 function isToolkitNavElement(el) {
@@ -26782,6 +29696,13 @@ function activateMultiMonth() {
 	});
 	registerDeactivationListeners();
 	syncDocumentTitle(true);
+	telemetryService.startLongTaskObserver();
+	telemetryService.record({
+		world: "content",
+		kind: "event",
+		scope: "ui",
+		name: "ui.view_activated"
+	});
 	window.postMessage({
 		namespace: NAMESPACE,
 		type: "ACTIVATED"
@@ -26838,6 +29759,7 @@ function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningT
 		el?.querySelector("a")?.classList.add("active");
 	}
 	syncDocumentTitle(false);
+	telemetryService.stopLongTaskObserver();
 	updateHash(false);
 	if (isTransitioningToToolkit) return;
 	let targetMonth = "";
@@ -26863,14 +29785,17 @@ function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningT
 	hasEditsInSession = false;
 }
 function invoke() {
+	checkExtensionContextInvalidated();
 	injectNavLink();
 	injectContentContainer();
+	syncReconcileDom();
 	try {
 		const pathMatch = window.location.pathname.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i);
 		if (pathMatch) {
 			const currentAttr = document.documentElement.getAttribute("data-ynab-active-budget-id");
 			if (currentAttr !== pathMatch[1]) {
 				document.documentElement.setAttribute("data-ynab-active-budget-id", pathMatch[1]);
+				log.debug("active_budget_attr_updated");
 				if (currentAttr) {
 					const switchMessage = {
 						namespace: NAMESPACE,
@@ -26884,7 +29809,7 @@ function invoke() {
 			}
 		}
 	} catch (e) {
-		console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to parse budget ID from URL in invoke:`, e);
+		log.warn("parse_budget_id_failed", { reason: e instanceof Error ? e.message : String(e) });
 	}
 	const toolkitNavLink = document.querySelector(".tk-react-reports-link, .tk-navlink-reports-link");
 	if (toolkitNavLink && !toolkitNavLink.hasAttribute("data-ap-tk-bound")) {
@@ -26914,13 +29839,18 @@ function invoke() {
 	} else if (!hasHash && isActive) if (window.location.pathname.includes("/budget")) updateHash(true);
 	else deactivateMultiMonth(false);
 }
+log.debug("content_script_loaded");
 function initExtension() {
 	if (!!(document.querySelector(".ember-application") || document.querySelector(".nav-main"))) {
+		log.debug("ynab_app_found_initializing");
 		try {
 			const pathMatch = window.location.pathname.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i);
-			if (pathMatch) document.documentElement.setAttribute("data-ynab-active-budget-id", pathMatch[1]);
+			if (pathMatch) {
+				document.documentElement.setAttribute("data-ynab-active-budget-id", pathMatch[1]);
+				log.debug("initial_budget_attr_set");
+			}
 		} catch (e) {
-			console.warn(`[${getTimestamp()}] [Advanced Plan] Failed to parse budget ID from URL:`, e);
+			log.warn("init_parse_budget_id_failed", { reason: e instanceof Error ? e.message : String(e) });
 		}
 		injectPageScript();
 		injectExtensionCSS();
@@ -26951,6 +29881,16 @@ function handleBridgeWindowMessage(event) {
 	if (event.data.originator === "content") return;
 	const { type, payload } = event.data;
 	if (typeof type !== "string" || !ALLOWED_BRIDGE_MESSAGE_TYPES.has(type)) return;
+	if (type === "TELEMETRY_EVENT") {
+		telemetryService.recordFromBridge(payload);
+		return;
+	}
+	if (type === "PAGE_SCRIPT_READY") window.postMessage({
+		namespace: NAMESPACE,
+		type: "SET_DEBUG_LOGGING",
+		originator: "content",
+		payload: { enabled: settingsService.debugLogging || Boolean(false) }
+	}, window.location.origin);
 	if (type === "BUDGET_SWITCH_STARTING") {
 		const budgetId = payload && typeof payload === "object" ? payload.budgetId : void 0;
 		if (typeof budgetId !== "string" || !STRICT_UUID_RE.test(budgetId)) return;
@@ -26965,6 +29905,7 @@ function attachBridgeListeners() {
 	window.addEventListener("message", handleBridgeWindowMessage);
 }
 function runInit() {
+	telemetryService.installExtensionErrorListeners();
 	attachBridgeListeners();
 	if (!initExtension()) new MutationObserver((_mutations, obs) => {
 		if (initExtension()) obs.disconnect();
@@ -26984,6 +29925,8 @@ var ALLOWED_BRIDGE_MESSAGE_TYPES = new Set([
 	"APPLY_NATIVE_BATCH_WRITE_ERROR",
 	"SYNC_DELTA_SUCCESS",
 	"TRIGGER_NATIVE_REFRESH_RESULT",
-	"INITIAL_USER_DATA"
+	"INITIAL_USER_DATA",
+	"ACCOUNT_RECONCILE_SUMMARY",
+	"TELEMETRY_EVENT"
 ]);
 //#endregion
