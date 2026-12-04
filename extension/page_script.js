@@ -4,7 +4,7 @@ var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 var YNAB_URL_RE = /https:\/\/app\.ynab\.com[^\s)"']*/gi;
 var EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
 var RATE_WINDOW_MS = 1e4;
-var MAX_EVENTS_PER_WINDOW = 25;
+var MAX_EVENTS_PER_WINDOW = 35;
 var MAX_META_KEYS = 12;
 var bridgeDebugEnabled = Boolean(false);
 var recentEmitTimestamps = [];
@@ -669,6 +669,10 @@ var KNOWN_BE_COLLECTIONS = new Set([
 	"be_loan_accounts",
 	"be_reconciliations",
 	"be_account_calculation_histories",
+	"be_onboarding_events",
+	"be_onboarding_targets",
+	"be_expected_income",
+	"be_monthly_account_calculations",
 	"be_subtransaction_views",
 	"be_transaction_views",
 	"be_scheduled_transaction_views"
@@ -960,9 +964,9 @@ function validateField(entity, rec, spec, source) {
 	}
 }
 function validateSchemaVersion(schemaVersion) {
-	if (typeof schemaVersion === "number" && Number.isFinite(schemaVersion) && schemaVersion > 42) reportOnce(`ver:${schemaVersion}`, "schema.version_bumped", {
+	if (typeof schemaVersion === "number" && Number.isFinite(schemaVersion) && schemaVersion > 46) reportOnce(`ver:${schemaVersion}`, "schema.version_bumped", {
 		version: schemaVersion,
-		expectedMax: 42
+		expectedMax: 46
 	});
 }
 function validateCatalogSchema(entities, source) {
@@ -1017,11 +1021,12 @@ function probeEmberCapabilities(owner) {
 	const accountsSvc = owner.lookup("service:accounts");
 	const store = getStoreService(owner);
 	const hasUndoRedoManager = Boolean(em?._sharedLibInstance?.getUndoRedoManager || em?._sharedLibInstance?.undoRedoManager);
+	const hasTransitionMapManager = typeof em?._sharedLibInstance?.transitionMapManager?.transitionTo === "function";
 	const checks = [
 		["router.service", Boolean(router)],
 		["router.transitionTo", typeof router?.transitionTo === "function"],
 		["router.on", typeof router?.on === "function"],
-		["budget.createCategory", typeof budgetSvc?.createCategory === "function"],
+		["budget.createCategory", typeof budgetSvc?.createCategory === "function" || typeof (budgetSvc?.categoriesViewModel || bvm?.categoriesViewModel)?.getSubCategoryForCreation === "function" && typeof em?.budgetSourceCollections?.map?.subCategoriesCollection?.addItem === "function"],
 		["budget.deleteCategory", typeof budgetSvc?.deleteCategory === "function"],
 		["bvm.moveMoneyBetweenMonthlySubCategoryBudgets", typeof bvm?.moveMoneyBetweenMonthlySubCategoryBudgets === "function"],
 		["em.getAllMasterCategories", typeof em?.getAllMasterCategories === "function"],
@@ -1030,6 +1035,7 @@ function probeEmberCapabilities(owner) {
 		["em.getMasterCategoryById", typeof em?.getMasterCategoryById === "function"],
 		["em.budgetSourceCollections", Boolean(em?.budgetSourceCollections?.map)],
 		["em.undoRedoManager", hasUndoRedoManager],
+		["em.transitionMapManager", hasTransitionMapManager],
 		["accounts.jumpToTransaction", typeof accountsSvc?.jumpToTransaction === "function"],
 		["store.service", Boolean(store)]
 	];
@@ -1683,13 +1689,59 @@ var previousBudgetedValues = /* @__PURE__ */ new Map();
 var sessionEditedMcbs = /* @__PURE__ */ new Set();
 var lastUndoChangesetMovementIds = /* @__PURE__ */ new Set();
 var lastUndoChangesetMcbIds = /* @__PURE__ */ new Set();
-var txDeltaSeq = 0;
-function hasTransactionDeltaEntities(changedEntities) {
-	if (!changedEntities || typeof changedEntities !== "object") return false;
-	const txs = changedEntities.be_transactions;
-	const subtxs = changedEntities.be_subtransactions;
-	const groups = changedEntities.be_transaction_groups;
-	return Array.isArray(txs) && txs.length > 0 || Array.isArray(subtxs) && subtxs.length > 0 || Array.isArray(groups) && groups.length > 0;
+var bridgePayloadSeq = 0;
+var nativeBackfillInFlight = false;
+var nativeBackfillCompletedBudget = "";
+var nativeBootstrapSeenAt = 0;
+var socBackfillReconciledBudget = "";
+var socReconciledTxsBudget = "";
+var socReconciledTxCount = 0;
+var lastSocServerKnowledge = 0;
+var lastEmptyUserIdPosted = "";
+var lastPostedScheduledFingerprint = "";
+var pendingSwitchFetchBudget = "";
+var watchdogTimers = [];
+var chunkDispatchTimers = [];
+var lastLocalAck = null;
+function clearWatchdogTimers() {
+	while (watchdogTimers.length > 0) {
+		const id = watchdogTimers.pop();
+		if (id !== void 0) clearTimeout(id);
+	}
+}
+function clearChunkDispatchTimers() {
+	while (chunkDispatchTimers.length > 0) {
+		const id = chunkDispatchTimers.pop();
+		if (id !== void 0) clearTimeout(id);
+	}
+}
+function postBudgetDataResponse(payload) {
+	bridgePostMessage({
+		namespace: NAMESPACE,
+		type: "BUDGET_DATA_RESPONSE",
+		payload: {
+			...payload,
+			bridgeSeq: ++bridgePayloadSeq
+		}
+	});
+}
+function computeScheduledFingerprint(schedTxs, schedSubTxs) {
+	let hash = 2166136261;
+	const mix = (str) => {
+		for (let i = 0; i < str.length; i++) {
+			hash ^= str.charCodeAt(i);
+			hash = Math.imul(hash, 16777619);
+		}
+	};
+	for (const st of schedTxs) {
+		if (!st) continue;
+		mix(`${st.id || st.entityId || ""}|${st.date_next || st.date || ""}|${st.amount ?? 0}|${st.is_tombstone ? "1" : "0"};`);
+	}
+	for (const sub of schedSubTxs) {
+		if (!sub) continue;
+		mix(`${sub.id || sub.entityId || ""}|${sub.amount ?? 0}|${sub.entities_subcategory_id || sub.category_id || ""}|${sub.is_tombstone ? "1" : "0"};`);
+	}
+	return `${schedTxs.length}:${schedSubTxs.length}:${(hash >>> 0).toString(36)}`;
 }
 function cacheBudgetedValues(mcbs, source) {
 	if (!mcbs || isPerformingNativeUndo || source === "undo") return;
@@ -1738,6 +1790,9 @@ window.XMLHttpRequest = function() {
 	let isCatalogRequest = false;
 	let requestBody = "";
 	let isBackfillRequest = false;
+	let reqStart = 0;
+	let reqParseMs = 0;
+	let reqSyncType = "delta";
 	const originalOpen = xhr.open.bind(xhr);
 	xhr.open = function(method, url, ...rest) {
 		requestUrl = url;
@@ -1756,13 +1811,17 @@ window.XMLHttpRequest = function() {
 			const bodyStr = body && typeof body === "string" ? body : "";
 			if (requestUrl.includes("syncCatalogData") || bodyStr.includes("syncCatalogData")) isCatalogRequest = false;
 		}
-		if (isCatalogRequest) bridgeLog.debug("xhr_send_intercepted", {
-			url: requestUrl,
-			bodyType: typeof body,
-			bodyLength: body ? typeof body === "string" ? body.length : "unknown" : 0
-		});
+		if (isCatalogRequest) {
+			reqStart = performance.now();
+			bridgeLog.debug("xhr_send_intercepted", {
+				url: requestUrl,
+				bodyType: typeof body,
+				bodyLength: body ? typeof body === "string" ? body.length : "unknown" : 0
+			});
+		}
 		if (body && typeof body === "string" && isCatalogRequest) {
 			requestBody = body;
+			const reqParseStart = performance.now();
 			try {
 				let reqData = null;
 				const trimmed = body.trim();
@@ -1777,7 +1836,7 @@ window.XMLHttpRequest = function() {
 					}
 				}
 				if (reqData) {
-					if (hasTransactionDeltaEntities(reqData.changed_entities)) txDeltaSeq++;
+					if (typeof reqData.sync_type === "string" && reqData.sync_type) reqSyncType = reqData.sync_type;
 					if (autoTombstoneMoneyMovements(reqData)) {
 						if (trimmed.startsWith("{")) body = JSON.stringify(reqData);
 						else {
@@ -1789,10 +1848,14 @@ window.XMLHttpRequest = function() {
 					}
 					if (reqData.sync_type === "bootstrap") {
 						inFlightOrSeenNativeBootstrap = true;
+						nativeBootstrapSeenAt = Date.now();
 						pendingBackfill = false;
 						if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
 						capturedBudgetId = extractBudgetVersionFromPage();
-					} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
+					} else if (reqData.sync_type === "backfill") {
+						isBackfillRequest = true;
+						nativeBackfillInFlight = true;
+					}
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
 					if (typeof reqData.schema_version === "number") {
 						capturedSchemaVersion = reqData.schema_version;
@@ -1803,19 +1866,54 @@ window.XMLHttpRequest = function() {
 			} catch (e) {
 				bridgeLog.warn("xhr_parse_request_body_failed", { reason: getErrorMessage(e) });
 			}
+			reqParseMs = Math.round((performance.now() - reqParseStart) * 10) / 10;
+		}
+		if (isBackfillRequest) {
+			const clearBackfillInFlight = () => {
+				nativeBackfillInFlight = false;
+			};
+			xhr.addEventListener("error", clearBackfillInFlight);
+			xhr.addEventListener("abort", clearBackfillInFlight);
 		}
 		if (pendingHeaders["x-session-token"]) captureAuthHeaders(pendingHeaders, isCatalogRequest);
 		xhr.addEventListener("load", function() {
 			if (!hasCapturedAuthHeaders && pendingHeaders["x-session-token"]) captureAuthHeaders(pendingHeaders, isCatalogRequest);
 			if (isCatalogRequest) try {
+				const networkMs = reqStart > 0 ? performance.now() - reqStart : 0;
+				const respKb = Math.round((xhr.responseText?.length || 0) / 1024 * 10) / 10;
 				if (isBackfillRequest || requestBody && requestBody.includes("backfill")) {
+					nativeBackfillInFlight = false;
+					nativeBackfillCompletedBudget = capturedBudgetVersionId || capturedBudgetId || extractBudgetVersionFromPage();
 					bridgeLog.debug("xhr_backfill_completed", { bytes: xhr.responseText ? xhr.responseText.length : 0 });
+					bridgeLog.metric("bridge.xhr_catalog_ms", networkMs, {
+						transport: "xhr",
+						syncType: "backfill",
+						reqParseMs,
+						parseMs: 0,
+						respKb
+					});
 					scheduleSocReconciliation(100, "backfill_xhr_completion");
 					return;
 				}
+				const isInitialUserData = requestUrl.includes("operation_name=getInitialUserData") || requestBody && requestBody.includes("getInitialUserData");
+				const metricSyncType = isInitialUserData ? "initial_user_data" : reqSyncType;
+				const parseStart = performance.now();
 				const data = JSON.parse(xhr.responseText);
+				const parseMs = performance.now() - parseStart;
+				bridgeLog.metric("bridge.xhr_catalog_ms", networkMs, {
+					transport: "xhr",
+					syncType: metricSyncType,
+					reqParseMs,
+					parseMs: Math.round(parseMs * 10) / 10,
+					respKb
+				});
+				if (parseMs >= 5) bridgeLog.metric("bridge.xhr_parse_ms", parseMs, {
+					transport: "xhr",
+					syncType: metricSyncType,
+					respKb
+				});
 				if (data && data.changed_entities) cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
-				if (requestUrl.includes("operation_name=getInitialUserData") || requestBody && requestBody.includes("getInitialUserData")) bridgePostMessage({
+				if (isInitialUserData) bridgePostMessage({
 					namespace: NAMESPACE,
 					type: "INITIAL_USER_DATA",
 					payload: data
@@ -1877,6 +1975,9 @@ window.fetch = async function(input, init) {
 			else if (typeof init.headers === "object") for (const [name, value] of Object.entries(init.headers)) processHeader(name, value);
 		}
 	}
+	const reqStart = performance.now();
+	let reqParseMs = 0;
+	let reqSyncType = "delta";
 	let fetchInput = input;
 	let fetchInit = init;
 	let requestBody = "";
@@ -1887,59 +1988,99 @@ window.fetch = async function(input, init) {
 			requestBody = await input.clone().text();
 		} catch {}
 		if (requestBody && requestBody.includes("syncCatalogData")) isBudgetData = false;
-		if (isBudgetData && requestBody) try {
-			let reqData = null;
-			const trimmed = requestBody.trim();
-			if (trimmed.startsWith("{")) reqData = JSON.parse(trimmed);
-			else {
-				const reqDataStr = new URLSearchParams(requestBody).get("request_data");
-				if (reqDataStr) reqData = JSON.parse(reqDataStr);
-			}
-			if (reqData) {
-				if (hasTransactionDeltaEntities(reqData.changed_entities)) txDeltaSeq++;
-				if (autoTombstoneMoneyMovements(reqData)) {
-					if (trimmed.startsWith("{")) requestBody = JSON.stringify(reqData);
-					else {
-						const params = new URLSearchParams(requestBody);
-						params.set("request_data", JSON.stringify(reqData));
-						requestBody = params.toString();
+		if (isBudgetData && requestBody) {
+			const reqParseStart = performance.now();
+			try {
+				let reqData = null;
+				const trimmed = requestBody.trim();
+				if (trimmed.startsWith("{")) reqData = JSON.parse(trimmed);
+				else {
+					const reqDataStr = new URLSearchParams(requestBody).get("request_data");
+					if (reqDataStr) reqData = JSON.parse(reqDataStr);
+				}
+				if (reqData) {
+					if (typeof reqData.sync_type === "string" && reqData.sync_type) reqSyncType = reqData.sync_type;
+					if (autoTombstoneMoneyMovements(reqData)) {
+						if (trimmed.startsWith("{")) requestBody = JSON.stringify(reqData);
+						else {
+							const params = new URLSearchParams(requestBody);
+							params.set("request_data", JSON.stringify(reqData));
+							requestBody = params.toString();
+						}
+						if (fetchInit !== void 0) fetchInit = {
+							...fetchInit,
+							body: requestBody
+						};
+						else if (fetchInput instanceof Request) fetchInput = new Request(fetchInput, { body: requestBody });
+						else fetchInit = { body: requestBody };
 					}
-					if (fetchInit !== void 0) fetchInit = {
-						...fetchInit,
-						body: requestBody
-					};
-					else if (fetchInput instanceof Request) fetchInput = new Request(fetchInput, { body: requestBody });
-					else fetchInit = { body: requestBody };
-				}
-				if (reqData.sync_type === "bootstrap") {
-					inFlightOrSeenNativeBootstrap = true;
-					pendingBackfill = false;
+					if (reqData.sync_type === "bootstrap") {
+						inFlightOrSeenNativeBootstrap = true;
+						nativeBootstrapSeenAt = Date.now();
+						pendingBackfill = false;
+						if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+						capturedBudgetId = extractBudgetVersionFromPage();
+					} else if (reqData.sync_type === "backfill") {
+						isBackfillRequest = true;
+						nativeBackfillInFlight = true;
+					} else if (reqData.changed_entities) bridgeLog.debug("fetch_outgoing_changed_entities", Object.keys(reqData.changed_entities));
 					if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
+					if (typeof reqData.schema_version === "number") {
+						capturedSchemaVersion = reqData.schema_version;
+						validateSchemaVersion(reqData.schema_version);
+					}
 					capturedBudgetId = extractBudgetVersionFromPage();
-				} else if (reqData.sync_type === "backfill") isBackfillRequest = true;
-				else if (reqData.changed_entities) bridgeLog.debug("fetch_outgoing_changed_entities", Object.keys(reqData.changed_entities));
-				if (reqData.budget_version_id) capturedBudgetVersionId = reqData.budget_version_id;
-				if (typeof reqData.schema_version === "number") {
-					capturedSchemaVersion = reqData.schema_version;
-					validateSchemaVersion(reqData.schema_version);
 				}
-				capturedBudgetId = extractBudgetVersionFromPage();
+			} catch (e) {
+				bridgeLog.warn("fetch_parse_request_body_failed", { reason: getErrorMessage(e) });
 			}
-		} catch (e) {
-			bridgeLog.warn("fetch_parse_request_body_failed", { reason: getErrorMessage(e) });
+			reqParseMs = Math.round((performance.now() - reqParseStart) * 10) / 10;
 		}
 	}
 	if (!isExtensionRequest && headersToCapture["x-session-token"]) captureAuthHeaders(headersToCapture, isCatalog);
-	const response = await OriginalFetch(fetchInput, fetchInit);
+	let response;
+	try {
+		response = await OriginalFetch(fetchInput, fetchInit);
+	} finally {
+		if (isBackfillRequest) nativeBackfillInFlight = false;
+	}
 	if (isBudgetData && !isExtensionRequest && response.ok) try {
+		const networkMs = performance.now() - reqStart;
+		const contentLenHeader = Number(response.headers.get("content-length") || "0");
+		const respKb = Number.isFinite(contentLenHeader) && contentLenHeader > 0 ? Math.round(contentLenHeader / 1024 * 10) / 10 : 0;
 		if (isBackfillRequest || requestBody && requestBody.includes("backfill")) {
+			nativeBackfillInFlight = false;
+			nativeBackfillCompletedBudget = capturedBudgetVersionId || capturedBudgetId || extractBudgetVersionFromPage();
 			bridgeLog.debug("fetch_backfill_completed");
+			bridgeLog.metric("bridge.xhr_catalog_ms", networkMs, {
+				transport: "fetch",
+				syncType: "backfill",
+				reqParseMs,
+				parseMs: 0,
+				respKb
+			});
 			scheduleSocReconciliation(100, "backfill_fetch_completion");
 			return response;
 		}
+		const isInitialUserData = url.includes("operation_name=getInitialUserData") || requestBody && requestBody.includes("getInitialUserData");
+		const metricSyncType = isInitialUserData ? "initial_user_data" : reqSyncType;
+		const parseStart = performance.now();
 		response.clone().json().then((data) => {
+			const parseMs = performance.now() - parseStart;
+			bridgeLog.metric("bridge.xhr_catalog_ms", networkMs, {
+				transport: "fetch",
+				syncType: metricSyncType,
+				reqParseMs,
+				parseMs: Math.round(parseMs * 10) / 10,
+				respKb
+			});
+			if (parseMs >= 5) bridgeLog.metric("bridge.xhr_parse_ms", parseMs, {
+				transport: "fetch",
+				syncType: metricSyncType,
+				respKb
+			});
 			if (data && data.changed_entities) cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
-			if (url.includes("operation_name=getInitialUserData") || requestBody && requestBody.includes("getInitialUserData")) bridgePostMessage({
+			if (isInitialUserData) bridgePostMessage({
 				namespace: NAMESPACE,
 				type: "INITIAL_USER_DATA",
 				payload: data
@@ -2292,7 +2433,6 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		transactions = mergeEntityArrays(transactions, reqTxs);
 		subtransactions = mergeEntityArrays(subtransactions, reqSubtxs);
 	}
-	if (transactions.length > 0 || subtransactions.length > 0) txDeltaSeq++;
 	const payees = entities.be_payees || [];
 	const accounts = entities.be_accounts || [];
 	let scheduledTransactions = entities.be_scheduled_transactions || [];
@@ -2313,14 +2453,95 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		if (reqSchedTxs.length > 0) scheduledTransactions = mergeEntityArrays(scheduledTransactions, reqSchedTxs);
 		if (reqSchedSubtxs.length > 0) scheduledSubtransactions = mergeEntityArrays(scheduledSubtransactions, reqSchedSubtxs);
 	}
+	const hasDirectSchedChange = scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0;
 	let isFullScheduledSnapshot = false;
-	if (scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0 || transactions.length > 0 || subtransactions.length > 0) {
+	if (hasDirectSchedChange || transactions.length > 0 || subtransactions.length > 0) {
 		const liveSched = getScheduledEntitiesFromEmber();
 		if (liveSched) {
-			scheduledTransactions = mergeEntityArrays(scheduledTransactions, liveSched.scheduledTransactions);
-			scheduledSubtransactions = mergeEntityArrays(scheduledSubtransactions, liveSched.scheduledSubtransactions);
-			isFullScheduledSnapshot = true;
+			const mergedSchedTxs = mergeEntityArrays(scheduledTransactions, liveSched.scheduledTransactions);
+			const mergedSchedSubtxs = mergeEntityArrays(scheduledSubtransactions, liveSched.scheduledSubtransactions);
+			const schedFp = computeScheduledFingerprint(mergedSchedTxs, mergedSchedSubtxs);
+			if (hasDirectSchedChange || schedFp !== lastPostedScheduledFingerprint) {
+				scheduledTransactions = mergedSchedTxs;
+				scheduledSubtransactions = mergedSchedSubtxs;
+				isFullScheduledSnapshot = true;
+				lastPostedScheduledFingerprint = schedFp;
+			}
 		}
+	}
+	const users = entities.be_users || entities.ce_users || [];
+	if (users.length > 0 && users[0].id) capturedActiveUserId = users[0].id;
+	const serverKnowledge = responseData.server_knowledge || responseData.current_server_knowledge || 0;
+	let deviceKnowledge = void 0;
+	if (typeof bodyDeviceKnowledge === "number") deviceKnowledge = bodyDeviceKnowledge;
+	else if (responseData) {
+		if (typeof responseData.device_knowledge === "number") deviceKnowledge = responseData.device_knowledge;
+		else if (typeof responseData.current_device_knowledge === "number") deviceKnowledge = responseData.current_device_knowledge;
+	}
+	const activeBudgetVersion = capturedBudgetVersionId || extractBudgetVersionFromPage();
+	const activeBudgetId = capturedBudgetId || activeBudgetVersion;
+	if (source === "xhr_intercept" && syncType === "delta" && lastLocalAck && hasSvelteListenerConnected && activeBudgetVersion === lastLocalAck.budgetId && Date.now() - lastLocalAck.timestamp < 5e3 && typeof deviceKnowledge === "number" && deviceKnowledge === lastLocalAck.deviceKnowledge && transactions.length === 0 && subtransactions.length === 0 && scheduledTransactions.length === 0 && scheduledSubtransactions.length === 0 && payees.length === 0 && accounts.length === 0) {
+		const rawMonthlyBudgets = entities.be_monthly_budgets || [];
+		if ((() => {
+			if (!lastLocalAck) return false;
+			for (const grp of masterCategories) if (!lastLocalAck.groupIds.has(grp?.id || grp?.entity_id || grp?.entityId)) return false;
+			for (const sub of subcategories) if (!lastLocalAck.catIds.has(sub?.id || sub?.entity_id || sub?.entityId)) return false;
+			for (const mcb of mcbs) {
+				const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
+				const expectedBudgeted = id ? lastLocalAck.mcbBudgeted.get(id) : void 0;
+				if (expectedBudgeted === void 0 || mcb?.budgeted !== expectedBudgeted) return false;
+			}
+			for (const calc of mcbcs) {
+				const parts = String(calc?.id || calc?.entity_id || calc?.entityId || "").split("/");
+				const catId = parts.length >= 3 ? parts[2] : "";
+				if (!catId || !lastLocalAck.catIds.has(catId)) return false;
+			}
+			for (const mbcal of mbcals) {
+				const parts = String(mbcal?.id || mbcal?.entity_id || mbcal?.entityId || "").split("/");
+				const mPrefix = parts.length >= 2 ? parts[1] : "";
+				const expectedRta = mPrefix ? lastLocalAck.monthRta.get(mPrefix) : void 0;
+				if (expectedRta !== void 0 && mbcal?.available_to_budget !== void 0 && mbcal.available_to_budget !== expectedRta) return false;
+			}
+			for (const mb of rawMonthlyBudgets) {
+				const parts = String(mb?.id || mb?.entity_id || mb?.entityId || "").split("/");
+				const mPrefix = parts.length >= 2 ? parts[1] : "";
+				const val = mb?.to_be_budgeted !== void 0 ? mb.to_be_budgeted : mb?.toBeBudgeted;
+				const expectedRta = mPrefix ? lastLocalAck.monthRta.get(mPrefix) : void 0;
+				if (expectedRta !== void 0 && val !== void 0 && val !== expectedRta) return false;
+			}
+			return true;
+		})()) {
+			bridgePostMessage({
+				namespace: NAMESPACE,
+				type: "CONFIRM_LOCAL_SYNC",
+				payload: {
+					budgetId: activeBudgetVersion,
+					deviceKnowledge,
+					keys: Array.from(lastLocalAck.mcbBudgeted.keys())
+				}
+			});
+			lastLocalAck = null;
+			return;
+		}
+	}
+	if (!(masterCategories.length > 0 || subcategories.length > 0 || mcbs.length > 0 || mcbcs.length > 0 || mbcals.length > 0 || transactions.length > 0 || subtransactions.length > 0 || scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0)) {
+		if (Object.keys(entities).some((k) => k.startsWith("be_"))) {}
+		if (Array.isArray(entities.be_transactions) && entities.be_transactions.length > 0 || Array.isArray(entities.be_accounts) && entities.be_accounts.length > 0 || Array.isArray(entities.be_account_calculations) && entities.be_account_calculations.length > 0 || Array.isArray(entities.be_reconciliations) && entities.be_reconciliations.length > 0) scheduleReconcileSummaryBroadcast("catalog_non_budget_delta");
+		if (capturedActiveUserId && (syncType !== "delta" || capturedActiveUserId !== lastEmptyUserIdPosted)) {
+			lastEmptyUserIdPosted = capturedActiveUserId;
+			postBudgetDataResponse({
+				budgetVersionId: activeBudgetVersion,
+				budgetId: activeBudgetId,
+				activeUserId: capturedActiveUserId,
+				serverKnowledge,
+				deviceKnowledge,
+				syncType,
+				source,
+				scheduledTransactions: [],
+				scheduledSubtransactions: []
+			});
+		}
+		return;
 	}
 	let monthlyBudgets = entities.be_monthly_budgets || [];
 	if (!monthlyBudgets || monthlyBudgets.length === 0) monthlyBudgets = getMonthlyBudgetsFromEmber();
@@ -2345,35 +2566,6 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 			});
 		}
 	}
-	const users = entities.be_users || entities.ce_users || [];
-	if (users.length > 0 && users[0].id) capturedActiveUserId = users[0].id;
-	const serverKnowledge = responseData.server_knowledge || responseData.current_server_knowledge || 0;
-	let deviceKnowledge = void 0;
-	if (typeof bodyDeviceKnowledge === "number") deviceKnowledge = bodyDeviceKnowledge;
-	else if (responseData) {
-		if (typeof responseData.device_knowledge === "number") deviceKnowledge = responseData.device_knowledge;
-		else if (typeof responseData.current_device_knowledge === "number") deviceKnowledge = responseData.current_device_knowledge;
-	}
-	if (!(masterCategories.length > 0 || subcategories.length > 0 || mcbs.length > 0 || mcbcs.length > 0 || mbcals.length > 0 || transactions.length > 0 || subtransactions.length > 0 || scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0)) {
-		if (Object.keys(entities).some((k) => k.startsWith("be_"))) {}
-		if (Array.isArray(entities.be_transactions) && entities.be_transactions.length > 0 || Array.isArray(entities.be_accounts) && entities.be_accounts.length > 0 || Array.isArray(entities.be_account_calculations) && entities.be_account_calculations.length > 0 || Array.isArray(entities.be_reconciliations) && entities.be_reconciliations.length > 0) scheduleReconcileSummaryBroadcast("catalog_non_budget_delta");
-		if (capturedActiveUserId) bridgePostMessage({
-			namespace: NAMESPACE,
-			type: "BUDGET_DATA_RESPONSE",
-			payload: {
-				budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
-				budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
-				activeUserId: capturedActiveUserId,
-				serverKnowledge,
-				deviceKnowledge,
-				syncType,
-				source,
-				scheduledTransactions: [],
-				scheduledSubtransactions: []
-			}
-		});
-		return;
-	}
 	bridgeLog.debug("forward_catalog_response", {
 		syncType,
 		source,
@@ -2396,8 +2588,8 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		subtransactions,
 		payees,
 		accounts,
-		budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
-		budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
+		budgetVersionId: activeBudgetVersion,
+		budgetId: activeBudgetId,
 		activeUserId: capturedActiveUserId,
 		serverKnowledge,
 		deviceKnowledge,
@@ -2408,11 +2600,7 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		isFullScheduledSnapshot
 	};
 	if (!hasSvelteListenerConnected) cachedPayloads.push(payload);
-	bridgePostMessage({
-		namespace: NAMESPACE,
-		type: "BUDGET_DATA_RESPONSE",
-		payload
-	});
+	else postBudgetDataResponse(payload);
 	scheduleReconcileSummaryBroadcast(`catalog_${syncType}`);
 }
 function getScheduledEntitiesFromEmber(emOverride) {
@@ -2500,6 +2688,7 @@ function getScheduledEntitiesFromEmber(emOverride) {
 	}
 }
 function scrapeEmberMemory(em, includeTransactions = true) {
+	const scrapeStart = performance.now();
 	try {
 		const mcbColl = getCollectionByName(em, "monthlySubCategoryBudgetsCollection");
 		const mcbcColl = getCollectionByName(em, "monthlySubCategoryBudgetCalculationsCollection");
@@ -2514,21 +2703,29 @@ function scrapeEmberMemory(em, includeTransactions = true) {
 			});
 			return null;
 		}
+		const result = {
+			be_transactions: includeTransactions ? serializeEntities(em.getAllTransactions?.() || []) : [],
+			be_subtransactions: includeTransactions ? serializeEntities(em.getAllSubTransactions?.() || []) : [],
+			be_monthly_budgets: serializeEntities(em.getAllMonthlyBudgets?.() || []),
+			be_monthly_budget_calculations: serializeEntities(em.getAllMonthlyBudgetCalculations?.() || []),
+			be_subcategories: subcategories,
+			be_master_categories: masterCategories,
+			be_accounts: includeTransactions ? serializeEntities(em.getAllAccounts?.() || []) : [],
+			be_payees: includeTransactions ? serializeEntities(em.getAllPayees?.() || []) : [],
+			be_scheduled_transactions: includeTransactions ? serializeEntities(em.getAllScheduledTransactions?.() || []) : [],
+			be_scheduled_subtransactions: includeTransactions ? serializeEntities(em.getAllScheduledSubTransactions?.() || []) : [],
+			be_monthly_subcategory_budgets: budgets,
+			be_monthly_subcategory_budget_calculations: serializeEntities(getEntitiesFromCollection(mcbcColl))
+		};
+		const snakeCaseResult = convertObjectKeysToSnakeCase(result);
+		bridgeLog.metric("bridge.ember_scrape_ms", performance.now() - scrapeStart, {
+			includeTxs: includeTransactions,
+			mcbs: budgets.length,
+			txs: result.be_transactions.length,
+			cats: subcategories.length
+		});
 		return {
-			changed_entities: convertObjectKeysToSnakeCase({
-				be_transactions: includeTransactions ? serializeEntities(em.getAllTransactions?.() || []) : [],
-				be_subtransactions: includeTransactions ? serializeEntities(em.getAllSubTransactions?.() || []) : [],
-				be_monthly_budgets: serializeEntities(em.getAllMonthlyBudgets?.() || []),
-				be_monthly_budget_calculations: serializeEntities(em.getAllMonthlyBudgetCalculations?.() || []),
-				be_subcategories: subcategories,
-				be_master_categories: masterCategories,
-				be_accounts: includeTransactions ? serializeEntities(em.getAllAccounts?.() || []) : [],
-				be_payees: includeTransactions ? serializeEntities(em.getAllPayees?.() || []) : [],
-				be_scheduled_transactions: includeTransactions ? serializeEntities(em.getAllScheduledTransactions?.() || []) : [],
-				be_scheduled_subtransactions: includeTransactions ? serializeEntities(em.getAllScheduledSubTransactions?.() || []) : [],
-				be_monthly_subcategory_budgets: budgets,
-				be_monthly_subcategory_budget_calculations: serializeEntities(getEntitiesFromCollection(mcbcColl))
-			}),
+			changed_entities: snakeCaseResult,
 			server_knowledge: -1
 		};
 	} catch (e) {
@@ -2540,7 +2737,6 @@ var socReconcileTimer = null;
 var socRetryCount = 0;
 var lastSocReconciledBudget = "";
 var lastSocReconciledFingerprint = "";
-var lastSocTxFingerprint = "";
 var lastSocReconciledTimestamp = 0;
 function scheduleSocReconciliation(delay = 100, reason = "backfill_xhr_completion") {
 	if (socReconcileTimer) clearTimeout(socReconcileTimer);
@@ -2624,8 +2820,119 @@ function scrapeServerObjectCollections(em, includeTransactions = true) {
 		return null;
 	}
 }
+function dispatchSocPayload(payload, isBackfillSnapshot) {
+	const postStart = performance.now();
+	const mcbs = Array.isArray(payload.mcbs) ? payload.mcbs : [];
+	const mcbcs = Array.isArray(payload.mcbcs) ? payload.mcbcs : [];
+	const transactions = Array.isArray(payload.transactions) ? payload.transactions : [];
+	const subtransactions = Array.isArray(payload.subtransactions) ? payload.subtransactions : [];
+	const CHUNK_THRESHOLD = 2500;
+	const CHUNK_SIZE = 3e3;
+	if (!(mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD)) {
+		postBudgetDataResponse({
+			...payload,
+			syncType: isBackfillSnapshot ? "backfill" : payload.syncType || "delta"
+		});
+		return Math.round((performance.now() - postStart) * 10) / 10;
+	}
+	const now = /* @__PURE__ */ new Date();
+	const minActiveDate = new Date(now.getFullYear(), now.getMonth() - 12, 1);
+	const maxActiveDate = new Date(now.getFullYear(), now.getMonth() + 13, 1);
+	const minMonthPrefix = `${minActiveDate.getFullYear()}-${String(minActiveDate.getMonth() + 1).padStart(2, "0")}`;
+	const maxMonthPrefix = `${maxActiveDate.getFullYear()}-${String(maxActiveDate.getMonth() + 1).padStart(2, "0")}`;
+	const isWithinActiveWindow = (item) => {
+		const parts = String(item?.id || item?.entity_id || item?.entityId || "").split("/");
+		const prefix = parts.length >= 2 ? parts[1] : "";
+		if (!prefix || prefix.length < 7) return true;
+		return prefix >= minMonthPrefix && prefix <= maxMonthPrefix;
+	};
+	const activeMcbs = [];
+	const histMcbs = [];
+	for (const m of mcbs) if (isWithinActiveWindow(m)) activeMcbs.push(m);
+	else histMcbs.push(m);
+	const activeMcbcs = [];
+	const histMcbcs = [];
+	for (const c of mcbcs) if (isWithinActiveWindow(c)) activeMcbcs.push(c);
+	else histMcbcs.push(c);
+	const expectedBudgetId = payload.budgetVersionId || payload.budgetId || "";
+	const baseMeta = {
+		budgetVersionId: payload.budgetVersionId,
+		budgetId: payload.budgetId,
+		activeUserId: payload.activeUserId,
+		serverKnowledge: payload.serverKnowledge,
+		deviceKnowledge: payload.deviceKnowledge,
+		source: payload.source
+	};
+	const chunks = [];
+	const histMcbTotal = Math.max(histMcbs.length, histMcbcs.length);
+	for (let i = 0; i < histMcbTotal; i += CHUNK_SIZE) chunks.push({
+		...baseMeta,
+		mcbs: histMcbs.slice(i, i + CHUNK_SIZE),
+		mcbcs: histMcbcs.slice(i, i + CHUNK_SIZE),
+		syncType: "delta"
+	});
+	for (let i = 0; i < transactions.length; i += CHUNK_SIZE) chunks.push({
+		...baseMeta,
+		transactions: transactions.slice(i, i + CHUNK_SIZE),
+		subtransactions: [],
+		syncType: "delta"
+	});
+	for (let i = 0; i < subtransactions.length; i += CHUNK_SIZE) chunks.push({
+		...baseMeta,
+		transactions: [],
+		subtransactions: subtransactions.slice(i, i + CHUNK_SIZE),
+		syncType: "delta"
+	});
+	if (chunks.length === 0) {
+		postBudgetDataResponse({
+			...payload,
+			mcbs: activeMcbs,
+			mcbcs: activeMcbcs,
+			transactions: [],
+			subtransactions: [],
+			syncType: isBackfillSnapshot ? "backfill" : "delta"
+		});
+		return Math.round((performance.now() - postStart) * 10) / 10;
+	}
+	if (isBackfillSnapshot) chunks[chunks.length - 1].syncType = "backfill";
+	postBudgetDataResponse({
+		...payload,
+		mcbs: activeMcbs,
+		mcbcs: activeMcbcs,
+		transactions: [],
+		subtransactions: [],
+		syncType: "delta"
+	});
+	const phase1PostMs = Math.round((performance.now() - postStart) * 10) / 10;
+	let idx = 0;
+	const pumpNextChunk = () => {
+		if (idx >= chunks.length) return;
+		const currentActive = capturedBudgetVersionId || capturedBudgetId || extractBudgetVersionFromPage();
+		if (expectedBudgetId && currentActive && currentActive !== expectedBudgetId) return;
+		postBudgetDataResponse(chunks[idx]);
+		idx++;
+		if (idx < chunks.length) {
+			const t = setTimeout(pumpNextChunk, 0);
+			chunkDispatchTimers.push(t);
+		}
+	};
+	const firstTimer = setTimeout(pumpNextChunk, 0);
+	chunkDispatchTimers.push(firstTimer);
+	return phase1PostMs;
+}
 function triggerSocReconciliation(reason = "backfill_complete") {
+	if (socReconcileTimer) {
+		clearTimeout(socReconcileTimer);
+		socReconcileTimer = null;
+	}
 	try {
+		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
+		if (reason === "periodic_watchdog") {
+			if (!hasSvelteListenerConnected) return;
+			if (currentBudget && socBackfillReconciledBudget === currentBudget) return;
+			if (nativeBackfillInFlight) return;
+			if (inFlightOrSeenNativeBootstrap && nativeBackfillCompletedBudget !== currentBudget && Date.now() - nativeBootstrapSeenAt < 2e4) return;
+		}
 		const owner = getEmberOwner();
 		if (!owner) {
 			bridgeLog.warn("soc_reconcile_owner_missing", { reason });
@@ -2641,11 +2948,12 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			}
 			return;
 		}
-		const socDict = (em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"])?.serverObjectCollection?.collectionById?.dictionaryObj;
+		const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
+		const socDict = mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj;
 		const socCount = socDict ? Object.keys(socDict).length : 0;
+		const liveMcbCount = Object.keys(mcbColl?.collectionByEntityId?.dictionaryObj || {}).length;
 		const catColl = em.budgetSourceCollections?.map?.["subCategoriesCollection"];
 		const catCount = Object.keys(catColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length + Object.keys(catColl?.collectionByEntityId?.dictionaryObj || {}).length;
-		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
 		if (socCount === 0 || catCount === 0 || currentBudget !== "" && activeBackfillBudgetId === currentBudget) {
 			if (socRetryCount < 25) {
 				socRetryCount++;
@@ -2655,22 +2963,32 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		}
 		const txColl = em.budgetSourceCollections?.map?.["transactionsCollection"];
 		const txSocCount = Object.keys(txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length;
-		const txLiveCount = Object.keys(txColl?.collectionByEntityId?.dictionaryObj || {}).length;
 		const subTxColl = em.budgetSourceCollections?.map?.["subTransactionsCollection"];
 		const subTxSocCount = Object.keys(subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length;
-		const subTxLiveCount = Object.keys(subTxColl?.collectionByEntityId?.dictionaryObj || {}).length;
 		const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
 		const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
-		const txFingerprint = `${currentBudget}:${txSocCount}:${txLiveCount}:${subTxSocCount}:${subTxLiveCount}:${txDeltaSeq}`;
-		const socFingerprint = `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}:${deviceKnowledge}`;
+		const txFingerprint = `${currentBudget}:${txSocCount}:${subTxSocCount}`;
+		const socFingerprint = reason === "periodic_watchdog" ? `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}` : `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}:${deviceKnowledge}`;
 		socRetryCount = 0;
 		if (lastSocReconciledBudget === currentBudget && lastSocReconciledFingerprint === socFingerprint && (reason === "periodic_watchdog" || Date.now() - lastSocReconciledTimestamp < 5e3)) return;
-		const payload = scrapeServerObjectCollections(em, txFingerprint !== lastSocTxFingerprint);
+		const includeTransactions = socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100;
+		const scrapeStart = performance.now();
+		const payload = scrapeServerObjectCollections(em, includeTransactions);
 		if (!payload) return;
+		const scrapeMs = performance.now() - scrapeStart;
+		const isBackfillSnapshot = reason === "backfill_xhr_completion" || reason === "backfill_fetch_completion" || socCount > liveMcbCount && socCount > 0 || Boolean(currentBudget) && nativeBackfillCompletedBudget === currentBudget;
 		lastSocReconciledBudget = currentBudget;
 		lastSocReconciledFingerprint = socFingerprint;
-		lastSocTxFingerprint = txFingerprint;
 		lastSocReconciledTimestamp = Date.now();
+		lastSocServerKnowledge = serverKnowledge || 0;
+		if (isBackfillSnapshot && currentBudget) {
+			socBackfillReconciledBudget = currentBudget;
+			clearWatchdogTimers();
+		}
+		if (includeTransactions && currentBudget) {
+			socReconciledTxsBudget = currentBudget;
+			socReconciledTxCount = txSocCount;
+		}
 		bridgeLog.debug("soc_reconcile_dispatched", {
 			mcbs: payload.mcbs.length,
 			mcbcs: payload.mcbcs.length,
@@ -2678,10 +2996,14 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			txs: payload.transactions.length,
 			reason
 		});
-		bridgePostMessage({
-			namespace: NAMESPACE,
-			type: "BUDGET_DATA_RESPONSE",
-			payload
+		const postMs = dispatchSocPayload(payload, isBackfillSnapshot);
+		bridgeLog.metric("bridge.soc_scrape_ms", scrapeMs, {
+			reason,
+			includeTxs: includeTransactions,
+			postMs,
+			mcbs: payload.mcbs.length,
+			txs: payload.transactions.length,
+			cats: payload.subcategories.length
 		});
 		scheduleReconcileSummaryBroadcast(`soc_${reason}`);
 	} catch (e) {
@@ -2696,7 +3018,14 @@ var notifyUndoRedoState = null;
 var undoRedoScrapeTimer = null;
 var isPerformingNativeUndo = false;
 var isInsideUrmUndo = false;
+var isInsideUrmRedo = false;
+var lastUndoRedoSuppressedTransition = false;
+var lastUndoRedoHadTxChange = false;
 var nativeUndoTimer = null;
+function isAdvancedPlanViewActive() {
+	const container = document.getElementById("ynab-advanced-plan-container");
+	return Boolean(container && container.style.visibility === "visible");
+}
 function clearNativeUndoState() {
 	isPerformingNativeUndo = false;
 	if (nativeUndoTimer) {
@@ -2720,9 +3049,13 @@ function handleFetchBudget(requestedBudgetId) {
 	if (activeBudget) {
 		capturedBudgetId = activeBudget;
 		capturedBudgetVersionId = activeBudget;
+		pendingSwitchFetchBudget = activeBudget;
 	}
-	const hasNativeBootstrap = inFlightOrSeenNativeBootstrap || cachedPayloads.some((p) => p.syncType === "bootstrap");
+	const hasCachedBootstrap = cachedPayloads.findIndex((p) => p.syncType === "bootstrap") !== -1;
+	const hasNativeBootstrap = inFlightOrSeenNativeBootstrap || hasCachedBootstrap;
+	const awaitingNativeBackfill = nativeBackfillInFlight || inFlightOrSeenNativeBootstrap && Boolean(activeBudget) && nativeBackfillCompletedBudget !== activeBudget;
 	let emberScrapeSuccess = false;
+	let hasHistoricalSoc = false;
 	try {
 		const owner = getEmberOwner();
 		if (owner) {
@@ -2734,13 +3067,15 @@ function handleFetchBudget(requestedBudgetId) {
 				else {
 					const em = bvm.getEntityManager ? bvm.getEntityManager() : bvm?.entityManager || budgetService?.entityManager;
 					if (em) {
-						const socDict = (em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"])?.serverObjectCollection?.collectionById?.dictionaryObj;
+						const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
+						const socDict = mcbColl?.serverObjectCollection?.collectionById?.dictionaryObj;
 						const socCount = socDict ? Object.keys(socDict).length : 0;
-						if (socCount > 0 && (!activeBudget || activeBackfillBudgetId !== activeBudget)) {
+						hasHistoricalSoc = socCount > Object.keys(mcbColl?.collectionByEntityId?.dictionaryObj || {}).length && socCount > 0;
+						if (!awaitingNativeBackfill && socCount > 0 && (!activeBudget || activeBackfillBudgetId !== activeBudget)) {
 							bridgeLog.debug("fetch_budget_soc_ready", { socCount });
 							triggerSocReconciliation("fetch_budget_soc_ready");
 							emberScrapeSuccess = true;
-						} else {
+						} else if (!hasCachedBootstrap) {
 							const extracted = scrapeEmberMemory(em);
 							if (extracted) {
 								bridgeLog.debug("fetch_budget_ember_scraped");
@@ -2757,21 +3092,21 @@ function handleFetchBudget(requestedBudgetId) {
 	}
 	if (cachedPayloads.length > 0) {
 		bridgeLog.debug("fetch_budget_deliver_cached", { count: cachedPayloads.length });
+		const alreadyReconciledBackfill = Boolean(activeBudget) && socBackfillReconciledBudget === activeBudget;
 		for (const payload of cachedPayloads) {
+			if (alreadyReconciledBackfill && (payload.syncType === "bootstrap" || payload.syncType === "delta") && (payload.serverKnowledge || 0) <= lastSocServerKnowledge) {
+				bridgeLog.debug("fetch_budget_discard_superseded_cache", { syncType: payload.syncType });
+				continue;
+			}
 			if (emberScrapeSuccess && payload.syncType === "delta") {
 				bridgeLog.debug("fetch_budget_discard_cached_delta");
 				continue;
 			}
-			bridgePostMessage({
-				namespace: NAMESPACE,
-				type: "BUDGET_DATA_RESPONSE",
-				payload
-			});
+			postBudgetDataResponse(payload);
 		}
 		cachedPayloads = [];
 	}
-	if (emberScrapeSuccess || cachedPayloads.length > 0) cachedPayloads = [];
-	if (!hasNativeBootstrap) {
+	if (!hasNativeBootstrap && !hasHistoricalSoc) {
 		bridgeLog.debug("fetch_budget_trigger_manual_backfill");
 		pendingBackfill = true;
 		if (hasCapturedAuthHeaders && capturedHeaders["x-session-token"]) {
@@ -2779,7 +3114,7 @@ function handleFetchBudget(requestedBudgetId) {
 			triggerBackfill();
 		} else bridgeLog.warn("bridge.auth_headers_missing", { op: "handleFetchBudget" });
 	} else bridgeLog.debug("fetch_budget_await_native_backfill");
-	if (!emberScrapeSuccess && !hasNativeBootstrap) pendingFetchBudget = true;
+	if (!emberScrapeSuccess && !hasNativeBootstrap && !hasCachedBootstrap) pendingFetchBudget = true;
 	bridgeLog.metric("bridge.fetch_budget_ms", performance.now() - fetchStart, {
 		emberScrapeSuccess,
 		hasNativeBootstrap
@@ -2791,18 +3126,28 @@ function resetBudgetPartitionBridgeState(nextBudgetId) {
 	capturedBudgetVersionId = nextBudgetId;
 	activeBackfillBudgetId = "";
 	inFlightOrSeenNativeBootstrap = false;
+	nativeBootstrapSeenAt = 0;
+	nativeBackfillInFlight = false;
+	nativeBackfillCompletedBudget = "";
+	socBackfillReconciledBudget = "";
+	socReconciledTxsBudget = "";
+	socReconciledTxCount = 0;
+	lastSocServerKnowledge = 0;
 	lastSocReconciledBudget = "";
 	lastSocReconciledFingerprint = "";
-	lastSocTxFingerprint = "";
 	lastSocReconciledTimestamp = 0;
+	lastEmptyUserIdPosted = "";
+	lastPostedScheduledFingerprint = "";
+	lastLocalAck = null;
 	socRetryCount = 0;
+	clearWatchdogTimers();
+	clearChunkDispatchTimers();
 	clearNativeUndoState();
 	cachedPayloads = [];
 	previousBudgetedValues.clear();
 	sessionEditedMcbs.clear();
 	lastUndoChangesetMovementIds.clear();
 	lastUndoChangesetMcbIds.clear();
-	txDeltaSeq = 0;
 	resetReconcileSummaryState();
 }
 async function triggerBackfill() {
@@ -2874,9 +3219,192 @@ async function triggerBackfill() {
 		if (activeBackfillBudgetId === requestedVersionId) activeBackfillBudgetId = "";
 	});
 }
+function extractChangesetScope(changes) {
+	const touchedCategoryIds = /* @__PURE__ */ new Set();
+	const touchedGroupIds = /* @__PURE__ */ new Set();
+	let earliestTouchedMonth = "";
+	let hasBudgetOrMonthChange = false;
+	let hasTargetOrCategoryChange = false;
+	let hadTxChange = false;
+	let hasUnknownEntity = false;
+	const recordMonth = (prefix) => {
+		if (!prefix || prefix.length < 7) return;
+		const norm = prefix.slice(0, 7);
+		if (!earliestTouchedMonth || norm < earliestTouchedMonth) earliestTouchedMonth = norm;
+	};
+	if (Array.isArray(changes) && changes.length > 0) for (const ch of changes) {
+		const entity = ch?.entity || ch?.newEntity || ch?.oldEntity || ch;
+		const eId = String(getPropertyValue(entity, "entityId") || getPropertyValue(entity, "id") || (typeof ch?.entityId === "string" ? ch.entityId : ""));
+		const eType = String(ch?.entityType || ch?.type || entity?.entityType || entity?.constructor?.name || "").toLowerCase();
+		if (eType.includes("transaction")) hadTxChange = true;
+		else if (eType.includes("moneymovement") || eType.includes("money_movement")) {
+			hasBudgetOrMonthChange = true;
+			const mmMonth = extractDateStr(getPropertyValue(entity, "month"));
+			if (mmMonth) recordMonth(mmMonth.slice(0, 7));
+		} else if (eId.startsWith("mcb/") || eType.includes("monthlysubcategorybudget")) {
+			const parts = eId.split("/");
+			if (parts.length >= 3) {
+				recordMonth(parts[1]);
+				touchedCategoryIds.add(parts[2]);
+			} else {
+				const catId = getPropertyValue(entity, "subCategoryId");
+				if (typeof catId === "string" && catId) touchedCategoryIds.add(catId);
+				const mStr = extractDateStr(getPropertyValue(entity, "month"));
+				if (mStr) recordMonth(mStr.slice(0, 7));
+			}
+			hasBudgetOrMonthChange = true;
+		} else if (eId.startsWith("mb/") || eType.includes("monthlybudget")) {
+			hasBudgetOrMonthChange = true;
+			const parts = eId.split("/");
+			if (parts.length >= 2) recordMonth(parts[1]);
+		} else if (eType.includes("subcategory")) {
+			if (eId) touchedCategoryIds.add(eId);
+			hasTargetOrCategoryChange = true;
+		} else if (eType.includes("mastercategory")) {
+			if (eId) touchedGroupIds.add(eId);
+			hasTargetOrCategoryChange = true;
+		} else hasUnknownEntity = true;
+	}
+	else hasUnknownEntity = true;
+	return {
+		touchedCategoryIds,
+		touchedGroupIds,
+		earliestTouchedMonth,
+		hasBudgetOrMonthChange,
+		hasTargetOrCategoryChange,
+		hadTxChange,
+		hasUnknownEntity
+	};
+}
+function buildScopedEmberAckPayload(em, opts) {
+	const { touchedCategoryIds, touchedGroupIds, earliestTouchedMonth, hasBudgetOrMonthChange, hasTargetOrCategoryChange, source, activeBudgetVersionId = "" } = opts;
+	const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
+	const mcbcColl = em.budgetCalcCollections?.map?.["monthlySubCategoryBudgetCalculationsCollection"];
+	const mbColl = em.budgetSourceCollections?.map?.["monthlyBudgetsCollection"];
+	const mbcColl = em.budgetCalcCollections?.map?.["monthlyBudgetCalculationsCollection"];
+	const ackMasterCategories = hasTargetOrCategoryChange && touchedGroupIds.size > 0 ? convertObjectKeysToSnakeCase(serializeEntities(Array.from(touchedGroupIds).map((gid) => em.getMasterCategoryById?.(gid) || em.getCategoryGroupById?.(gid)).filter(Boolean))) : [];
+	const ackSubcategories = hasTargetOrCategoryChange && touchedCategoryIds.size > 0 ? convertObjectKeysToSnakeCase(serializeEntities(Array.from(touchedCategoryIds).map((cid) => em.getSubCategoryById?.(cid)).filter(Boolean))) : [];
+	const filterRelevantMonthEntities = (rawList) => {
+		if (touchedCategoryIds.size === 0) return [];
+		const matched = [];
+		for (const item of rawList) {
+			if (!item) continue;
+			const idStr = item.entityId || item.__entityId || item.id || "";
+			const parts = idStr ? idStr.split("/") : [];
+			const itemMonthPrefix = parts.length >= 3 ? parts[1] : (item.month?.toString?.() || "").slice(0, 7);
+			const itemCatId = parts.length >= 3 ? parts[2] : item.subCategoryId || item.sub_category_id || item.entitiesSubcategoryId || "";
+			if (!itemCatId || !touchedCategoryIds.has(itemCatId)) continue;
+			if (!hasTargetOrCategoryChange && earliestTouchedMonth && itemMonthPrefix && itemMonthPrefix < earliestTouchedMonth) continue;
+			matched.push(item);
+		}
+		return convertObjectKeysToSnakeCase(serializeEntities(matched));
+	};
+	const ackMcbs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl));
+	const ackMcbcs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
+	cacheBudgetedValues(ackMcbs, source);
+	let ackMonthlyBudgets = [];
+	let ackMonthlyBudgetCalculations = [];
+	if (hasBudgetOrMonthChange || hasTargetOrCategoryChange) {
+		const rawMbs = convertObjectKeysToSnakeCase(serializeEntities(em.getAllMonthlyBudgets?.() || getEntitiesFromCollection(mbColl)));
+		const filterMonthPrefix = !hasTargetOrCategoryChange && earliestTouchedMonth ? earliestTouchedMonth : "";
+		const scopedRawMbs = filterMonthPrefix ? rawMbs.filter((mb) => {
+			const parts = (typeof mb.id === "string" ? mb.id : "").split("/");
+			const mp = parts.length >= 2 ? parts[1] : typeof mb.month === "string" ? mb.month.slice(0, 7) : "";
+			return !mp || mp >= filterMonthPrefix;
+		}) : rawMbs;
+		const emberStoreMbs = getMonthlyBudgetsFromEmber();
+		if (emberStoreMbs.length > 0 && scopedRawMbs.length > 0) {
+			const storeMbByMonth = new Map(emberStoreMbs.map((m) => [m.month, m]));
+			ackMonthlyBudgets = scopedRawMbs.map((mb) => {
+				const parts = typeof mb.id === "string" ? mb.id.split("/") : [];
+				const mKey = parts.length >= 2 ? `${parts[1]}-01` : typeof mb.month === "string" && mb.month.length >= 7 ? `${mb.month.slice(0, 7)}-01` : "";
+				const match = mKey ? storeMbByMonth.get(mKey) : null;
+				if (match && match.to_be_budgeted !== void 0) return {
+					...mb,
+					to_be_budgeted: match.to_be_budgeted
+				};
+				return mb;
+			});
+		} else ackMonthlyBudgets = scopedRawMbs;
+		const rawMbcs = convertObjectKeysToSnakeCase(serializeEntities(em.getAllMonthlyBudgetCalculations?.() || getEntitiesFromCollection(mbcColl)));
+		ackMonthlyBudgetCalculations = filterMonthPrefix ? rawMbcs.filter((mc) => {
+			const parts = (typeof mc.id === "string" ? mc.id : "").split("/");
+			const mp = parts.length >= 2 ? parts[1] : typeof mc.month === "string" ? mc.month.slice(0, 7) : "";
+			return !mp || mp >= filterMonthPrefix;
+		}) : rawMbcs;
+	}
+	if (ackMasterCategories.length === 0 && ackSubcategories.length === 0 && ackMcbs.length === 0 && ackMcbcs.length === 0 && ackMonthlyBudgets.length === 0 && ackMonthlyBudgetCalculations.length === 0) return {
+		payload: null,
+		mcbsCount: 0
+	};
+	const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
+	const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge;
+	const budgetVersionId = capturedBudgetVersionId || activeBudgetVersionId || extractBudgetVersionFromPage();
+	const budgetId = capturedBudgetId || activeBudgetVersionId || extractBudgetVersionFromPage();
+	if (budgetVersionId && typeof deviceKnowledge === "number" && !hasTargetOrCategoryChange) {
+		const mcbBudgeted = /* @__PURE__ */ new Map();
+		const catIds = new Set(touchedCategoryIds);
+		const groupIds = new Set(touchedGroupIds);
+		const monthRta = /* @__PURE__ */ new Map();
+		for (const mcb of ackMcbs) if (mcb?.id && typeof mcb.budgeted === "number") mcbBudgeted.set(mcb.id, mcb.budgeted);
+		for (const mbcal of ackMonthlyBudgetCalculations) {
+			const parts = String(mbcal?.id || "").split("/");
+			if (parts.length >= 2 && typeof mbcal.available_to_budget === "number") monthRta.set(parts[1], mbcal.available_to_budget);
+		}
+		lastLocalAck = {
+			budgetId: budgetVersionId,
+			deviceKnowledge,
+			timestamp: Date.now(),
+			mcbBudgeted,
+			catIds,
+			groupIds,
+			monthRta
+		};
+	} else lastLocalAck = null;
+	return {
+		mcbsCount: ackMcbs.length,
+		payload: {
+			masterCategories: ackMasterCategories,
+			subcategories: ackSubcategories,
+			mcbs: ackMcbs,
+			mcbcs: ackMcbcs,
+			monthlyBudgets: ackMonthlyBudgets,
+			monthlyBudgetCalculations: ackMonthlyBudgetCalculations,
+			transactions: [],
+			subtransactions: [],
+			payees: [],
+			accounts: [],
+			budgetVersionId,
+			budgetId,
+			activeUserId: capturedActiveUserId || extractActiveUserIdFromDOM(),
+			serverKnowledge,
+			deviceKnowledge,
+			syncType: "delta",
+			source
+		}
+	};
+}
+var pendingUndoRedoScope = null;
 function hookUndoRedoManager(urm) {
 	if (!urm) return;
 	currentUrm = urm;
+	const tmm = urm.transitionMapManager || urm._sharedLibInstance?.transitionMapManager;
+	const tmmTarget = tmm ? Object.getPrototypeOf(tmm) !== Object.prototype ? Object.getPrototypeOf(tmm) : tmm : null;
+	if (tmmTarget && typeof tmmTarget.transitionTo === "function" && !tmmTarget.__ap_tmm_hooked) {
+		tmmTarget.__ap_tmm_hooked = true;
+		const origTransitionTo = tmmTarget.transitionTo;
+		tmmTarget.transitionTo = function(...args) {
+			if ((isInsideUrmUndo || isInsideUrmRedo) && isAdvancedPlanViewActive()) {
+				lastUndoRedoSuppressedTransition = true;
+				bridgeLog.debug("urm_transition_suppressed", {
+					entityType: args[0]?.entityType || "unknown",
+					targetName: args[1]?.targetName || "unknown"
+				});
+				return Promise.resolve();
+			}
+			return origTransitionTo.apply(this, args);
+		};
+	}
 	const proto = Object.getPrototypeOf(urm) || urm;
 	if (proto.__ap_hooked) {
 		notifyUndoRedoState?.("hook");
@@ -2923,18 +3451,30 @@ function hookUndoRedoManager(urm) {
 		});
 		if (source === "undo" || source === "redo") {
 			if (undoRedoScrapeTimer) clearTimeout(undoRedoScrapeTimer);
+			const capturedScope = pendingUndoRedoScope;
+			pendingUndoRedoScope = null;
 			undoRedoScrapeTimer = setTimeout(() => {
 				undoRedoScrapeTimer = null;
 				try {
 					const em = (getEmberOwner()?.lookup("service:budget"))?.budgetViewModel?.getEntityManager();
 					if (em) {
-						const extracted = scrapeEmberMemory(em, false);
+						if (capturedScope && !capturedScope.hadTxChange && !capturedScope.hasUnknownEntity && (capturedScope.touchedCategoryIds.size > 0 || capturedScope.touchedGroupIds.size > 0 || capturedScope.hasBudgetOrMonthChange)) {
+							const { payload: scopedPayload } = buildScopedEmberAckPayload(em, {
+								...capturedScope,
+								source
+							});
+							if (scopedPayload) {
+								postBudgetDataResponse(scopedPayload);
+								return;
+							}
+						}
+						const extracted = scrapeEmberMemory(em, lastUndoRedoHadTxChange);
 						if (extracted) forwardCatalogResponse(extracted, "", source);
 					}
 				} catch (e) {
 					bridgeLog.warn("undo_redo_scrape_failed", { reason: getErrorMessage(e) });
 				}
-			}, 150);
+			}, 0);
 		}
 		if (source === "closeChangeSet" || source === "undo" || source === "redo") scheduleReconcileSummaryBroadcast(`urm_${source}`);
 	};
@@ -2943,6 +3483,15 @@ function hookUndoRedoManager(urm) {
 		const orig = proto[methodName];
 		if (typeof orig === "function") proto[methodName] = function(...args) {
 			bridgeLog.debug("urm_method_called", { methodName });
+			const isUndoOrRedo = methodName === "undo" || methodName === "redo";
+			const opStart = isUndoOrRedo ? performance.now() : 0;
+			const apActiveAtStart = isUndoOrRedo ? isAdvancedPlanViewActive() : false;
+			let hadTxChange = false;
+			if (isUndoOrRedo) {
+				lastUndoRedoSuppressedTransition = false;
+				lastUndoRedoHadTxChange = false;
+				pendingUndoRedoScope = null;
+			}
 			if (methodName === "undo") {
 				markNativeUndoStart();
 				isInsideUrmUndo = true;
@@ -2951,6 +3500,8 @@ function hookUndoRedoManager(urm) {
 				try {
 					const stack = this?._undoStack;
 					const changes = (Array.isArray(stack) && stack.length > 0 ? stack[stack.length - 1] : null)?.changes;
+					pendingUndoRedoScope = extractChangesetScope(changes);
+					hadTxChange = pendingUndoRedoScope.hadTxChange;
 					if (Array.isArray(changes)) for (const ch of changes) {
 						const entity = ch?.entity || ch?.newEntity || ch?.oldEntity || ch;
 						const eId = getPropertyValue(entity, "entityId") || getPropertyValue(entity, "id") || (typeof ch?.entityId === "string" ? ch.entityId : "");
@@ -2958,42 +3509,51 @@ function hookUndoRedoManager(urm) {
 						if (typeof eId === "string" && eId) {
 							if (eType.includes("moneymovement") || eType.includes("money_movement")) lastUndoChangesetMovementIds.add(eId);
 							else if (eId.startsWith("mcb/")) lastUndoChangesetMcbIds.add(eId);
-							if (eType.includes("transaction")) txDeltaSeq++;
 						}
 					}
 				} catch {}
+				lastUndoRedoHadTxChange = hadTxChange;
 			} else if (methodName === "redo" || methodName === "clearUndoRedoStacks" || methodName === "initialize" || methodName === "closeChangeSet" && !isInsideUrmUndo) {
-				if (methodName === "redo") try {
-					const redoStack = this?._redoStack;
-					const changes = (Array.isArray(redoStack) && redoStack.length > 0 ? redoStack[redoStack.length - 1] : null)?.changes;
-					if (Array.isArray(changes)) for (const ch of changes) {
-						const entity = ch?.entity || ch?.newEntity || ch?.oldEntity || ch;
-						if (String(ch?.entityType || ch?.type || entity?.entityType || entity?.constructor?.name || "").toLowerCase().includes("transaction")) {
-							txDeltaSeq++;
-							break;
-						}
-					}
-				} catch {}
+				if (methodName === "redo") {
+					isInsideUrmRedo = true;
+					try {
+						const redoStack = this?._redoStack;
+						pendingUndoRedoScope = extractChangesetScope((Array.isArray(redoStack) && redoStack.length > 0 ? redoStack[redoStack.length - 1] : null)?.changes);
+						hadTxChange = pendingUndoRedoScope.hadTxChange;
+					} catch {}
+					lastUndoRedoHadTxChange = hadTxChange;
+				}
 				clearNativeUndoState();
 			}
+			const finalizeUndoRedo = (ok) => {
+				if (methodName === "undo") isInsideUrmUndo = false;
+				if (methodName === "redo") isInsideUrmRedo = false;
+				if (isUndoOrRedo) bridgeLog.metric("bridge.undo_redo_ms", performance.now() - opStart, {
+					action: methodName,
+					apActive: apActiveAtStart,
+					suppressedTransition: lastUndoRedoSuppressedTransition,
+					hadTxChange,
+					ok
+				});
+			};
 			let res;
 			try {
 				res = orig.apply(this, args);
 			} catch (err) {
-				if (methodName === "undo") isInsideUrmUndo = false;
+				finalizeUndoRedo(false);
 				throw err;
 			}
 			if (res && typeof res.then === "function") res.then(() => {
-				if (methodName === "undo") isInsideUrmUndo = false;
+				finalizeUndoRedo(true);
 				bridgeLog.debug("urm_method_resolved", { methodName });
 				notify(methodName, this);
 			}, (err) => {
-				if (methodName === "undo") isInsideUrmUndo = false;
+				finalizeUndoRedo(false);
 				bridgeLog.error("urm_method_rejected", err, { methodName });
 				notify(methodName, this);
 			});
 			else {
-				if (methodName === "undo") isInsideUrmUndo = false;
+				finalizeUndoRedo(true);
 				notify(methodName, this);
 			}
 			return res;
@@ -3016,6 +3576,7 @@ function hookRouterTransitions() {
 				const currentBudget = extractBudgetVersionFromPage();
 				if (currentBudget && capturedBudgetId && currentBudget !== capturedBudgetId) {
 					bridgeLog.debug("route_did_change_budget_switch");
+					pendingSwitchFetchBudget = "";
 					resetBudgetPartitionBridgeState(currentBudget);
 					bridgePostMessage({
 						namespace: NAMESPACE,
@@ -3023,8 +3584,8 @@ function hookRouterTransitions() {
 						payload: { budgetId: currentBudget }
 					});
 					setTimeout(() => {
-						handleFetchBudget(currentBudget);
-					}, 200);
+						if (pendingSwitchFetchBudget !== currentBudget) handleFetchBudget(currentBudget);
+					}, 600);
 				}
 				const container = document.getElementById("ynab-advanced-plan-container");
 				if (container && container.style.visibility === "visible") {
@@ -3032,6 +3593,12 @@ function hookRouterTransitions() {
 						const url = new URL(window.location.href);
 						url.hash = "advanced";
 						window.history.replaceState(null, "", url.toString());
+					}
+					const contentArea = document.querySelector(".ynab-u.content");
+					if (contentArea) {
+						contentArea.classList.add("ynab-advanced-plan-active");
+						const nativeContent = contentArea.children[0];
+						if (nativeContent && nativeContent.id !== "ynab-advanced-plan-container" && nativeContent.id !== "ynab-ap-reconcile-overlay") nativeContent.style.display = "none";
 					}
 					const navLink = document.getElementById("ynab-advanced-plan-nav");
 					if (navLink) {
@@ -3322,9 +3889,7 @@ function handleApplyNativeBatchWrite(payload) {
 			return;
 		}
 		const mcbColl = getCollectionByName(em, "monthlySubCategoryBudgetsCollection");
-		const mcbcColl = getCollectionByName(em, "monthlySubCategoryBudgetCalculationsCollection");
 		const mbColl = getCollectionByName(em, "monthlyBudgetsCollection");
-		const mbcColl = getCollectionByName(em, "monthlyBudgetCalculationsCollection");
 		const mcbs = getEntitiesFromCollection(mcbColl);
 		const activeBudgetVersionId = bvm.budgetVersionId || bvm.get?.("budgetVersionId");
 		const createdCategories = [];
@@ -3402,6 +3967,7 @@ function handleApplyNativeBatchWrite(payload) {
 		const itemErrors = [];
 		const failedItems = [];
 		clearNativeUndoState();
+		const changeSetStart = performance.now();
 		em.performAsSingleChangeSet(() => {
 			for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
 				const payload = items[itemIndex];
@@ -3583,13 +4149,34 @@ function handleApplyNativeBatchWrite(payload) {
 						const groupId = payload.groupId || payload.categoryGroupId || categoryId;
 						const name = payload.name || payload.categoryName || "New Category";
 						if (!isSafeEntityId(groupId)) throw new Error(`Invalid groupId for category creation: ${String(groupId)}`);
-						if (!budgetSvc || typeof budgetSvc.createCategory !== "function") throw new Error("budgetService.createCategory not available on Ember budget service");
 						const group = em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
 						if (!group) throw new Error(`Master category group not found for creation: ${groupId}`);
-						const subCollBefore = getCollectionByName(em, "subCategoriesCollection") || em.subCategories;
-						const existingIds = new Set(getEntitiesFromCollection(subCollBefore).map((s) => s.entityId || s.__entityId || s.id));
-						const created = budgetSvc.createCategory(group, name);
-						let realCategoryId = created?.entityId || created?.__entityId || created?.id || created?.subCategory?.entityId || created?.subCategory?.id || null;
+						const subColl = getCollectionByName(em, "subCategoriesCollection") || em.subCategories;
+						const existingIds = new Set(getEntitiesFromCollection(subColl).map((s) => s.entityId || s.__entityId || s.id));
+						let realCategoryId = null;
+						const cvm = budgetSvc?.categoriesViewModel || bvm?.categoriesViewModel;
+						if (budgetSvc && typeof budgetSvc.createCategory === "function") {
+							const created = budgetSvc.createCategory(group, name);
+							realCategoryId = created?.entityId || created?.__entityId || created?.id || created?.subCategory?.entityId || created?.subCategory?.id || null;
+						} else if (cvm && typeof cvm.getSubCategoryForCreation === "function" && subColl && typeof subColl.addItem === "function") {
+							const subCat = cvm.getSubCategoryForCreation(groupId);
+							if (!subCat) throw new Error(`getSubCategoryForCreation returned null for group ${groupId}`);
+							if (typeof subCat.setName === "function") subCat.setName(name);
+							else if (typeof subCat.set === "function") subCat.set("name", name);
+							else subCat.name = name;
+							let maxSortable = 0;
+							for (const existingSub of getEntitiesFromCollection(subColl)) {
+								const mId = getPropertyValue(existingSub, "masterCategoryId") || existingSub?.entities_master_category_id;
+								const sIdx = getPropertyValue(existingSub, "sortableIndex");
+								if (mId === groupId && typeof sIdx === "number" && sIdx > maxSortable) maxSortable = sIdx;
+							}
+							const nextSortable = maxSortable + 1e4;
+							if (typeof subCat.setSortableIndex === "function") subCat.setSortableIndex(nextSortable);
+							else if (typeof subCat.set === "function") subCat.set("sortableIndex", nextSortable);
+							else subCat.sortableIndex = nextSortable;
+							subColl.addItem(subCat);
+							realCategoryId = subCat.entityId || subCat.__entityId || subCat.id || null;
+						} else throw new Error("Neither budgetService.createCategory nor categoriesViewModel.getSubCategoryForCreation is available");
 						if (!realCategoryId) {
 							const matchingSub = getEntitiesFromCollection(getCollectionByName(em, "subCategoriesCollection") || em.subCategories).find((s) => {
 								const sid = s.entityId || s.__entityId || s.id;
@@ -3753,6 +4340,7 @@ function handleApplyNativeBatchWrite(payload) {
 				}
 			}
 		});
+		const changeSetMs = performance.now() - changeSetStart;
 		if (appliedCount === 0 && items.length > 0) throw new Error(itemErrors.length > 0 ? itemErrors.join("; ") : "No operations applied in batch");
 		if (itemErrors.length > 0) bridgeLog.warn("batch_partial_write", {
 			appliedCount,
@@ -3773,77 +4361,33 @@ function handleApplyNativeBatchWrite(payload) {
 				failedItems
 			}
 		});
+		let ackBuildMs = 0;
+		let ackMcbsCount = 0;
+		const ackBuildStart = performance.now();
 		try {
-			const ackMasterCategories = convertObjectKeysToSnakeCase(serializeEntities(Array.from(touchedGroupIds).map((gid) => em.getMasterCategoryById?.(gid) || em.getCategoryGroupById?.(gid)).filter(Boolean)));
-			const ackSubcategories = convertObjectKeysToSnakeCase(serializeEntities(Array.from(touchedCategoryIds).map((cid) => em.getSubCategoryById?.(cid)).filter(Boolean)));
-			const filterRelevantMonthEntities = (rawList) => {
-				if (touchedCategoryIds.size === 0) return [];
-				const matched = [];
-				for (const item of rawList) {
-					if (!item) continue;
-					const idStr = item.entityId || item.__entityId || item.id || "";
-					const parts = idStr ? idStr.split("/") : [];
-					const itemMonthPrefix = parts.length >= 3 ? parts[1] : (item.month?.toString?.() || "").slice(0, 7);
-					const itemCatId = parts.length >= 3 ? parts[2] : item.subCategoryId || item.sub_category_id || item.entitiesSubcategoryId || "";
-					if (!itemCatId || !touchedCategoryIds.has(itemCatId)) continue;
-					if (!hasTargetOrCategoryChange && earliestTouchedMonth && itemMonthPrefix && itemMonthPrefix < earliestTouchedMonth) continue;
-					matched.push(item);
-				}
-				return convertObjectKeysToSnakeCase(serializeEntities(matched));
-			};
-			const ackMcbs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl));
-			const ackMcbcs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
-			cacheBudgetedValues(ackMcbs);
-			let ackMonthlyBudgets = [];
-			let ackMonthlyBudgetCalculations = [];
-			if (hasBudgetOrMonthChange || hasTargetOrCategoryChange) {
-				ackMonthlyBudgets = convertObjectKeysToSnakeCase(serializeEntities(em.getAllMonthlyBudgets?.() || getEntitiesFromCollection(mbColl)));
-				const emberStoreMbs = getMonthlyBudgetsFromEmber();
-				if (emberStoreMbs.length > 0 && ackMonthlyBudgets.length > 0) {
-					const storeMbByMonth = new Map(emberStoreMbs.map((m) => [m.month, m]));
-					ackMonthlyBudgets = ackMonthlyBudgets.map((mb) => {
-						const parts = typeof mb.id === "string" ? mb.id.split("/") : [];
-						const mKey = parts.length >= 2 ? `${parts[1]}-01` : typeof mb.month === "string" && mb.month.length >= 7 ? `${mb.month.slice(0, 7)}-01` : "";
-						const match = mKey ? storeMbByMonth.get(mKey) : null;
-						if (match && match.to_be_budgeted !== void 0) return {
-							...mb,
-							to_be_budgeted: match.to_be_budgeted
-						};
-						return mb;
-					});
-				}
-				ackMonthlyBudgetCalculations = convertObjectKeysToSnakeCase(serializeEntities(em.getAllMonthlyBudgetCalculations?.() || getEntitiesFromCollection(mbcColl)));
-			}
-			if (ackMasterCategories.length > 0 || ackSubcategories.length > 0 || ackMcbs.length > 0 || ackMcbcs.length > 0 || ackMonthlyBudgets.length > 0 || ackMonthlyBudgetCalculations.length > 0) {
-				const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
-				const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge;
-				bridgePostMessage({
-					namespace: NAMESPACE,
-					type: "BUDGET_DATA_RESPONSE",
-					payload: {
-						masterCategories: ackMasterCategories,
-						subcategories: ackSubcategories,
-						mcbs: ackMcbs,
-						mcbcs: ackMcbcs,
-						monthlyBudgets: ackMonthlyBudgets,
-						monthlyBudgetCalculations: ackMonthlyBudgetCalculations,
-						transactions: [],
-						subtransactions: [],
-						payees: [],
-						accounts: [],
-						budgetVersionId: capturedBudgetVersionId || activeBudgetVersionId || extractBudgetVersionFromPage(),
-						budgetId: capturedBudgetId || activeBudgetVersionId || extractBudgetVersionFromPage(),
-						activeUserId: capturedActiveUserId || extractActiveUserIdFromDOM(),
-						serverKnowledge,
-						deviceKnowledge,
-						syncType: "delta",
-						source: "native_write_ack"
-					}
-				});
-			}
+			const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
+				touchedCategoryIds,
+				touchedGroupIds,
+				earliestTouchedMonth,
+				hasBudgetOrMonthChange,
+				hasTargetOrCategoryChange,
+				source: "native_write_ack",
+				activeBudgetVersionId
+			});
+			ackMcbsCount = mcbsCount;
+			if (ackPayload) postBudgetDataResponse(ackPayload);
+			ackBuildMs = performance.now() - ackBuildStart;
 		} catch (ackErr) {
+			ackBuildMs = performance.now() - ackBuildStart;
 			bridgeLog.warn("post_write_readback_warning", { reason: getErrorMessage(ackErr) });
 		}
+		bridgeLog.metric("bridge.native_write_ms", changeSetMs, {
+			itemCount: items.length,
+			appliedCount,
+			failedCount: failedItems.length,
+			ackBuildMs: Math.round(ackBuildMs * 10) / 10,
+			ackMcbs: ackMcbsCount
+		});
 	} catch (e) {
 		const errMsg = getErrorMessage(e);
 		bridgeLog.error("bridge.native_write_error", e, { itemCount: items.length });
@@ -4009,11 +4553,11 @@ window.addEventListener("message", (event) => {
 	else if (type === "ACTIVATED") {
 		const liveSched = getScheduledEntitiesFromEmber();
 		if (liveSched) {
-			const activeBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
-			bridgePostMessage({
-				namespace: NAMESPACE,
-				type: "BUDGET_DATA_RESPONSE",
-				payload: {
+			const schedFp = computeScheduledFingerprint(liveSched.scheduledTransactions, liveSched.scheduledSubtransactions);
+			if (schedFp !== lastPostedScheduledFingerprint) {
+				lastPostedScheduledFingerprint = schedFp;
+				const activeBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
+				postBudgetDataResponse({
 					budgetVersionId: activeBudget,
 					budgetId: capturedBudgetId || activeBudget,
 					activeUserId: capturedActiveUserId,
@@ -4022,8 +4566,8 @@ window.addEventListener("message", (event) => {
 					scheduledTransactions: liveSched.scheduledTransactions,
 					scheduledSubtransactions: liveSched.scheduledSubtransactions,
 					isFullScheduledSnapshot: true
-				}
-			});
+				});
+			}
 		}
 	} else if (type === "FETCH_BUDGET") {
 		const rawBudgetId = payload?.budgetId;
@@ -4045,10 +4589,11 @@ window.addEventListener("message", (event) => {
 		const newBudgetId = (isValidBudgetId(rawBudgetId) ? rawBudgetId : "") || extractBudgetVersionFromPage();
 		if (newBudgetId && isValidBudgetId(newBudgetId)) if (capturedBudgetId && newBudgetId !== capturedBudgetId) {
 			bridgeLog.debug("budget_switch_starting");
+			pendingSwitchFetchBudget = "";
 			resetBudgetPartitionBridgeState(newBudgetId);
 			setTimeout(() => {
-				handleFetchBudget(newBudgetId);
-			}, 150);
+				if (pendingSwitchFetchBudget !== newBudgetId) handleFetchBudget(newBudgetId);
+			}, 600);
 		} else {
 			capturedBudgetId = newBudgetId;
 			capturedBudgetVersionId = newBudgetId;
@@ -4148,8 +4693,9 @@ bridgePostMessage({
 	6e3,
 	1e4
 ].forEach((delay) => {
-	setTimeout(() => {
+	const t = setTimeout(() => {
 		triggerSocReconciliation("periodic_watchdog");
 	}, delay);
+	watchdogTimers.push(t);
 });
 //#endregion

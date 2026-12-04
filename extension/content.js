@@ -6736,7 +6736,7 @@ function bucketCount(count, thresholds) {
 	const sorted = [...thresholds].sort((a, b) => a - b);
 	let lower = 0;
 	for (const upper of sorted) {
-		if (count <= upper) return `${lower}-${upper}`;
+		if (count <= upper) return lower === upper ? String(lower) : `${lower}-${upper}`;
 		lower = upper + 1;
 	}
 	return `${lower}+`;
@@ -6763,6 +6763,7 @@ var TelemetryService = class {
 	recentDedupeMap = /* @__PURE__ */ new Map();
 	longTaskObserver = null;
 	longTaskCount = 0;
+	longTaskWindowTs = [];
 	errorListenersInstalled = false;
 	visibilityListenerInstalled = false;
 	constructor() {
@@ -6788,20 +6789,25 @@ var TelemetryService = class {
 		this.recentWindowTs = [];
 		this.recentDedupeMap.clear();
 		this.longTaskCount = 0;
+		this.longTaskWindowTs = [];
 		this.enabled = true;
 	}
-	allowEvent(scope, name, errorMsg) {
+	allowEvent(kind, scope, name, errorMsg) {
 		const now = Date.now();
-		const dedupeKey = `${scope}:${name}:${errorMsg ?? ""}`;
-		const prevTs = this.recentDedupeMap.get(dedupeKey);
-		if (prevTs !== void 0 && now - prevTs < DEDUPE_WINDOW_MS) return false;
-		this.recentDedupeMap.set(dedupeKey, now);
-		if (this.recentDedupeMap.size > 100) {
-			for (const [k, t] of this.recentDedupeMap.entries()) if (now - t >= DEDUPE_WINDOW_MS) this.recentDedupeMap.delete(k);
+		if (kind !== "metric") {
+			const dedupeKey = `${scope}:${name}:${errorMsg ?? ""}`;
+			const prevTs = this.recentDedupeMap.get(dedupeKey);
+			if (prevTs !== void 0 && now - prevTs < DEDUPE_WINDOW_MS) return false;
+			this.recentDedupeMap.set(dedupeKey, now);
+			if (this.recentDedupeMap.size > 100) {
+				for (const [k, t] of this.recentDedupeMap.entries()) if (now - t >= DEDUPE_WINDOW_MS) this.recentDedupeMap.delete(k);
+			}
 		}
-		while (this.recentWindowTs.length > 0 && now - this.recentWindowTs[0] > RATE_WINDOW_MS) this.recentWindowTs.shift();
-		if (this.recentWindowTs.length >= MAX_EVENTS_PER_WINDOW) return false;
-		this.recentWindowTs.push(now);
+		if (kind !== "warn" && kind !== "error") {
+			while (this.recentWindowTs.length > 0 && now - this.recentWindowTs[0] > RATE_WINDOW_MS) this.recentWindowTs.shift();
+			if (this.recentWindowTs.length >= MAX_EVENTS_PER_WINDOW) return false;
+			this.recentWindowTs.push(now);
+		}
 		return true;
 	}
 	record(input) {
@@ -6811,7 +6817,7 @@ var TelemetryService = class {
 		const name = scrubTelemetryText(input.name || "unknown", 80);
 		if (!scope || !name) return null;
 		const cleanError = input.error ? sanitizeTelemetryError(input.error) : void 0;
-		if (!this.allowEvent(scope, name, cleanError?.message)) return null;
+		if (!this.allowEvent(input.kind, scope, name, cleanError?.message)) return null;
 		const event = {
 			id: typeof input.id === "string" && input.id.length <= 64 ? input.id : generateUUID(),
 			ts: typeof input.ts === "number" && Number.isFinite(input.ts) ? input.ts : Date.now(),
@@ -6899,12 +6905,16 @@ var TelemetryService = class {
 			const supported = PerformanceObserver.supportedEntryTypes;
 			if (Array.isArray(supported) && !supported.includes("longtask")) return;
 			this.longTaskObserver = new PerformanceObserver((list) => {
+				const now = Date.now();
+				while (this.longTaskWindowTs.length > 0 && now - this.longTaskWindowTs[0] > RATE_WINDOW_MS) this.longTaskWindowTs.shift();
 				for (const entry of list.getEntries()) {
 					if (this.longTaskCount >= MAX_LONG_TASKS_PER_SESSION) {
 						this.stopLongTaskObserver();
 						break;
 					}
+					if (this.longTaskWindowTs.length >= 5) break;
 					if (entry.duration >= 50) {
+						this.longTaskWindowTs.push(now);
 						this.longTaskCount++;
 						this.record({
 							world: "content",
@@ -12737,7 +12747,7 @@ var AdvancedPlanDB = class extends Dexie {
 	scheduled_transactions;
 	scheduled_subtransactions;
 	constructor() {
-		super("AdvancedPlanDB");
+		super("AdvancedPlanDB", { chromeTransactionDurability: "relaxed" });
 		this.version(4).stores({
 			category_groups: "group_id",
 			categories: "category_id, group_id",
@@ -12800,6 +12810,18 @@ var AdvancedPlanDB = class extends Dexie {
 					if (!sq.budget_id) sq.budget_id = fallbackBudgetId;
 				})
 			]);
+		});
+		this.version(8).stores({
+			category_groups: "group_id, budget_id",
+			categories: "category_id, group_id, budget_id",
+			monthly_budgets: "[category_id+month], [budget_id+month]",
+			sync_queue: "++id, status, [category_id+month], budget_id",
+			monthly_metadata: "id, [budget_id+month]",
+			custom_sort_orders: "[budget_id+item_id], budget_id",
+			transactions: "id, date, [budget_id+date]",
+			subtransactions: "id, transaction_id, budget_id",
+			scheduled_transactions: "id, budget_id, date",
+			scheduled_subtransactions: "id, transaction_id, budget_id"
 		});
 	}
 };
@@ -13968,6 +13990,13 @@ function calculateAutoAssignEngine(catId, monthStr, option, categories, budgetLo
 var log$4 = createLogger("emberSync");
 var NAMESPACE$1 = "YNAB_EXT_DELTA_SYNC";
 var RECENT_EDIT_TTL_MS = 6e3;
+var EMPTY_READONLY_SET = /* @__PURE__ */ new Set();
+var SYSTEM_MASTER_CATEGORY_INTERNAL_NAMES = new Set([
+	"MasterCategory/__Internal__",
+	"MasterCategory/__Hidden__",
+	"MasterCategory/__DebtPayment__"
+]);
+var optNumEqual = (a, b) => (a ?? 0) === (b ?? 0);
 function normalizeSnoozedAt(val) {
 	if (val === null || val === void 0 || val === "") return null;
 	if (typeof val === "string") return val;
@@ -14008,8 +14037,16 @@ var EmberSyncManager = class {
 	unsubscribeBridge = null;
 	ingestChain = Promise.resolve();
 	maxDeviceKnowledgeByBudget = /* @__PURE__ */ new Map();
+	excludedSystemCatIdsByBudget = /* @__PURE__ */ new Map();
+	lastSavedSessionSig = "";
+	accountsVersion = 0;
+	payeesVersion = 0;
 	startedWithExtensionRuntime = typeof chrome !== "undefined" && Boolean(chrome.runtime?.id);
 	boundCheckExtensionContext = null;
+	getExcludedSystemCategoryIds(budgetId) {
+		const bId = budgetId || this._activeBudgetId || "";
+		return bId && this.excludedSystemCatIdsByBudget.get(bId) || EMPTY_READONLY_SET;
+	}
 	status = "idle";
 	errorMessage = "";
 	#extensionUpdateRequired = /* @__PURE__ */ state(false);
@@ -14160,11 +14197,15 @@ var EmberSyncManager = class {
 		this.accounts = {};
 		this.accountMeta = {};
 		this.payees = {};
+		this.accountsVersion++;
+		this.payeesVersion++;
+		this.lastSavedSessionSig = "";
 		this.scheduledTransactions = [];
 		this.hasIngestedRealData = false;
 		this.isInitialBackfillComplete = false;
 		this.recentlyEditedBudgets.clear();
 		this.maxDeviceKnowledgeByBudget.delete(targetId);
+		this.excludedSystemCatIdsByBudget.delete(targetId);
 		this.pendingOrphanPruneBudgetId = targetId;
 		if (this.backfillTimeout) {
 			clearTimeout(this.backfillTimeout);
@@ -14230,6 +14271,9 @@ var EmberSyncManager = class {
 	saveSessionState(budgetId) {
 		const bId = budgetId || this.activeBudgetId || this.extractBudgetIdFromUrl();
 		if (!bId) return;
+		const sig = `${bId}|${this.accountsVersion}|${this.payeesVersion}|${this.hasIngestedRealData ? 1 : 0}|${this.isInitialBackfillComplete ? 1 : 0}`;
+		if (this.lastSavedSessionSig === sig) return;
+		this.lastSavedSessionSig = sig;
 		const accountsKey = `ynab_accounts_${bId}`;
 		const accountMetaKey = `ynab_account_meta_${bId}`;
 		const payeesKey = `ynab_payees_${bId}`;
@@ -14296,6 +14340,8 @@ var EmberSyncManager = class {
 				this.payees = currentId ? data[payeesKey] || {} : data[payeesKey] || data.ynab_payees || {};
 				this.hasIngestedRealData = !!(currentId ? data[ingestedKey] : data[ingestedKey] ?? data.ynab_has_ingested_real_data);
 				this.isInitialBackfillComplete = !!(currentId ? data[backfillKey] : data[backfillKey] ?? data.ynab_initial_backfill_complete);
+				this.accountsVersion++;
+				this.payeesVersion++;
 				loadedFromChromeStorage = true;
 				log$4.debug("ember_sync.loaded_session_chrome", {
 					hasIngestedRealData: this.hasIngestedRealData,
@@ -14328,6 +14374,8 @@ var EmberSyncManager = class {
 				} catch (e) {
 					this.payees = {};
 				}
+				this.accountsVersion++;
+				this.payeesVersion++;
 				log$4.debug("ember_sync.loaded_session_localstorage", {
 					hasIngestedRealData: this.hasIngestedRealData,
 					accountsCount: Object.keys(this.accounts).length,
@@ -14464,7 +14512,27 @@ var EmberSyncManager = class {
 					this.requestBudget();
 				}
 			} else if (type === "ACTIVATED") this.requestUndoRedoState();
-			else if (type === "BUDGET_DATA_RESPONSE") {
+			else if (type === "CONFIRM_LOCAL_SYNC") {
+				const incomingConfirmBudgetId = typeof payload?.budgetId === "string" && payload.budgetId || this._activeBudgetId;
+				const dk = payload?.deviceKnowledge;
+				if (incomingConfirmBudgetId && typeof dk === "number" && Number.isFinite(dk) && dk > 0) {
+					if (dk > (this.maxDeviceKnowledgeByBudget.get(incomingConfirmBudgetId) ?? 0)) this.maxDeviceKnowledgeByBudget.set(incomingConfirmBudgetId, dk);
+				}
+				const keys = Array.isArray(payload?.keys) ? payload.keys : [];
+				if (incomingConfirmBudgetId && keys.length > 0) {
+					const pendingBudgetKeys = /* @__PURE__ */ new Set();
+					for (const qi of budgetRepository.syncQueue ?? []) if ((!qi.budget_id || qi.budget_id === incomingConfirmBudgetId) && (qi.status === "pending" || qi.status === "syncing") && isBudgetAssignmentItem(qi) && qi.category_id && qi.month) pendingBudgetKeys.add(`${qi.category_id}_${qi.month}`);
+					for (const rawKey of keys) {
+						if (typeof rawKey !== "string") continue;
+						const parts = rawKey.split("/");
+						if (parts.length < 3) continue;
+						const month = parseMonthFromId(rawKey);
+						const catId = parts[2];
+						if (!catId || !month) continue;
+						if (!pendingBudgetKeys.has(`${catId}_${month}`)) this.clearRecentEdit(catId, month, incomingConfirmBudgetId);
+					}
+				}
+			} else if (type === "BUDGET_DATA_RESPONSE") {
 				if (!payload) return;
 				const syncType = payload.syncType || "delta";
 				await this.ingestCatalogData(payload);
@@ -14527,12 +14595,14 @@ var EmberSyncManager = class {
 		return "Your Advanced Plan data could not be loaded. Please refresh the page and try again.";
 	}
 	ingestCatalogData(payload) {
-		const run = this.ingestChain.then(() => this.ingestCatalogDataImpl(payload));
+		const queuedAt = performance.now();
+		const run = this.ingestChain.then(() => this.ingestCatalogDataImpl(payload, queuedAt));
 		this.ingestChain = run.catch(() => {});
 		return run;
 	}
-	async ingestCatalogDataImpl(payload) {
+	async ingestCatalogDataImpl(payload, queuedAt = performance.now()) {
 		const ingestStart = performance.now();
+		const queueWaitMs = Math.max(0, ingestStart - queuedAt);
 		if (payload?.source === "xhr_request_intercept") {
 			log$4.debug("ingest.skip_xhr_request_intercept");
 			return;
@@ -14601,8 +14671,8 @@ var EmberSyncManager = class {
 					], async () => {
 						await db.category_groups.where("budget_id").equals("mock-ynab-budget-id").delete();
 						await db.categories.where("budget_id").equals("mock-ynab-budget-id").delete();
-						await db.monthly_budgets.where("budget_id").equals("mock-ynab-budget-id").delete();
-						await db.monthly_metadata.where("budget_id").equals("mock-ynab-budget-id").delete();
+						await db.monthly_budgets.where("[budget_id+month]").between(["mock-ynab-budget-id", ""], ["mock-ynab-budget-id", "~"], true, true).delete();
+						await db.monthly_metadata.where("[budget_id+month]").between(["mock-ynab-budget-id", ""], ["mock-ynab-budget-id", "~"], true, true).delete();
 					});
 				} catch (err) {} finally {
 					this.clearPromise = null;
@@ -14623,7 +14693,10 @@ var EmberSyncManager = class {
 				payeesChanged = true;
 			}
 		}
-		if (payeesChanged) this.saveSessionState(incomingId);
+		if (payeesChanged) {
+			this.payeesVersion++;
+			this.saveSessionState(incomingId);
+		}
 		const payeeMap = new Map(Object.entries(this.payees));
 		for (const p of payees) if (p && p.id && !p.is_tombstone) {
 			const pName = p.name || p.payee_name || p.payeeName || "";
@@ -14653,18 +14726,65 @@ var EmberSyncManager = class {
 				accountsChanged = true;
 			}
 		}
-		if (accountsChanged) this.saveSessionState(incomingId);
-		const accountMap = new Map(Object.entries(this.accounts));
-		const existingTxsMap = /* @__PURE__ */ new Map();
-		const incomingTxIds = transactions.map((t) => t.id).filter(Boolean);
-		if (incomingTxIds.length > 500) {
-			const existingTxs = await db.transactions.where("budget_id").equals(incomingId).toArray();
-			for (const et of existingTxs) existingTxsMap.set(et.id, et);
-		} else if (incomingTxIds.length > 0) for (let i = 0; i < incomingTxIds.length; i += 500) {
-			const chunk = incomingTxIds.slice(i, i + 500);
-			const existingTxs = await db.transactions.where("id").anyOf(chunk).toArray();
-			for (const et of existingTxs) if (!et.budget_id || et.budget_id === incomingId) existingTxsMap.set(et.id, et);
+		if (accountsChanged) {
+			this.accountsVersion++;
+			this.saveSessionState(incomingId);
 		}
+		const accountMap = new Map(Object.entries(this.accounts));
+		const isDelta = syncType === "delta";
+		const isUndoRedoSource = source === "undo" || source === "redo";
+		const incomingTxIds = Array.from(new Set(transactions.map((t) => t?.id).filter(Boolean)));
+		const incomingSubTxIds = Array.from(new Set(subtransactions.map((st) => st?.id).filter(Boolean)));
+		const hasSchedPayload = scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0 || isFullScheduledSnapshot;
+		const shouldScanAllSchedTxs = !isDelta && scheduledTransactions.length > 0 || isFullScheduledSnapshot;
+		const incomingSchedIdsForLookup = !shouldScanAllSchedTxs && scheduledTransactions.length > 0 ? Array.from(new Set(scheduledTransactions.map((t) => t?.id).filter(Boolean))) : [];
+		const shouldScanAllSchedSubTxs = !isDelta && scheduledSubtransactions.length > 0 || isFullScheduledSnapshot;
+		const incomingSchedSubIdsForLookup = !shouldScanAllSchedSubTxs && scheduledSubtransactions.length > 0 ? Array.from(new Set(scheduledSubtransactions.map((st) => st?.id).filter(Boolean))) : [];
+		const preReadTables = [];
+		if (incomingTxIds.length > 0) preReadTables.push(db.transactions);
+		if (incomingSubTxIds.length > 0) preReadTables.push(db.subtransactions);
+		if (hasSchedPayload && (shouldScanAllSchedTxs || incomingSchedIdsForLookup.length > 0)) preReadTables.push(db.scheduled_transactions);
+		if (hasSchedPayload && (shouldScanAllSchedSubTxs || incomingSchedSubIdsForLookup.length > 0)) preReadTables.push(db.scheduled_subtransactions);
+		const existingTxsMap = /* @__PURE__ */ new Map();
+		const existingSubTxsMap = /* @__PURE__ */ new Map();
+		const existingSchedTxsMap = /* @__PURE__ */ new Map();
+		const existingSchedSubTxsMap = /* @__PURE__ */ new Map();
+		if (preReadTables.length > 0) await db.transaction("r", preReadTables, async () => {
+			const reads = [];
+			if (incomingTxIds.length > 500) reads.push(db.transactions.where("[budget_id+date]").between([incomingId, ""], [incomingId, "~"], true, true).toArray().then((rows) => {
+				for (const et of rows) existingTxsMap.set(et.id, et);
+			}));
+			else if (incomingTxIds.length > 0) reads.push(db.transactions.bulkGet(incomingTxIds).then((rows) => {
+				for (const et of rows) if (et && (!et.budget_id || et.budget_id === incomingId)) existingTxsMap.set(et.id, et);
+			}));
+			if (incomingSubTxIds.length > 500) reads.push(db.subtransactions.where("budget_id").equals(incomingId).toArray().then((rows) => {
+				for (const est of rows) existingSubTxsMap.set(est.id, est);
+			}));
+			else if (incomingSubTxIds.length > 0) reads.push(db.subtransactions.bulkGet(incomingSubTxIds).then((rows) => {
+				for (const est of rows) if (est && (!est.budget_id || est.budget_id === incomingId)) existingSubTxsMap.set(est.id, est);
+			}));
+			if (shouldScanAllSchedTxs) reads.push(db.scheduled_transactions.where("budget_id").equals(incomingId).toArray().then((rows) => {
+				for (const est of rows) existingSchedTxsMap.set(est.id, est);
+			}));
+			else if (incomingSchedIdsForLookup.length > 0) reads.push((async () => {
+				for (let i = 0; i < incomingSchedIdsForLookup.length; i += 500) {
+					const chunk = incomingSchedIdsForLookup.slice(i, i + 500);
+					const rows = await db.scheduled_transactions.bulkGet(chunk);
+					for (const est of rows) if (est && (!est.budget_id || est.budget_id === incomingId)) existingSchedTxsMap.set(est.id, est);
+				}
+			})());
+			if (shouldScanAllSchedSubTxs) reads.push(db.scheduled_subtransactions.where("budget_id").equals(incomingId).toArray().then((rows) => {
+				for (const esst of rows) existingSchedSubTxsMap.set(esst.id, esst);
+			}));
+			else if (incomingSchedSubIdsForLookup.length > 0) reads.push((async () => {
+				for (let i = 0; i < incomingSchedSubIdsForLookup.length; i += 500) {
+					const chunk = incomingSchedSubIdsForLookup.slice(i, i + 500);
+					const rows = await db.scheduled_subtransactions.bulkGet(chunk);
+					for (const esst of rows) if (esst && (!esst.budget_id || esst.budget_id === incomingId)) existingSchedSubTxsMap.set(esst.id, esst);
+				}
+			})());
+			await Promise.all(reads);
+		});
 		const txsToPut = [];
 		const txsToDelete = [];
 		for (const t of transactions) {
@@ -14715,16 +14835,6 @@ var EmberSyncManager = class {
 				ynab_id
 			});
 		}
-		const existingSubTxsMap = /* @__PURE__ */ new Map();
-		const incomingSubTxIds = subtransactions.map((st) => st.id).filter(Boolean);
-		if (incomingSubTxIds.length > 500) {
-			const existingSubTxs = await db.subtransactions.where("budget_id").equals(incomingId).toArray();
-			for (const est of existingSubTxs) existingSubTxsMap.set(est.id, est);
-		} else if (incomingSubTxIds.length > 0) for (let i = 0; i < incomingSubTxIds.length; i += 500) {
-			const chunk = incomingSubTxIds.slice(i, i + 500);
-			const existingSubTxs = await db.subtransactions.where("id").anyOf(chunk).toArray();
-			for (const est of existingSubTxs) if (!est.budget_id || est.budget_id === incomingId) existingSubTxsMap.set(est.id, est);
-		}
 		const subTxsToPut = [];
 		const subTxsToDelete = [];
 		for (const st of subtransactions) {
@@ -14748,13 +14858,22 @@ var EmberSyncManager = class {
 				deleted: false
 			});
 		}
-		const isDelta = syncType === "delta";
-		const isUndoRedoSource = source === "undo" || source === "redo";
 		let isStaleDeviceKnowledge = false;
 		if (incomingId && typeof deviceKnowledge === "number" && Number.isFinite(deviceKnowledge) && deviceKnowledge > 0) {
 			const prevMaxDk = this.maxDeviceKnowledgeByBudget.get(incomingId) ?? 0;
 			if (source !== "native_write_ack" && !isUndoRedoSource && isDelta && deviceKnowledge < prevMaxDk) {
 				isStaleDeviceKnowledge = true;
+				telemetryService.record({
+					world: "content",
+					kind: "event",
+					scope: "emberSync",
+					name: "sync.shield_stale_dk",
+					meta: {
+						source: String(source || "unknown"),
+						syncType: String(syncType),
+						dkDiff: prevMaxDk - deviceKnowledge
+					}
+				});
 				log$4.debug("ingest.stale_device_knowledge_skipped", {
 					deviceKnowledge,
 					prevMaxDk,
@@ -14762,7 +14881,8 @@ var EmberSyncManager = class {
 				});
 			} else if (isUndoRedoSource || deviceKnowledge > prevMaxDk) this.maxDeviceKnowledgeByBudget.set(incomingId, isUndoRedoSource ? deviceKnowledge : Math.max(prevMaxDk, deviceKnowledge));
 		}
-		const shouldPruneOrphans = (!isDelta && (syncType === "bootstrap" || syncType === "backfill") || source === "ember_memory_ingest") && masterCategories.length > 0 && subcategories.length > 0 && (isBudgetSwitch || Boolean(incomingId) && this.pendingOrphanPruneBudgetId === incomingId);
+		const isFullSnapshot = (!isDelta && (syncType === "bootstrap" || syncType === "backfill") || source === "ember_memory_ingest") && masterCategories.length > 0 && subcategories.length > 0;
+		const shouldPruneOrphans = isFullSnapshot && (isBudgetSwitch || Boolean(incomingId) && this.pendingOrphanPruneBudgetId === incomingId);
 		let hasDBChanges = false;
 		const changedScopes = {
 			categories: false,
@@ -14773,38 +14893,12 @@ var EmberSyncManager = class {
 			scheduled: false
 		};
 		let clearedUndoQueueItems = false;
-		const existingSchedTxsMap = /* @__PURE__ */ new Map();
-		const existingSchedSubTxsMap = /* @__PURE__ */ new Map();
 		const schedTxsToPut = [];
 		const schedTxsToDelete = [];
 		const schedSubTxsToPut = [];
 		const schedSubTxsToDelete = [];
 		const convertedSchedTxIds = [];
-		if (scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0 || isFullScheduledSnapshot) {
-			const shouldScanAllSchedTxs = !isDelta && scheduledTransactions.length > 0 || isFullScheduledSnapshot;
-			if (shouldScanAllSchedTxs) {
-				const existingSchedTxs = await db.scheduled_transactions.where("budget_id").equals(incomingId).toArray();
-				for (const est of existingSchedTxs) existingSchedTxsMap.set(est.id, est);
-			} else if (scheduledTransactions.length > 0) {
-				const incomingSchedIdsForLookup = scheduledTransactions.map((t) => t?.id).filter(Boolean);
-				for (let i = 0; i < incomingSchedIdsForLookup.length; i += 500) {
-					const chunk = incomingSchedIdsForLookup.slice(i, i + 500);
-					const existingSchedTxs = await db.scheduled_transactions.where("id").anyOf(chunk).toArray();
-					for (const est of existingSchedTxs) if (!est.budget_id || est.budget_id === incomingId) existingSchedTxsMap.set(est.id, est);
-				}
-			}
-			const shouldScanAllSchedSubTxs = !isDelta && scheduledSubtransactions.length > 0 || isFullScheduledSnapshot;
-			if (shouldScanAllSchedSubTxs) {
-				const existingSchedSubTxs = await db.scheduled_subtransactions.where("budget_id").equals(incomingId).toArray();
-				for (const esst of existingSchedSubTxs) existingSchedSubTxsMap.set(esst.id, esst);
-			} else if (scheduledSubtransactions.length > 0) {
-				const incomingSchedSubIdsForLookup = scheduledSubtransactions.map((st) => st?.id).filter(Boolean);
-				for (let i = 0; i < incomingSchedSubIdsForLookup.length; i += 500) {
-					const chunk = incomingSchedSubIdsForLookup.slice(i, i + 500);
-					const existingSchedSubTxs = await db.scheduled_subtransactions.where("id").anyOf(chunk).toArray();
-					for (const esst of existingSchedSubTxs) if (!esst.budget_id || esst.budget_id === incomingId) existingSchedSubTxsMap.set(esst.id, esst);
-				}
-			}
+		if (hasSchedPayload) {
 			const arraysEqual = (a, b) => {
 				const arrA = a || [];
 				const arrB = b || [];
@@ -14901,10 +14995,10 @@ var EmberSyncManager = class {
 					schedTxsToDelete.push(id);
 				}
 			}
-			if (incomingSchedTxIds.size > 0) {
-				const schedIdsArray = Array.from(incomingSchedTxIds);
-				for (let i = 0; i < schedIdsArray.length; i += 500) {
-					const chunk = schedIdsArray.slice(i, i + 500);
+			if (schedTxsToPut.length > 0) {
+				const schedPutIds = schedTxsToPut.map((t) => t.id);
+				for (let i = 0; i < schedPutIds.length; i += 500) {
+					const chunk = schedPutIds.slice(i, i + 500);
 					const foundKeys = await db.transactions.where("id").anyOf(chunk).primaryKeys();
 					if (foundKeys.length > 0) convertedSchedTxIds.push(...foundKeys);
 				}
@@ -14982,7 +15076,7 @@ var EmberSyncManager = class {
 			addTable(db.categories);
 			addTable(db.category_groups);
 			addTable(db.sync_queue);
-			if (shouldPruneOrphans || isBudgetSwitch) addTable(db.monthly_budgets);
+			if (shouldPruneOrphans || isBudgetSwitch || isDelta && subcategories.some((c) => Boolean(c?.is_tombstone))) addTable(db.monthly_budgets);
 		}
 		if (txsToPut.length > 0 || txsToDelete.length > 0) {
 			addTable(db.transactions);
@@ -14998,44 +15092,109 @@ var EmberSyncManager = class {
 			addTable(db.subtransactions);
 		}
 		if (schedSubTxsToPut.length > 0 || schedSubTxsToDelete.length > 0) addTable(db.scheduled_subtransactions);
-		if (transactionTables.length === 0) return;
+		if (transactionTables.length === 0) {
+			const preTxMs = performance.now() - ingestStart;
+			const scaleMeta = {
+				syncType: String(syncType),
+				source: String(source || "unknown"),
+				txMs: 0,
+				queueWaitMs: Math.round(queueWaitMs * 10) / 10,
+				preTxMs: Math.round(preTxMs * 10) / 10,
+				txWaitMs: 0,
+				wroteBudgets: 0,
+				wroteTxs: 0,
+				cats: bucketCount(subcategories.length || budgetRepository.categories.length, [50, 150]),
+				txns: bucketCount(transactions.length, [1e3, 1e4]),
+				months: bucketCount(budgetRepository.allMonths.length, [12, 36])
+			};
+			if (syncType === "bootstrap" || syncType === "backfill") log$4.metric("perf.initial_hydrate_ms", preTxMs, scaleMeta);
+			else if (preTxMs >= 50 || queueWaitMs >= 50) log$4.metric("perf.delta_sync_ms", preTxMs, scaleMeta);
+			this.hasIngestedRealData = true;
+			this.saveSessionState(incomingId);
+			return;
+		}
+		let shieldedCellCount = 0;
+		let rtaPreservedMonths = 0;
+		let wroteBudgetsCount = 0;
+		let committedBudgetsDelta = [];
+		let committedMetadataDelta = [];
+		let dbTxWaitMs = 0;
+		const dbTxStart = performance.now();
 		await db.transaction("rw", transactionTables, async () => {
+			dbTxWaitMs = Math.max(0, performance.now() - dbTxStart);
 			const existingBudgetsMap = /* @__PURE__ */ new Map();
 			const existingMetadataMap = /* @__PURE__ */ new Map();
+			const existingGroupsMap = /* @__PURE__ */ new Map();
+			const existingCategoriesMap = /* @__PURE__ */ new Map();
 			const compositeKeysToFetch = [];
-			for (const mcb of mcbs) {
-				const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
-				if (!id || mcb.is_tombstone) continue;
-				const parts = id.split("/");
-				if (parts.length < 3) continue;
-				const month = parseMonthFromId(id);
-				const catId = parts[2];
-				compositeKeysToFetch.push([catId, month]);
+			if (!isStaleDeviceKnowledge && transactionTables.includes(db.monthly_budgets)) {
+				for (const mcb of mcbs) {
+					const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
+					if (!id || mcb.is_tombstone) continue;
+					const parts = id.split("/");
+					if (parts.length < 3) continue;
+					compositeKeysToFetch.push([parts[2], parseMonthFromId(id)]);
+				}
+				for (const calc of mcbcs) {
+					const id = calc?.id || calc?.entity_id || calc?.entityId;
+					if (!id || calc.is_tombstone) continue;
+					const parts = id.split("/");
+					if (parts.length < 3) continue;
+					compositeKeysToFetch.push([parts[2], parseMonthFromId(id)]);
+				}
 			}
-			for (const calc of mcbcs) {
-				const id = calc?.id || calc?.entity_id || calc?.entityId;
-				if (!id || calc.is_tombstone) continue;
-				const parts = id.split("/");
-				if (parts.length < 3) continue;
-				const month = parseMonthFromId(id);
-				const catId = parts[2];
-				compositeKeysToFetch.push([catId, month]);
+			const touchedMetaMonths = /* @__PURE__ */ new Set();
+			if (!isStaleDeviceKnowledge && transactionTables.includes(db.monthly_metadata)) {
+				for (const cal of monthlyBudgetCalculations) {
+					const id = cal?.id || cal?.entity_id || cal?.entityId;
+					if (!id || cal.is_tombstone) continue;
+					const m = parseMonthFromId(id);
+					if (m) touchedMetaMonths.add(m);
+				}
+				for (const mb of monthlyBudgets) {
+					if (!mb || mb.is_tombstone) continue;
+					const mbId = mb.id || mb.entity_id || mb.entityId;
+					let m = mbId ? parseMonthFromId(mbId) : "";
+					if (!m && mb.month) m = mb.month.slice(0, 7) + "-01";
+					if (m) touchedMetaMonths.add(m);
+				}
 			}
-			if (syncType === "backfill" && transactionTables.includes(db.monthly_budgets)) {
-				const existingBudgets = await db.monthly_budgets.where("budget_id").equals(incomingId).toArray();
-				for (const eb of existingBudgets) existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
-			} else if (compositeKeysToFetch.length > 0 && transactionTables.includes(db.monthly_budgets)) {
-				const uniqueKeysMap = /* @__PURE__ */ new Map();
-				for (const key of compositeKeysToFetch) uniqueKeysMap.set(`${key[0]}_${key[1]}`, key);
-				const uniqueKeys = Array.from(uniqueKeysMap.values());
-				const existingBudgets = (await db.monthly_budgets.bulkGet(uniqueKeys)).filter(Boolean);
-				for (const eb of existingBudgets) if (!eb.budget_id || eb.budget_id === incomingId) existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
-			}
-			if (transactionTables.includes(db.monthly_metadata)) {
-				const existingMetadata = await db.monthly_metadata.where("budget_id").equals(incomingId).toArray();
-				for (const em of existingMetadata) existingMetadataMap.set(em.month, em);
-			}
-			const pendingQueueItems = transactionTables.includes(db.sync_queue) ? await db.sync_queue.toArray() : [];
+			const needGroupsRead = masterCategories.length > 0 || subcategories.length > 0;
+			const needCatsRead = subcategories.length > 0;
+			const incomingCatIdsForRead = needCatsRead && isDelta && !shouldPruneOrphans && subcategories.length <= 100 ? Array.from(new Set(subcategories.map((c) => c?.id).filter(Boolean))) : [];
+			const [, , pendingQueueItems] = await Promise.all([
+				(async () => {
+					if (syncType === "backfill" && transactionTables.includes(db.monthly_budgets)) {
+						const existingBudgets = await db.monthly_budgets.where("[budget_id+month]").between([incomingId, ""], [incomingId, "~"], true, true).toArray();
+						for (const eb of existingBudgets) existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
+					} else if (compositeKeysToFetch.length > 0 && transactionTables.includes(db.monthly_budgets)) {
+						const uniqueKeysMap = /* @__PURE__ */ new Map();
+						for (const key of compositeKeysToFetch) uniqueKeysMap.set(`${key[0]}_${key[1]}`, key);
+						const existingBudgets = (await db.monthly_budgets.bulkGet(Array.from(uniqueKeysMap.values()))).filter(Boolean);
+						for (const eb of existingBudgets) if (!eb.budget_id || eb.budget_id === incomingId) existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
+					}
+				})(),
+				(async () => {
+					if (!transactionTables.includes(db.monthly_metadata)) return;
+					if (isDelta && !shouldPruneOrphans && syncType !== "backfill" && touchedMetaMonths.size > 0 && touchedMetaMonths.size <= 60) {
+						const keys = Array.from(touchedMetaMonths).flatMap((m) => [`${incomingId}_${m}`, m]);
+						const rows = await db.monthly_metadata.bulkGet(keys);
+						for (const em of rows) if (em && (!em.budget_id || em.budget_id === incomingId)) existingMetadataMap.set(em.month, em);
+					} else {
+						const existingMetadata = await db.monthly_metadata.where("[budget_id+month]").between([incomingId, ""], [incomingId, "~"], true, true).toArray();
+						for (const em of existingMetadata) existingMetadataMap.set(em.month, em);
+					}
+				})(),
+				transactionTables.includes(db.sync_queue) ? db.sync_queue.toArray() : Promise.resolve([]),
+				needGroupsRead ? db.category_groups.where("budget_id").equals(incomingId).toArray().then((rows) => {
+					for (const g of rows) existingGroupsMap.set(g.group_id, g);
+				}) : Promise.resolve(),
+				needCatsRead ? incomingCatIdsForRead.length > 0 ? db.categories.bulkGet(incomingCatIdsForRead).then((rows) => {
+					for (const c of rows) if (c && (!c.budget_id || c.budget_id === incomingId)) existingCategoriesMap.set(c.category_id, c);
+				}) : db.categories.where("budget_id").equals(incomingId).toArray().then((rows) => {
+					for (const c of rows) existingCategoriesMap.set(c.category_id, c);
+				}) : Promise.resolve()
+			]);
 			const isUndoRedo = source === "undo" || source === "redo";
 			if (isUndoRedo) if (incomingId) {
 				const prefix = `${incomingId}_`;
@@ -15048,18 +15207,18 @@ var EmberSyncManager = class {
 					clearedUndoQueueItems = true;
 				}
 			}
-			const pendingQueueMap = new SvelteMap();
-			const pendingSnoozeMap = new SvelteMap();
-			const pendingTargetMap = new SvelteMap();
-			const pendingCatNoteMap = new SvelteMap();
-			const pendingCatRenameMap = new SvelteMap();
-			const pendingCatHiddenMap = new SvelteMap();
-			const pendingCatDeletedSet = new SvelteSet();
-			const pendingCatCreatedSet = new SvelteSet();
-			const pendingGroupRenameMap = new SvelteMap();
-			const pendingGroupHiddenMap = new SvelteMap();
-			const pendingGroupDeletedSet = new SvelteSet();
-			const pendingMonthNoteMap = new SvelteMap();
+			const pendingQueueMap = /* @__PURE__ */ new Map();
+			const pendingSnoozeMap = /* @__PURE__ */ new Map();
+			const pendingTargetMap = /* @__PURE__ */ new Map();
+			const pendingCatNoteMap = /* @__PURE__ */ new Map();
+			const pendingCatRenameMap = /* @__PURE__ */ new Map();
+			const pendingCatHiddenMap = /* @__PURE__ */ new Map();
+			const pendingCatDeletedSet = /* @__PURE__ */ new Set();
+			const pendingCatCreatedSet = /* @__PURE__ */ new Set();
+			const pendingGroupRenameMap = /* @__PURE__ */ new Map();
+			const pendingGroupHiddenMap = /* @__PURE__ */ new Map();
+			const pendingGroupDeletedSet = /* @__PURE__ */ new Set();
+			const pendingMonthNoteMap = /* @__PURE__ */ new Map();
 			if (!isUndoRedo) {
 				const activeItems = pendingQueueItems.filter((item) => (!item.budget_id || item.budget_id === incomingId) && (item.status === "pending" || item.status === "syncing" && source !== "native_write_ack")).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
 				for (const item of activeItems) {
@@ -15085,6 +15244,7 @@ var EmberSyncManager = class {
 				}
 			}
 			const groupsToPut = [];
+			const groupsChangedToPut = [];
 			const tombstonedGroupIds = [];
 			for (const group of masterCategories) {
 				if (!group?.id) continue;
@@ -15092,18 +15252,21 @@ var EmberSyncManager = class {
 					if (isDelta) tombstonedGroupIds.push(group.id);
 					continue;
 				}
-				if (group.internal_name) continue;
+				if (typeof group.internal_name === "string" && SYSTEM_MASTER_CATEGORY_INTERNAL_NAMES.has(group.internal_name)) continue;
 				const pendingName = !isUndoRedo ? pendingGroupRenameMap.get(group.id) : void 0;
 				const pendingHidden = !isUndoRedo ? pendingGroupHiddenMap.get(group.id) : void 0;
 				const isPendingDelete = !isUndoRedo && pendingGroupDeletedSet.has(group.id);
-				groupsToPut.push({
+				const nextGroup = {
 					group_id: group.id,
 					budget_id: incomingId,
 					name: pendingName ?? (group.name || "Unnamed Group"),
 					hidden: pendingHidden !== void 0 ? pendingHidden : !!group.is_hidden,
 					deleted: isPendingDelete ? true : false,
 					sort_order: group.sortable_index ?? null
-				});
+				};
+				groupsToPut.push(nextGroup);
+				const prevGroup = existingGroupsMap.get(group.id);
+				if (!prevGroup || prevGroup.budget_id !== nextGroup.budget_id || prevGroup.name !== nextGroup.name || prevGroup.hidden !== nextGroup.hidden || prevGroup.deleted !== nextGroup.deleted || (prevGroup.sort_order ?? null) !== (nextGroup.sort_order ?? null)) groupsChangedToPut.push(nextGroup);
 			}
 			if (tombstonedGroupIds.length > 0) {
 				const scopedGroupIds = (await db.category_groups.bulkGet(tombstonedGroupIds)).filter((g) => !!g && (!g.budget_id || g.budget_id === incomingId)).map((g) => g.group_id);
@@ -15114,29 +15277,44 @@ var EmberSyncManager = class {
 				}
 			}
 			const categoriesToPut = [];
+			const categoriesChangedToPut = [];
 			const tombstonedCatIds = [];
-			const validGroupIdSet = new SvelteSet(groupsToPut.map((g) => g.group_id));
+			const validGroupIdSet = new Set(groupsToPut.map((g) => g.group_id));
 			if (subcategories.length > 0 && (isDelta || validGroupIdSet.size === 0)) {
-				const existingGroups = await db.category_groups.where("budget_id").equals(incomingId).toArray();
-				for (const eg of existingGroups) if (!eg.deleted) validGroupIdSet.add(eg.group_id);
+				for (const eg of existingGroupsMap.values()) if (!eg.deleted) validGroupIdSet.add(eg.group_id);
 			}
+			const excludedSet = isFullSnapshot ? /* @__PURE__ */ new Set() : new Set(this.excludedSystemCatIdsByBudget.get(incomingId));
 			for (const cat of subcategories) {
 				if (!cat?.id) continue;
 				if (cat.is_tombstone) {
+					excludedSet.delete(cat.id);
 					if (isDelta) tombstonedCatIds.push(cat.id);
 					continue;
 				}
 				if (cat.internal_name === "Category/__ImmediateIncome__") {
-					localStorage.setItem(`ynab_immediate_income_category_id_${incomingId}`, cat.id);
-					localStorage.setItem("ynab_immediate_income_category_id", cat.id);
+					excludedSet.add(cat.id);
+					if (typeof localStorage !== "undefined") {
+						localStorage.setItem(`ynab_immediate_income_category_id_${incomingId}`, cat.id);
+						localStorage.setItem("ynab_immediate_income_category_id", cat.id);
+					}
 					continue;
 				} else if (cat.internal_name === "Category/__DeferredIncome__") {
-					localStorage.setItem(`ynab_deferred_income_category_id_${incomingId}`, cat.id);
-					localStorage.setItem("ynab_deferred_income_category_id", cat.id);
+					excludedSet.add(cat.id);
+					if (typeof localStorage !== "undefined") {
+						localStorage.setItem(`ynab_deferred_income_category_id_${incomingId}`, cat.id);
+						localStorage.setItem("ynab_deferred_income_category_id", cat.id);
+					}
 					continue;
 				}
-				if (cat.internal_name) continue;
-				if (validGroupIdSet.size > 0 && !validGroupIdSet.has(cat.entities_master_category_id)) continue;
+				if (cat.internal_name) {
+					excludedSet.add(cat.id);
+					continue;
+				}
+				if (validGroupIdSet.size > 0 && !validGroupIdSet.has(cat.entities_master_category_id)) {
+					excludedSet.add(cat.id);
+					continue;
+				}
+				excludedSet.delete(cat.id);
 				const rawCatType = typeof cat.type === "string" ? cat.type : "";
 				const resolvedCatType = rawCatType === "DEBT" || rawCatType === "creditCardPayment" || Boolean(cat.entities_account_id) ? "creditCardPayment" : rawCatType || void 0;
 				const catRecord = {
@@ -15183,45 +15361,58 @@ var EmberSyncManager = class {
 					}
 				}
 				categoriesToPut.push(catRecord);
+				const prevCat = existingCategoriesMap.get(cat.id);
+				if (!prevCat || prevCat.budget_id !== catRecord.budget_id || prevCat.name !== catRecord.name || prevCat.group_id !== catRecord.group_id || (prevCat.type ?? void 0) !== (catRecord.type ?? void 0) || prevCat.hidden !== catRecord.hidden || prevCat.deleted !== catRecord.deleted || (prevCat.goal_type ?? null) !== (catRecord.goal_type ?? null) || (prevCat.goal_target ?? null) !== (catRecord.goal_target ?? null) || (prevCat.goal_creation_month ?? null) !== (catRecord.goal_creation_month ?? null) || (prevCat.goal_created_on ?? null) !== (catRecord.goal_created_on ?? null) || (prevCat.goal_target_month ?? null) !== (catRecord.goal_target_month ?? null) || (prevCat.goal_day ?? null) !== (catRecord.goal_day ?? null) || Boolean(prevCat.goal_needs_whole_amount) !== Boolean(catRecord.goal_needs_whole_amount) || (prevCat.goal_cadence ?? null) !== (catRecord.goal_cadence ?? null) || (prevCat.goal_cadence_frequency ?? null) !== (catRecord.goal_cadence_frequency ?? null) || (prevCat.goal_snoozed_at ?? null) !== (catRecord.goal_snoozed_at ?? null) || (prevCat.note ?? null) !== (catRecord.note ?? null) || (prevCat.sort_order ?? null) !== (catRecord.sort_order ?? null)) categoriesChangedToPut.push(catRecord);
 			}
+			if (subcategories.length > 0 && incomingId) this.excludedSystemCatIdsByBudget.set(incomingId, excludedSet);
 			if (tombstonedCatIds.length > 0) {
 				const scopedCatIds = (await db.categories.bulkGet(tombstonedCatIds)).filter((c) => !!c && (!c.budget_id || c.budget_id === incomingId)).map((c) => c.category_id);
 				if (scopedCatIds.length > 0) {
 					await db.categories.bulkDelete(scopedCatIds);
+					for (const cid of scopedCatIds) await db.monthly_budgets.where("[category_id+month]").between([cid, ""], [cid, "~"], true, true).filter((b) => !b.budget_id || b.budget_id === incomingId).delete();
 					hasDBChanges = true;
 					changedScopes.categories = true;
+					changedScopes.budgets = true;
 				}
 			}
 			if (groupsToPut.length > 0) {
 				if (shouldPruneOrphans) {
 					const incomingGroupIds = new Set(groupsToPut.map((g) => g.group_id));
-					const orphanedGroupIds = (await db.category_groups.where("budget_id").equals(incomingId).toArray()).filter((g) => !incomingGroupIds.has(g.group_id)).map((g) => g.group_id);
+					const orphanedGroupIds = Array.from(existingGroupsMap.values()).filter((g) => !incomingGroupIds.has(g.group_id)).map((g) => g.group_id);
 					if (orphanedGroupIds.length > 0) {
 						log$4.debug("ingest.purge_orphaned_groups", { count: orphanedGroupIds.length });
 						await db.category_groups.bulkDelete(orphanedGroupIds);
+						hasDBChanges = true;
+						changedScopes.groups = true;
 					}
 				}
-				await db.category_groups.bulkPut(groupsToPut);
-				hasDBChanges = true;
-				changedScopes.groups = true;
+				if (groupsChangedToPut.length > 0) {
+					await db.category_groups.bulkPut(groupsChangedToPut);
+					hasDBChanges = true;
+					changedScopes.groups = true;
+				}
 			}
 			if (categoriesToPut.length > 0) {
 				if (shouldPruneOrphans) {
 					const incomingCatIds = new Set(categoriesToPut.map((c) => c.category_id));
-					const orphanedCatIds = (await db.categories.where("budget_id").equals(incomingId).toArray()).filter((c) => !incomingCatIds.has(c.category_id) && !pendingCatCreatedSet.has(c.category_id)).map((c) => c.category_id);
+					const orphanedCatIds = Array.from(existingCategoriesMap.values()).filter((c) => !incomingCatIds.has(c.category_id) && !pendingCatCreatedSet.has(c.category_id)).map((c) => c.category_id);
 					if (orphanedCatIds.length > 0) {
 						log$4.debug("ingest.purge_orphaned_categories", { count: orphanedCatIds.length });
 						await db.categories.bulkDelete(orphanedCatIds);
-						await db.monthly_budgets.where("category_id").anyOf(orphanedCatIds).filter((b) => !b.budget_id || b.budget_id === incomingId).delete();
+						for (const cid of orphanedCatIds) await db.monthly_budgets.where("[category_id+month]").between([cid, ""], [cid, "~"], true, true).filter((b) => !b.budget_id || b.budget_id === incomingId).delete();
+						hasDBChanges = true;
+						changedScopes.categories = true;
 						changedScopes.budgets = true;
 					}
 					if (shouldPruneOrphans && groupsToPut.length > 0 && this.pendingOrphanPruneBudgetId === incomingId) this.pendingOrphanPruneBudgetId = null;
 				}
-				await db.categories.bulkPut(categoriesToPut);
-				hasDBChanges = true;
-				changedScopes.categories = true;
+				if (categoriesChangedToPut.length > 0) {
+					await db.categories.bulkPut(categoriesChangedToPut);
+					hasDBChanges = true;
+					changedScopes.categories = true;
+				}
 			}
-			const unresolvedBudgetDiffByMonth = new SvelteMap();
+			const unresolvedBudgetDiffByMonth = /* @__PURE__ */ new Map();
 			const confirmedMcbKeys = /* @__PURE__ */ new Set();
 			if (!isStaleDeviceKnowledge) {
 				const budgetUpdatesMap = /* @__PURE__ */ new Map();
@@ -15280,14 +15471,11 @@ var EmberSyncManager = class {
 					else if (recentEdit !== null && recentEdit !== void 0) finalBudgeted = recentEdit;
 					else if (budgeted !== void 0) finalBudgeted = budgeted;
 					const staleBudgetDiff = budgeted !== void 0 && Math.abs(finalBudgeted - budgeted) > .005 ? roundToCent(finalBudgeted - budgeted) : 0;
-					if (Math.abs(staleBudgetDiff) > .005) unresolvedBudgetDiffByMonth.set(month, roundToCent((unresolvedBudgetDiffByMonth.get(month) || 0) + staleBudgetDiff));
-					const hasUnverifiedCalcOnlyWhilePending = budgeted === void 0 && !isUndoRedo && (pendingQueueItem !== void 0 || recentEdit !== null && source !== "native_write_ack");
-					let activity = existing ? existing.activity : 0;
-					if (calc) {
-						if (calc.activity !== void 0) activity = (calc.activity ?? 0) / 1e3;
-						else if (calc.cash_outflows !== void 0) activity = (calc.cash_outflows ?? 0) / 1e3;
-						else if (calc.cashOutflows !== void 0) activity = (calc.cashOutflows ?? 0) / 1e3;
+					if (Math.abs(staleBudgetDiff) > .005) {
+						shieldedCellCount++;
+						unresolvedBudgetDiffByMonth.set(month, roundToCent((unresolvedBudgetDiffByMonth.get(month) || 0) + staleBudgetDiff));
 					}
+					const hasUnverifiedCalcOnlyWhilePending = budgeted === void 0 && !isUndoRedo && (pendingQueueItem !== void 0 || recentEdit !== null && source !== "native_write_ack");
 					let cash_outflows = existing ? existing.cash_outflows ?? null : null;
 					if (calc) {
 						if (calc.cash_outflows !== void 0) cash_outflows = calc.cash_outflows !== null ? calc.cash_outflows / 1e3 : null;
@@ -15297,6 +15485,11 @@ var EmberSyncManager = class {
 					if (calc) {
 						if (calc.credit_outflows !== void 0) credit_outflows = calc.credit_outflows !== null ? calc.credit_outflows / 1e3 : null;
 						else if (calc.creditOutflows !== void 0) credit_outflows = calc.creditOutflows !== null ? calc.creditOutflows / 1e3 : null;
+					}
+					let activity = existing ? existing.activity : 0;
+					if (calc) {
+						if (calc.activity !== void 0) activity = (calc.activity ?? 0) / 1e3;
+						else if (calc.cash_outflows !== void 0 || calc.cashOutflows !== void 0 || calc.credit_outflows !== void 0 || calc.creditOutflows !== void 0) activity = roundToCent((cash_outflows ?? 0) + (credit_outflows ?? 0));
 					}
 					const totalStaleCatDelta = roundToCent(staleBudgetDiff + catRolloverDelta);
 					let balance = existing ? existing.balance : 0;
@@ -15342,25 +15535,35 @@ var EmberSyncManager = class {
 					let goal_snoozed_at = mcbSnoozedAt !== void 0 ? mcbSnoozedAt : calc && calc.goal_snoozed_at !== void 0 ? normalizeSnoozedAt(calc.goal_snoozed_at) : calc && calc.goalSnoozedAt !== void 0 ? normalizeSnoozedAt(calc.goalSnoozedAt) : existing ? existing.goal_snoozed_at : null;
 					const pendingSnooze = pendingSnoozeMap.get(`${catId}_${month}`);
 					if (!isUndoRedo && pendingSnooze !== void 0) goal_snoozed_at = pendingSnooze;
-					if (!existing || existing.budgeted !== finalBudgeted || existing.activity !== activity || existing.balance !== balance || existing.goal_under_funded !== goal_under_funded || existing.goal_overall_left !== goal_overall_left || existing.goal_percentage_complete !== goal_percentage_complete || existing.goal_target !== goal_target || existing.goal_overall_funded !== goal_overall_funded || existing.goal_snoozed_at !== goal_snoozed_at || existing.cash_outflows !== cash_outflows || existing.credit_outflows !== credit_outflows) budgetsToPut.push({
+					const cashOutflowsNorm = cash_outflows ?? null;
+					const creditOutflowsNorm = credit_outflows ?? null;
+					const goalUnderFundedNorm = goal_under_funded ?? null;
+					const goalOverallLeftNorm = goal_overall_left ?? null;
+					const goalPctNorm = goal_percentage_complete ?? null;
+					const goalTargetNorm = goal_target ?? null;
+					const goalOverallFundedNorm = goal_overall_funded ?? null;
+					const goalSnoozedNorm = goal_snoozed_at ?? null;
+					const canNormalizeOutflows = !existing || existing.cash_outflows != null || existing.credit_outflows != null || cashOutflowsNorm == null && creditOutflowsNorm == null;
+					if (!existing || existing.budget_id !== incomingId || (existing.budgeted ?? 0) !== finalBudgeted || (existing.activity ?? 0) !== activity || (existing.balance ?? 0) !== balance || !optNumEqual(existing.goal_under_funded, goalUnderFundedNorm) || !optNumEqual(existing.goal_overall_left, goalOverallLeftNorm) || !optNumEqual(existing.goal_percentage_complete, goalPctNorm) || !optNumEqual(existing.goal_target, goalTargetNorm) || !optNumEqual(existing.goal_overall_funded, goalOverallFundedNorm) || (existing.goal_snoozed_at ?? null) !== goalSnoozedNorm || (canNormalizeOutflows ? !optNumEqual(existing.cash_outflows, cashOutflowsNorm) || !optNumEqual(existing.credit_outflows, creditOutflowsNorm) : (existing.cash_outflows ?? null) !== cashOutflowsNorm || (existing.credit_outflows ?? null) !== creditOutflowsNorm)) budgetsToPut.push({
 						category_id: catId,
 						budget_id: incomingId,
 						month,
 						budgeted: finalBudgeted,
 						activity,
 						balance,
-						goal_under_funded,
-						goal_overall_left,
-						goal_percentage_complete,
-						goal_target,
-						goal_overall_funded,
-						goal_snoozed_at,
-						cash_outflows,
-						credit_outflows
+						goal_under_funded: goalUnderFundedNorm,
+						goal_overall_left: goalOverallLeftNorm,
+						goal_percentage_complete: goalPctNorm,
+						goal_target: goalTargetNorm,
+						goal_overall_funded: goalOverallFundedNorm,
+						goal_snoozed_at: goalSnoozedNorm,
+						cash_outflows: cashOutflowsNorm,
+						credit_outflows: creditOutflowsNorm
 					});
 				}
 				if (budgetsToPut.length > 0) {
-					for (let i = 0; i < budgetsToPut.length; i += 1e3) await db.monthly_budgets.bulkPut(budgetsToPut.slice(i, i + 1e3));
+					wroteBudgetsCount = budgetsToPut.length;
+					committedBudgetsDelta = budgetsToPut;
 					hasDBChanges = true;
 					changedScopes.budgets = true;
 				}
@@ -15409,6 +15612,7 @@ var EmberSyncManager = class {
 					if (!mb && !cal) continue;
 					const existing = existingMetadataMap.get(month);
 					const preserveFinancialMeta = Boolean(existing) && earliestUnconfirmedEditMonth !== null && month >= earliestUnconfirmedEditMonth;
+					if (preserveFinancialMeta) rtaPreservedMonths++;
 					let income = existing ? existing.income : 0;
 					if (mb && mb.income !== void 0) income = (mb.income ?? 0) / 1e3;
 					let to_be_budgeted = existing ? existing.to_be_budgeted : 0;
@@ -15434,7 +15638,7 @@ var EmberSyncManager = class {
 					let note = existing ? existing.note : null;
 					if (mb && mb.note !== void 0) note = mb.note || null;
 					if (!isUndoRedo && pendingMonthNoteMap.has(month)) note = pendingMonthNoteMap.get(month) ?? null;
-					if (!existing || existing.income !== income || existing.to_be_budgeted !== to_be_budgeted || existing.immediate_income !== immediate_income || existing.budgeted !== budgeted || existing.cash_outflows !== cash_outflows || existing.balance !== balance || existing.over_spent !== over_spent || existing.available_to_budget !== available_to_budget || existing.note !== note) metadataToPut.push({
+					if (!existing || existing.budget_id !== incomingId || existing.income !== income || existing.to_be_budgeted !== to_be_budgeted || existing.immediate_income !== immediate_income || existing.budgeted !== budgeted || existing.cash_outflows !== cash_outflows || existing.balance !== balance || existing.over_spent !== over_spent || existing.available_to_budget !== available_to_budget || (existing.note ?? null) !== (note ?? null)) metadataToPut.push({
 						id: `${incomingId}_${month}`,
 						budget_id: incomingId,
 						month,
@@ -15450,67 +15654,91 @@ var EmberSyncManager = class {
 					});
 				}
 				if (metadataToPut.length > 0) {
-					for (let i = 0; i < metadataToPut.length; i += 1e3) await db.monthly_metadata.bulkPut(metadataToPut.slice(i, i + 1e3));
+					committedMetadataDelta = metadataToPut;
 					hasDBChanges = true;
 					changedScopes.metadata = true;
 				}
 			}
-			if (txsToDelete.length > 0) {
-				await Promise.all([db.transactions.bulkDelete(txsToDelete), db.subtransactions.where("transaction_id").anyOf(txsToDelete).filter((st) => !st.budget_id || st.budget_id === incomingId).delete()]);
-				hasDBChanges = true;
-				changedScopes.transactions = true;
+			const finalWrites = [];
+			if (committedBudgetsDelta.length > 0) finalWrites.push((async () => {
+				for (let i = 0; i < committedBudgetsDelta.length; i += 1e3) await db.monthly_budgets.bulkPut(committedBudgetsDelta.slice(i, i + 1e3));
+			})());
+			if (committedMetadataDelta.length > 0) finalWrites.push((async () => {
+				for (let i = 0; i < committedMetadataDelta.length; i += 1e3) await db.monthly_metadata.bulkPut(committedMetadataDelta.slice(i, i + 1e3));
+			})());
+			if (txsToDelete.length > 0 || txsToPut.length > 0 || subTxsToDelete.length > 0 || subTxsToPut.length > 0 || convertedSchedTxIds.length > 0) {
+				if (txsToDelete.length > 0 || txsToPut.length > 0 || subTxsToDelete.length > 0 || subTxsToPut.length > 0 || convertedSchedTxIds.length > 0) {
+					hasDBChanges = true;
+					changedScopes.transactions = true;
+				}
+				finalWrites.push((async () => {
+					if (txsToDelete.length > 0) await Promise.all([db.transactions.bulkDelete(txsToDelete), db.subtransactions.where("transaction_id").anyOf(txsToDelete).filter((st) => !st.budget_id || st.budget_id === incomingId).delete()]);
+					if (txsToPut.length > 0) for (let i = 0; i < txsToPut.length; i += 1e3) await db.transactions.bulkPut(txsToPut.slice(i, i + 1e3));
+					if (subTxsToDelete.length > 0) await db.subtransactions.bulkDelete(subTxsToDelete);
+					if (subTxsToPut.length > 0) for (let i = 0; i < subTxsToPut.length; i += 1e3) await db.subtransactions.bulkPut(subTxsToPut.slice(i, i + 1e3));
+					if (convertedSchedTxIds.length > 0) await Promise.all([db.transactions.bulkDelete(convertedSchedTxIds), db.subtransactions.where("transaction_id").anyOf(convertedSchedTxIds).delete()]);
+				})());
 			}
-			if (txsToPut.length > 0) {
-				for (let i = 0; i < txsToPut.length; i += 1e3) await db.transactions.bulkPut(txsToPut.slice(i, i + 1e3));
-				hasDBChanges = true;
-				changedScopes.transactions = true;
-			}
-			if (subTxsToDelete.length > 0) {
-				await db.subtransactions.bulkDelete(subTxsToDelete);
-				hasDBChanges = true;
-				changedScopes.transactions = true;
-			}
-			if (subTxsToPut.length > 0) {
-				for (let i = 0; i < subTxsToPut.length; i += 1e3) await db.subtransactions.bulkPut(subTxsToPut.slice(i, i + 1e3));
-				hasDBChanges = true;
-				changedScopes.transactions = true;
-			}
-			if (schedTxsToDelete.length > 0) {
-				await Promise.all([db.scheduled_transactions.bulkDelete(schedTxsToDelete), db.scheduled_subtransactions.where("transaction_id").anyOf(schedTxsToDelete).delete()]);
+			if (schedTxsToDelete.length > 0 || schedTxsToPut.length > 0 || schedSubTxsToDelete.length > 0 || schedSubTxsToPut.length > 0) {
 				hasDBChanges = true;
 				changedScopes.scheduled = true;
+				finalWrites.push((async () => {
+					if (schedTxsToDelete.length > 0) await Promise.all([db.scheduled_transactions.bulkDelete(schedTxsToDelete), db.scheduled_subtransactions.where("transaction_id").anyOf(schedTxsToDelete).delete()]);
+					if (schedTxsToPut.length > 0) await db.scheduled_transactions.bulkPut(schedTxsToPut);
+					if (schedSubTxsToDelete.length > 0) await db.scheduled_subtransactions.bulkDelete(schedSubTxsToDelete);
+					if (schedSubTxsToPut.length > 0) await db.scheduled_subtransactions.bulkPut(schedSubTxsToPut);
+				})());
 			}
-			if (schedTxsToPut.length > 0) {
-				await db.scheduled_transactions.bulkPut(schedTxsToPut);
-				hasDBChanges = true;
-				changedScopes.scheduled = true;
+			if (finalWrites.length > 0) await Promise.all(finalWrites);
+		});
+		const dbTxMs = performance.now() - dbTxStart;
+		const preTxMs = Math.max(0, dbTxStart - ingestStart);
+		if (shieldedCellCount > 0) telemetryService.record({
+			world: "content",
+			kind: "event",
+			scope: "emberSync",
+			name: "sync.shield_recent_edit",
+			meta: {
+				source: String(source || "unknown"),
+				shieldedCells: shieldedCellCount
 			}
-			if (convertedSchedTxIds.length > 0) {
-				await Promise.all([db.transactions.bulkDelete(convertedSchedTxIds), db.subtransactions.where("transaction_id").anyOf(convertedSchedTxIds).delete()]);
-				hasDBChanges = true;
-				changedScopes.transactions = true;
-			}
-			if (schedSubTxsToDelete.length > 0) {
-				await db.scheduled_subtransactions.bulkDelete(schedSubTxsToDelete);
-				hasDBChanges = true;
-				changedScopes.scheduled = true;
-			}
-			if (schedSubTxsToPut.length > 0) {
-				await db.scheduled_subtransactions.bulkPut(schedSubTxsToPut);
-				hasDBChanges = true;
-				changedScopes.scheduled = true;
+		});
+		if (rtaPreservedMonths > 0) telemetryService.record({
+			world: "content",
+			kind: "event",
+			scope: "emberSync",
+			name: "sync.shield_rta_preserved",
+			meta: {
+				source: String(source || "unknown"),
+				preservedMonths: rtaPreservedMonths
 			}
 		});
 		if (hasDBChanges) {
 			log$4.debug("ingest.db_transaction_complete", { syncType });
-			if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("ynab-db-mutated", { detail: {
-				scopes: changedScopes,
-				immediate: source === "native_write_ack" || isUndoRedoSource
-			} }));
+			if (typeof window !== "undefined") {
+				const canEmitDeltaPatch = isDelta && !isBudgetSwitch && !isFullSnapshot && !changedScopes.groups && !changedScopes.categories && !changedScopes.scheduled && txsToDelete.length === 0 && subTxsToPut.length === 0 && subTxsToDelete.length === 0 && convertedSchedTxIds.length === 0 && txsToPut.length <= 20 && committedBudgetsDelta.length <= 200 && committedMetadataDelta.length <= 36 && (committedBudgetsDelta.length > 0 || committedMetadataDelta.length > 0 || txsToPut.length > 0);
+				window.dispatchEvent(new CustomEvent("ynab-db-mutated", { detail: {
+					scopes: changedScopes,
+					immediate: source === "native_write_ack" || isUndoRedoSource,
+					...canEmitDeltaPatch ? { delta: {
+						budgetId: incomingId,
+						budgetsPut: committedBudgetsDelta,
+						metadataPut: committedMetadataDelta,
+						txsPut: txsToPut
+					} } : {}
+				} }));
+			}
 		} else log$4.debug("ingest.db_transaction_no_changes", { syncType });
 		const ingestMs = performance.now() - ingestStart;
 		const scaleMeta = {
 			syncType: String(syncType),
+			source: String(source || "unknown"),
+			txMs: Math.round(dbTxMs * 10) / 10,
+			queueWaitMs: Math.round(queueWaitMs * 10) / 10,
+			preTxMs: Math.round(preTxMs * 10) / 10,
+			txWaitMs: Math.round(dbTxWaitMs * 10) / 10,
+			wroteBudgets: wroteBudgetsCount,
+			wroteTxs: txsToPut.length,
 			cats: bucketCount(subcategories.length || budgetRepository.categories.length, [50, 150]),
 			txns: bucketCount(transactions.length, [1e3, 1e4]),
 			months: bucketCount(budgetRepository.allMonths.length, [12, 36])
@@ -15545,7 +15773,7 @@ function monthOffsetFrom(monthStr, currentMonthStr) {
 	return (y1 - y2) * 12 + (m1 - m2);
 }
 function checkBudgetInvariants(params) {
-	const { budgetId, currentMonthStr, activeCutoff, categories, budgets, metadataList, budgetedTotals } = params;
+	const { budgetId, currentMonthStr, activeCutoff, categories, budgets, metadataList, budgetedTotals, ignoredCategoryIds } = params;
 	const budgetFields = [
 		"budgeted",
 		"activity",
@@ -15595,10 +15823,11 @@ function checkBudgetInvariants(params) {
 	for (const cat of categories) knownCatIds.add(cat.category_id);
 	const orphanCatIds = /* @__PURE__ */ new Set();
 	for (const b of budgets) {
-		if (knownCatIds.has(b.category_id)) continue;
+		if (knownCatIds.has(b.category_id) || ignoredCategoryIds?.has(b.category_id)) continue;
 		if (Math.abs(b.budgeted || 0) > .005 || Math.abs(b.activity || 0) > .005 || Math.abs(b.balance || 0) > .005) orphanCatIds.add(b.category_id);
 	}
 	if (orphanCatIds.size > 0) reportOnce(`orphan:${budgetId}`, "invariant.orphan_category_budgets", { orphanCats: bucketCount(orphanCatIds.size, [
+		0,
 		1,
 		5,
 		20
@@ -16074,6 +16303,9 @@ var BudgetRepository = class {
 	_loadedHistoricalMonths = /* @__PURE__ */ new Set();
 	_loadedActiveCutoff = null;
 	_loadedBudgetId = null;
+	_historicalBudgetsCache = [];
+	_historicalBudgetedTotals = {};
+	_historicalOverspendingTotals = {};
 	clearInMemoryState() {
 		if (this._refreshTimeout) {
 			clearTimeout(this._refreshTimeout);
@@ -16088,6 +16320,9 @@ var BudgetRepository = class {
 		this._loadedHistoricalMonths.clear();
 		this._loadedActiveCutoff = null;
 		this._loadedBudgetId = null;
+		this._historicalBudgetsCache = [];
+		this._historicalBudgetedTotals = {};
+		this._historicalOverspendingTotals = {};
 		this._pendingRefreshAgain = false;
 		this._pendingRefreshScopes = { full: true };
 		this._categories = [];
@@ -16114,6 +16349,7 @@ var BudgetRepository = class {
 				log$2.debug("repository.db_mutated_event");
 				this._dbVersion++;
 				const detail = e.detail;
+				if (detail?.delta && this.applyCommittedDelta(detail.delta)) return;
 				if (detail?.scopes) {
 					const s = detail.scopes;
 					if (!this._pendingRefreshScopes.full) {
@@ -16128,6 +16364,153 @@ var BudgetRepository = class {
 				this.scheduleRefresh(detail?.immediate ? 10 : 60);
 			});
 		}
+	}
+	applyCommittedDelta(delta) {
+		if (!delta || !delta.budgetId) return false;
+		if (this._loading || this._isRefreshing || this._refreshTimeout !== null || !this._loadedBudgetId || delta.budgetId !== this._loadedBudgetId || !this._loadedActiveCutoff) return false;
+		const activeCutoff = this._loadedActiveCutoff;
+		const budgetsPutByKey = /* @__PURE__ */ new Map();
+		for (const b of delta.budgetsPut) budgetsPutByKey.set(`${b.category_id}_${b.month}`, b);
+		for (const qi of this._syncQueue) {
+			if (qi.budget_id && qi.budget_id !== delta.budgetId) continue;
+			if (qi.status !== "pending" && qi.status !== "syncing") continue;
+			if (!isBudgetAssignmentItem(qi)) return false;
+			if (qi.budgeted !== void 0 && qi.category_id && qi.month) {
+				const putRow = budgetsPutByKey.get(`${qi.category_id}_${qi.month}`);
+				if (putRow) {
+					if (Math.abs(putRow.budgeted - qi.budgeted) > .005) return false;
+				} else if (delta.metadataPut.some((m) => m.month >= qi.month)) return false;
+			}
+		}
+		for (const edit of emberSync.getActiveRecentEdits(delta.budgetId)) {
+			const putRow = budgetsPutByKey.get(`${edit.categoryId}_${edit.month}`);
+			if (putRow) {
+				if (Math.abs(putRow.budgeted - edit.budgeted) > .005) return false;
+			} else if (delta.metadataPut.some((m) => m.month >= edit.month)) return false;
+		}
+		const txsPut = delta.txsPut ?? [];
+		for (const t of txsPut) if (!t.deleted && !t.is_pending && t.source !== "matched_pending" && t.source !== "matched_import" && !t.category_id && !t.transfer_account_id) return false;
+		const patchStart = performance.now();
+		let touchedHorizonMonth = null;
+		let minTouchedMonth = null;
+		let nextBudgets = this._monthlyBudgets;
+		let nextBudgetedTotals = this._monthlyBudgetedTotals;
+		let nextOverspendingTotals = this._monthlyOverspendingTotals;
+		if (delta.budgetsPut.length > 0) {
+			nextBudgets = [...this._monthlyBudgets];
+			nextBudgetedTotals = { ...this._monthlyBudgetedTotals };
+			nextOverspendingTotals = { ...this._monthlyOverspendingTotals };
+			const budgetIdxByKey = /* @__PURE__ */ new Map();
+			for (let i = 0; i < nextBudgets.length; i++) {
+				const b = nextBudgets[i];
+				budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+			}
+			let histIdxByKey = null;
+			for (const row of delta.budgetsPut) {
+				if (!minTouchedMonth || row.month < minTouchedMonth) minTouchedMonth = row.month;
+				if (!touchedHorizonMonth || row.month > touchedHorizonMonth) touchedHorizonMonth = row.month;
+				const key = `${row.category_id}_${row.month}`;
+				const existingIdx = budgetIdxByKey.get(key);
+				const prev = existingIdx !== void 0 ? nextBudgets[existingIdx] : void 0;
+				const isLoadedHistorical = row.month < activeCutoff && (this._hasHydratedHistoryForBudget === delta.budgetId || this._loadedHistoricalMonths.has(row.month) || existingIdx !== void 0);
+				if (row.month < activeCutoff && !isLoadedHistorical) continue;
+				if (existingIdx !== void 0) nextBudgets[existingIdx] = row;
+				else {
+					budgetIdxByKey.set(key, nextBudgets.length);
+					nextBudgets.push(row);
+				}
+				const oldBudgeted = prev ? prev.budgeted : 0;
+				const budgetDiff = roundToCent(row.budgeted - oldBudgeted);
+				if (Math.abs(budgetDiff) > 1e-4) nextBudgetedTotals[row.month] = roundToCent((nextBudgetedTotals[row.month] || 0) + budgetDiff);
+				const oldOver = prev && prev.balance < -.005 ? Math.abs(prev.balance) : 0;
+				const overDiff = roundToCent((row.balance < -.005 ? Math.abs(row.balance) : 0) - oldOver);
+				if (Math.abs(overDiff) > 1e-4) nextOverspendingTotals[row.month] = Math.max(0, roundToCent((nextOverspendingTotals[row.month] || 0) + overDiff));
+				if (row.month < activeCutoff) {
+					if (!histIdxByKey) {
+						this._historicalBudgetsCache = [...this._historicalBudgetsCache];
+						histIdxByKey = /* @__PURE__ */ new Map();
+						for (let i = 0; i < this._historicalBudgetsCache.length; i++) {
+							const hb = this._historicalBudgetsCache[i];
+							histIdxByKey.set(`${hb.category_id}_${hb.month}`, i);
+						}
+					}
+					const hIdx = histIdxByKey.get(key);
+					if (hIdx !== void 0) this._historicalBudgetsCache[hIdx] = row;
+					else {
+						histIdxByKey.set(key, this._historicalBudgetsCache.length);
+						this._historicalBudgetsCache.push(row);
+					}
+					if (Math.abs(budgetDiff) > 1e-4) this._historicalBudgetedTotals[row.month] = roundToCent((this._historicalBudgetedTotals[row.month] || 0) + budgetDiff);
+					if (Math.abs(overDiff) > 1e-4) this._historicalOverspendingTotals[row.month] = Math.max(0, roundToCent((this._historicalOverspendingTotals[row.month] || 0) + overDiff));
+				}
+			}
+		}
+		let nextMetadata = this._monthlyMetadataList;
+		if (delta.metadataPut.length > 0) {
+			nextMetadata = [...this._monthlyMetadataList];
+			const metaIdxByMonth = /* @__PURE__ */ new Map();
+			for (let i = 0; i < nextMetadata.length; i++) metaIdxByMonth.set(nextMetadata[i].month, i);
+			for (const meta of delta.metadataPut) {
+				if (!minTouchedMonth || meta.month < minTouchedMonth) minTouchedMonth = meta.month;
+				if (!touchedHorizonMonth || meta.month > touchedHorizonMonth) touchedHorizonMonth = meta.month;
+				const idx = metaIdxByMonth.get(meta.month);
+				if (idx !== void 0) nextMetadata[idx] = meta;
+				else {
+					metaIdxByMonth.set(meta.month, nextMetadata.length);
+					nextMetadata.push(meta);
+				}
+			}
+		}
+		let nextUncat = this._uncategorizedTransactions;
+		let uncatChanged = false;
+		let addedActivityKeys = null;
+		if (txsPut.length > 0) {
+			const txPutById = new Map(txsPut.map((t) => [t.id, t]));
+			if (this._uncategorizedTransactions.length > 0) {
+				const filteredUncat = [];
+				for (const u of this._uncategorizedTransactions) if (txPutById.has(u.id)) {
+					uncatChanged = true;
+					if (u.amount < 0 && u.date) {
+						const uMonth = u.date.slice(0, 7) + "-01";
+						if (nextOverspendingTotals === this._monthlyOverspendingTotals) nextOverspendingTotals = { ...this._monthlyOverspendingTotals };
+						nextOverspendingTotals[uMonth] = Math.max(0, roundToCent((nextOverspendingTotals[uMonth] || 0) - Math.abs(u.amount)));
+					}
+				} else filteredUncat.push(u);
+				if (uncatChanged) nextUncat = filteredUncat;
+			}
+			for (const t of txsPut) if (!t.deleted && !t.is_pending && t.source !== "matched_pending" && t.source !== "matched_import" && t.category_id && t.date) {
+				const aKey = `${t.category_id}_${t.date.slice(0, 7) + "-01"}`;
+				if (!this._activityHasTransactions.has(aKey)) {
+					if (!addedActivityKeys) addedActivityKeys = [];
+					addedActivityKeys.push(aKey);
+				}
+			}
+		}
+		if (this._allMonths.length === 0 && minTouchedMonth && touchedHorizonMonth) this._allMonths = generateContinuousMonths(minTouchedMonth, adjustMonthStr(touchedHorizonMonth, 6));
+		else if (this._allMonths.length > 0 && (minTouchedMonth || touchedHorizonMonth)) {
+			const curStart = this._allMonths[0];
+			const curEnd = this._allMonths[this._allMonths.length - 1];
+			const nextStart = minTouchedMonth && minTouchedMonth < curStart ? minTouchedMonth : curStart;
+			const neededEnd = touchedHorizonMonth ? adjustMonthStr(touchedHorizonMonth, 6) : curEnd;
+			const nextEnd = neededEnd > curEnd ? neededEnd : curEnd;
+			if (nextStart !== curStart || nextEnd !== curEnd) this._allMonths = generateContinuousMonths(nextStart, nextEnd);
+		}
+		if (nextBudgets !== this._monthlyBudgets) this._monthlyBudgets = nextBudgets;
+		if (nextBudgetedTotals !== this._monthlyBudgetedTotals) this._monthlyBudgetedTotals = nextBudgetedTotals;
+		if (nextOverspendingTotals !== this._monthlyOverspendingTotals) this._monthlyOverspendingTotals = nextOverspendingTotals;
+		if (nextMetadata !== this._monthlyMetadataList) this._monthlyMetadataList = nextMetadata;
+		if (uncatChanged) this._uncategorizedTransactions = nextUncat;
+		if (addedActivityKeys && addedActivityKeys.length > 0) {
+			const nextSet = new SvelteSet(this._activityHasTransactions);
+			for (const k of addedActivityKeys) nextSet.add(k);
+			this._activityHasTransactions = nextSet;
+		}
+		log$2.metric("perf.delta_patch_ms", performance.now() - patchStart, {
+			budgetsPut: delta.budgetsPut.length,
+			metadataPut: delta.metadataPut.length,
+			txsPut: txsPut.length
+		});
+		return true;
 	}
 	scheduleRefresh(delayMs = 60) {
 		if (this._refreshTimeout) clearTimeout(this._refreshTimeout);
@@ -16172,18 +16555,35 @@ var BudgetRepository = class {
 			const isFullRefresh = !Boolean(scopes.full || scopes.categories || scopes.groups || scopes.budgets || scopes.metadata || scopes.transactions || scopes.scheduled) || Boolean(scopes.full) || isInitialLoad || this._loadedBudgetId !== activeBudgetId || this._loadedActiveCutoff !== activeCutoff;
 			const needCats = isFullRefresh || Boolean(scopes.categories);
 			const needGroups = isFullRefresh || Boolean(scopes.groups);
+			const needBudgets = isFullRefresh || Boolean(scopes.budgets);
+			const needMetadata = isFullRefresh || Boolean(scopes.metadata);
 			const needTxRefresh = isFullRefresh || Boolean(scopes.transactions);
 			const needSchedRefresh = isFullRefresh || Boolean(scopes.scheduled);
-			const [rawCats, rawGroups, rawBudgets, rawMetadata, rawQueue, schedTxs, schedSubtxs, activeWindowTxs] = await Promise.all([
+			if (this._loadedBudgetId !== activeBudgetId) {
+				this._historicalBudgetsCache = [];
+				this._historicalBudgetedTotals = {};
+				this._historicalOverspendingTotals = {};
+			}
+			const idbStart = performance.now();
+			const readTables = [db.sync_queue];
+			if (needCats) readTables.push(db.categories);
+			if (needGroups) readTables.push(db.category_groups);
+			if (needBudgets) readTables.push(db.monthly_budgets);
+			if (needMetadata) readTables.push(db.monthly_metadata);
+			if (needSchedRefresh) readTables.push(db.scheduled_transactions, db.scheduled_subtransactions);
+			if (needTxRefresh) readTables.push(db.transactions, db.subtransactions);
+			const [rawCats, rawGroups, rawBudgets, rawMetadata, allQueueRows, schedTxs, schedSubtxs, activeWindowTxs, allBudgetSubtxs] = await db.transaction("r", readTables, async () => Promise.all([
 				needCats ? db.categories.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._categories),
 				needGroups ? db.category_groups.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._groups),
-				db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray(),
-				db.monthly_metadata.where("budget_id").equals(activeBudgetId).toArray(),
-				db.sync_queue.filter((item) => !item.budget_id || item.budget_id === activeBudgetId).toArray(),
+				needBudgets ? db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve(this._monthlyBudgets.filter((b) => b.month >= activeCutoff).map((b) => ({ ...b }))),
+				needMetadata ? db.monthly_metadata.where("[budget_id+month]").between([activeBudgetId, ""], [activeBudgetId, "~"], true, true).toArray() : Promise.resolve(this._monthlyMetadataList.map((m) => ({ ...m }))),
+				db.sync_queue.toArray(),
 				needSchedRefresh ? db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
 				needSchedRefresh ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
-				needTxRefresh ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve([])
-			]);
+				needTxRefresh ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve([]),
+				needTxRefresh ? db.subtransactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([])
+			]));
+			const rawQueue = allQueueRows.filter((item) => !item.budget_id || item.budget_id === activeBudgetId);
 			const currentActiveBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 			if (currentActiveBudgetId && currentActiveBudgetId !== activeBudgetId) return;
 			const activeParentIdSet = /* @__PURE__ */ new Set();
@@ -16196,20 +16596,11 @@ var BudgetRepository = class {
 					if (t.matched_transaction_id.includes("_")) activeParentIdSet.add(t.matched_transaction_id.split("_")[0]);
 				}
 			}
-			const activeParentIds = Array.from(activeParentIdSet);
 			const activeWindowSubtxs = [];
-			if (needTxRefresh && activeParentIds.length > 0) {
-				const SUBTX_CHUNK_SIZE = 2e3;
-				const subtxChunks = [];
-				for (let i = 0; i < activeParentIds.length; i += SUBTX_CHUNK_SIZE) {
-					const chunk = activeParentIds.slice(i, i + SUBTX_CHUNK_SIZE);
-					subtxChunks.push(db.subtransactions.where("transaction_id").anyOf(chunk).filter((st) => !st.deleted && (!st.budget_id || st.budget_id === activeBudgetId)).toArray());
-				}
-				const subtxResults = await Promise.all(subtxChunks);
-				for (const batch of subtxResults) for (const st of batch) activeWindowSubtxs.push(st);
-				const postSubtxBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
-				if (postSubtxBudgetId && postSubtxBudgetId !== activeBudgetId) return;
+			if (needTxRefresh && activeParentIdSet.size > 0) {
+				for (const st of allBudgetSubtxs) if (!st.deleted && (!st.budget_id || st.budget_id === activeBudgetId) && activeParentIdSet.has(st.transaction_id)) activeWindowSubtxs.push(st);
 			}
+			const idbMs = performance.now() - idbStart;
 			const cats = needCats ? rawCats : [...rawCats];
 			const groups = needGroups ? rawGroups : [...rawGroups];
 			const allBudgets = rawBudgets;
@@ -16229,7 +16620,7 @@ var BudgetRepository = class {
 			});
 			const activeRecentEdits = emberSync.getActiveRecentEdits(activeBudgetId);
 			const activeQueueItems = queue.filter((item) => item.status === "pending" || item.status === "syncing").sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-			const uniqueMonthSet = new SvelteSet();
+			const uniqueMonthSet = /* @__PURE__ */ new Set();
 			for (let i = 0; i < metadataList.length; i++) uniqueMonthSet.add(metadataList[i].month);
 			for (let i = 0; i < allBudgets.length; i++) uniqueMonthSet.add(allBudgets[i].month);
 			for (const edit of activeRecentEdits) if (edit.month) uniqueMonthSet.add(edit.month);
@@ -16246,11 +16637,11 @@ var BudgetRepository = class {
 			const syntheticFutureRollovers = synthesizeFutureRolloverBudgets(allBudgets, computedAllMonths, currentMonthStr, activeBudgetId, activeCategoryIds);
 			if (syntheticFutureRollovers.length > 0) allBudgets.push(...syntheticFutureRollovers);
 			if (activeQueueItems.length > 0 || activeRecentEdits.length > 0) {
-				const catsById = new SvelteMap(cats.map((c) => [c.category_id, c]));
-				const groupsById = new SvelteMap(groups.map((g) => [g.group_id, g]));
-				const budgetsByKey = new SvelteMap(allBudgets.map((b) => [`${b.category_id}_${b.month}`, b]));
-				const metaByMonth = new SvelteMap(metadataList.map((m) => [m.month, m]));
-				const expectedBudgetEdits = new SvelteMap();
+				const catsById = new Map(cats.map((c) => [c.category_id, c]));
+				const groupsById = new Map(groups.map((g) => [g.group_id, g]));
+				const budgetsByKey = new Map(allBudgets.map((b) => [`${b.category_id}_${b.month}`, b]));
+				const metaByMonth = new Map(metadataList.map((m) => [m.month, m]));
+				const expectedBudgetEdits = /* @__PURE__ */ new Map();
 				for (const edit of activeRecentEdits) expectedBudgetEdits.set(`${edit.categoryId}_${edit.month}`, edit);
 				for (const item of activeQueueItems) {
 					const op = item.operation_type;
@@ -16525,12 +16916,9 @@ var BudgetRepository = class {
 				}
 				computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
 			}
-			const existingHistorical = this._monthlyBudgets.filter((b) => b.month < activeCutoff && (!b.budget_id || b.budget_id === activeBudgetId));
-			const combinedBudgets = existingHistorical.length > 0 ? [...existingHistorical, ...allBudgets] : allBudgets;
-			for (const hb of existingHistorical) {
-				budgetedTotals[hb.month] = roundToCent((budgetedTotals[hb.month] || 0) + hb.budgeted);
-				if (hb.balance < -.005) overspendingTotals[hb.month] = roundToCent((overspendingTotals[hb.month] || 0) + Math.abs(hb.balance));
-			}
+			const combinedBudgets = this._historicalBudgetsCache.length > 0 ? [...this._historicalBudgetsCache, ...allBudgets] : allBudgets;
+			for (const [m, total] of Object.entries(this._historicalBudgetedTotals)) budgetedTotals[m] = roundToCent((budgetedTotals[m] || 0) + total);
+			for (const [m, total] of Object.entries(this._historicalOverspendingTotals)) overspendingTotals[m] = roundToCent((overspendingTotals[m] || 0) + total);
 			const postAwaitBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 			if (postAwaitBudgetId && postAwaitBudgetId !== activeBudgetId) return;
 			if (this._loadedBudgetId !== activeBudgetId) {
@@ -16544,7 +16932,7 @@ var BudgetRepository = class {
 			this._monthlyBudgetedTotals = budgetedTotals;
 			this._monthlyOverspendingTotals = overspendingTotals;
 			if (computedAllMonths.length !== this._allMonths.length || computedAllMonths[0] !== this._allMonths[0] || computedAllMonths[computedAllMonths.length - 1] !== this._allMonths[this._allMonths.length - 1]) this._allMonths = computedAllMonths;
-			this._monthlyMetadataList = metadataList;
+			if (needMetadata || activeQueueItems.length > 0 || activeRecentEdits.length > 0) this._monthlyMetadataList = metadataList;
 			this._syncQueue = queue;
 			if (needSchedRefresh) this._scheduledTransactions = computedScheduledTransactions;
 			if (needTxRefresh) {
@@ -16559,10 +16947,17 @@ var BudgetRepository = class {
 				}, 2e3);
 			}
 			const refreshMs = performance.now() - refreshStart;
-			if (isInitialLoad || refreshMs >= 50) log$2.metric("perf.refresh_from_db_ms", refreshMs, {
+			if (isInitialLoad || refreshMs >= 20) log$2.metric("perf.refresh_from_db_ms", refreshMs, {
 				initial: isInitialLoad,
+				scoped: !(needCats && needGroups && needBudgets && needMetadata && needTxRefresh && needSchedRefresh),
+				budgetsRefresh: needBudgets,
+				budgetRows: allBudgets.length,
+				txRefresh: needTxRefresh,
+				schedRefresh: needSchedRefresh,
+				idbMs: Math.round(idbMs * 10) / 10,
 				cats: bucketCount(cats.length, [50, 150]),
-				months: bucketCount(computedAllMonths.length, [12, 36])
+				months: bucketCount(computedAllMonths.length, [12, 36]),
+				txns: bucketCount(activeWindowTxs.length, [500, 2500])
 			});
 			if (this.isEmberSyncMode && emberSync.isInitialBackfillComplete && activeQueueItems.length === 0 && activeRecentEdits.length === 0 && cats.length > 0 && allBudgets.length > 0) checkBudgetInvariants({
 				budgetId: activeBudgetId,
@@ -16571,7 +16966,8 @@ var BudgetRepository = class {
 				categories: cats,
 				budgets: allBudgets,
 				metadataList,
-				budgetedTotals
+				budgetedTotals,
+				ignoredCategoryIds: emberSync.getExcludedSystemCategoryIds(activeBudgetId)
 			});
 		} catch (err) {
 			log$2.error("repository.refresh_failed", err);
@@ -16636,7 +17032,7 @@ var BudgetRepository = class {
 		if (updates.length === 0) return;
 		const activeBudgetId = emberSync.activeBudgetId || "";
 		const budgetsList = [...this._monthlyBudgets];
-		const budgetsMap = new SvelteMap();
+		const budgetsMap = /* @__PURE__ */ new Map();
 		const budgetsIdxMap = /* @__PURE__ */ new Map();
 		for (let i = 0; i < budgetsList.length; i++) {
 			const b = budgetsList[i];
@@ -16645,7 +17041,7 @@ var BudgetRepository = class {
 			budgetsIdxMap.set(key, i);
 		}
 		const metadataList = [...this._monthlyMetadataList];
-		const metadataByMonth = new SvelteMap();
+		const metadataByMonth = /* @__PURE__ */ new Map();
 		const metadataIdxMap = /* @__PURE__ */ new Map();
 		for (let i = 0; i < metadataList.length; i++) {
 			const meta = metadataList[i];
@@ -16888,7 +17284,16 @@ var BudgetRepository = class {
 				return;
 			}
 			const existingKeySet = new Set(this._monthlyBudgets.map((b) => `${b.category_id}_${b.month}`));
+			const existingHistKeySet = new Set(this._historicalBudgetsCache.map((b) => `${b.category_id}_${b.month}`));
 			const missingHistorical = historicalBudgets.filter((b) => !existingKeySet.has(`${b.category_id}_${b.month}`));
+			const newHistCacheItems = historicalBudgets.filter((b) => !existingHistKeySet.has(`${b.category_id}_${b.month}`));
+			if (newHistCacheItems.length > 0) {
+				this._historicalBudgetsCache = [...this._historicalBudgetsCache, ...newHistCacheItems];
+				for (const b of newHistCacheItems) {
+					this._historicalBudgetedTotals[b.month] = roundToCent((this._historicalBudgetedTotals[b.month] || 0) + b.budgeted);
+					if (b.balance < -.005) this._historicalOverspendingTotals[b.month] = roundToCent((this._historicalOverspendingTotals[b.month] || 0) + Math.abs(b.balance));
+				}
+			}
 			if (missingHistorical.length > 0) {
 				const newBudgetedTotals = { ...this._monthlyBudgetedTotals };
 				const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
@@ -16922,9 +17327,27 @@ var BudgetRepository = class {
 			const monthBudgets = await db.monthly_budgets.where("[budget_id+month]").equals([activeBudgetId, month]).toArray();
 			const postAwaitBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 			if (postAwaitBudgetId && postAwaitBudgetId !== activeBudgetId) return;
+			if (this._loadedBudgetId !== activeBudgetId) {
+				this._loadedHistoricalMonths.clear();
+				this._historicalBudgetsCache = [];
+				this._historicalBudgetedTotals = {};
+				this._historicalOverspendingTotals = {};
+				this._loadedBudgetId = activeBudgetId;
+			}
 			if (monthBudgets.length > 0) {
 				const existingKeySet = new Set(this._monthlyBudgets.map((b) => `${b.category_id}_${b.month}`));
+				const existingHistKeySet = new Set(this._historicalBudgetsCache.map((b) => `${b.category_id}_${b.month}`));
 				const missing = monthBudgets.filter((b) => !existingKeySet.has(`${b.category_id}_${b.month}`));
+				if (this._loadedActiveCutoff && month < this._loadedActiveCutoff) {
+					const newHistItems = monthBudgets.filter((b) => !existingHistKeySet.has(`${b.category_id}_${b.month}`));
+					if (newHistItems.length > 0) {
+						this._historicalBudgetsCache = [...this._historicalBudgetsCache, ...newHistItems];
+						for (const b of newHistItems) {
+							this._historicalBudgetedTotals[b.month] = roundToCent((this._historicalBudgetedTotals[b.month] || 0) + b.budgeted);
+							if (b.balance < -.005) this._historicalOverspendingTotals[b.month] = roundToCent((this._historicalOverspendingTotals[b.month] || 0) + Math.abs(b.balance));
+						}
+					}
+				}
 				if (missing.length > 0) {
 					const newBudgetedTotals = { ...this._monthlyBudgetedTotals };
 					const newOverspendingTotals = { ...this._monthlyOverspendingTotals };
@@ -16936,10 +17359,6 @@ var BudgetRepository = class {
 					this._monthlyBudgetedTotals = newBudgetedTotals;
 					this._monthlyOverspendingTotals = newOverspendingTotals;
 				}
-			}
-			if (this._loadedBudgetId !== activeBudgetId) {
-				this._loadedHistoricalMonths.clear();
-				this._loadedBudgetId = activeBudgetId;
 			}
 			this._loadedHistoricalMonths.add(month);
 			const ensureMs = performance.now() - ensureStart;
@@ -17297,23 +17716,37 @@ var syncManager = new class SyncManager {
 		const persistStart = performance.now();
 		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
 		const uniqueCategoryIds = [...new Set(sortedUpdates.map((u) => u.categoryId))];
+		const minEditMonth = sortedUpdates[0].month;
+		const prevOfMin = getPreviousMonthStr(minEditMonth);
+		let txWaitMs = 0;
+		let dirtyBudgetsCount = 0;
+		let dirtyMetasCount = 0;
+		let remainingQueueItems = [];
 		await db.transaction("rw", [
 			db.monthly_budgets,
 			db.monthly_metadata,
 			db.sync_queue
 		], async () => {
-			const existingMetaList = currentBudgetId ? await db.monthly_metadata.where("budget_id").equals(currentBudgetId).toArray() : await db.monthly_metadata.toArray();
-			const metaByMonth = new SvelteMap();
+			txWaitMs = Math.round((performance.now() - persistStart) * 10) / 10;
+			const [existingMetaList, categoryBudgetRows] = await Promise.all([currentBudgetId ? db.monthly_metadata.where("[budget_id+month]").between([currentBudgetId, minEditMonth], [currentBudgetId, "9999-12-31"]).toArray() : db.monthly_metadata.filter((m) => m.month >= minEditMonth).toArray(), Promise.all(uniqueCategoryIds.map((catId) => db.monthly_budgets.where("[category_id+month]").between([catId, prevOfMin], [catId, "9999-12-31"]).toArray()))]);
+			const metaByMonth = /* @__PURE__ */ new Map();
 			for (const meta of existingMetaList) metaByMonth.set(meta.month, meta);
-			const dirtyMetaMonths = new SvelteSet();
-			const catBudgetsByCategory = new SvelteMap();
-			for (const catId of uniqueCategoryIds) {
-				const rows = await db.monthly_budgets.where("category_id").equals(catId).toArray();
-				const byMonth = new SvelteMap();
-				for (const r of rows) if (!currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId) byMonth.set(r.month, r);
+			const dirtyMetaMonths = /* @__PURE__ */ new Set();
+			const catBudgetsByCategory = /* @__PURE__ */ new Map();
+			const maxMaterializedByCategory = /* @__PURE__ */ new Map();
+			for (let idx = 0; idx < uniqueCategoryIds.length; idx++) {
+				const catId = uniqueCategoryIds[idx];
+				const rows = categoryBudgetRows[idx];
+				const byMonth = /* @__PURE__ */ new Map();
+				let maxMat = "";
+				for (const r of rows) if (!currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId) {
+					byMonth.set(r.month, r);
+					if (r.month > maxMat) maxMat = r.month;
+				}
 				catBudgetsByCategory.set(catId, byMonth);
+				maxMaterializedByCategory.set(catId, maxMat);
 			}
-			const dirtyBudgets = new SvelteMap();
+			const dirtyBudgets = /* @__PURE__ */ new Map();
 			const allMonthsInRepo = budgetRepository.allMonths;
 			for (const u of sortedUpdates) {
 				const parsedBudgeted = roundToCent(isNaN(u.newBudgeted) ? 0 : u.newBudgeted);
@@ -17345,6 +17778,7 @@ var syncManager = new class SyncManager {
 					const cashOverDelta = roundToCent(computeCashOverspending(newBal, creditOutflows) - computeCashOverspending(oldBal, creditOutflows));
 					if (Math.abs(cashOverDelta) >= .005) cashOverDeltaByMonth.set(mStr, roundToCent((cashOverDeltaByMonth.get(mStr) || 0) + cashOverDelta));
 				};
+				const maxMaterialized = maxMaterializedByCategory.get(u.categoryId) || "";
 				const monthTimeline = allMonthsInRepo.length > 0 && allMonthsInRepo.includes(u.month) ? allMonthsInRepo : Array.from(new Set([...byMonth.keys(), u.month])).sort((a, b) => a.localeCompare(b));
 				const editIdx = monthTimeline.indexOf(u.month);
 				if (editIdx === -1) {
@@ -17357,6 +17791,7 @@ var syncManager = new class SyncManager {
 					let incomingDelta = movementAmount;
 					for (let i = editIdx; i < monthTimeline.length; i++) {
 						const m = monthTimeline[i];
+						if (i > editIdx && (!maxMaterialized || m > maxMaterialized) && !byMonth.has(m)) continue;
 						const b = byMonth.get(m);
 						if (!b) {
 							if (i > editIdx && Math.abs(incomingDelta) >= .001) {
@@ -17380,11 +17815,13 @@ var syncManager = new class SyncManager {
 							continue;
 						}
 						if (i > editIdx) {
-							b.goal_under_funded = null;
-							b.goal_percentage_complete = null;
-							b.goal_overall_funded = null;
-							b.goal_overall_left = null;
-							dirtyBudgets.set(`${u.categoryId}_${m}`, b);
+							if (b.goal_under_funded !== null || b.goal_percentage_complete !== null || b.goal_overall_funded !== null || b.goal_overall_left !== null) {
+								b.goal_under_funded = null;
+								b.goal_percentage_complete = null;
+								b.goal_overall_funded = null;
+								b.goal_overall_left = null;
+								dirtyBudgets.set(`${u.categoryId}_${m}`, b);
+							}
 						}
 						if (Math.abs(incomingDelta) >= .001) {
 							const oldBal = roundToCent(b.balance ?? 0);
@@ -17442,18 +17879,29 @@ var syncManager = new class SyncManager {
 				if (logIndividual) if (collapsed) this.addLog(`Collapsed mutation in queue for ${u.categoryName} (${u.month}): $${prevVal.toFixed(2)} → $${parsedBudgeted.toFixed(2)}`, "info");
 				else this.addLog(hasActiveSync ? `Queued mutation for "${u.categoryName}" (${u.month}): $${parsedBudgeted.toFixed(2)} (Cell was active in sync)` : `Queued mutation for "${u.categoryName}" (${u.month}): $${parsedBudgeted.toFixed(2)}`, "info");
 			}
-			if (dirtyBudgets.size > 0) await db.monthly_budgets.bulkPut(Array.from(dirtyBudgets.values()));
-			if (dirtyMetaMonths.size > 0) {
-				const metasToPut = [];
-				for (const m of dirtyMetaMonths) {
-					const meta = metaByMonth.get(m);
-					if (meta) metasToPut.push(meta);
-				}
-				if (metasToPut.length > 0) await db.monthly_metadata.bulkPut(metasToPut);
+			dirtyBudgetsCount = dirtyBudgets.size;
+			dirtyMetasCount = dirtyMetaMonths.size;
+			const metasToPut = [];
+			for (const m of dirtyMetaMonths) {
+				const meta = metaByMonth.get(m);
+				if (meta) metasToPut.push(meta);
 			}
+			const writeOps = [];
+			if (dirtyBudgets.size > 0) writeOps.push(db.monthly_budgets.bulkPut(Array.from(dirtyBudgets.values())));
+			if (metasToPut.length > 0) writeOps.push(db.monthly_metadata.bulkPut(metasToPut));
+			if (writeOps.length > 0) await Promise.all(writeOps);
+			const allQueue = await db.sync_queue.toArray();
+			remainingQueueItems = currentBudgetId ? allQueue.filter((i) => !i.budget_id || i.budget_id === currentBudgetId) : allQueue;
 		});
+		this._queueLength = remainingQueueItems.length;
+		budgetRepository.setSyncQueue(remainingQueueItems);
 		const persistMs = performance.now() - persistStart;
-		if (updates.length > 1 || persistMs >= 30) log$1.metric("perf.persist_budget_ms", persistMs, { updateCount: updates.length });
+		if (updates.length > 1 || persistMs >= 30) log$1.metric("perf.persist_budget_ms", persistMs, {
+			updateCount: updates.length,
+			txWaitMs,
+			dirtyBudgets: dirtyBudgetsCount,
+			dirtyMetas: dirtyMetasCount
+		});
 	}
 	/**
 	* Instantly updates the local IndexedDB database, propagates the balance changes
@@ -17471,7 +17919,6 @@ var syncManager = new class SyncManager {
 			newBudgeted: parsedBudgeted,
 			categoryName
 		}], currentBudgetId, true);
-		await this.updateQueueLength();
 		if (this._isOnline) this.startSyncWorker();
 	}
 	async bulkUpdateBudgets(updates) {
@@ -17485,7 +17932,6 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticBulkUpdate(normalizedUpdates);
 		for (const u of normalizedUpdates) emberSync.recordRecentEdit(u.categoryId, u.month, u.newBudgeted, currentBudgetId);
 		await this.persistBudgetUpdatesToDexie(normalizedUpdates, currentBudgetId, false);
-		await this.updateQueueLength();
 		if (this._isOnline) this.startSyncWorker();
 	}
 	/**
@@ -17518,7 +17964,7 @@ var syncManager = new class SyncManager {
 				if (categoryName) category.name = categoryName;
 				await db.categories.put(category);
 			}
-			const existingBudgets = await db.monthly_budgets.where("category_id").equals(categoryId).toArray();
+			const existingBudgets = await db.monthly_budgets.where("[category_id+month]").between([categoryId, ""], [categoryId, "~"]).toArray();
 			const budgetsToUpdate = [];
 			for (const mb of existingBudgets) {
 				if (currentBudgetId && mb.budget_id && mb.budget_id !== currentBudgetId) continue;
@@ -17685,7 +18131,7 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticUpdateMonthNote(month, note);
 		await db.transaction("rw", [db.sync_queue, db.monthly_metadata], async () => {
 			let metadata = await db.monthly_metadata.get(recordId);
-			if (!metadata && !currentBudgetId) metadata = await db.monthly_metadata.where("month").equals(month).first();
+			if (!metadata && !currentBudgetId) metadata = await db.monthly_metadata.filter((m) => m.month === month).first();
 			if (!metadata) metadata = {
 				id: recordId,
 				budget_id: currentBudgetId,
@@ -17902,7 +18348,7 @@ var syncManager = new class SyncManager {
 		], async () => {
 			await db.categories.put(newCategory);
 			let distinctMonths;
-			if (currentBudgetId) distinctMonths = (await db.monthly_metadata.where("budget_id").equals(currentBudgetId).toArray()).map((r) => r.month);
+			if (currentBudgetId) distinctMonths = (await db.monthly_metadata.where("[budget_id+month]").between([currentBudgetId, ""], [currentBudgetId, "~"], true, true).toArray()).map((r) => r.month);
 			else {
 				const records = await db.monthly_metadata.toArray();
 				distinctMonths = Array.from(new Set(records.map((r) => r.month)));
@@ -18134,7 +18580,7 @@ var syncManager = new class SyncManager {
 			for (const item of pendingItems) if (item.status === "pending" && item.id !== void 0) this.failedRetryCounts.delete(item.id);
 			this._status = "syncing";
 			if (pendingItems.length === 1) {
-				const cat = await db.categories.get(pendingItems[0].category_id);
+				const cat = budgetRepository.categories?.find((c) => c.category_id === pendingItems[0].category_id);
 				const catName = cat ? cat.name : pendingItems[0].category_id;
 				this.addLog(`Sync worker: Processing operation for "${catName}" (${pendingItems[0].month})`, "info");
 			} else this.addLog(`Sync worker: Batch processing ${pendingItems.length} pending operations for YNAB...`, "info");
@@ -18287,7 +18733,7 @@ var syncManager = new class SyncManager {
 								category_id: realCategoryId
 							});
 							await db.categories.delete(tempCategoryId);
-							const tempBudgets = await db.monthly_budgets.where("category_id").equals(tempCategoryId).toArray();
+							const tempBudgets = await db.monthly_budgets.where("[category_id+month]").between([tempCategoryId, ""], [tempCategoryId, "~"], true, true).toArray();
 							for (const tb of tempBudgets) {
 								if (!await db.monthly_budgets.get([realCategoryId, tb.month])) await db.monthly_budgets.put({
 									...tb,
@@ -18307,7 +18753,7 @@ var syncManager = new class SyncManager {
 									await db.custom_sort_orders.delete([sortBudgetId, tempCategoryId]);
 								}
 							}
-							const remainingQueueItems = await db.sync_queue.where("category_id").equals(tempCategoryId).toArray();
+							const remainingQueueItems = await db.sync_queue.where("[category_id+month]").between([tempCategoryId, ""], [tempCategoryId, "~"], true, true).toArray();
 							for (const qi of remainingQueueItems) if (qi.id !== void 0 && !succeededIdSet.has(qi.id)) {
 								qi.category_id = realCategoryId;
 								await db.sync_queue.put(qi);
@@ -18317,25 +18763,29 @@ var syncManager = new class SyncManager {
 						emberSync.reconcileCreatedCategoryId(tempCategoryId, realCategoryId);
 						budgetRepository.scheduleRefresh(20);
 					}
-					const stillPendingItems = await db.sync_queue.where("status").equals("pending").toArray();
-					const pendingBudgetKeys = /* @__PURE__ */ new Set();
-					for (const pi of stillPendingItems) if ((!currentBudgetId || !pi.budget_id || pi.budget_id === currentBudgetId) && isBudgetAssignmentItem(pi) && (pi.id === void 0 || !succeededIdSet.has(pi.id))) pendingBudgetKeys.add(`${pi.category_id}_${pi.month}`);
-					for (const item of succeededItems) if (isBudgetAssignmentItem(item) && item.budgeted !== void 0 && item.category_id && item.month && !pendingBudgetKeys.has(`${item.category_id}_${item.month}`)) emberSync.recordRecentEditIfNotStale(item.category_id, item.month, item.budgeted, item.timestamp ?? 0, item.budget_id ?? emberSync.activeBudgetId);
-					if (succeededIds.length > 0) {
-						await db.sync_queue.bulkDelete(succeededIds);
-						for (const id of succeededIds) this.failedRetryCounts.delete(id);
-					}
+					const postAckItems = await db.transaction("rw", [db.sync_queue], async () => {
+						const allQueueBefore = await db.sync_queue.toArray();
+						const pendingBudgetKeys = /* @__PURE__ */ new Set();
+						for (const pi of allQueueBefore) if (pi.status === "pending" && (!currentBudgetId || !pi.budget_id || pi.budget_id === currentBudgetId) && isBudgetAssignmentItem(pi) && (pi.id === void 0 || !succeededIdSet.has(pi.id))) pendingBudgetKeys.add(`${pi.category_id}_${pi.month}`);
+						for (const item of succeededItems) if (isBudgetAssignmentItem(item) && item.budgeted !== void 0 && item.category_id && item.month && !pendingBudgetKeys.has(`${item.category_id}_${item.month}`)) emberSync.recordRecentEditIfNotStale(item.category_id, item.month, item.budgeted, item.timestamp ?? 0, item.budget_id ?? emberSync.activeBudgetId);
+						if (succeededIds.length > 0) {
+							await db.sync_queue.bulkDelete(succeededIds);
+							for (const id of succeededIds) this.failedRetryCounts.delete(id);
+						}
+						if (failedBatchItems.length > 0) for (const { item, error } of failedBatchItems) {
+							item.status = "failed";
+							item.errorMessage = error;
+							await db.sync_queue.put(item);
+						}
+						return await db.sync_queue.toArray();
+					});
+					const activeIdAfter = emberSync.activeBudgetId;
+					const activeQueueItems = activeIdAfter ? postAckItems.filter((i) => !i.budget_id || i.budget_id === activeIdAfter) : postAckItems;
+					this._queueLength = activeQueueItems.length;
+					budgetRepository.setSyncQueue(activeQueueItems);
 					if (failedBatchItems.length > 0) {
-						await db.transaction("rw", [db.sync_queue], async () => {
-							for (const { item, error } of failedBatchItems) {
-								item.status = "failed";
-								item.errorMessage = error;
-								await db.sync_queue.put(item);
-							}
-						});
 						const exhausted = this.recordRetryFailure(failedBatchItems.map((f) => f.item));
 						this._lastRequestTimestamp = Date.now();
-						await this.updateQueueLength();
 						log$1.metric("sync.batch_result", batchDurationMs, {
 							ok: false,
 							itemCount: pendingItems.length,
@@ -18349,13 +18799,12 @@ var syncManager = new class SyncManager {
 						break;
 					}
 					this._lastRequestTimestamp = Date.now();
-					await this.updateQueueLength();
 					log$1.metric("sync.batch_result", batchDurationMs, {
 						ok: true,
 						itemCount: pendingItems.length
 					});
 					if (pendingItems.length === 1) {
-						const cat = await db.categories.get(pendingItems[0].category_id);
+						const cat = budgetRepository.categories?.find((c) => c.category_id === pendingItems[0].category_id);
 						const catName = cat ? cat.name : pendingItems[0].category_id;
 						this.addLog(`YNAB API Accepted patch! Synced "${catName}" for ${pendingItems[0].month}.`, "success");
 					} else this.addLog(`YNAB API Accepted batch! Synced ${succeededItems.length} category operations in 1 pass.`, "success");
@@ -18549,7 +18998,7 @@ var syncManager = new class SyncManager {
 		const [categories, groups, allBudgets] = await Promise.all([
 			db.categories.where("budget_id").equals(activeBudgetId).toArray(),
 			db.category_groups.where("budget_id").equals(activeBudgetId).toArray(),
-			db.monthly_budgets.where("budget_id").equals(activeBudgetId).toArray()
+			db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, ""], [activeBudgetId, "~"], true, true).toArray()
 		]);
 		const months = [...new Set(allBudgets.map((b) => b.month))];
 		if (months.length === 0) {
@@ -18630,7 +19079,7 @@ var syncManager = new class SyncManager {
 	async getAverageSpending(categoryId, month) {
 		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl?.() || "";
 		const trailingMonths = getTrailing12Months(month);
-		const matched = (await db.monthly_budgets.where("category_id").equals(categoryId).toArray()).filter((b) => (!activeBudgetId || !b.budget_id || b.budget_id === activeBudgetId) && trailingMonths.includes(b.month));
+		const matched = (await db.monthly_budgets.where("[category_id+month]").between([categoryId, ""], [categoryId, "~"], true, true).toArray()).filter((b) => (!activeBudgetId || !b.budget_id || b.budget_id === activeBudgetId) && trailingMonths.includes(b.month));
 		if (matched.length === 0) return 0;
 		return roundToCent(matched.reduce((acc, curr) => acc + (curr && typeof curr.activity === "number" ? Math.max(0, -curr.activity) : 0), 0) / matched.length);
 	}
@@ -29825,6 +30274,12 @@ function invoke() {
 	if (isActive) {
 		registerDeactivationListeners();
 		syncDocumentTitle(true);
+		const contentArea = document.querySelector(YNAB_CONTENT_SELECTOR);
+		if (contentArea) {
+			contentArea.classList.add("ynab-advanced-plan-active");
+			const nativeContent = contentArea.children[0];
+			if (nativeContent && nativeContent.id !== CONTAINER_ID && nativeContent.id !== RECONCILE_OVERLAY_ID && nativeContent.style.display !== "none") nativeContent.style.display = "none";
+		}
 		if (toolkitNavLink?.classList.contains("active")) {
 			deactivateMultiMonth(false, true);
 			return;
@@ -29923,6 +30378,7 @@ var ALLOWED_BRIDGE_MESSAGE_TYPES = new Set([
 	"UNDO_REDO_STATE",
 	"APPLY_NATIVE_BATCH_WRITE_SUCCESS",
 	"APPLY_NATIVE_BATCH_WRITE_ERROR",
+	"CONFIRM_LOCAL_SYNC",
 	"SYNC_DELTA_SUCCESS",
 	"TRIGGER_NATIVE_REFRESH_RESULT",
 	"INITIAL_USER_DATA",

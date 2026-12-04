@@ -3539,7 +3539,7 @@
   padding: 16px !important;
 }
 
-.ynab-advanced-plan-root input.ember-text-field:not([type="date"]), .ynab-advanced-plan-root input.ember-text-field:not([type="date"]):focus, .ynab-advanced-plan-root .ynab-new-currency-input input, .ynab-advanced-plan-root .ynab-new-currency-input input:focus, .ynab-advanced-plan-root .ynab-multimonth-display-val {
+.ynab-advanced-plan-root .ynab-new-currency-input:not(.mod-left-aligned):not(.move-money-amount) input, .ynab-advanced-plan-root .ynab-new-currency-input:not(.mod-left-aligned):not(.move-money-amount) input:focus, .ynab-advanced-plan-root .ynab-multimonth-display-val {
   text-align: right !important;
   padding-left: 8px !important;
   padding-right: 8px !important;
@@ -3923,6 +3923,10 @@
   font-weight: 400;
   line-height: 1.2;
   transition: border-color .15s;
+  text-align: left !important;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-container input, .ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-container input:focus {
   text-align: left !important;
 }
 
