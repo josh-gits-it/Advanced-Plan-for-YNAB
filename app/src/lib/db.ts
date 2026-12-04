@@ -160,7 +160,7 @@ export class AdvancedPlanDB extends Dexie {
 	scheduled_subtransactions!: Table<Subtransaction>;
 
 	constructor() {
-		super('AdvancedPlanDB');
+		super('AdvancedPlanDB', { chromeTransactionDurability: 'relaxed' });
 		// Upgrade schema version to 4 to register transactions and subtransactions tables
 		this.version(4).stores({
 			category_groups: 'group_id',
@@ -262,6 +262,19 @@ export class AdvancedPlanDB extends Dexie {
 					]);
 				}
 			});
+		// Version 8: Prune redundant single-column indexes that duplicate compound prefixes or are unused
+		this.version(8).stores({
+			category_groups: 'group_id, budget_id',
+			categories: 'category_id, group_id, budget_id',
+			monthly_budgets: '[category_id+month], [budget_id+month]',
+			sync_queue: '++id, status, [category_id+month], budget_id',
+			monthly_metadata: 'id, [budget_id+month]',
+			custom_sort_orders: '[budget_id+item_id], budget_id',
+			transactions: 'id, date, [budget_id+date]',
+			subtransactions: 'id, transaction_id, budget_id',
+			scheduled_transactions: 'id, budget_id, date',
+			scheduled_subtransactions: 'id, transaction_id, budget_id'
+		});
 	}
 }
 

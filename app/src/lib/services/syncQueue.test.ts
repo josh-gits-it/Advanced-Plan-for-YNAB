@@ -31,6 +31,27 @@ vi.mock('../db', () => ({
 							? mockState.monthlyBudgets.filter((b) => b.category_id === val)
 							: []
 					)
+				})),
+				between: vi.fn((lower: unknown[], upper: unknown[]) => ({
+					toArray: vi.fn(async () => {
+						if (index === '[category_id+month]') {
+							const catId = String(lower[0] ?? '');
+							const minM = String(lower[1] ?? '');
+							const maxM = String(upper[1] ?? '~');
+							return mockState.monthlyBudgets.filter(
+								(b) => b.category_id === catId && b.month >= minM && b.month <= maxM
+							);
+						}
+						if (index === '[budget_id+month]') {
+							const bId = String(lower[0] ?? '');
+							const minM = String(lower[1] ?? '');
+							const maxM = String(upper[1] ?? '~');
+							return mockState.monthlyBudgets.filter(
+								(b) => b.budget_id === bId && b.month >= minM && b.month <= maxM
+							);
+						}
+						return [];
+					})
 				}))
 			})),
 			bulkPut: vi.fn(async (rows: MonthlyBudget[]) => {
@@ -38,6 +59,7 @@ vi.mock('../db', () => ({
 			})
 		},
 		monthly_metadata: {
+			get: vi.fn(async (id: string) => mockState.monthlyMetadata.find((m) => m.id === id)),
 			where: vi.fn((index: string) => ({
 				equals: vi.fn((val: string) => ({
 					toArray: vi.fn(async () =>
@@ -45,7 +67,24 @@ vi.mock('../db', () => ({
 							? mockState.monthlyMetadata.filter((m) => m.budget_id === val)
 							: []
 					)
+				})),
+				between: vi.fn((lower: unknown[], upper: unknown[]) => ({
+					toArray: vi.fn(async () => {
+						if (index === '[budget_id+month]') {
+							const bId = String(lower[0] ?? '');
+							const minM = String(lower[1] ?? '');
+							const maxM = String(upper[1] ?? '~');
+							return mockState.monthlyMetadata.filter(
+								(m) => m.budget_id === bId && m.month >= minM && m.month <= maxM
+							);
+						}
+						return [];
+					})
 				}))
+			})),
+			filter: vi.fn((pred: (m: MonthlyMetadata) => boolean) => ({
+				toArray: vi.fn(async () => mockState.monthlyMetadata.filter(pred)),
+				first: vi.fn(async () => mockState.monthlyMetadata.find(pred))
 			})),
 			toArray: vi.fn(async () => [...mockState.monthlyMetadata]),
 			bulkPut: vi.fn(async (rows: MonthlyMetadata[]) => {
@@ -70,6 +109,19 @@ vi.mock('../db', () => ({
 							return mockState.syncQueue.filter((i) => i.status === val);
 						}
 						return [...mockState.syncQueue];
+					})
+				})),
+				between: vi.fn((lower: unknown[], upper: unknown[]) => ({
+					toArray: vi.fn(async () => {
+						if (index === '[category_id+month]') {
+							const catId = String(lower[0] ?? '');
+							const minM = String(lower[1] ?? '');
+							const maxM = String(upper[1] ?? '~');
+							return mockState.syncQueue.filter(
+								(i) => i.category_id === catId && i.month >= minM && i.month <= maxM
+							);
+						}
+						return [];
 					})
 				}))
 			})),

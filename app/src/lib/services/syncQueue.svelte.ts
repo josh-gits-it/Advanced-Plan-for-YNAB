@@ -1,5 +1,5 @@
 import { browser } from '$app/environment';
-import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { SvelteMap } from 'svelte/reactivity';
 import {
 	db,
 	type MonthlyBudget,
@@ -283,34 +283,62 @@ class SyncManager {
 		const persistStart = performance.now();
 		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
 		const uniqueCategoryIds = [...new Set(sortedUpdates.map((u) => u.categoryId))];
+		const minEditMonth = sortedUpdates[0].month;
+		const prevOfMin = getPreviousMonthStr(minEditMonth);
+
+		let txWaitMs = 0;
+		let dirtyBudgetsCount = 0;
+		let dirtyMetasCount = 0;
+		let remainingQueueItems: SyncQueueItem[] = [];
 
 		await db.transaction(
 			'rw',
 			[db.monthly_budgets, db.monthly_metadata, db.sync_queue],
 			async () => {
-				const existingMetaList = currentBudgetId
-					? await db.monthly_metadata.where('budget_id').equals(currentBudgetId).toArray()
-					: await db.monthly_metadata.toArray();
-				const metaByMonth = new SvelteMap<string, MonthlyMetadata>();
+				txWaitMs = Math.round((performance.now() - persistStart) * 10) / 10;
+
+				const [existingMetaList, categoryBudgetRows] = await Promise.all([
+					currentBudgetId
+						? db.monthly_metadata
+								.where('[budget_id+month]')
+								.between([currentBudgetId, minEditMonth], [currentBudgetId, '9999-12-31'])
+								.toArray()
+						: db.monthly_metadata.filter((m) => m.month >= minEditMonth).toArray(),
+					Promise.all(
+						uniqueCategoryIds.map((catId) =>
+							db.monthly_budgets
+								.where('[category_id+month]')
+								.between([catId, prevOfMin], [catId, '9999-12-31'])
+								.toArray()
+						)
+					)
+				]);
+
+				const metaByMonth = new Map<string, MonthlyMetadata>();
 				for (const meta of existingMetaList) {
 					metaByMonth.set(meta.month, meta);
 				}
-				const dirtyMetaMonths = new SvelteSet<string>();
+				const dirtyMetaMonths = new Set<string>();
 
-				// Preload all monthly_budgets rows for the affected categories so rollover propagation
+				// Preload scoped monthly_budgets rows for the affected categories so rollover propagation
 				// across future months is exact and requires only a single bulkPut at the end.
-				const catBudgetsByCategory = new SvelteMap<string, SvelteMap<string, MonthlyBudget>>();
-				for (const catId of uniqueCategoryIds) {
-					const rows = await db.monthly_budgets.where('category_id').equals(catId).toArray();
-					const byMonth = new SvelteMap<string, MonthlyBudget>();
+				const catBudgetsByCategory = new Map<string, Map<string, MonthlyBudget>>();
+				const maxMaterializedByCategory = new Map<string, string>();
+				for (let idx = 0; idx < uniqueCategoryIds.length; idx++) {
+					const catId = uniqueCategoryIds[idx];
+					const rows = categoryBudgetRows[idx];
+					const byMonth = new Map<string, MonthlyBudget>();
+					let maxMat = '';
 					for (const r of rows) {
 						if (!currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId) {
 							byMonth.set(r.month, r);
+							if (r.month > maxMat) maxMat = r.month;
 						}
 					}
 					catBudgetsByCategory.set(catId, byMonth);
+					maxMaterializedByCategory.set(catId, maxMat);
 				}
-				const dirtyBudgets = new SvelteMap<string, MonthlyBudget>();
+				const dirtyBudgets = new Map<string, MonthlyBudget>();
 				const allMonthsInRepo = budgetRepository.allMonths;
 
 				for (const u of sortedUpdates) {
@@ -363,6 +391,7 @@ class SyncManager {
 					};
 
 					// Propagate balance delta forward with YNAB overspending rollover clamping
+					const maxMaterialized = maxMaterializedByCategory.get(u.categoryId) || '';
 					const monthTimeline =
 						allMonthsInRepo.length > 0 && allMonthsInRepo.includes(u.month)
 							? allMonthsInRepo
@@ -380,6 +409,9 @@ class SyncManager {
 						let incomingDelta = movementAmount;
 						for (let i = editIdx; i < monthTimeline.length; i++) {
 							const m = monthTimeline[i];
+							if (i > editIdx && (!maxMaterialized || m > maxMaterialized) && !byMonth.has(m)) {
+								continue;
+							}
 							const b = byMonth.get(m);
 							if (!b) {
 								if (i > editIdx && Math.abs(incomingDelta) >= 0.001) {
@@ -406,11 +438,18 @@ class SyncManager {
 							}
 
 							if (i > editIdx) {
-								b.goal_under_funded = null;
-								b.goal_percentage_complete = null;
-								b.goal_overall_funded = null;
-								b.goal_overall_left = null;
-								dirtyBudgets.set(`${u.categoryId}_${m}`, b);
+								const needsGoalClear =
+									b.goal_under_funded !== null ||
+									b.goal_percentage_complete !== null ||
+									b.goal_overall_funded !== null ||
+									b.goal_overall_left !== null;
+								if (needsGoalClear) {
+									b.goal_under_funded = null;
+									b.goal_percentage_complete = null;
+									b.goal_overall_funded = null;
+									b.goal_overall_left = null;
+									dirtyBudgets.set(`${u.categoryId}_${m}`, b);
+								}
 							}
 
 							if (Math.abs(incomingDelta) >= 0.001) {
@@ -519,24 +558,42 @@ class SyncManager {
 					}
 				}
 
+				dirtyBudgetsCount = dirtyBudgets.size;
+				dirtyMetasCount = dirtyMetaMonths.size;
+				const metasToPut: MonthlyMetadata[] = [];
+				for (const m of dirtyMetaMonths) {
+					const meta = metaByMonth.get(m);
+					if (meta) metasToPut.push(meta);
+				}
+
+				const writeOps: Array<Promise<unknown>> = [];
 				if (dirtyBudgets.size > 0) {
-					await db.monthly_budgets.bulkPut(Array.from(dirtyBudgets.values()));
+					writeOps.push(db.monthly_budgets.bulkPut(Array.from(dirtyBudgets.values())));
 				}
-				if (dirtyMetaMonths.size > 0) {
-					const metasToPut: MonthlyMetadata[] = [];
-					for (const m of dirtyMetaMonths) {
-						const meta = metaByMonth.get(m);
-						if (meta) metasToPut.push(meta);
-					}
-					if (metasToPut.length > 0) {
-						await db.monthly_metadata.bulkPut(metasToPut);
-					}
+				if (metasToPut.length > 0) {
+					writeOps.push(db.monthly_metadata.bulkPut(metasToPut));
 				}
+				if (writeOps.length > 0) {
+					await Promise.all(writeOps);
+				}
+
+				const allQueue = await db.sync_queue.toArray();
+				remainingQueueItems = currentBudgetId
+					? allQueue.filter((i) => !i.budget_id || i.budget_id === currentBudgetId)
+					: allQueue;
 			}
 		);
+		this._queueLength = remainingQueueItems.length;
+		budgetRepository.setSyncQueue(remainingQueueItems);
+
 		const persistMs = performance.now() - persistStart;
 		if (updates.length > 1 || persistMs >= 30) {
-			log.metric('perf.persist_budget_ms', persistMs, { updateCount: updates.length });
+			log.metric('perf.persist_budget_ms', persistMs, {
+				updateCount: updates.length,
+				txWaitMs,
+				dirtyBudgets: dirtyBudgetsCount,
+				dirtyMetas: dirtyMetasCount
+			});
 		}
 	}
 
@@ -562,14 +619,12 @@ class SyncManager {
 		const currentBudgetId = emberSync.activeBudgetId || '';
 		emberSync.recordRecentEdit(categoryId, month, parsedBudgeted, currentBudgetId);
 
-		// 2. Persist atomically to IndexedDB + sync_queue
+		// 2. Persist atomically to IndexedDB + sync_queue (updates queueLength + budgetRepository.syncQueue)
 		await this.persistBudgetUpdatesToDexie(
 			[{ categoryId, month, newBudgeted: parsedBudgeted, categoryName }],
 			currentBudgetId,
 			true
 		);
-
-		await this.updateQueueLength();
 
 		// Trigger background sync
 		if (this._isOnline) {
@@ -598,10 +653,8 @@ class SyncManager {
 			emberSync.recordRecentEdit(u.categoryId, u.month, u.newBudgeted, currentBudgetId);
 		}
 
-		// 2. Perform all database writes inside a single transaction
+		// 2. Perform all database writes inside a single transaction (updates queueLength)
 		await this.persistBudgetUpdatesToDexie(normalizedUpdates, currentBudgetId, false);
-
-		await this.updateQueueLength();
 
 		// Trigger background sync
 		if (this._isOnline) {
@@ -673,8 +726,8 @@ class SyncManager {
 			// 2b. Clear cached native goal calculation fields on monthly_budgets of this category
 			// strictly scoped to the active budget so Fresh Start / shared category IDs cannot cross-mutate
 			const existingBudgets = await db.monthly_budgets
-				.where('category_id')
-				.equals(categoryId)
+				.where('[category_id+month]')
+				.between([categoryId, ''], [categoryId, '~'])
 				.toArray();
 			const budgetsToUpdate: MonthlyBudget[] = [];
 			for (const mb of existingBudgets) {
@@ -966,7 +1019,7 @@ class SyncManager {
 			// 2. Update local monthly metadata note in Dexie (strictly scoped when active budget is known)
 			let metadata = await db.monthly_metadata.get(recordId);
 			if (!metadata && !currentBudgetId) {
-				metadata = await db.monthly_metadata.where('month').equals(month).first();
+				metadata = await db.monthly_metadata.filter((m) => m.month === month).first();
 			}
 			if (!metadata) {
 				metadata = {
@@ -1348,8 +1401,8 @@ class SyncManager {
 				let distinctMonths: string[];
 				if (currentBudgetId) {
 					const records = await db.monthly_metadata
-						.where('budget_id')
-						.equals(currentBudgetId)
+						.where('[budget_id+month]')
+						.between([currentBudgetId, ''], [currentBudgetId, '~'], true, true)
 						.toArray();
 					distinctMonths = records.map((r) => r.month);
 				} else {
@@ -1726,7 +1779,9 @@ class SyncManager {
 				this._status = 'syncing';
 
 				if (pendingItems.length === 1) {
-					const cat = await db.categories.get(pendingItems[0].category_id);
+					const cat = budgetRepository.categories?.find(
+						(c) => c.category_id === pendingItems[0].category_id
+					);
 					const catName = cat ? cat.name : pendingItems[0].category_id;
 					this.addLog(
 						`Sync worker: Processing operation for "${catName}" (${pendingItems[0].month})`,
@@ -1971,8 +2026,8 @@ class SyncManager {
 										await db.categories.delete(tempCategoryId);
 
 										const tempBudgets = await db.monthly_budgets
-											.where('category_id')
-											.equals(tempCategoryId)
+											.where('[category_id+month]')
+											.between([tempCategoryId, ''], [tempCategoryId, '~'], true, true)
 											.toArray();
 										for (const tb of tempBudgets) {
 											const existingRealBudget = await db.monthly_budgets.get([
@@ -2011,8 +2066,8 @@ class SyncManager {
 										}
 
 										const remainingQueueItems = await db.sync_queue
-											.where('category_id')
-											.equals(tempCategoryId)
+											.where('[category_id+month]')
+											.between([tempCategoryId, ''], [tempCategoryId, '~'], true, true)
 											.toArray();
 										for (const qi of remainingQueueItems) {
 											if (qi.id !== undefined && !succeededIdSet.has(qi.id)) {
@@ -2028,59 +2083,67 @@ class SyncManager {
 							}
 						}
 
-						// Keep recent edit timestamp fresh for succeeded items unless a newer pending edit
-						// was queued for the same cell while this batch was in flight.
-						const stillPendingItems = await db.sync_queue
-							.where('status')
-							.equals('pending')
-							.toArray();
-						const pendingBudgetKeys = new Set<string>();
-						for (const pi of stillPendingItems) {
-							if (
-								(!currentBudgetId || !pi.budget_id || pi.budget_id === currentBudgetId) &&
-								isBudgetAssignmentItem(pi) &&
-								(pi.id === undefined || !succeededIdSet.has(pi.id))
-							) {
-								pendingBudgetKeys.add(`${pi.category_id}_${pi.month}`);
+						// Perform post-ack sync_queue read, cleanup, failure marking, and queue length
+						// refresh inside a single atomic 'rw' transaction (eliminates redundant IDB txs).
+						const postAckItems = await db.transaction('rw', [db.sync_queue], async () => {
+							const allQueueBefore = await db.sync_queue.toArray();
+							const pendingBudgetKeys = new Set<string>();
+							for (const pi of allQueueBefore) {
+								if (
+									pi.status === 'pending' &&
+									(!currentBudgetId || !pi.budget_id || pi.budget_id === currentBudgetId) &&
+									isBudgetAssignmentItem(pi) &&
+									(pi.id === undefined || !succeededIdSet.has(pi.id))
+								) {
+									pendingBudgetKeys.add(`${pi.category_id}_${pi.month}`);
+								}
 							}
-						}
-						for (const item of succeededItems) {
-							if (
-								isBudgetAssignmentItem(item) &&
-								item.budgeted !== undefined &&
-								item.category_id &&
-								item.month &&
-								!pendingBudgetKeys.has(`${item.category_id}_${item.month}`)
-							) {
-								emberSync.recordRecentEditIfNotStale(
-									item.category_id,
-									item.month,
-									item.budgeted,
-									item.timestamp ?? 0,
-									item.budget_id ?? emberSync.activeBudgetId
-								);
+							for (const item of succeededItems) {
+								if (
+									isBudgetAssignmentItem(item) &&
+									item.budgeted !== undefined &&
+									item.category_id &&
+									item.month &&
+									!pendingBudgetKeys.has(`${item.category_id}_${item.month}`)
+								) {
+									emberSync.recordRecentEditIfNotStale(
+										item.category_id,
+										item.month,
+										item.budgeted,
+										item.timestamp ?? 0,
+										item.budget_id ?? emberSync.activeBudgetId
+									);
+								}
 							}
-						}
 
-						// Delete only acknowledged succeeded items from queue in a single transaction
-						if (succeededIds.length > 0) {
-							await db.sync_queue.bulkDelete(succeededIds);
-							for (const id of succeededIds) {
-								this.failedRetryCounts.delete(id);
+							if (succeededIds.length > 0) {
+								await db.sync_queue.bulkDelete(succeededIds);
+								for (const id of succeededIds) {
+									this.failedRetryCounts.delete(id);
+								}
 							}
-						}
 
-						if (failedBatchItems.length > 0) {
-							await db.transaction('rw', [db.sync_queue], async () => {
+							if (failedBatchItems.length > 0) {
 								for (const { item, error } of failedBatchItems) {
 									item.status = 'failed';
 									item.errorMessage = error;
 									await db.sync_queue.put(item);
 								}
-							});
+							}
+
+							return await db.sync_queue.toArray();
+						});
+
+						const activeIdAfter = emberSync.activeBudgetId;
+						const activeQueueItems = activeIdAfter
+							? postAckItems.filter((i) => !i.budget_id || i.budget_id === activeIdAfter)
+							: postAckItems;
+						this._queueLength = activeQueueItems.length;
+						budgetRepository.setSyncQueue(activeQueueItems);
+
+						if (failedBatchItems.length > 0) {
 							const exhausted = this.recordRetryFailure(failedBatchItems.map((f) => f.item));
 							this._lastRequestTimestamp = Date.now();
-							await this.updateQueueLength();
 							log.metric('sync.batch_result', batchDurationMs, {
 								ok: false,
 								itemCount: pendingItems.length,
@@ -2107,14 +2170,15 @@ class SyncManager {
 						}
 
 						this._lastRequestTimestamp = Date.now();
-						await this.updateQueueLength();
 						log.metric('sync.batch_result', batchDurationMs, {
 							ok: true,
 							itemCount: pendingItems.length
 						});
 
 						if (pendingItems.length === 1) {
-							const cat = await db.categories.get(pendingItems[0].category_id);
+							const cat = budgetRepository.categories?.find(
+								(c) => c.category_id === pendingItems[0].category_id
+							);
 							const catName = cat ? cat.name : pendingItems[0].category_id;
 							this.addLog(
 								`YNAB API Accepted patch! Synced "${catName}" for ${pendingItems[0].month}.`,
@@ -2410,7 +2474,10 @@ class SyncManager {
 		const [categories, groups, allBudgets] = await Promise.all([
 			db.categories.where('budget_id').equals(activeBudgetId).toArray(),
 			db.category_groups.where('budget_id').equals(activeBudgetId).toArray(),
-			db.monthly_budgets.where('budget_id').equals(activeBudgetId).toArray()
+			db.monthly_budgets
+				.where('[budget_id+month]')
+				.between([activeBudgetId, ''], [activeBudgetId, '~'], true, true)
+				.toArray()
 		]);
 
 		// Find all months that have budget entries
@@ -2539,7 +2606,10 @@ class SyncManager {
 	async getAverageSpending(categoryId: string, month: string): Promise<number> {
 		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl?.() || '';
 		const trailingMonths = getTrailing12Months(month);
-		const budgets = await db.monthly_budgets.where('category_id').equals(categoryId).toArray();
+		const budgets = await db.monthly_budgets
+			.where('[category_id+month]')
+			.between([categoryId, ''], [categoryId, '~'], true, true)
+			.toArray();
 		const matched = budgets.filter(
 			(b) =>
 				(!activeBudgetId || !b.budget_id || b.budget_id === activeBudgetId) &&

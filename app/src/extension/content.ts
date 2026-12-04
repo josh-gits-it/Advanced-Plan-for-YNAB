@@ -558,6 +558,20 @@ function invoke() {
 		registerDeactivationListeners();
 		syncDocumentTitle(true);
 
+		const contentArea = document.querySelector<HTMLElement>(YNAB_CONTENT_SELECTOR);
+		if (contentArea) {
+			contentArea.classList.add('ynab-advanced-plan-active');
+			const nativeContent = contentArea.children[0] as HTMLElement | undefined;
+			if (
+				nativeContent &&
+				nativeContent.id !== CONTAINER_ID &&
+				nativeContent.id !== RECONCILE_OVERLAY_ID &&
+				nativeContent.style.display !== 'none'
+			) {
+				nativeContent.style.display = 'none';
+			}
+		}
+
 		// If another extension (like Toolkit Reports) took active state without triggering our capture listener, yield cleanly
 		const toolkitLinkActive = toolkitNavLink?.classList.contains('active');
 		if (toolkitLinkActive) {
@@ -740,6 +754,7 @@ const ALLOWED_BRIDGE_MESSAGE_TYPES = new Set([
 	'UNDO_REDO_STATE',
 	'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
 	'APPLY_NATIVE_BATCH_WRITE_ERROR',
+	'CONFIRM_LOCAL_SYNC',
 	'SYNC_DELTA_SUCCESS',
 	'TRIGGER_NATIVE_REFRESH_RESULT',
 	'INITIAL_USER_DATA',

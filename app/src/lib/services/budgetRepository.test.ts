@@ -1,15 +1,30 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MonthlyBudget } from '../db';
+import type { Category, CategoryGroup, MonthlyBudget, MonthlyMetadata, SyncQueueItem } from '../db';
 
 const mockMonthlyBudgetsToArray = vi.fn<() => Promise<MonthlyBudget[]>>(async () => []);
 const mockMonthlyBudgetsEquals = vi.fn(() => ({ toArray: mockMonthlyBudgetsToArray }));
-const mockMonthlyBudgetsWhere = vi.fn(() => ({ equals: mockMonthlyBudgetsEquals }));
+const mockMonthlyBudgetsBetween = vi.fn(() => ({ toArray: mockMonthlyBudgetsToArray }));
+const mockMonthlyBudgetsWhere = vi.fn(() => ({
+	equals: mockMonthlyBudgetsEquals,
+	between: mockMonthlyBudgetsBetween
+}));
+
+const mockMetadataBetweenToArray = vi.fn<() => Promise<MonthlyMetadata[]>>(async () => []);
+const mockRepoTables = vi.hoisted(() => ({
+	categories: [] as Category[],
+	groups: [] as CategoryGroup[],
+	queue: [] as SyncQueueItem[],
+	excludedIds: new Set<string>(),
+	recentEdits: [] as Array<{ categoryId: string; month: string; budgeted: number }>
+}));
 
 const mockEmberSync = {
 	activeBudgetId: 'budget-A',
+	isInitialBackfillComplete: true,
 	initPromise: null as Promise<void> | null,
 	extractBudgetIdFromUrl: vi.fn(() => 'budget-A'),
-	getActiveRecentEdits: vi.fn(() => []),
+	getActiveRecentEdits: vi.fn(() => mockRepoTables.recentEdits),
+	getExcludedSystemCategoryIds: vi.fn(() => mockRepoTables.excludedIds),
 	accountMeta: {} as Record<string, { onBudget: boolean }>
 };
 
@@ -19,11 +34,52 @@ vi.mock('$app/environment', () => ({
 
 vi.mock('../db', () => ({
 	db: {
+		transaction: async (_mode: string, _tables: unknown[], cb: () => Promise<unknown>) => cb(),
+		categories: {
+			where: vi.fn(() => ({
+				equals: vi.fn(() => ({ toArray: vi.fn(async () => [...mockRepoTables.categories]) }))
+			}))
+		},
+		category_groups: {
+			where: vi.fn(() => ({
+				equals: vi.fn(() => ({ toArray: vi.fn(async () => [...mockRepoTables.groups]) }))
+			}))
+		},
 		monthly_budgets: {
 			where: mockMonthlyBudgetsWhere
+		},
+		monthly_metadata: {
+			where: vi.fn(() => ({
+				between: vi.fn(() => ({ toArray: mockMetadataBetweenToArray }))
+			}))
+		},
+		sync_queue: {
+			toArray: vi.fn(async () => [...mockRepoTables.queue])
+		},
+		transactions: {
+			where: vi.fn(() => ({
+				between: vi.fn(() => ({ toArray: vi.fn(async () => []) }))
+			})),
+			bulkGet: vi.fn(async () => [])
+		},
+		subtransactions: {
+			where: vi.fn(() => ({
+				equals: vi.fn(() => ({ toArray: vi.fn(async () => []) }))
+			}))
+		},
+		scheduled_transactions: {
+			where: vi.fn(() => ({
+				equals: vi.fn(() => ({ toArray: vi.fn(async () => []) }))
+			}))
+		},
+		scheduled_subtransactions: {
+			where: vi.fn(() => ({
+				equals: vi.fn(() => ({ toArray: vi.fn(async () => []) }))
+			}))
 		}
 	},
-	isBudgetAssignmentItem: () => false
+	isBudgetAssignmentItem: (item: SyncQueueItem) =>
+		!item.operation_type || item.operation_type === 'budget'
 }));
 
 vi.mock('./emberSync.svelte', () => ({
@@ -427,5 +483,211 @@ describe('budgetRepository.optimisticUpdate overspending & immutability', () => 
 		// Dec RTA increases by $100 because credit overspending becomes debt, not cash overspending
 		expect(decMetaAfterCredit.available_to_budget).toBe(600);
 		expect(decMetaAfterCredit.to_be_budgeted).toBe(600);
+	});
+});
+
+describe('budgetRepository.applyCommittedDelta and refreshAllFromDB invariants', () => {
+	beforeEach(async () => {
+		budgetRepository.clearInMemoryState();
+		mockEmberSync.activeBudgetId = 'budget-A';
+		mockEmberSync.isInitialBackfillComplete = true;
+		mockEmberSync.extractBudgetIdFromUrl.mockReturnValue('budget-A');
+		mockRepoTables.categories = [];
+		mockRepoTables.groups = [];
+		mockRepoTables.queue = [];
+		mockRepoTables.excludedIds = new Set();
+		mockRepoTables.recentEdits = [];
+		mockMonthlyBudgetsToArray.mockReset();
+		mockMetadataBetweenToArray.mockReset();
+		const { telemetryService } = await import('./telemetry');
+		const { resetInvariantMonitorForTests } = await import('./ynabInvariantMonitor');
+		telemetryService.resetForTests();
+		resetInvariantMonitorForTests();
+	});
+
+	it('refreshAllFromDB reads in one transaction and passes excludedSystemCategoryIds to checkBudgetInvariants', async () => {
+		const today = new Date();
+		const currMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
+		mockRepoTables.groups = [
+			{ group_id: 'g1', budget_id: 'budget-A', name: 'Bills', hidden: false, deleted: false }
+		];
+		mockRepoTables.categories = [
+			{
+				category_id: 'c1',
+				budget_id: 'budget-A',
+				group_id: 'g1',
+				name: 'Rent',
+				hidden: false,
+				deleted: false
+			}
+		];
+		mockRepoTables.excludedIds = new Set(['c-hidden-sys']);
+		mockMonthlyBudgetsToArray.mockResolvedValueOnce([
+			{
+				category_id: 'c1',
+				budget_id: 'budget-A',
+				month: currMonth,
+				budgeted: 500,
+				activity: 0,
+				balance: 500,
+				cash_outflows: 0,
+				credit_outflows: 0
+			},
+			{
+				category_id: 'c-hidden-sys',
+				budget_id: 'budget-A',
+				month: currMonth,
+				budgeted: 50,
+				activity: 0,
+				balance: 50,
+				cash_outflows: 0,
+				credit_outflows: 0
+			}
+		]);
+		mockMetadataBetweenToArray.mockResolvedValueOnce([
+			{
+				id: `budget-A_${currMonth}`,
+				budget_id: 'budget-A',
+				month: currMonth,
+				income: 2000,
+				to_be_budgeted: 1450,
+				available_to_budget: 1450,
+				budgeted: 550
+			}
+		]);
+
+		await budgetRepository.refreshAllFromDB();
+
+		const { telemetryService } = await import('./telemetry');
+		const warnNames = telemetryService
+			.getRecentEvents()
+			.filter((e) => e.kind === 'warn')
+			.map((e) => e.name);
+		expect(warnNames).not.toContain('invariant.orphan_category_budgets');
+
+		// Fast-path applyCommittedDelta succeeds when matching recentEdit shield is active
+		mockRepoTables.recentEdits = [{ categoryId: 'c1', month: currMonth, budgeted: 600 }];
+		const refreshSpy = vi.spyOn(budgetRepository, 'refreshAllFromDB');
+		const applied = budgetRepository.applyCommittedDelta({
+			budgetId: 'budget-A',
+			budgetsPut: [
+				{
+					category_id: 'c1',
+					budget_id: 'budget-A',
+					month: currMonth,
+					budgeted: 600,
+					activity: 0,
+					balance: 600,
+					cash_outflows: 0,
+					credit_outflows: 0
+				}
+			],
+			metadataPut: [
+				{
+					id: `budget-A_${currMonth}`,
+					budget_id: 'budget-A',
+					month: currMonth,
+					income: 2000,
+					to_be_budgeted: 1350,
+					available_to_budget: 1350,
+					budgeted: 650
+				}
+			]
+		});
+		expect(applied).toBe(true);
+		expect(refreshSpy).not.toHaveBeenCalled();
+		expect(budgetRepository.monthlyBudgetedTotals[currMonth]).toBe(650);
+		expect(
+			budgetRepository.monthlyMetadataList.find((m) => m.month === currMonth)?.available_to_budget
+		).toBe(1350);
+
+		// Conflicting recentEdit falls back cleanly
+		mockRepoTables.recentEdits = [{ categoryId: 'c1', month: currMonth, budgeted: 700 }];
+		expect(
+			budgetRepository.applyCommittedDelta({
+				budgetId: 'budget-A',
+				budgetsPut: [
+					{
+						category_id: 'c1',
+						budget_id: 'budget-A',
+						month: currMonth,
+						budgeted: 650,
+						activity: 0,
+						balance: 650
+					}
+				],
+				metadataPut: []
+			})
+		).toBe(false);
+
+		// Uncategorized active tx candidate falls back to refreshAllFromDB
+		mockRepoTables.recentEdits = [];
+		expect(
+			budgetRepository.applyCommittedDelta({
+				budgetId: 'budget-A',
+				budgetsPut: [],
+				metadataPut: [],
+				txsPut: [
+					{
+						id: 'tx-uncat',
+						budget_id: 'budget-A',
+						category_id: '',
+						date: currMonth,
+						amount: -25,
+						payee: 'Cafe',
+						memo: '',
+						deleted: false
+					}
+				]
+			})
+		).toBe(false);
+
+		// Non-assignment queue item falls back cleanly
+		budgetRepository.setSyncQueue([
+			{
+				budget_id: 'budget-A',
+				category_id: 'c1',
+				month: 'target',
+				operation_type: 'target',
+				status: 'pending',
+				timestamp: 1
+			}
+		]);
+		expect(
+			budgetRepository.applyCommittedDelta({
+				budgetId: 'budget-A',
+				budgetsPut: [],
+				metadataPut: []
+			})
+		).toBe(false);
+
+		// Categorized tx delta updates _activityHasTransactions and settles matching _uncategorizedTransactions
+		budgetRepository.setSyncQueue([]);
+		budgetRepository._uncategorizedTransactions = [
+			{ id: 'tx-settled', date: currMonth, amount: -25, payee: 'Cafe', memo: '' }
+		];
+		expect(
+			budgetRepository.applyCommittedDelta({
+				budgetId: 'budget-A',
+				budgetsPut: [],
+				metadataPut: [],
+				txsPut: [
+					{
+						id: 'tx-settled',
+						budget_id: 'budget-A',
+						category_id: 'c1',
+						date: currMonth,
+						amount: -25,
+						payee: 'Cafe',
+						memo: '',
+						deleted: false
+					}
+				]
+			})
+		).toBe(true);
+		expect(budgetRepository.uncategorizedTransactions).toHaveLength(0);
+		expect(budgetRepository.activityHasTransactions.has(`c1_${currMonth}`)).toBe(true);
+
+		refreshSpy.mockRestore();
 	});
 });
