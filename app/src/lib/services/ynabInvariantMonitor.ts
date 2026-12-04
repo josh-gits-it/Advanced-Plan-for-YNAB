@@ -16,6 +16,7 @@ export interface BudgetInvariantParams {
 	budgets: MonthlyBudget[];
 	metadataList: MonthlyMetadata[];
 	budgetedTotals: Record<string, number>;
+	ignoredCategoryIds?: ReadonlySet<string>;
 }
 
 const reportedInvariantKeys = new Set<string>();
@@ -58,7 +59,8 @@ export function checkBudgetInvariants(params: BudgetInvariantParams): void {
 		categories,
 		budgets,
 		metadataList,
-		budgetedTotals
+		budgetedTotals,
+		ignoredCategoryIds
 	} = params;
 
 	// A. Non-finite financial values check
@@ -128,7 +130,7 @@ export function checkBudgetInvariants(params: BudgetInvariantParams): void {
 	}
 	const orphanCatIds = new Set<string>();
 	for (const b of budgets) {
-		if (knownCatIds.has(b.category_id)) continue;
+		if (knownCatIds.has(b.category_id) || ignoredCategoryIds?.has(b.category_id)) continue;
 		if (
 			Math.abs(b.budgeted || 0) > 0.005 ||
 			Math.abs(b.activity || 0) > 0.005 ||
@@ -139,7 +141,7 @@ export function checkBudgetInvariants(params: BudgetInvariantParams): void {
 	}
 	if (orphanCatIds.size > 0) {
 		reportOnce(`orphan:${budgetId}`, 'invariant.orphan_category_budgets', {
-			orphanCats: bucketCount(orphanCatIds.size, [1, 5, 20])
+			orphanCats: bucketCount(orphanCatIds.size, [0, 1, 5, 20])
 		});
 	}
 

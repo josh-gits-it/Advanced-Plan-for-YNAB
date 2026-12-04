@@ -10,6 +10,7 @@ const DEFAULT_JSONL = path.join(DEFAULT_DIR, 'events.jsonl');
 function parseArgs(argv) {
 	let days = 7;
 	let filePath = null;
+	let version = null;
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === '--days' && argv[i + 1]) {
@@ -17,9 +18,26 @@ function parseArgs(argv) {
 			if (Number.isFinite(n) && n > 0) days = Math.floor(n);
 		} else if (arg === '--file' && argv[i + 1]) {
 			filePath = path.resolve(argv[++i]);
+		} else if (arg === '--version' && argv[i + 1]) {
+			version = String(argv[++i]).trim();
 		}
 	}
-	return { days, filePath };
+	return { days, filePath, version };
+}
+
+function compareSemver(a, b) {
+	const pa = String(a || '0.0.0')
+		.split('.')
+		.map((n) => parseInt(n, 10) || 0);
+	const pb = String(b || '0.0.0')
+		.split('.')
+		.map((n) => parseInt(n, 10) || 0);
+	const len = Math.max(pa.length, pb.length);
+	for (let i = 0; i < len; i++) {
+		const diff = (pa[i] || 0) - (pb[i] || 0);
+		if (diff !== 0) return diff;
+	}
+	return String(a).localeCompare(String(b));
 }
 
 function resolveTelemetryFile(explicitPath) {
@@ -156,13 +174,20 @@ const METRIC_TARGETS = {
 	'perf.long_task_ms': { target: '< 50ms (0 critical)', limit: 100 },
 	'perf.initial_hydrate_ms': { target: '< 500ms', limit: 500 },
 	'perf.delta_sync_ms': { target: '< 150ms', limit: 150 },
+	'perf.delta_patch_ms': { target: '< 15ms', limit: 15 },
 	'perf.refresh_from_db_ms': { target: '< 150ms', limit: 150 },
 	'perf.persist_budget_ms': { target: '< 100ms', limit: 100 },
-	'bridge.fetch_budget_ms': { target: '< 200ms', limit: 200 }
+	'bridge.fetch_budget_ms': { target: '< 200ms', limit: 200 },
+	'bridge.xhr_catalog_ms': { target: '< 500ms', limit: 500 },
+	'bridge.xhr_parse_ms': { target: '< 50ms', limit: 50 },
+	'bridge.soc_scrape_ms': { target: '< 100ms', limit: 100 },
+	'bridge.ember_scrape_ms': { target: '< 100ms', limit: 100 },
+	'bridge.native_write_ms': { target: '< 50ms', limit: 50 },
+	'bridge.undo_redo_ms': { target: '< 150ms', limit: 150 }
 };
 
 function main() {
-	const { days, filePath: explicitPath } = parseArgs(process.argv.slice(2));
+	const { days, filePath: explicitPath, version: versionArg } = parseArgs(process.argv.slice(2));
 	const filePath = resolveTelemetryFile(explicitPath);
 	const allEvents = loadEvents(filePath);
 
@@ -183,14 +208,38 @@ function main() {
 		process.exit(0);
 	}
 
-	const latestTs = allEvents.reduce((m, e) => (e.ts > m ? e.ts : m), 0);
-	const staleDays = (now - latestTs) / (24 * 60 * 60 * 1000);
+	const unfilteredCurrEvents = allEvents.filter((e) => e.ts >= currStart && e.ts <= now);
+	const unfilteredPrevEvents = allEvents.filter((e) => e.ts >= prevStart && e.ts < currStart);
 
-	const currEvents = allEvents.filter((e) => e.ts >= currStart && e.ts <= now);
-	const prevEvents = allEvents.filter((e) => e.ts >= prevStart && e.ts < currStart);
+	let activeVersion = null;
+	if (versionArg) {
+		if (versionArg === 'latest') {
+			const pool = unfilteredCurrEvents.length > 0 ? unfilteredCurrEvents : allEvents;
+			const vers = Array.from(new Set(pool.map((e) => e.extVersion).filter(Boolean))).sort(
+				compareSemver
+			);
+			activeVersion = vers.length > 0 ? vers[vers.length - 1] : null;
+		} else {
+			activeVersion = versionArg;
+		}
+	}
+
+	const currEvents = activeVersion
+		? unfilteredCurrEvents.filter((e) => e.extVersion === activeVersion)
+		: unfilteredCurrEvents;
+	const prevEvents = activeVersion
+		? unfilteredPrevEvents.filter((e) => e.extVersion === activeVersion)
+		: unfilteredPrevEvents;
+
+	const latestTs = (currEvents.length > 0 ? currEvents : allEvents).reduce(
+		(m, e) => (e.ts > m ? e.ts : m),
+		0
+	);
+	const staleDays = (now - latestTs) / (24 * 60 * 60 * 1000);
 
 	const currSummary = summarizeWindow(currEvents);
 	const prevSummary = summarizeWindow(prevEvents);
+	const hasScrubbedSessionIds = currEvents.some((e) => e.sessionId === '<uuid>');
 
 	console.log('## Collection Status');
 	console.log(`- **Source**: \`${filePath}\` (${allEvents.length} total retained events)`);
@@ -201,12 +250,21 @@ function main() {
 		`- **Latest Event**: ${new Date(latestTs).toISOString()}${staleDays > days ? ` (STALE: ${staleDays.toFixed(1)} days old)` : ''}`
 	);
 	console.log(
-		`- **Extension Versions**: ${currSummary.versions.length > 0 ? currSummary.versions.join(', ') : 'none in window'}\n`
+		`- **Extension Versions**: ${currSummary.versions.length > 0 ? currSummary.versions.join(', ') : 'none in window'}`
 	);
+	if (activeVersion) {
+		console.log(`- **Version Filter**: \`${activeVersion}\`${versionArg === 'latest' ? ' (resolved from latest)' : ''}`);
+	}
+	if (hasScrubbedSessionIds) {
+		console.log(
+			'- **Warning**: Events in this window contain scrubbed `<uuid>` session IDs from an older collector process; restart `node scripts/telemetry-collector.mjs` to preserve distinct session IDs.'
+		);
+	}
+	console.log('');
 
 	if (currEvents.length === 0) {
 		console.log(
-			`No telemetry events recorded in the last ${days} days (latest event was ${staleDays.toFixed(1)} days ago).`
+			`No telemetry events recorded in the last ${days} days${activeVersion ? ` for version ${activeVersion}` : ''} (latest event was ${staleDays.toFixed(1)} days ago).`
 		);
 		process.exit(0);
 	}
@@ -229,6 +287,48 @@ function main() {
 	console.log(
 		`| Error-Free Sessions | ${currSummary.errorFreeRate}% | ${prevSummary.errorFreeRate}% | ${formatDelta(currSummary.errorFreeRate, prevSummary.errorFreeRate, '%')} |\n`
 	);
+
+	const byVersion = new Map();
+	for (const ev of unfilteredCurrEvents) {
+		const ver = ev.extVersion || '0.0.0';
+		let g = byVersion.get(ver);
+		if (!g) {
+			g = {
+				version: ver,
+				sessions: new Set(),
+				errorSessions: new Set(),
+				total: 0,
+				errors: 0,
+				warnings: 0,
+				lastTs: 0
+			};
+			byVersion.set(ver, g);
+		}
+		g.total++;
+		if (ev.sessionId) g.sessions.add(ev.sessionId);
+		if (ev.kind === 'error') {
+			g.errors++;
+			if (ev.sessionId) g.errorSessions.add(ev.sessionId);
+		} else if (ev.kind === 'warn') {
+			g.warnings++;
+		}
+		if (ev.ts > g.lastTs) g.lastTs = ev.ts;
+	}
+	if (byVersion.size > 0) {
+		console.log('## Health by Extension Version');
+		console.log('| Version | Sessions | Events | Errors | Warnings | Error-Free % | Last Seen |');
+		console.log('| :--- | ---: | ---: | ---: | ---: | ---: | :--- |');
+		for (const g of Array.from(byVersion.values()).sort((a, b) =>
+			compareSemver(b.version, a.version)
+		)) {
+			const sc = g.sessions.size;
+			const ef = sc > 0 ? (((sc - g.errorSessions.size) / sc) * 100).toFixed(1) : '100.0';
+			console.log(
+				`| \`${g.version}\` | ${sc} | ${g.total} | ${g.errors} | ${g.warnings} | ${ef}% | ${new Date(g.lastTs).toISOString().slice(0, 16)} |`
+			);
+		}
+		console.log('');
+	}
 
 	// YNAB Contract & Drift Signals (schema.*, bridge.capability_missing, invariant.*)
 	const driftGroups = new Map();
@@ -371,6 +471,86 @@ function main() {
 			}
 			console.log('');
 		}
+
+		const pathBreakdowns = new Map();
+		for (const ev of currEvents) {
+			if (ev.kind !== 'metric' || typeof ev.value !== 'number') continue;
+			let pathLabel = null;
+			if (ev.name === 'perf.delta_sync_ms' && ev.meta?.source) {
+				pathLabel = `perf.delta_sync_ms [${ev.meta.source}]`;
+			} else if (ev.name === 'perf.initial_hydrate_ms' && (ev.meta?.source || ev.meta?.syncType)) {
+				pathLabel = `perf.initial_hydrate_ms [${ev.meta.source || ev.meta.syncType}]`;
+			} else if (ev.name === 'perf.delta_patch_ms') {
+				pathLabel = 'perf.delta_patch_ms [incremental]';
+			} else if (ev.name === 'bridge.soc_scrape_ms' && ev.meta?.reason) {
+				pathLabel = `bridge.soc_scrape_ms [${ev.meta.reason}]`;
+			} else if (
+				ev.name === 'bridge.xhr_catalog_ms' &&
+				(ev.meta?.transport || ev.meta?.syncType)
+			) {
+				pathLabel = `bridge.xhr_catalog_ms [${ev.meta.transport || '?'}/${ev.meta.syncType || '?'}]`;
+			} else if (ev.name === 'perf.refresh_from_db_ms' && typeof ev.meta?.scoped === 'boolean') {
+				const scopeLabel = ev.meta.scoped ? 'scoped' : 'full';
+				const budgetLabel = ev.meta.budgetsRefresh === false ? 'no-budgets' : 'budgets';
+				pathLabel = `perf.refresh_from_db_ms [${scopeLabel}/${budgetLabel}]`;
+			}
+			if (pathLabel) {
+				if (!pathBreakdowns.has(pathLabel)) pathBreakdowns.set(pathLabel, []);
+				pathBreakdowns.get(pathLabel).push(ev.value);
+			}
+		}
+
+		if (pathBreakdowns.size > 0) {
+			console.log('### Latency by Source / Path');
+			console.log('| Metric & Path | Count | p50 | p95 |');
+			console.log('| :--- | ---: | ---: | ---: |');
+			for (const [label, vals] of Array.from(pathBreakdowns.entries()).sort((a, b) =>
+				a[0].localeCompare(b[0])
+			)) {
+				const sorted = [...vals].sort((a, b) => a - b);
+				console.log(
+					`| ${label} | ${sorted.length} | ${formatMs(percentile(sorted, 50))} | ${formatMs(percentile(sorted, 95))} |`
+				);
+			}
+			console.log('');
+		}
+
+		const subPhaseGroups = new Map();
+		const subPhaseFields = [
+			['perf.delta_sync_ms', ['queueWaitMs', 'preTxMs', 'txWaitMs', 'txMs']],
+			['perf.initial_hydrate_ms', ['queueWaitMs', 'preTxMs', 'txWaitMs', 'txMs']],
+			['perf.refresh_from_db_ms', ['idbMs']],
+			['perf.persist_budget_ms', ['txWaitMs', 'txMs']]
+		];
+		for (const ev of currEvents) {
+			if (ev.kind !== 'metric' || !ev.meta) continue;
+			for (const [metricName, fields] of subPhaseFields) {
+				if (ev.name !== metricName) continue;
+				for (const field of fields) {
+					const val = ev.meta[field];
+					if (typeof val === 'number' && Number.isFinite(val)) {
+						const k = `${metricName}.${field}`;
+						if (!subPhaseGroups.has(k)) subPhaseGroups.set(k, []);
+						subPhaseGroups.get(k).push(val);
+					}
+				}
+			}
+		}
+
+		if (subPhaseGroups.size > 0) {
+			console.log('### Sub-Phase Breakdown (p50 / p95 / max)');
+			console.log('| Sub-Phase | Count | p50 | p95 | Max |');
+			console.log('| :--- | ---: | ---: | ---: | ---: |');
+			for (const [label, vals] of Array.from(subPhaseGroups.entries()).sort((a, b) =>
+				a[0].localeCompare(b[0])
+			)) {
+				const sorted = [...vals].sort((a, b) => a - b);
+				console.log(
+					`| \`${label}\` | ${sorted.length} | ${formatMs(percentile(sorted, 50))} | ${formatMs(percentile(sorted, 95))} | ${formatMs(sorted[sorted.length - 1])} |`
+				);
+			}
+			console.log('');
+		}
 	}
 
 	// Sync Queue Reliability
@@ -404,9 +584,22 @@ function main() {
 	// Usage & View Activation
 	const activations = currEvents.filter((e) => e.name === 'ui.view_activated').length;
 	const navFallbacks = currEvents.filter((e) => e.name === 'bridge.nav_fallback').length;
+	const shieldStaleDk = currEvents.filter((e) => e.name === 'sync.shield_stale_dk').length;
+	const shieldRecentEdit = currEvents.filter((e) => e.name === 'sync.shield_recent_edit').length;
+	const shieldRtaPreserved = currEvents.filter((e) => e.name === 'sync.shield_rta_preserved').length;
+	const undoRedoMetrics = currEvents.filter((e) => e.name === 'bridge.undo_redo_ms');
+	const undoRedoSuppressed = undoRedoMetrics.filter(
+		(e) => e.meta?.suppressedTransition === true
+	).length;
 	console.log('## Usage & Bridge Signals');
 	console.log(`- **Advanced Plan View Activations**: ${activations}`);
 	console.log(`- **Navigation Fallbacks Triggered**: ${navFallbacks}`);
+	console.log(
+		`- **Sync Shields Triggered**: stale_dk=${shieldStaleDk}, recent_edit=${shieldRecentEdit}, rta_preserved=${shieldRtaPreserved}`
+	);
+	console.log(
+		`- **Undo/Redo Operations**: ${undoRedoMetrics.length} total (${undoRedoSuppressed} with suppressed YNAB nav transition)`
+	);
 }
 
 main();

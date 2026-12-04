@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setBridgeDebugLogging } from '../../extension/bridge/bridgeLogger';
 import type { EmberOwner } from '../../extension/bridge/emberOwnerAndStore';
 import {
+	EXPECTED_SCHEMA_VERSION_MAX,
 	probeEmberCapabilities,
 	resetContractValidatorForTests,
 	validateCatalogSchema,
@@ -38,15 +39,16 @@ describe('YNAB schema contract validator', () => {
 	});
 
 	it('alerts once when YNAB bumps schema_version beyond expected max', () => {
-		validateSchemaVersion(42);
+		validateSchemaVersion(EXPECTED_SCHEMA_VERSION_MAX);
 		expect(getPostedTelemetry(postMessageSpy)).toHaveLength(0);
 
-		validateSchemaVersion(43);
-		validateSchemaVersion(43);
+		const bumped = EXPECTED_SCHEMA_VERSION_MAX + 1;
+		validateSchemaVersion(bumped);
+		validateSchemaVersion(bumped);
 		const events = getPostedTelemetry(postMessageSpy);
 		expect(events).toHaveLength(1);
 		expect(events[0].name).toBe('schema.version_bumped');
-		expect(events[0].meta).toEqual({ version: 43, expectedMax: 42 });
+		expect(events[0].meta).toEqual({ version: bumped, expectedMax: EXPECTED_SCHEMA_VERSION_MAX });
 	});
 
 	it('passes cleanly on valid YNAB entities and tombstoned rows', () => {
@@ -73,7 +75,11 @@ describe('YNAB schema contract validator', () => {
 				be_transactions: [{ id: 'tx1', date: '2026-11-15', amount: -25000 }],
 				be_scheduled_transactions: [
 					{ id: 'stx1', date: '2026-12-01', amount: -1500000, frequency: 'Monthly' }
-				]
+				],
+				be_onboarding_events: [{ id: 'oe1' }],
+				be_onboarding_targets: [{ id: 'ot1' }],
+				be_expected_income: [{ id: 'ei1' }],
+				be_monthly_account_calculations: [{ id: 'mac1' }]
 			},
 			'xhr_intercept'
 		);
@@ -130,25 +136,41 @@ describe('Ember capability probe', () => {
 		vi.restoreAllMocks();
 	});
 
-	function createMockOwner(overrides?: { dropJumpToTransaction?: boolean }): EmberOwner {
+	function createMockOwner(overrides?: {
+		dropJumpToTransaction?: boolean;
+		useCreateCategoryFallback?: boolean;
+	}): EmberOwner {
 		const em = {
 			getAllMasterCategories: () => [],
 			getAllSubCategories: () => [],
 			getSubCategoryById: () => null,
 			getMasterCategoryById: () => null,
-			budgetSourceCollections: { map: {} },
-			_sharedLibInstance: { getUndoRedoManager: () => ({}) }
+			budgetSourceCollections: {
+				map: overrides?.useCreateCategoryFallback
+					? { subCategoriesCollection: { addItem: () => {} } }
+					: {}
+			},
+			_sharedLibInstance: {
+				getUndoRedoManager: () => ({}),
+				transitionMapManager: { transitionTo: async () => {} }
+			}
 		};
 		const bvm = {
 			getEntityManager: () => em,
-			moveMoneyBetweenMonthlySubCategoryBudgets: () => {}
+			moveMoneyBetweenMonthlySubCategoryBudgets: () => {},
+			...(overrides?.useCreateCategoryFallback
+				? { categoriesViewModel: { getSubCategoryForCreation: () => ({}) } }
+				: {})
 		};
+		const budgetSvc: Record<string, unknown> = {
+			budgetViewModel: bvm,
+			deleteCategory: () => {}
+		};
+		if (!overrides?.useCreateCategoryFallback) {
+			budgetSvc.createCategory = () => {};
+		}
 		const services: Record<string, unknown> = {
-			'service:budget': {
-				budgetViewModel: bvm,
-				createCategory: () => {},
-				deleteCategory: () => {}
-			},
+			'service:budget': budgetSvc,
 			'service:router': {
 				transitionTo: () => {},
 				on: () => {}
@@ -178,6 +200,11 @@ describe('Ember capability probe', () => {
 
 	it('emits zero warnings when all expected Ember capabilities exist', () => {
 		probeEmberCapabilities(createMockOwner());
+		expect(getPostedTelemetry(postMessageSpy)).toHaveLength(0);
+	});
+
+	it('passes budget.createCategory capability probe via categoriesViewModel.getSubCategoryForCreation fallback', () => {
+		probeEmberCapabilities(createMockOwner({ useCreateCategoryFallback: true }));
 		expect(getPostedTelemetry(postMessageSpy)).toHaveLength(0);
 	});
 });
@@ -265,5 +292,47 @@ describe('YNAB budget math invariant monitor', () => {
 
 		const sumEvent = events.find((e) => e.name === 'invariant.budgeted_sum_mismatch');
 		expect(sumEvent?.meta).toEqual({ monthOffset: 0, deltaBucket: '$50+' });
+	});
+
+	it('excludes ignoredCategoryIds from orphan_category_budgets without hiding real orphans', () => {
+		const categories: Category[] = [
+			{ category_id: 'c1', name: 'Groceries', group_id: 'g1', hidden: false, deleted: false }
+		];
+		const budgets: MonthlyBudget[] = [
+			{
+				category_id: 'c1',
+				month: '2026-11-01',
+				budgeted: 100,
+				activity: 0,
+				balance: 100,
+				cash_outflows: 0,
+				credit_outflows: 0
+			},
+			{
+				category_id: 'c_hidden_system',
+				month: '2026-11-01',
+				budgeted: 50,
+				activity: 0,
+				balance: 50,
+				cash_outflows: 0,
+				credit_outflows: 0
+			}
+		];
+		const metadataList: MonthlyMetadata[] = [
+			{ month: '2026-11-01', income: 1000, to_be_budgeted: 850, budgeted: 150 }
+		];
+
+		checkBudgetInvariants({
+			budgetId: 'b1',
+			currentMonthStr: '2026-11-01',
+			activeCutoff: '2024-11-01',
+			categories,
+			budgets,
+			metadataList,
+			budgetedTotals: { '2026-11-01': 150 },
+			ignoredCategoryIds: new Set(['c_hidden_system'])
+		});
+
+		expect(telemetryService.getRecentEvents()).toHaveLength(0);
 	});
 });

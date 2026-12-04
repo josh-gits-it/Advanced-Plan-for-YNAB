@@ -154,7 +154,7 @@ export function bucketCount(count: number, thresholds: number[]): string {
 	let lower = 0;
 	for (const upper of sorted) {
 		if (count <= upper) {
-			return `${lower}-${upper}`;
+			return lower === upper ? String(lower) : `${lower}-${upper}`;
 		}
 		lower = upper + 1;
 	}
@@ -189,6 +189,7 @@ export class TelemetryService {
 	private recentDedupeMap = new Map<string, number>();
 	private longTaskObserver: PerformanceObserver | null = null;
 	private longTaskCount = 0;
+	private longTaskWindowTs: number[] = [];
 	private errorListenersInstalled = false;
 	private visibilityListenerInstalled = false;
 
@@ -220,35 +221,40 @@ export class TelemetryService {
 		this.recentWindowTs = [];
 		this.recentDedupeMap.clear();
 		this.longTaskCount = 0;
+		this.longTaskWindowTs = [];
 		this.enabled = true;
 	}
 
-	private allowEvent(scope: string, name: string, errorMsg?: string): boolean {
+	private allowEvent(kind: TelemetryKind, scope: string, name: string, errorMsg?: string): boolean {
 		const now = Date.now();
 
-		// 1. Dedupe identical events within 5 seconds
-		const dedupeKey = `${scope}:${name}:${errorMsg ?? ''}`;
-		const prevTs = this.recentDedupeMap.get(dedupeKey);
-		if (prevTs !== undefined && now - prevTs < DEDUPE_WINDOW_MS) {
-			return false;
-		}
-		this.recentDedupeMap.set(dedupeKey, now);
-		if (this.recentDedupeMap.size > 100) {
-			for (const [k, t] of this.recentDedupeMap.entries()) {
-				if (now - t >= DEDUPE_WINDOW_MS) {
-					this.recentDedupeMap.delete(k);
+		// 1. Dedupe identical non-metric events within 5 seconds
+		if (kind !== 'metric') {
+			const dedupeKey = `${scope}:${name}:${errorMsg ?? ''}`;
+			const prevTs = this.recentDedupeMap.get(dedupeKey);
+			if (prevTs !== undefined && now - prevTs < DEDUPE_WINDOW_MS) {
+				return false;
+			}
+			this.recentDedupeMap.set(dedupeKey, now);
+			if (this.recentDedupeMap.size > 100) {
+				for (const [k, t] of this.recentDedupeMap.entries()) {
+					if (now - t >= DEDUPE_WINDOW_MS) {
+						this.recentDedupeMap.delete(k);
+					}
 				}
 			}
 		}
 
-		// 2. Burst rate-limiter (sliding 10s window)
-		while (this.recentWindowTs.length > 0 && now - this.recentWindowTs[0] > RATE_WINDOW_MS) {
-			this.recentWindowTs.shift();
+		// 2. Burst rate-limiter (sliding 10s window). Exempt warn/error so contract & invariant signals aren't starved.
+		if (kind !== 'warn' && kind !== 'error') {
+			while (this.recentWindowTs.length > 0 && now - this.recentWindowTs[0] > RATE_WINDOW_MS) {
+				this.recentWindowTs.shift();
+			}
+			if (this.recentWindowTs.length >= MAX_EVENTS_PER_WINDOW) {
+				return false;
+			}
+			this.recentWindowTs.push(now);
 		}
-		if (this.recentWindowTs.length >= MAX_EVENTS_PER_WINDOW) {
-			return false;
-		}
-		this.recentWindowTs.push(now);
 		return true;
 	}
 
@@ -261,7 +267,7 @@ export class TelemetryService {
 		if (!scope || !name) return null;
 
 		const cleanError = input.error ? sanitizeTelemetryError(input.error) : undefined;
-		if (!this.allowEvent(scope, name, cleanError?.message)) {
+		if (!this.allowEvent(input.kind, scope, name, cleanError?.message)) {
 			return null;
 		}
 
@@ -395,12 +401,23 @@ export class TelemetryService {
 			if (Array.isArray(supported) && !supported.includes('longtask')) return;
 
 			this.longTaskObserver = new PerformanceObserver((list) => {
+				const now = Date.now();
+				while (
+					this.longTaskWindowTs.length > 0 &&
+					now - this.longTaskWindowTs[0] > RATE_WINDOW_MS
+				) {
+					this.longTaskWindowTs.shift();
+				}
 				for (const entry of list.getEntries()) {
 					if (this.longTaskCount >= MAX_LONG_TASKS_PER_SESSION) {
 						this.stopLongTaskObserver();
 						break;
 					}
+					if (this.longTaskWindowTs.length >= 5) {
+						break;
+					}
 					if (entry.duration >= 50) {
+						this.longTaskWindowTs.push(now);
 						this.longTaskCount++;
 						this.record({
 							world: 'content',

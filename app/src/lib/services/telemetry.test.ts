@@ -120,7 +120,7 @@ describe('telemetryService & logger', () => {
 		expect(accepted?.world).toBe('page');
 		expect(accepted?.meta).toEqual({ target: 'tx', method: 'route_name' });
 
-		// Rate limiter allows up to 40 events per 10s window
+		// Rate limiter caps metric/event at 40 per 10s window while exempting warn/error
 		for (let i = 0; i < 60; i++) {
 			telemetryService.record({
 				world: 'content',
@@ -130,7 +130,62 @@ describe('telemetryService & logger', () => {
 				value: i
 			});
 		}
-		expect(telemetryService.getRecentEvents().length).toBe(40);
+		telemetryService.record({
+			world: 'content',
+			kind: 'warn',
+			scope: 'invariant',
+			name: 'invariant.after_burst'
+		});
+		telemetryService.record({
+			world: 'content',
+			kind: 'error',
+			scope: 'runtime',
+			name: 'runtime.after_burst',
+			error: { name: 'Error', message: 'unthrottled' }
+		});
+
+		const recorded = telemetryService.getRecentEvents();
+		expect(recorded.filter((e) => e.kind === 'metric')).toHaveLength(40);
+		expect(recorded.map((e) => e.name)).toContain('invariant.after_burst');
+		expect(recorded.map((e) => e.name)).toContain('runtime.after_burst');
+	});
+
+	it('returns single values when bucketCount lower equals upper bound and caps long tasks per 10s window', () => {
+		expect(bucketCount(0, [0, 1, 5, 20])).toBe('0');
+		expect(bucketCount(1, [0, 1, 5, 20])).toBe('1');
+		expect(bucketCount(3, [0, 1, 5, 20])).toBe('2-5');
+		expect(bucketCount(25, [0, 1, 5, 20])).toBe('21+');
+
+		let observerCb:
+			| ((list: { getEntries: () => Array<{ duration: number; entryType: string }> }) => void)
+			| null = null;
+		class FakePerformanceObserver {
+			static supportedEntryTypes = ['longtask'];
+			constructor(
+				cb: (list: { getEntries: () => Array<{ duration: number; entryType: string }> }) => void
+			) {
+				observerCb = cb;
+			}
+			observe() {}
+			disconnect() {}
+		}
+		const origPO = (globalThis as { PerformanceObserver?: unknown }).PerformanceObserver;
+		(globalThis as { PerformanceObserver?: unknown }).PerformanceObserver = FakePerformanceObserver;
+		try {
+			telemetryService.startLongTaskObserver();
+			expect(observerCb).not.toBeNull();
+			observerCb!({
+				getEntries: () =>
+					Array.from({ length: 10 }, () => ({ duration: 75, entryType: 'longtask' }))
+			});
+			const longTasks = telemetryService
+				.getRecentEvents()
+				.filter((e) => e.name === 'perf.long_task_ms');
+			expect(longTasks).toHaveLength(5);
+		} finally {
+			telemetryService.stopLongTaskObserver();
+			(globalThis as { PerformanceObserver?: unknown }).PerformanceObserver = origPO;
+		}
 	});
 
 	it('gates console.debug via setDebugLogging while recording warn/error/metric', () => {
@@ -156,5 +211,17 @@ describe('telemetryService & logger', () => {
 		expect(events.map((e) => e.kind)).toEqual(['warn', 'error', 'metric']);
 		expect(events[1].error?.message).toBe('boom');
 		expect(events[2].value).toBe(42.123);
+	});
+
+	it('does not dedupe consecutive metric events while still deduping identical warnings', () => {
+		const log = createLogger('perfScope');
+		log.metric('perf.repeated_ms', 12, { seq: 1 });
+		log.metric('perf.repeated_ms', 18, { seq: 2 });
+		log.warn('warn.repeated', { step: 1 });
+		log.warn('warn.repeated', { step: 2 });
+
+		const events = telemetryService.getRecentEvents();
+		expect(events.filter((e) => e.name === 'perf.repeated_ms')).toHaveLength(2);
+		expect(events.filter((e) => e.name === 'warn.repeated')).toHaveLength(1);
 	});
 });

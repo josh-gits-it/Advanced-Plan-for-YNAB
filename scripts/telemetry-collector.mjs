@@ -22,6 +22,7 @@ const ALLOWED_KINDS = new Set(['error', 'warn', 'metric', 'event']);
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const YNAB_URL_RE = /https:\/\/app\.ynab\.com[^\s)"']*/gi;
 const EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
+const SAFE_OPAQUE_ID_RE = /^[a-z0-9._:-]{1,64}$/i;
 
 const startTime = Date.now();
 const seenIds = new Set();
@@ -56,9 +57,12 @@ function sanitizeEvent(raw) {
 	if (typeof raw.name !== 'string' || !raw.name) return null;
 
 	const clean = {
-		id: typeof raw.id === 'string' && raw.id.length <= 64 ? raw.id : undefined,
+		id: typeof raw.id === 'string' && SAFE_OPAQUE_ID_RE.test(raw.id) ? raw.id : undefined,
 		ts: raw.ts,
-		sessionId: typeof raw.sessionId === 'string' ? scrubText(raw.sessionId, 64) : 'unknown',
+		sessionId:
+			typeof raw.sessionId === 'string' && SAFE_OPAQUE_ID_RE.test(raw.sessionId)
+				? raw.sessionId
+				: 'unknown',
 		extVersion: typeof raw.extVersion === 'string' ? scrubText(raw.extVersion, 32) : '0.0.0',
 		world: typeof raw.world === 'string' ? scrubText(raw.world, 24) : 'content',
 		kind: raw.kind,

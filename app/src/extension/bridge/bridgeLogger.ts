@@ -25,7 +25,7 @@ const YNAB_URL_RE = /https:\/\/app\.ynab\.com[^\s)"']*/gi;
 const EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
 
 const RATE_WINDOW_MS = 10_000;
-const MAX_EVENTS_PER_WINDOW = 25;
+const MAX_EVENTS_PER_WINDOW = 35;
 const MAX_META_KEYS = 12;
 
 let bridgeDebugEnabled = Boolean(import.meta.env?.DEV);

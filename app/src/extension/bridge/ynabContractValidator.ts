@@ -8,7 +8,7 @@ import { type EmberOwner, getStoreService } from './emberOwnerAndStore';
 
 const bridgeLog = createBridgeLogger('contract');
 
-export const EXPECTED_SCHEMA_VERSION_MAX = 42;
+export const EXPECTED_SCHEMA_VERSION_MAX = 46;
 
 const MAX_RECORDS_PER_ENTITY = 5;
 const ISO_DATE_PREFIX_RE = /^\d{4}-\d{2}-\d{2}/;
@@ -46,6 +46,10 @@ const KNOWN_BE_COLLECTIONS = new Set<string>([
 	'be_loan_accounts',
 	'be_reconciliations',
 	'be_account_calculation_histories',
+	'be_onboarding_events',
+	'be_onboarding_targets',
+	'be_expected_income',
+	'be_monthly_account_calculations',
 	'be_subtransaction_views',
 	'be_transaction_views',
 	'be_scheduled_transaction_views'
@@ -368,12 +372,20 @@ export function probeEmberCapabilities(owner: EmberOwner | null): void {
 	const hasUndoRedoManager = Boolean(
 		em?._sharedLibInstance?.getUndoRedoManager || em?._sharedLibInstance?.undoRedoManager
 	);
+	const hasTransitionMapManager =
+		typeof em?._sharedLibInstance?.transitionMapManager?.transitionTo === 'function';
 
 	const checks: Array<[string, boolean]> = [
 		['router.service', Boolean(router)],
 		['router.transitionTo', typeof router?.transitionTo === 'function'],
 		['router.on', typeof router?.on === 'function'],
-		['budget.createCategory', typeof budgetSvc?.createCategory === 'function'],
+		[
+			'budget.createCategory',
+			typeof budgetSvc?.createCategory === 'function' ||
+				(typeof (budgetSvc?.categoriesViewModel || bvm?.categoriesViewModel)
+					?.getSubCategoryForCreation === 'function' &&
+					typeof em?.budgetSourceCollections?.map?.subCategoriesCollection?.addItem === 'function')
+		],
 		['budget.deleteCategory', typeof budgetSvc?.deleteCategory === 'function'],
 		[
 			'bvm.moveMoneyBetweenMonthlySubCategoryBudgets',
@@ -385,6 +397,7 @@ export function probeEmberCapabilities(owner: EmberOwner | null): void {
 		['em.getMasterCategoryById', typeof em?.getMasterCategoryById === 'function'],
 		['em.budgetSourceCollections', Boolean(em?.budgetSourceCollections?.map)],
 		['em.undoRedoManager', hasUndoRedoManager],
+		['em.transitionMapManager', hasTransitionMapManager],
 		['accounts.jumpToTransaction', typeof accountsSvc?.jumpToTransaction === 'function'],
 		['store.service', Boolean(store)]
 	];
