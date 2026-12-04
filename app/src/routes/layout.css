@@ -536,11 +536,13 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	padding: 16px !important;
 }
 
-/* Force consistent styling and alignment on editable budget input fields and read-only display values */
-.ynab-advanced-plan-root input.ember-text-field:not([type='date']),
-.ynab-advanced-plan-root input.ember-text-field:not([type='date']):focus,
-.ynab-advanced-plan-root .ynab-new-currency-input input,
-.ynab-advanced-plan-root .ynab-new-currency-input input:focus,
+/* Force consistent styling and alignment on editable budget grid currency fields and read-only display values */
+.ynab-advanced-plan-root
+	.ynab-new-currency-input:not(.mod-left-aligned):not(.move-money-amount)
+	input,
+.ynab-advanced-plan-root
+	.ynab-new-currency-input:not(.mod-left-aligned):not(.move-money-amount)
+	input:focus,
 .ynab-advanced-plan-root .ynab-multimonth-display-val {
 	text-align: right !important;
 	padding-right: 8px !important;
@@ -958,6 +960,11 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	outline: none;
 	text-align: left !important;
 	transition: border-color 0.15s;
+}
+
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-container input,
+.ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-container input:focus {
+	text-align: left !important;
 }
 
 .ynab-advanced-plan-root .modal-budget-move-money .dropdown-textbox-container input:focus {

@@ -2,6 +2,8 @@
 
 **Advanced Plan for YNAB** is a Manifest V3 Chrome extension that injects a multi-month budgeting companion interface directly into the official YNAB web application (`https://app.ynab.com/*`). It allows you to view, compare, and edit multiple budget months side by side with real-time rollover calculations, native YNAB target accuracy, and scheduled transaction projections.
 
+> *Created by an old YNAB4 curmudgeon who wanted to bring back the multi-month view, true month-ahead budgeting, and including scheduled transactions right inside the budget plan.*
+
 ---
 
 ## Table of Contents
@@ -66,11 +68,15 @@
 - **Category Groups:** Expand or collapse category groups, or view group-level `Assigned`, `Activity`, and `Available` totals for every month.
 - **Available Badges:** Click a category's `Available` pill to open the **Move Money** dialog and transfer funds between categories or back to Ready to Assign.
 
+![Multi-Month Spreadsheet View](docs/screenshots/multi-month-view.png)
+
 ### Ready to Assign (RTA) & Rollover RTA
 
 Each month header can display two RTA perspectives (configurable in Settings):
 - **Ready to Assign:** Mirrors YNAB's global Ready to Assign banner, showing the breakdown of cash left over from the prior month, inflow in the current month, assigned amounts, and cash overspending.
 - **Rollover RTA:** Shows how much Ready to Assign flows sequentially from month to month as you assign funds across future months.
+
+![Ready to Assign and Rollover RTA Breakdown](docs/screenshots/rollover-rta.png)
 
 ### Targets, Progress Bars & Auto-Assign
 
@@ -87,6 +93,8 @@ Each month header can display two RTA perspectives (configurable in Settings):
 When **Scheduled Transactions** are enabled in Settings:
 - Upcoming and recurring scheduled transactions (`Daily`, `Weekly`, `Every Other Week`, `Twice a Month`, `Every 4 Weeks`, `Monthly`, `Yearly`, etc.) are projected across future months up to your chosen **Projection Horizon**.
 - Projected outflows and inflows appear in the **Activity Modal** (marked as scheduled) and factor into future months' target funding calculations.
+
+![Scheduled Transactions Projected in Activity](docs/screenshots/scheduled-activity.png)
 
 ### Category & Group Inspector
 
@@ -115,6 +123,8 @@ Selecting one or more categories (or a category group) opens the right-hand **In
 - **Guided Sequential Walkthrough HUD:**
   - Automatically navigates through your selected accounts one at a time and opens YNAB's native **Reconcile** dialog for each account.
   - Shows step progress (`1 of N`), the active account name and status dot, and walkthrough controls (**Prev**, **Skip**, **Reconcile** when paused, and **Stop**), followed by a completion summary when finished (`Escape` closes the checklist or dismisses completion).
+
+![Sidebar Reconcile Indicators and Bulk Reconcile Checklist](docs/screenshots/bulk-reconcile.png)
 
 ### Settings Reference
 
