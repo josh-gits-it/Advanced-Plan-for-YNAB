@@ -649,6 +649,7 @@ var KNOWN_BE_COLLECTIONS = new Set([
 	"be_transactions",
 	"be_subtransactions",
 	"be_transaction_groups",
+	"be_transaction_images",
 	"be_scheduled_transactions",
 	"be_scheduled_subtransactions",
 	"be_scheduled_transaction_groups",
@@ -1703,6 +1704,7 @@ var pendingSwitchFetchBudget = "";
 var watchdogTimers = [];
 var chunkDispatchTimers = [];
 var lastLocalAck = null;
+var clientBackfillWatermark = null;
 function clearWatchdogTimers() {
 	while (watchdogTimers.length > 0) {
 		const id = watchdogTimers.pop();
@@ -2491,23 +2493,19 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 				const expectedBudgeted = id ? lastLocalAck.mcbBudgeted.get(id) : void 0;
 				if (expectedBudgeted === void 0 || mcb?.budgeted !== expectedBudgeted) return false;
 			}
-			for (const calc of mcbcs) {
-				const parts = String(calc?.id || calc?.entity_id || calc?.entityId || "").split("/");
-				const catId = parts.length >= 3 ? parts[2] : "";
-				if (!catId || !lastLocalAck.catIds.has(catId)) return false;
-			}
+			if (mcbcs.length > 0) return false;
 			for (const mbcal of mbcals) {
 				const parts = String(mbcal?.id || mbcal?.entity_id || mbcal?.entityId || "").split("/");
 				const mPrefix = parts.length >= 2 ? parts[1] : "";
 				const expectedRta = mPrefix ? lastLocalAck.monthRta.get(mPrefix) : void 0;
-				if (expectedRta !== void 0 && mbcal?.available_to_budget !== void 0 && mbcal.available_to_budget !== expectedRta) return false;
+				if (expectedRta === void 0 || mbcal?.available_to_budget === void 0 || mbcal.available_to_budget !== expectedRta) return false;
 			}
 			for (const mb of rawMonthlyBudgets) {
 				const parts = String(mb?.id || mb?.entity_id || mb?.entityId || "").split("/");
 				const mPrefix = parts.length >= 2 ? parts[1] : "";
 				const val = mb?.to_be_budgeted !== void 0 ? mb.to_be_budgeted : mb?.toBeBudgeted;
 				const expectedRta = mPrefix ? lastLocalAck.monthRta.get(mPrefix) : void 0;
-				if (expectedRta !== void 0 && val !== void 0 && val !== expectedRta) return false;
+				if (expectedRta === void 0 || val === void 0 || val !== expectedRta) return false;
 			}
 			return true;
 		})()) {
@@ -2820,7 +2818,7 @@ function scrapeServerObjectCollections(em, includeTransactions = true) {
 		return null;
 	}
 }
-function dispatchSocPayload(payload, isBackfillSnapshot) {
+function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = false) {
 	const postStart = performance.now();
 	const mcbs = Array.isArray(payload.mcbs) ? payload.mcbs : [];
 	const mcbcs = Array.isArray(payload.mcbcs) ? payload.mcbcs : [];
@@ -2828,7 +2826,7 @@ function dispatchSocPayload(payload, isBackfillSnapshot) {
 	const subtransactions = Array.isArray(payload.subtransactions) ? payload.subtransactions : [];
 	const CHUNK_THRESHOLD = 2500;
 	const CHUNK_SIZE = 3e3;
-	if (!(mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD)) {
+	if (!(skipHistoricalMcbs || mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD)) {
 		postBudgetDataResponse({
 			...payload,
 			syncType: isBackfillSnapshot ? "backfill" : payload.syncType || "delta"
@@ -2840,20 +2838,38 @@ function dispatchSocPayload(payload, isBackfillSnapshot) {
 	const maxActiveDate = new Date(now.getFullYear(), now.getMonth() + 13, 1);
 	const minMonthPrefix = `${minActiveDate.getFullYear()}-${String(minActiveDate.getMonth() + 1).padStart(2, "0")}`;
 	const maxMonthPrefix = `${maxActiveDate.getFullYear()}-${String(maxActiveDate.getMonth() + 1).padStart(2, "0")}`;
-	const isWithinActiveWindow = (item) => {
+	const extractMonthPrefix = (item) => {
 		const parts = String(item?.id || item?.entity_id || item?.entityId || "").split("/");
-		const prefix = parts.length >= 2 ? parts[1] : "";
+		return parts.length >= 2 ? parts[1] : "";
+	};
+	const isWithinActiveWindow = (item) => {
+		const prefix = extractMonthPrefix(item);
 		if (!prefix || prefix.length < 7) return true;
 		return prefix >= minMonthPrefix && prefix <= maxMonthPrefix;
 	};
 	const activeMcbs = [];
 	const histMcbs = [];
 	for (const m of mcbs) if (isWithinActiveWindow(m)) activeMcbs.push(m);
-	else histMcbs.push(m);
+	else if (!skipHistoricalMcbs) histMcbs.push(m);
 	const activeMcbcs = [];
 	const histMcbcs = [];
 	for (const c of mcbcs) if (isWithinActiveWindow(c)) activeMcbcs.push(c);
-	else histMcbcs.push(c);
+	else if (!skipHistoricalMcbs) histMcbcs.push(c);
+	if (histMcbs.length > 1) histMcbs.sort((a, b) => {
+		const ma = extractMonthPrefix(a);
+		const mb = extractMonthPrefix(b);
+		return ma < mb ? -1 : ma > mb ? 1 : 0;
+	});
+	if (histMcbcs.length > 1) histMcbcs.sort((a, b) => {
+		const ma = extractMonthPrefix(a);
+		const mb = extractMonthPrefix(b);
+		return ma < mb ? -1 : ma > mb ? 1 : 0;
+	});
+	const sortedTransactions = transactions.length > 1 ? [...transactions].sort((a, b) => {
+		const da = typeof a?.date === "string" ? a.date : "";
+		const db = typeof b?.date === "string" ? b.date : "";
+		return da < db ? -1 : da > db ? 1 : 0;
+	}) : transactions;
 	const expectedBudgetId = payload.budgetVersionId || payload.budgetId || "";
 	const baseMeta = {
 		budgetVersionId: payload.budgetVersionId,
@@ -2871,9 +2887,9 @@ function dispatchSocPayload(payload, isBackfillSnapshot) {
 		mcbcs: histMcbcs.slice(i, i + CHUNK_SIZE),
 		syncType: "delta"
 	});
-	for (let i = 0; i < transactions.length; i += CHUNK_SIZE) chunks.push({
+	for (let i = 0; i < sortedTransactions.length; i += CHUNK_SIZE) chunks.push({
 		...baseMeta,
-		transactions: transactions.slice(i, i + CHUNK_SIZE),
+		transactions: sortedTransactions.slice(i, i + CHUNK_SIZE),
 		subtransactions: [],
 		syncType: "delta"
 	});
@@ -2894,9 +2910,15 @@ function dispatchSocPayload(payload, isBackfillSnapshot) {
 		});
 		return Math.round((performance.now() - postStart) * 10) / 10;
 	}
-	if (isBackfillSnapshot) chunks[chunks.length - 1].syncType = "backfill";
+	const watermarkMeta = payload.backfillWatermarkMeta;
+	const phase1Payload = { ...payload };
+	delete phase1Payload.backfillWatermarkMeta;
+	if (isBackfillSnapshot) {
+		chunks[chunks.length - 1].syncType = "backfill";
+		if (watermarkMeta) chunks[chunks.length - 1].backfillWatermarkMeta = watermarkMeta;
+	}
 	postBudgetDataResponse({
-		...payload,
+		...phase1Payload,
 		mcbs: activeMcbs,
 		mcbcs: activeMcbcs,
 		transactions: [],
@@ -2971,12 +2993,20 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		const socFingerprint = reason === "periodic_watchdog" ? `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}` : `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}:${deviceKnowledge}`;
 		socRetryCount = 0;
 		if (lastSocReconciledBudget === currentBudget && lastSocReconciledFingerprint === socFingerprint && (reason === "periodic_watchdog" || Date.now() - lastSocReconciledTimestamp < 5e3)) return;
-		const includeTransactions = socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100;
+		const wmSkipTxs = Boolean(clientBackfillWatermark && currentBudget && clientBackfillWatermark.budgetId === currentBudget && serverKnowledge > 0 && clientBackfillWatermark.serverKnowledge === serverKnowledge) && clientBackfillWatermark.txCount === txSocCount && clientBackfillWatermark.subTxCount === subTxSocCount;
+		const wmSkipHistMcbs = wmSkipTxs && clientBackfillWatermark.mcbCount === socCount;
+		const includeTransactions = !wmSkipTxs && (socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100);
 		const scrapeStart = performance.now();
 		const payload = scrapeServerObjectCollections(em, includeTransactions);
 		if (!payload) return;
 		const scrapeMs = performance.now() - scrapeStart;
 		const isBackfillSnapshot = reason === "backfill_xhr_completion" || reason === "backfill_fetch_completion" || socCount > liveMcbCount && socCount > 0 || Boolean(currentBudget) && nativeBackfillCompletedBudget === currentBudget;
+		if (isBackfillSnapshot && serverKnowledge > 0) payload.backfillWatermarkMeta = {
+			serverKnowledge,
+			txCount: txSocCount,
+			subTxCount: subTxSocCount,
+			mcbCount: socCount
+		};
 		lastSocReconciledBudget = currentBudget;
 		lastSocReconciledFingerprint = socFingerprint;
 		lastSocReconciledTimestamp = Date.now();
@@ -2985,7 +3015,7 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			socBackfillReconciledBudget = currentBudget;
 			clearWatchdogTimers();
 		}
-		if (includeTransactions && currentBudget) {
+		if ((includeTransactions || wmSkipTxs) && currentBudget) {
 			socReconciledTxsBudget = currentBudget;
 			socReconciledTxCount = txSocCount;
 		}
@@ -2994,12 +3024,16 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			mcbcs: payload.mcbcs.length,
 			monthlyBudgets: payload.monthlyBudgets.length,
 			txs: payload.transactions.length,
+			wmSkipTxs,
+			wmSkipHistMcbs,
 			reason
 		});
-		const postMs = dispatchSocPayload(payload, isBackfillSnapshot);
+		const postMs = dispatchSocPayload(payload, isBackfillSnapshot, wmSkipHistMcbs);
 		bridgeLog.metric("bridge.soc_scrape_ms", scrapeMs, {
 			reason,
 			includeTxs: includeTransactions,
+			wmSkipTxs,
+			wmSkipHistMcbs,
 			postMs,
 			mcbs: payload.mcbs.length,
 			txs: payload.transactions.length,
@@ -3041,11 +3075,12 @@ function markNativeUndoStart() {
 		nativeUndoTimer = null;
 	}, 2e3);
 }
-function handleFetchBudget(requestedBudgetId) {
+function handleFetchBudget(requestedBudgetId, backfillWatermark) {
 	const fetchStart = performance.now();
 	hasSvelteListenerConnected = true;
 	tryHookUndoRedo();
 	const activeBudget = requestedBudgetId || extractBudgetVersionFromPage();
+	if (backfillWatermark !== void 0) clientBackfillWatermark = backfillWatermark;
 	if (activeBudget) {
 		capturedBudgetId = activeBudget;
 		capturedBudgetVersionId = activeBudget;
@@ -3139,6 +3174,7 @@ function resetBudgetPartitionBridgeState(nextBudgetId) {
 	lastEmptyUserIdPosted = "";
 	lastPostedScheduledFingerprint = "";
 	lastLocalAck = null;
+	clientBackfillWatermark = null;
 	socRetryCount = 0;
 	clearWatchdogTimers();
 	clearChunkDispatchTimers();
@@ -3299,12 +3335,27 @@ function buildScopedEmberAckPayload(em, opts) {
 		}
 		return convertObjectKeysToSnakeCase(serializeEntities(matched));
 	};
+	const isImmediateLocalAck = source === "native_write_ack";
+	const isUndoRedoSource = source === "undo" || source === "redo";
+	const omitUnrecalculatedCalcs = isImmediateLocalAck || isUndoRedoSource;
 	const ackMcbs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl));
-	const ackMcbcs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
+	const ackMcbcs = omitUnrecalculatedCalcs ? [] : filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
 	cacheBudgetedValues(ackMcbs, source);
 	let ackMonthlyBudgets = [];
 	let ackMonthlyBudgetCalculations = [];
-	if (hasBudgetOrMonthChange || hasTargetOrCategoryChange) {
+	if (isUndoRedoSource && (hasBudgetOrMonthChange || hasTargetOrCategoryChange)) {
+		const rawMbs = convertObjectKeysToSnakeCase(serializeEntities(em.getAllMonthlyBudgets?.() || getEntitiesFromCollection(mbColl)));
+		const filterMonthPrefix = !hasTargetOrCategoryChange && earliestTouchedMonth ? earliestTouchedMonth : "";
+		ackMonthlyBudgets = (filterMonthPrefix ? rawMbs.filter((mb) => {
+			const parts = (typeof mb.id === "string" ? mb.id : "").split("/");
+			const mp = parts.length >= 2 ? parts[1] : typeof mb.month === "string" ? mb.month.slice(0, 7) : "";
+			return !mp || mp >= filterMonthPrefix;
+		}) : rawMbs).filter((mb) => mb && !mb.is_tombstone && (mb.id || mb.month)).map((mb) => ({
+			...mb.id ? { id: mb.id } : {},
+			...mb.month ? { month: mb.month } : {},
+			note: mb.note ?? null
+		}));
+	} else if (!omitUnrecalculatedCalcs && (hasBudgetOrMonthChange || hasTargetOrCategoryChange)) {
 		const rawMbs = convertObjectKeysToSnakeCase(serializeEntities(em.getAllMonthlyBudgets?.() || getEntitiesFromCollection(mbColl)));
 		const filterMonthPrefix = !hasTargetOrCategoryChange && earliestTouchedMonth ? earliestTouchedMonth : "";
 		const scopedRawMbs = filterMonthPrefix ? rawMbs.filter((mb) => {
@@ -3341,7 +3392,7 @@ function buildScopedEmberAckPayload(em, opts) {
 	const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge;
 	const budgetVersionId = capturedBudgetVersionId || activeBudgetVersionId || extractBudgetVersionFromPage();
 	const budgetId = capturedBudgetId || activeBudgetVersionId || extractBudgetVersionFromPage();
-	if (budgetVersionId && typeof deviceKnowledge === "number" && !hasTargetOrCategoryChange) {
+	if (!omitUnrecalculatedCalcs && budgetVersionId && typeof deviceKnowledge === "number" && !hasTargetOrCategoryChange) {
 		const mcbBudgeted = /* @__PURE__ */ new Map();
 		const catIds = new Set(touchedCategoryIds);
 		const groupIds = new Set(touchedGroupIds);
@@ -4351,6 +4402,8 @@ function handleApplyNativeBatchWrite(payload) {
 			appliedCount,
 			totalCount: items.length
 		});
+		const postWriteDeviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge;
+		const postWriteBudgetId = capturedBudgetVersionId || activeBudgetVersionId || extractBudgetVersionFromPage();
 		if (batchId) bridgePostMessage({
 			namespace: NAMESPACE,
 			type: "APPLY_NATIVE_BATCH_WRITE_SUCCESS",
@@ -4358,29 +4411,33 @@ function handleApplyNativeBatchWrite(payload) {
 				batchId,
 				count: appliedCount,
 				createdCategories,
-				failedItems
+				failedItems,
+				budgetId: postWriteBudgetId,
+				...typeof postWriteDeviceKnowledge === "number" && Number.isFinite(postWriteDeviceKnowledge) ? { deviceKnowledge: postWriteDeviceKnowledge } : {}
 			}
 		});
 		let ackBuildMs = 0;
 		let ackMcbsCount = 0;
-		const ackBuildStart = performance.now();
-		try {
-			const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
-				touchedCategoryIds,
-				touchedGroupIds,
-				earliestTouchedMonth,
-				hasBudgetOrMonthChange,
-				hasTargetOrCategoryChange,
-				source: "native_write_ack",
-				activeBudgetVersionId
-			});
-			ackMcbsCount = mcbsCount;
-			if (ackPayload) postBudgetDataResponse(ackPayload);
-			ackBuildMs = performance.now() - ackBuildStart;
-		} catch (ackErr) {
-			ackBuildMs = performance.now() - ackBuildStart;
-			bridgeLog.warn("post_write_readback_warning", { reason: getErrorMessage(ackErr) });
-		}
+		if (hasTargetOrCategoryChange) {
+			const ackBuildStart = performance.now();
+			try {
+				const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
+					touchedCategoryIds,
+					touchedGroupIds,
+					earliestTouchedMonth,
+					hasBudgetOrMonthChange,
+					hasTargetOrCategoryChange,
+					source: "native_write_ack",
+					activeBudgetVersionId
+				});
+				ackMcbsCount = mcbsCount;
+				if (ackPayload) postBudgetDataResponse(ackPayload);
+				ackBuildMs = performance.now() - ackBuildStart;
+			} catch (ackErr) {
+				ackBuildMs = performance.now() - ackBuildStart;
+				bridgeLog.warn("post_write_readback_warning", { reason: getErrorMessage(ackErr) });
+			}
+		} else lastLocalAck = null;
 		bridgeLog.metric("bridge.native_write_ms", changeSetMs, {
 			itemCount: items.length,
 			appliedCount,
@@ -4571,13 +4628,26 @@ window.addEventListener("message", (event) => {
 		}
 	} else if (type === "FETCH_BUDGET") {
 		const rawBudgetId = payload?.budgetId;
+		const rawWm = payload?.backfillWatermark;
+		let parsedWatermark = void 0;
+		if (rawWm === null) parsedWatermark = null;
+		else if (rawWm && typeof rawWm === "object" && typeof rawWm.serverKnowledge === "number" && Number.isFinite(rawWm.serverKnowledge) && rawWm.serverKnowledge > 0 && typeof rawWm.txCount === "number" && Number.isFinite(rawWm.txCount) && rawWm.txCount >= 0 && typeof rawWm.subTxCount === "number" && Number.isFinite(rawWm.subTxCount) && rawWm.subTxCount >= 0 && typeof rawWm.mcbCount === "number" && Number.isFinite(rawWm.mcbCount) && rawWm.mcbCount >= 0) {
+			const wmBudgetId = (typeof rawWm.budgetId === "string" && isValidBudgetId(rawWm.budgetId) ? rawWm.budgetId : "") || (typeof rawBudgetId === "string" && isValidBudgetId(rawBudgetId) ? rawBudgetId : "") || extractBudgetVersionFromPage();
+			if (wmBudgetId) parsedWatermark = {
+				budgetId: wmBudgetId,
+				serverKnowledge: rawWm.serverKnowledge,
+				txCount: rawWm.txCount,
+				subTxCount: rawWm.subTxCount,
+				mcbCount: rawWm.mcbCount
+			};
+		}
 		if (rawBudgetId !== void 0 && rawBudgetId !== null && rawBudgetId !== "") {
 			if (!isValidBudgetId(rawBudgetId)) {
 				bridgeLog.warn("fetch_budget_invalid_id");
 				return;
 			}
-			handleFetchBudget(rawBudgetId);
-		} else handleFetchBudget();
+			handleFetchBudget(rawBudgetId, parsedWatermark);
+		} else handleFetchBudget(void 0, parsedWatermark);
 	} else if (type === "BUDGET_SWITCH_STARTING") {
 		const rawBudgetId = payload?.budgetId;
 		if (rawBudgetId !== void 0 && rawBudgetId !== null && rawBudgetId !== "") {
