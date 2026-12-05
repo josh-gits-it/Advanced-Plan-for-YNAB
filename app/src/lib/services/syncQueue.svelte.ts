@@ -16,11 +16,8 @@ import {
 	getTrailing12Months,
 	parseCategoryNote
 } from '../utils';
-import {
-	budgetRepository,
-	adjustOptimisticGoalUnderFunded,
-	computeCashOverspending
-} from './budgetRepository.svelte';
+import { budgetRepository } from './budgetRepository.svelte';
+import { isGhostSyntheticBudgetRow, propagateBudgetEditsToRows } from '../utils/budgetHorizon';
 import { emberSync } from './emberSync.svelte';
 import { createLogger } from './logger';
 import { ingestYnabBudget } from './ynabSync';
@@ -315,10 +312,14 @@ class SyncManager {
 				]);
 
 				const metaByMonth = new Map<string, MonthlyMetadata>();
+				let maxMetaMonth = '';
 				for (const meta of existingMetaList) {
 					metaByMonth.set(meta.month, meta);
+					if (meta.month > maxMetaMonth) maxMetaMonth = meta.month;
 				}
-				const dirtyMetaMonths = new Set<string>();
+
+				const editedKeys = new Set<string>(sortedUpdates.map((u) => `${u.categoryId}_${u.month}`));
+				const ghostKeysToDelete: [string, string][] = [];
 
 				// Preload scoped monthly_budgets rows for the affected categories so rollover propagation
 				// across future months is exact and requires only a single bulkPut at the end.
@@ -331,6 +332,14 @@ class SyncManager {
 					let maxMat = '';
 					for (const r of rows) {
 						if (!currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId) {
+							if (
+								maxMetaMonth &&
+								!editedKeys.has(`${r.category_id}_${r.month}`) &&
+								isGhostSyntheticBudgetRow(r, maxMetaMonth)
+							) {
+								ghostKeysToDelete.push([r.category_id, r.month]);
+								continue;
+							}
 							byMonth.set(r.month, r);
 							if (r.month > maxMat) maxMat = r.month;
 						}
@@ -338,180 +347,23 @@ class SyncManager {
 					catBudgetsByCategory.set(catId, byMonth);
 					maxMaterializedByCategory.set(catId, maxMat);
 				}
-				const dirtyBudgets = new Map<string, MonthlyBudget>();
+
 				const allMonthsInRepo = budgetRepository.allMonths;
+				const { dirtyBudgets, dirtyMetaMonths, appliedUpdates } = propagateBudgetEditsToRows({
+					updates: sortedUpdates,
+					budgetId: currentBudgetId,
+					catBudgetsByCategory,
+					metaByMonth,
+					allMonthsSorted: allMonthsInRepo,
+					maxMaterializedByCategory,
+					alwaysMarkEditedCellDirty: true
+				});
 
-				for (const u of sortedUpdates) {
-					const parsedBudgeted = roundToCent(isNaN(u.newBudgeted) ? 0 : u.newBudgeted);
-					const byMonth = catBudgetsByCategory.get(u.categoryId)!;
-					let target = byMonth.get(u.month);
-
-					const oldBudgeted = roundToCent(target?.budgeted ?? 0);
-					const movementAmount = roundToCent(parsedBudgeted - oldBudgeted);
-
-					if (!target) {
-						const prevMonthStr = getPreviousMonthStr(u.month);
-						const prevB = byMonth.get(prevMonthStr);
-						const rollover = prevB ? Math.max(0, roundToCent(prevB.balance)) : 0;
-						target = {
-							category_id: u.categoryId,
-							month: u.month,
-							budgeted: parsedBudgeted,
-							activity: 0,
-							balance: rollover,
-							goal_under_funded: null,
-							budget_id: currentBudgetId || undefined
-						};
-						byMonth.set(u.month, target);
-					} else {
-						if (!target.budget_id && currentBudgetId) {
-							target.budget_id = currentBudgetId;
-						}
-						adjustOptimisticGoalUnderFunded(target, oldBudgeted, parsedBudgeted);
-						target.budgeted = parsedBudgeted;
-					}
-
-					const cashOverDeltaByMonth = new Map<string, number>();
-					const recordCashOverDelta = (
-						mStr: string,
-						oldBal: number,
-						newBal: number,
-						creditOutflows: number | null | undefined
-					) => {
-						const cashOverDelta = roundToCent(
-							computeCashOverspending(newBal, creditOutflows) -
-								computeCashOverspending(oldBal, creditOutflows)
-						);
-						if (Math.abs(cashOverDelta) >= 0.005) {
-							cashOverDeltaByMonth.set(
-								mStr,
-								roundToCent((cashOverDeltaByMonth.get(mStr) || 0) + cashOverDelta)
-							);
-						}
-					};
-
-					// Propagate balance delta forward with YNAB overspending rollover clamping
-					const maxMaterialized = maxMaterializedByCategory.get(u.categoryId) || '';
-					const monthTimeline =
-						allMonthsInRepo.length > 0 && allMonthsInRepo.includes(u.month)
-							? allMonthsInRepo
-							: Array.from(new Set([...byMonth.keys(), u.month])).sort((a, b) =>
-									a.localeCompare(b)
-								);
-					const editIdx = monthTimeline.indexOf(u.month);
-					if (editIdx === -1) {
-						const oldBal = roundToCent(target.balance ?? 0);
-						const newBal = roundToCent(oldBal + movementAmount);
-						target.balance = newBal;
-						recordCashOverDelta(u.month, oldBal, newBal, target.credit_outflows);
-						dirtyBudgets.set(`${u.categoryId}_${u.month}`, target);
-					} else {
-						let incomingDelta = movementAmount;
-						for (let i = editIdx; i < monthTimeline.length; i++) {
-							const m = monthTimeline[i];
-							if (i > editIdx && (!maxMaterialized || m > maxMaterialized) && !byMonth.has(m)) {
-								continue;
-							}
-							const b = byMonth.get(m);
-							if (!b) {
-								if (i > editIdx && Math.abs(incomingDelta) >= 0.001) {
-									const prevM = monthTimeline[i - 1];
-									const prevB = byMonth.get(prevM);
-									const newBal = prevB
-										? Math.max(0, roundToCent(prevB.balance))
-										: Math.max(0, incomingDelta);
-									const oldBal = Math.max(0, roundToCent(newBal - incomingDelta));
-									const created: MonthlyBudget = {
-										category_id: u.categoryId,
-										month: m,
-										budgeted: 0,
-										activity: 0,
-										balance: newBal,
-										goal_under_funded: null,
-										budget_id: currentBudgetId || undefined
-									};
-									byMonth.set(m, created);
-									dirtyBudgets.set(`${u.categoryId}_${m}`, created);
-									incomingDelta = roundToCent(Math.max(0, newBal) - Math.max(0, oldBal));
-								}
-								continue;
-							}
-
-							if (i > editIdx) {
-								const needsGoalClear =
-									b.goal_under_funded !== null ||
-									b.goal_percentage_complete !== null ||
-									b.goal_overall_funded !== null ||
-									b.goal_overall_left !== null;
-								if (needsGoalClear) {
-									b.goal_under_funded = null;
-									b.goal_percentage_complete = null;
-									b.goal_overall_funded = null;
-									b.goal_overall_left = null;
-									dirtyBudgets.set(`${u.categoryId}_${m}`, b);
-								}
-							}
-
-							if (Math.abs(incomingDelta) >= 0.001) {
-								const oldBal = roundToCent(b.balance ?? 0);
-								const newBal = roundToCent(oldBal + incomingDelta);
-								b.balance = newBal;
-								recordCashOverDelta(m, oldBal, newBal, b.credit_outflows);
-								dirtyBudgets.set(`${u.categoryId}_${m}`, b);
-								incomingDelta = roundToCent(Math.max(0, newBal) - Math.max(0, oldBal));
-							} else if (i === editIdx) {
-								dirtyBudgets.set(`${u.categoryId}_${m}`, b);
-							}
-						}
-					}
-
-					// Update monthly_metadata for u.month and subsequent months
-					if (Math.abs(movementAmount) >= 0.001) {
-						for (const [m, meta] of metaByMonth.entries()) {
-							if (m === u.month) {
-								meta.budgeted = roundToCent((meta.budgeted || 0) + movementAmount);
-								meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - movementAmount);
-								if (meta.available_to_budget !== undefined) {
-									meta.available_to_budget = roundToCent(
-										(meta.available_to_budget || 0) - movementAmount
-									);
-								}
-								dirtyMetaMonths.add(m);
-							} else if (m > u.month) {
-								meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - movementAmount);
-								if (meta.available_to_budget !== undefined) {
-									meta.available_to_budget = roundToCent(
-										(meta.available_to_budget || 0) - movementAmount
-									);
-								}
-								dirtyMetaMonths.add(m);
-							}
-						}
-					}
-
-					for (const [overMonth, overDelta] of cashOverDeltaByMonth.entries()) {
-						if (Math.abs(overDelta) < 0.005) continue;
-						const overMeta = metaByMonth.get(overMonth);
-						if (overMeta && overMeta.over_spent !== undefined) {
-							const nextAbs = Math.max(
-								0,
-								roundToCent(Math.abs(overMeta.over_spent || 0) + overDelta)
-							);
-							overMeta.over_spent = nextAbs < 0.005 ? 0 : -nextAbs;
-							dirtyMetaMonths.add(overMonth);
-						}
-						for (const [k, meta] of metaByMonth.entries()) {
-							if (k > overMonth) {
-								meta.to_be_budgeted = roundToCent((meta.to_be_budgeted || 0) - overDelta);
-								if (meta.available_to_budget !== undefined) {
-									meta.available_to_budget = roundToCent(
-										(meta.available_to_budget || 0) - overDelta
-									);
-								}
-								dirtyMetaMonths.add(k);
-							}
-						}
-					}
+				for (let idx = 0; idx < sortedUpdates.length; idx++) {
+					const u = sortedUpdates[idx];
+					const applied = appliedUpdates[idx];
+					const parsedBudgeted = applied.parsedBudgeted;
+					const movementAmount = applied.movementAmount;
 
 					// Collapse or enqueue sync_queue item (budget-scoped, handles in-flight 'syncing' rows)
 					let prevVal = 0;
@@ -567,6 +419,9 @@ class SyncManager {
 				}
 
 				const writeOps: Array<Promise<unknown>> = [];
+				if (ghostKeysToDelete.length > 0 && typeof db.monthly_budgets.bulkDelete === 'function') {
+					writeOps.push(db.monthly_budgets.bulkDelete(ghostKeysToDelete));
+				}
 				if (dirtyBudgets.size > 0) {
 					writeOps.push(db.monthly_budgets.bulkPut(Array.from(dirtyBudgets.values())));
 				}

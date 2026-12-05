@@ -10,14 +10,20 @@ import {
 	type Transaction
 } from '../db';
 import { browser } from '$app/environment';
-import { SvelteSet } from 'svelte/reactivity';
 import { adjustMonthStr, generateContinuousMonths } from '../utils';
+import {
+	adjustOptimisticGoalUnderFunded,
+	computeCashOverspending,
+	isGhostSyntheticBudgetRow
+} from '../utils/budgetHorizon';
 import { emberSync } from './emberSync.svelte';
 import { createLogger } from './logger';
 import { settingsService } from './settingsService.svelte';
 import { roundToCent } from './targetAndAutoAssignEngine';
 import { bucketCount } from './telemetry';
 import { checkBudgetInvariants } from './ynabInvariantMonitor';
+
+export { adjustOptimisticGoalUnderFunded, computeCashOverspending, isGhostSyntheticBudgetRow };
 
 const log = createLogger('budgetRepository');
 
@@ -321,15 +327,6 @@ export function synthesizeFutureRolloverBudgets(
 	return synthesized;
 }
 
-export function computeCashOverspending(
-	balance: number,
-	creditOutflows: number | null | undefined
-): number {
-	if (balance >= -0.005) return 0;
-	const creditAbs = Math.abs(creditOutflows ?? 0);
-	return Math.max(0, roundToCent(Math.abs(balance) - creditAbs));
-}
-
 export interface DbMutationScopes {
 	full?: boolean;
 	categories?: boolean;
@@ -345,30 +342,6 @@ export interface DbMutationDelta {
 	budgetsPut: MonthlyBudget[];
 	metadataPut: MonthlyMetadata[];
 	txsPut?: Transaction[];
-}
-
-export function adjustOptimisticGoalUnderFunded(
-	target: MonthlyBudget,
-	oldBudgeted: number,
-	newBudgeted: number
-) {
-	target.goal_percentage_complete = null;
-	target.goal_overall_funded = null;
-	target.goal_overall_left = null;
-
-	if (target.goal_under_funded !== undefined && target.goal_under_funded !== null) {
-		const oldUF = roundToCent(target.goal_under_funded);
-		const diff = roundToCent(newBudgeted - oldBudgeted);
-		if (oldUF > 0.005) {
-			const priorRequired = roundToCent(oldBudgeted + oldUF);
-			target.goal_under_funded = Math.max(0, roundToCent(priorRequired - newBudgeted));
-		} else if (diff < -0.005) {
-			// Clear cached 0 so computeUnifiedTargetStatus recomputes exact underfunding from manualRequired
-			target.goal_under_funded = null;
-		} else {
-			target.goal_under_funded = 0;
-		}
-	}
 }
 
 function applyBudgetDeltaToCollections(
@@ -608,19 +581,21 @@ class BudgetRepository {
 			(window.location.hostname.includes('ynab.com') ||
 				Boolean((window as unknown as { isEmberSyncMode?: boolean }).isEmberSyncMode))
 	);
-	_categories = $state<Category[]>([]);
-	_groups = $state<CategoryGroup[]>([]);
-	_monthlyBudgets = $state<MonthlyBudget[]>([]);
-	_monthlyMetadataList = $state<MonthlyMetadata[]>([]);
-	_syncQueue = $state<SyncQueueItem[]>([]);
-	_allMonths = $state<string[]>([]);
-	_monthlyBudgetedTotals = $state<Record<string, number>>({});
-	_monthlyOverspendingTotals = $state<Record<string, number>>({});
-	_scheduledTransactions = $state<ScheduledTransactionEntry[]>([]);
-	_uncategorizedTransactions = $state<UncategorizedTransactionEntry[]>([]);
+	_categories = $state.raw<Category[]>([]);
+	_groups = $state.raw<CategoryGroup[]>([]);
+	_monthlyBudgets = $state.raw<MonthlyBudget[]>([]);
+	_monthlyMetadataList = $state.raw<MonthlyMetadata[]>([]);
+	_syncQueue = $state.raw<SyncQueueItem[]>([]);
+	_allMonths = $state.raw<string[]>([]);
+	_monthlyBudgetedTotals = $state.raw<Record<string, number>>({});
+	_monthlyOverspendingTotals = $state.raw<Record<string, number>>({});
+	_scheduledTransactions = $state.raw<ScheduledTransactionEntry[]>([]);
+	_uncategorizedTransactions = $state.raw<UncategorizedTransactionEntry[]>([]);
 	_loading = $state(true);
 	_dbVersion = $state(0);
-	_activityHasTransactions = $state(new SvelteSet<string>());
+	_activityHasTransactions = $state.raw(new Set<string>());
+	private _budgetIdxByKey = new Map<string, number>();
+	private _metaIdxByMonth = new Map<string, number>();
 	private _hasHydratedHistoryForBudget: string | null = null;
 	private _loadedHistoricalMonths = new Set<string>();
 	private _loadedActiveCutoff: string | null = null;
@@ -628,6 +603,21 @@ class BudgetRepository {
 	private _historicalBudgetsCache: MonthlyBudget[] = [];
 	private _historicalBudgetedTotals: Record<string, number> = {};
 	private _historicalOverspendingTotals: Record<string, number> = {};
+
+	private rebuildBudgetIndex(budgets: MonthlyBudget[]) {
+		this._budgetIdxByKey.clear();
+		for (let i = 0; i < budgets.length; i++) {
+			const b = budgets[i];
+			this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+		}
+	}
+
+	private rebuildMetaIndex(metadataList: MonthlyMetadata[]) {
+		this._metaIdxByMonth.clear();
+		for (let i = 0; i < metadataList.length; i++) {
+			this._metaIdxByMonth.set(metadataList[i].month, i);
+		}
+	}
 
 	public clearInMemoryState() {
 		if (this._refreshTimeout) {
@@ -646,6 +636,8 @@ class BudgetRepository {
 		this._historicalBudgetsCache = [];
 		this._historicalBudgetedTotals = {};
 		this._historicalOverspendingTotals = {};
+		this._budgetIdxByKey.clear();
+		this._metaIdxByMonth.clear();
 		this._pendingRefreshAgain = false;
 		this._pendingRefreshScopes = { full: true };
 		this._categories = [];
@@ -656,7 +648,7 @@ class BudgetRepository {
 		this._monthlyMetadataList = [];
 		this._scheduledTransactions = [];
 		this._uncategorizedTransactions = [];
-		this._activityHasTransactions = new SvelteSet<string>();
+		this._activityHasTransactions = new Set<string>();
 		this._loading = true;
 	}
 
@@ -773,14 +765,13 @@ class BudgetRepository {
 		let nextOverspendingTotals = this._monthlyOverspendingTotals;
 
 		if (delta.budgetsPut.length > 0) {
-			nextBudgets = [...this._monthlyBudgets];
+			nextBudgets = this._monthlyBudgets.slice();
 			nextBudgetedTotals = { ...this._monthlyBudgetedTotals };
 			nextOverspendingTotals = { ...this._monthlyOverspendingTotals };
-			const budgetIdxByKey = new Map<string, number>();
-			for (let i = 0; i < nextBudgets.length; i++) {
-				const b = nextBudgets[i];
-				budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+			if (this._budgetIdxByKey.size !== nextBudgets.length && nextBudgets.length > 0) {
+				this.rebuildBudgetIndex(nextBudgets);
 			}
+			const budgetIdxByKey = this._budgetIdxByKey;
 
 			let histIdxByKey: Map<string, number> | null = null;
 			for (const row of delta.budgetsPut) {
@@ -829,7 +820,7 @@ class BudgetRepository {
 
 				if (row.month < activeCutoff) {
 					if (!histIdxByKey) {
-						this._historicalBudgetsCache = [...this._historicalBudgetsCache];
+						this._historicalBudgetsCache = this._historicalBudgetsCache.slice();
 						histIdxByKey = new Map<string, number>();
 						for (let i = 0; i < this._historicalBudgetsCache.length; i++) {
 							const hb = this._historicalBudgetsCache[i];
@@ -860,11 +851,11 @@ class BudgetRepository {
 
 		let nextMetadata = this._monthlyMetadataList;
 		if (delta.metadataPut.length > 0) {
-			nextMetadata = [...this._monthlyMetadataList];
-			const metaIdxByMonth = new Map<string, number>();
-			for (let i = 0; i < nextMetadata.length; i++) {
-				metaIdxByMonth.set(nextMetadata[i].month, i);
+			nextMetadata = this._monthlyMetadataList.slice();
+			if (this._metaIdxByMonth.size !== nextMetadata.length && nextMetadata.length > 0) {
+				this.rebuildMetaIndex(nextMetadata);
 			}
+			const metaIdxByMonth = this._metaIdxByMonth;
 			for (const meta of delta.metadataPut) {
 				if (!minTouchedMonth || meta.month < minTouchedMonth) minTouchedMonth = meta.month;
 				if (!touchedHorizonMonth || meta.month > touchedHorizonMonth) {
@@ -956,7 +947,7 @@ class BudgetRepository {
 			this._uncategorizedTransactions = nextUncat;
 		}
 		if (addedActivityKeys && addedActivityKeys.length > 0) {
-			const nextSet = new SvelteSet(this._activityHasTransactions);
+			const nextSet = new Set(this._activityHasTransactions);
 			for (const k of addedActivityKeys) nextSet.add(k);
 			this._activityHasTransactions = nextSet;
 		}
@@ -1094,14 +1085,18 @@ class BudgetRepository {
 								.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
 								.toArray()
 						: Promise.resolve(
-								this._monthlyBudgets.filter((b) => b.month >= activeCutoff).map((b) => ({ ...b }))
+								this._monthlyBudgets.filter(
+									(b) =>
+										b.month >= activeCutoff &&
+										!(b as SyntheticMonthlyBudget)._syntheticFutureRollover
+								)
 							),
 					needMetadata
 						? db.monthly_metadata
 								.where('[budget_id+month]')
 								.between([activeBudgetId, ''], [activeBudgetId, '~'], true, true)
 								.toArray()
-						: Promise.resolve(this._monthlyMetadataList.map((m) => ({ ...m }))),
+						: Promise.resolve(this._monthlyMetadataList.slice()),
 					db.sync_queue.toArray(),
 					needSchedRefresh
 						? db.scheduled_transactions.where('budget_id').equals(activeBudgetId).toArray()
@@ -1169,9 +1164,9 @@ class BudgetRepository {
 			}
 			const idbMs = performance.now() - idbStart;
 
-			const cats = needCats ? rawCats : [...rawCats];
-			const groups = needGroups ? rawGroups : [...rawGroups];
-			const allBudgets = rawBudgets;
+			const cats = needCats ? rawCats : rawCats.slice();
+			const groups = needGroups ? rawGroups : rawGroups.slice();
+			let allBudgets = rawBudgets;
 			const metadataList = rawMetadata;
 			const queue = rawQueue;
 
@@ -1201,12 +1196,81 @@ class BudgetRepository {
 				.filter((item) => item.status === 'pending' || item.status === 'syncing')
 				.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
 
+			let maxMetaMonth = '';
+			for (let i = 0; i < metadataList.length; i++) {
+				if (metadataList[i].month > maxMetaMonth) {
+					maxMetaMonth = metadataList[i].month;
+				}
+			}
+
+			const protectedBudgetKeys = new Set<string>();
+			for (const edit of activeRecentEdits) {
+				if (edit.categoryId && edit.month) {
+					protectedBudgetKeys.add(`${edit.categoryId}_${edit.month}`);
+				}
+			}
+			for (const item of activeQueueItems) {
+				if (isBudgetAssignmentItem(item) && item.category_id && item.month) {
+					protectedBudgetKeys.add(`${item.category_id}_${item.month}`);
+				} else if (item.operation_type === 'snooze' || item.month.endsWith('_snooze')) {
+					const realMonth = item.month.replace('_snooze', '');
+					if (item.category_id && realMonth) {
+						protectedBudgetKeys.add(`${item.category_id}_${realMonth}`);
+					}
+				}
+			}
+
+			// Self-heal legacy ghost synthetic future rows persisted beyond maxMetaMonth
+			if (needBudgets && maxMetaMonth && maxMetaMonth >= currentMonthStr) {
+				const cleanBudgets: MonthlyBudget[] = [];
+				const ghostDeleteKeys: [string, string][] = [];
+				for (let i = 0; i < allBudgets.length; i++) {
+					const b = allBudgets[i];
+					const bKey = `${b.category_id}_${b.month}`;
+					if (!protectedBudgetKeys.has(bKey) && isGhostSyntheticBudgetRow(b, maxMetaMonth)) {
+						ghostDeleteKeys.push([b.category_id, b.month]);
+					} else {
+						cleanBudgets.push(b);
+					}
+				}
+				if (ghostDeleteKeys.length > 0) {
+					allBudgets = cleanBudgets;
+					log.debug('repository.pruning_ghost_future_budgets', {
+						count: ghostDeleteKeys.length,
+						maxMetaMonth
+					});
+					if (typeof db.monthly_budgets.bulkDelete === 'function') {
+						void (async () => {
+							try {
+								for (let i = 0; i < ghostDeleteKeys.length; i += 1000) {
+									await db.monthly_budgets.bulkDelete(ghostDeleteKeys.slice(i, i + 1000));
+								}
+							} catch (err) {
+								log.warn('repository.prune_ghost_future_budgets_failed', {
+									reason: err instanceof Error ? err.message : String(err)
+								});
+							}
+						})();
+					}
+				}
+			}
+
 			const uniqueMonthSet = new Set<string>();
 			for (let i = 0; i < metadataList.length; i++) {
 				uniqueMonthSet.add(metadataList[i].month);
 			}
 			for (let i = 0; i < allBudgets.length; i++) {
-				uniqueMonthSet.add(allBudgets[i].month);
+				const b = allBudgets[i];
+				if ((b as SyntheticMonthlyBudget)._syntheticFutureRollover) continue;
+				if (
+					maxMetaMonth &&
+					maxMetaMonth >= currentMonthStr &&
+					!protectedBudgetKeys.has(`${b.category_id}_${b.month}`) &&
+					isGhostSyntheticBudgetRow(b, maxMetaMonth)
+				) {
+					continue;
+				}
+				uniqueMonthSet.add(b.month);
 			}
 			for (const edit of activeRecentEdits) {
 				if (edit.month) uniqueMonthSet.add(edit.month);
@@ -1250,13 +1314,79 @@ class BudgetRepository {
 
 			// 1.2 Overlay any in-flight optimistic edits (sync_queue + recentEdits) that may not yet have
 			// committed when refreshAllFromDB() began its parallel IndexedDB read.
+			let catsOverlayMutated = false;
+			let groupsOverlayMutated = false;
+			let metaOverlayMutated = false;
 			if (activeQueueItems.length > 0 || activeRecentEdits.length > 0) {
-				const catsById = new Map<string, Category>(cats.map((c) => [c.category_id, c]));
-				const groupsById = new Map<string, CategoryGroup>(groups.map((g) => [g.group_id, g]));
-				const budgetsByKey = new Map<string, MonthlyBudget>(
-					allBudgets.map((b) => [`${b.category_id}_${b.month}`, b])
-				);
-				const metaByMonth = new Map<string, MonthlyMetadata>(metadataList.map((m) => [m.month, m]));
+				const catsById = new Map<string, Category>();
+				const catsIdxById = new Map<string, number>();
+				for (let i = 0; i < cats.length; i++) {
+					catsById.set(cats[i].category_id, cats[i]);
+					catsIdxById.set(cats[i].category_id, i);
+				}
+				const groupsById = new Map<string, CategoryGroup>();
+				const groupsIdxById = new Map<string, number>();
+				for (let i = 0; i < groups.length; i++) {
+					groupsById.set(groups[i].group_id, groups[i]);
+					groupsIdxById.set(groups[i].group_id, i);
+				}
+				const budgetsByKey = new Map<string, MonthlyBudget>();
+				const budgetsIdxByKey = new Map<string, number>();
+				for (let i = 0; i < allBudgets.length; i++) {
+					const k = `${allBudgets[i].category_id}_${allBudgets[i].month}`;
+					budgetsByKey.set(k, allBudgets[i]);
+					budgetsIdxByKey.set(k, i);
+				}
+				const metaByMonth = new Map<string, MonthlyMetadata>();
+				const metaIdxByMonth = new Map<string, number>();
+				for (let i = 0; i < metadataList.length; i++) {
+					metaByMonth.set(metadataList[i].month, metadataList[i]);
+					metaIdxByMonth.set(metadataList[i].month, i);
+				}
+
+				const cloneCatForOverlay = (catId: string): Category | undefined => {
+					const existing = catsById.get(catId);
+					if (!existing) return undefined;
+					const cloned: Category = { ...existing };
+					catsById.set(catId, cloned);
+					const idx = catsIdxById.get(catId);
+					if (idx !== undefined) cats[idx] = cloned;
+					catsOverlayMutated = true;
+					return cloned;
+				};
+
+				const cloneGroupForOverlay = (groupId: string): CategoryGroup | undefined => {
+					const existing = groupsById.get(groupId);
+					if (!existing) return undefined;
+					const cloned: CategoryGroup = { ...existing };
+					groupsById.set(groupId, cloned);
+					const idx = groupsIdxById.get(groupId);
+					if (idx !== undefined) groups[idx] = cloned;
+					groupsOverlayMutated = true;
+					return cloned;
+				};
+
+				const cloneBudgetForOverlay = (bKey: string): MonthlyBudget | undefined => {
+					const existing = budgetsByKey.get(bKey);
+					if (!existing) return undefined;
+					const cloned: MonthlyBudget = { ...existing };
+					budgetsByKey.set(bKey, cloned);
+					const idx = budgetsIdxByKey.get(bKey);
+					if (idx !== undefined) allBudgets[idx] = cloned;
+					return cloned;
+				};
+
+				const cloneMetaForOverlay = (mStr: string): MonthlyMetadata | undefined => {
+					const existing = metaByMonth.get(mStr);
+					if (!existing) return undefined;
+					const cloned: MonthlyMetadata = { ...existing };
+					metaByMonth.set(mStr, cloned);
+					const idx = metaIdxByMonth.get(mStr);
+					if (idx !== undefined) metadataList[idx] = cloned;
+					metaOverlayMutated = true;
+					return cloned;
+				};
+
 				const expectedBudgetEdits = new Map<
 					string,
 					{ categoryId: string; month: string; budgeted: number }
@@ -1277,7 +1407,7 @@ class BudgetRepository {
 					} else if (op === 'snooze' || item.month.endsWith('_snooze')) {
 						const realMonth = item.month.replace('_snooze', '');
 						const snoozeKey = `${item.category_id}_${realMonth}`;
-						const existingB = budgetsByKey.get(snoozeKey);
+						const existingB = cloneBudgetForOverlay(snoozeKey);
 						if (existingB) {
 							existingB.goal_snoozed_at = item.goal_snoozed_at ?? null;
 						} else {
@@ -1290,11 +1420,12 @@ class BudgetRepository {
 								balance: 0,
 								goal_snoozed_at: item.goal_snoozed_at ?? null
 							};
+							budgetsIdxByKey.set(snoozeKey, allBudgets.length);
 							allBudgets.push(created);
 							budgetsByKey.set(snoozeKey, created);
 						}
 					} else if (op === 'target' || item.month === 'target') {
-						const cat = catsById.get(item.category_id);
+						const cat = cloneCatForOverlay(item.category_id);
 						if (cat) {
 							cat.goal_type = item.goal_type ?? null;
 							cat.goal_target = item.goal_target ?? null;
@@ -1309,11 +1440,11 @@ class BudgetRepository {
 							}
 						}
 					} else if (op === 'note' || item.month === 'note') {
-						const cat = catsById.get(item.category_id);
+						const cat = cloneCatForOverlay(item.category_id);
 						if (cat) cat.note = item.note ?? null;
 					} else if (op === 'month_note' || item.month === 'month_note') {
 						const mStr = item.category_id;
-						const existingMeta = metaByMonth.get(mStr);
+						const existingMeta = cloneMetaForOverlay(mStr);
 						if (existingMeta) {
 							existingMeta.note = item.note ?? null;
 						} else {
@@ -1325,36 +1456,40 @@ class BudgetRepository {
 								to_be_budgeted: 0,
 								note: item.note ?? null
 							};
+							metaIdxByMonth.set(mStr, metadataList.length);
 							metadataList.push(createdMeta);
 							metaByMonth.set(mStr, createdMeta);
+							metaOverlayMutated = true;
 						}
 					} else if (
 						op === 'rename_category' ||
 						item.month === 'rename_category' ||
 						item.month === 'rename'
 					) {
-						const cat = catsById.get(item.category_id);
-						if (cat && item.category_name) cat.name = item.category_name;
+						if (item.category_name) {
+							const cat = cloneCatForOverlay(item.category_id);
+							if (cat) cat.name = item.category_name;
+						}
 					} else if (
 						op === 'hide_category' ||
 						item.month === 'hide_category' ||
 						item.month === 'hide'
 					) {
-						const cat = catsById.get(item.category_id);
+						const cat = cloneCatForOverlay(item.category_id);
 						if (cat) cat.hidden = true;
 					} else if (
 						op === 'unhide_category' ||
 						item.month === 'unhide_category' ||
 						item.month === 'unhide'
 					) {
-						const cat = catsById.get(item.category_id);
+						const cat = cloneCatForOverlay(item.category_id);
 						if (cat) cat.hidden = false;
 					} else if (
 						op === 'delete_category' ||
 						item.month === 'delete_category' ||
 						item.month === 'delete'
 					) {
-						const cat = catsById.get(item.category_id);
+						const cat = cloneCatForOverlay(item.category_id);
 						if (cat) cat.deleted = true;
 					} else if (
 						op === 'create_category' ||
@@ -1370,39 +1505,46 @@ class BudgetRepository {
 								hidden: false,
 								deleted: false
 							};
+							catsIdxById.set(newCat.category_id, cats.length);
 							cats.push(newCat);
 							catsById.set(newCat.category_id, newCat);
+							catsOverlayMutated = true;
 						}
 					} else if (
 						op === 'rename_master_category' ||
 						item.month === 'rename_master_category' ||
 						item.month === 'rename_group'
 					) {
-						const grp = groupsById.get(item.category_id);
-						if (grp && item.category_name) grp.name = item.category_name;
+						if (item.category_name) {
+							const grp = cloneGroupForOverlay(item.category_id);
+							if (grp) grp.name = item.category_name;
+						}
 					} else if (
 						op === 'hide_master_category' ||
 						item.month === 'hide_master_category' ||
 						item.month === 'hide_group'
 					) {
-						const grp = groupsById.get(item.category_id);
+						const grp = cloneGroupForOverlay(item.category_id);
 						if (grp) grp.hidden = true;
 					} else if (
 						op === 'unhide_master_category' ||
 						item.month === 'unhide_master_category' ||
 						item.month === 'unhide_group'
 					) {
-						const grp = groupsById.get(item.category_id);
+						const grp = cloneGroupForOverlay(item.category_id);
 						if (grp) grp.hidden = false;
 					} else if (
 						op === 'delete_master_category' ||
 						item.month === 'delete_master_category' ||
 						item.month === 'delete_group'
 					) {
-						const grp = groupsById.get(item.category_id);
+						const grp = cloneGroupForOverlay(item.category_id);
 						if (grp) grp.deleted = true;
-						for (const c of cats) {
-							if (c.group_id === item.category_id) c.deleted = true;
+						for (let i = 0; i < cats.length; i++) {
+							if (cats[i].group_id === item.category_id && !cats[i].deleted) {
+								const clonedCat = cloneCatForOverlay(cats[i].category_id);
+								if (clonedCat) clonedCat.deleted = true;
+							}
 						}
 					}
 				}
@@ -1415,7 +1557,7 @@ class BudgetRepository {
 						if (edit.month < activeCutoff) continue;
 						const existingB = budgetsByKey.get(`${edit.categoryId}_${edit.month}`);
 						if (!existingB || Math.abs(existingB.budgeted - edit.budgeted) > 0.005) {
-							applyBudgetDeltaToCollections(
+							const didApply = applyBudgetDeltaToCollections(
 								budgetsByKey,
 								allBudgets,
 								metaByMonth,
@@ -1423,8 +1565,14 @@ class BudgetRepository {
 								activeBudgetId,
 								edit.categoryId,
 								edit.month,
-								edit.budgeted
+								edit.budgeted,
+								undefined,
+								undefined,
+								budgetsIdxByKey,
+								metadataList,
+								metaIdxByMonth
 							);
+							if (didApply) metaOverlayMutated = true;
 						}
 					}
 				}
@@ -1754,13 +1902,14 @@ class BudgetRepository {
 				this._loadedBudgetId = activeBudgetId;
 			}
 			this._loadedActiveCutoff = activeCutoff;
-			if (needCats) {
+			if (needCats || catsOverlayMutated) {
 				this._categories = cats;
 			}
-			if (needGroups) {
+			if (needGroups || groupsOverlayMutated) {
 				this._groups = groups;
 			}
 			this._monthlyBudgets = combinedBudgets;
+			this.rebuildBudgetIndex(combinedBudgets);
 			this._monthlyBudgetedTotals = budgetedTotals;
 			this._monthlyOverspendingTotals = overspendingTotals;
 			const monthsChanged =
@@ -1771,8 +1920,14 @@ class BudgetRepository {
 			if (monthsChanged) {
 				this._allMonths = computedAllMonths;
 			}
-			if (needMetadata || activeQueueItems.length > 0 || activeRecentEdits.length > 0) {
+			if (
+				needMetadata ||
+				metaOverlayMutated ||
+				activeQueueItems.length > 0 ||
+				activeRecentEdits.length > 0
+			) {
 				this._monthlyMetadataList = metadataList;
+				this.rebuildMetaIndex(metadataList);
 			}
 			this._syncQueue = queue;
 			if (needSchedRefresh) {
@@ -1780,7 +1935,7 @@ class BudgetRepository {
 			}
 			if (needTxRefresh) {
 				this._uncategorizedTransactions = computedUncategorizedTransactions;
-				this._activityHasTransactions = new SvelteSet(hasTxsKeys);
+				this._activityHasTransactions = hasTxsKeys;
 			}
 			this._loading = false;
 
@@ -1825,6 +1980,10 @@ class BudgetRepository {
 				cats.length > 0 &&
 				allBudgets.length > 0
 			) {
+				const skipOrphanCheck =
+					typeof emberSync.hasExcludedSystemCategoryIds === 'function'
+						? !emberSync.hasExcludedSystemCategoryIds(activeBudgetId)
+						: false;
 				checkBudgetInvariants({
 					budgetId: activeBudgetId,
 					currentMonthStr,
@@ -1833,7 +1992,8 @@ class BudgetRepository {
 					budgets: allBudgets,
 					metadataList,
 					budgetedTotals,
-					ignoredCategoryIds: emberSync.getExcludedSystemCategoryIds(activeBudgetId)
+					ignoredCategoryIds: emberSync.getExcludedSystemCategoryIds(activeBudgetId),
+					skipOrphanCheck
 				});
 			}
 		} catch (err) {
@@ -1900,29 +2060,58 @@ class BudgetRepository {
 		if (updates.length === 0) return;
 
 		const activeBudgetId = emberSync.activeBudgetId || '';
-		const budgetsList = [...this._monthlyBudgets];
-		const budgetsMap = new Map<string, MonthlyBudget>();
-		const budgetsIdxMap = new Map<string, number>();
-		for (let i = 0; i < budgetsList.length; i++) {
-			const b = budgetsList[i];
-			const key = `${b.category_id}_${b.month}`;
-			budgetsMap.set(key, b);
-			budgetsIdxMap.set(key, i);
+		const budgetsList = this._monthlyBudgets.slice();
+		const prevBudgetsLen = budgetsList.length;
+		if (this._budgetIdxByKey.size !== budgetsList.length && budgetsList.length > 0) {
+			this.rebuildBudgetIndex(budgetsList);
 		}
 
-		const metadataList = [...this._monthlyMetadataList];
+		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
+		const touchedCatIds = new Set<string>();
+		const extraMonths = new Set<string>();
+		for (const u of sortedUpdates) {
+			touchedCatIds.add(u.categoryId);
+			if (u.month) {
+				extraMonths.add(u.month);
+				const prevM = adjustMonthStr(u.month, -1);
+				if (prevM) extraMonths.add(prevM);
+			}
+		}
+
+		const budgetsMap = new Map<string, MonthlyBudget>();
+		const budgetsIdxMap = new Map<string, number>();
+		for (const catId of touchedCatIds) {
+			for (let i = 0; i < this._allMonths.length; i++) {
+				const key = `${catId}_${this._allMonths[i]}`;
+				const idx = this._budgetIdxByKey.get(key);
+				if (idx !== undefined) {
+					budgetsMap.set(key, budgetsList[idx]);
+					budgetsIdxMap.set(key, idx);
+				}
+			}
+			for (const m of extraMonths) {
+				const key = `${catId}_${m}`;
+				if (budgetsMap.has(key)) continue;
+				const idx = this._budgetIdxByKey.get(key);
+				if (idx !== undefined) {
+					budgetsMap.set(key, budgetsList[idx]);
+					budgetsIdxMap.set(key, idx);
+				}
+			}
+		}
+
+		const metadataList = this._monthlyMetadataList.slice();
+		if (this._metaIdxByMonth.size !== metadataList.length && metadataList.length > 0) {
+			this.rebuildMetaIndex(metadataList);
+		}
 		const metadataByMonth = new Map<string, MonthlyMetadata>();
-		const metadataIdxMap = new Map<string, number>();
 		for (let i = 0; i < metadataList.length; i++) {
-			const meta = metadataList[i];
-			metadataByMonth.set(meta.month, meta);
-			metadataIdxMap.set(meta.month, i);
+			metadataByMonth.set(metadataList[i].month, metadataList[i]);
 		}
 
 		const budgetedTotals = { ...this._monthlyBudgetedTotals };
 		const overspendingTotals = { ...this._monthlyOverspendingTotals };
 
-		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
 		let anyChanged = false;
 
 		for (const u of sortedUpdates) {
@@ -1940,13 +2129,17 @@ class BudgetRepository {
 				overspendingTotals,
 				budgetsIdxMap,
 				metadataList,
-				metadataIdxMap
+				this._metaIdxByMonth
 			);
 			if (changed) anyChanged = true;
 		}
 
 		if (!anyChanged) return;
 
+		for (let i = prevBudgetsLen; i < budgetsList.length; i++) {
+			const b = budgetsList[i];
+			this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+		}
 		this._monthlyBudgets = budgetsList;
 		this._monthlyMetadataList = metadataList;
 		this._monthlyBudgetedTotals = budgetedTotals;
@@ -1984,11 +2177,12 @@ class BudgetRepository {
 			if (categoryName) {
 				updatedCat.name = categoryName;
 			}
-			this._categories[catIdx] = updatedCat;
-			this._categories = [...this._categories];
+			const nextCategories = this._categories.slice();
+			nextCategories[catIdx] = updatedCat;
+			this._categories = nextCategories;
 		}
 
-		let budgetsMutated = false;
+		let nextBudgets: MonthlyBudget[] | null = null;
 		for (let i = 0; i < this._monthlyBudgets.length; i++) {
 			const mb = this._monthlyBudgets[i];
 			if (mb.category_id !== categoryId) continue;
@@ -1999,7 +2193,10 @@ class BudgetRepository {
 				mb.goal_overall_left !== null ||
 				mb.goal_overall_funded !== null
 			) {
-				this._monthlyBudgets[i] = {
+				if (!nextBudgets) {
+					nextBudgets = this._monthlyBudgets.slice();
+				}
+				nextBudgets[i] = {
 					...mb,
 					goal_target: null,
 					goal_under_funded: null,
@@ -2007,36 +2204,43 @@ class BudgetRepository {
 					goal_overall_left: null,
 					goal_overall_funded: null
 				};
-				budgetsMutated = true;
 			}
 		}
-		if (budgetsMutated) {
-			this._monthlyBudgets = [...this._monthlyBudgets];
+		if (nextBudgets) {
+			this._monthlyBudgets = nextBudgets;
 		}
 	}
 
 	optimisticUpdateCategoryNote(categoryId: string, note: string | null) {
 		const catIdx = this._categories.findIndex((c) => c.category_id === categoryId);
 		if (catIdx !== -1) {
-			this._categories[catIdx] = {
-				...this._categories[catIdx],
+			const nextCategories = this._categories.slice();
+			nextCategories[catIdx] = {
+				...nextCategories[catIdx],
 				note
 			};
-			this._categories = [...this._categories];
+			this._categories = nextCategories;
 		}
 	}
 
 	optimisticUpdateMonthNote(month: string, note: string | null) {
 		const activeBudgetId = emberSync.activeBudgetId || '';
-		const metaIdx = this._monthlyMetadataList.findIndex((m) => m.month === month);
-		if (metaIdx !== -1) {
-			this._monthlyMetadataList[metaIdx] = {
-				...this._monthlyMetadataList[metaIdx],
+		if (
+			this._metaIdxByMonth.size !== this._monthlyMetadataList.length &&
+			this._monthlyMetadataList.length > 0
+		) {
+			this.rebuildMetaIndex(this._monthlyMetadataList);
+		}
+		const metaIdx = this._metaIdxByMonth.get(month);
+		if (metaIdx !== undefined) {
+			const nextMetadata = this._monthlyMetadataList.slice();
+			nextMetadata[metaIdx] = {
+				...nextMetadata[metaIdx],
 				note
 			};
-			this._monthlyMetadataList = [...this._monthlyMetadataList];
+			this._monthlyMetadataList = nextMetadata;
 		} else {
-			this._monthlyMetadataList = [
+			const nextMetadata = [
 				...this._monthlyMetadataList,
 				{
 					id: activeBudgetId ? `${activeBudgetId}_${month}` : month,
@@ -2047,24 +2251,31 @@ class BudgetRepository {
 					note
 				}
 			];
+			this._metaIdxByMonth.set(month, nextMetadata.length - 1);
+			this._monthlyMetadataList = nextMetadata;
 		}
 	}
 
 	optimisticSnoozeUpdate(categoryId: string, month: string, isSnoozed: boolean) {
 		const activeBudgetId = emberSync.activeBudgetId || '';
-		const targetBudgetIdx = this._monthlyBudgets.findIndex(
-			(b) => b.category_id === categoryId && b.month === month
-		);
+		if (
+			this._budgetIdxByKey.size !== this._monthlyBudgets.length &&
+			this._monthlyBudgets.length > 0
+		) {
+			this.rebuildBudgetIndex(this._monthlyBudgets);
+		}
+		const key = `${categoryId}_${month}`;
+		const targetBudgetIdx = this._budgetIdxByKey.get(key);
 		const snoozeVal = isSnoozed ? new Date().toISOString() : null;
-		if (targetBudgetIdx !== -1) {
-			const updated = [...this._monthlyBudgets];
+		if (targetBudgetIdx !== undefined) {
+			const updated = this._monthlyBudgets.slice();
 			updated[targetBudgetIdx] = {
 				...updated[targetBudgetIdx],
 				goal_snoozed_at: snoozeVal
 			};
 			this._monthlyBudgets = updated;
 		} else {
-			this._monthlyBudgets = [
+			const updated = [
 				...this._monthlyBudgets,
 				{
 					category_id: categoryId,
@@ -2076,61 +2287,68 @@ class BudgetRepository {
 					goal_snoozed_at: snoozeVal
 				}
 			];
+			this._budgetIdxByKey.set(key, updated.length - 1);
+			this._monthlyBudgets = updated;
 		}
 	}
 
 	optimisticRenameCategory(categoryId: string, newName: string) {
 		const catIdx = this._categories.findIndex((c) => c.category_id === categoryId);
 		if (catIdx !== -1) {
-			this._categories[catIdx] = {
-				...this._categories[catIdx],
+			const nextCategories = this._categories.slice();
+			nextCategories[catIdx] = {
+				...nextCategories[catIdx],
 				name: newName
 			};
-			this._categories = [...this._categories];
+			this._categories = nextCategories;
 		}
 	}
 
 	optimisticHideCategory(categoryId: string) {
 		const catIdx = this._categories.findIndex((c) => c.category_id === categoryId);
 		if (catIdx !== -1) {
-			this._categories[catIdx] = {
-				...this._categories[catIdx],
+			const nextCategories = this._categories.slice();
+			nextCategories[catIdx] = {
+				...nextCategories[catIdx],
 				hidden: true
 			};
-			this._categories = [...this._categories];
+			this._categories = nextCategories;
 		}
 	}
 
 	optimisticUnhideCategory(categoryId: string) {
 		const catIdx = this._categories.findIndex((c) => c.category_id === categoryId);
 		if (catIdx !== -1) {
-			this._categories[catIdx] = {
-				...this._categories[catIdx],
+			const nextCategories = this._categories.slice();
+			nextCategories[catIdx] = {
+				...nextCategories[catIdx],
 				hidden: false
 			};
-			this._categories = [...this._categories];
+			this._categories = nextCategories;
 		}
 	}
 
 	optimisticRenameCategoryGroup(groupId: string, newName: string) {
 		const gIdx = this._groups.findIndex((g) => g.group_id === groupId);
 		if (gIdx !== -1) {
-			this._groups[gIdx] = {
-				...this._groups[gIdx],
+			const nextGroups = this._groups.slice();
+			nextGroups[gIdx] = {
+				...nextGroups[gIdx],
 				name: newName
 			};
-			this._groups = [...this._groups];
+			this._groups = nextGroups;
 		}
 	}
 
 	optimisticHideCategoryGroup(groupId: string) {
 		const gIdx = this._groups.findIndex((g) => g.group_id === groupId);
 		if (gIdx !== -1) {
-			this._groups[gIdx] = {
-				...this._groups[gIdx],
+			const nextGroups = this._groups.slice();
+			nextGroups[gIdx] = {
+				...nextGroups[gIdx],
 				hidden: true
 			};
-			this._groups = [...this._groups];
+			this._groups = nextGroups;
 		}
 	}
 
@@ -2160,51 +2378,57 @@ class BudgetRepository {
 			this._categories = this._categories.filter((c) => c.category_id !== tempCategoryId);
 			this._monthlyBudgets = this._monthlyBudgets.filter((b) => b.category_id !== tempCategoryId);
 		}
+		this.rebuildBudgetIndex(this._monthlyBudgets);
 	}
 
 	optimisticUnhideCategoryGroup(groupId: string) {
 		const gIdx = this._groups.findIndex((g) => g.group_id === groupId);
 		if (gIdx !== -1) {
-			this._groups[gIdx] = {
-				...this._groups[gIdx],
+			const nextGroups = this._groups.slice();
+			nextGroups[gIdx] = {
+				...nextGroups[gIdx],
 				hidden: false
 			};
-			this._groups = [...this._groups];
+			this._groups = nextGroups;
 		}
 	}
 
 	optimisticDeleteCategory(categoryId: string) {
 		const catIdx = this._categories.findIndex((c) => c.category_id === categoryId);
 		if (catIdx !== -1) {
-			this._categories[catIdx] = {
-				...this._categories[catIdx],
+			const nextCategories = this._categories.slice();
+			nextCategories[catIdx] = {
+				...nextCategories[catIdx],
 				deleted: true
 			};
-			this._categories = [...this._categories];
+			this._categories = nextCategories;
 		}
 	}
 
 	optimisticDeleteCategoryGroup(groupId: string) {
 		const gIdx = this._groups.findIndex((g) => g.group_id === groupId);
 		if (gIdx !== -1) {
-			this._groups[gIdx] = {
-				...this._groups[gIdx],
+			const nextGroups = this._groups.slice();
+			nextGroups[gIdx] = {
+				...nextGroups[gIdx],
 				deleted: true
 			};
-			this._groups = [...this._groups];
+			this._groups = nextGroups;
 		}
-		let catChanged = false;
+		let nextCategories: Category[] | null = null;
 		for (let i = 0; i < this._categories.length; i++) {
 			if (this._categories[i].group_id === groupId && !this._categories[i].deleted) {
-				this._categories[i] = {
-					...this._categories[i],
+				if (!nextCategories) {
+					nextCategories = this._categories.slice();
+				}
+				nextCategories[i] = {
+					...nextCategories[i],
 					deleted: true
 				};
-				catChanged = true;
 			}
 		}
-		if (catChanged) {
-			this._categories = [...this._categories];
+		if (nextCategories) {
+			this._categories = nextCategories;
 		}
 	}
 
@@ -2284,7 +2508,17 @@ class BudgetRepository {
 					}
 				}
 
-				this._monthlyBudgets = [...this._monthlyBudgets, ...missingHistorical];
+				const prevLen = this._monthlyBudgets.length;
+				const nextBudgets = [...this._monthlyBudgets, ...missingHistorical];
+				if (this._budgetIdxByKey.size !== prevLen && prevLen > 0) {
+					this.rebuildBudgetIndex(nextBudgets);
+				} else {
+					for (let i = prevLen; i < nextBudgets.length; i++) {
+						const b = nextBudgets[i];
+						this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+					}
+				}
+				this._monthlyBudgets = nextBudgets;
 				this._monthlyBudgetedTotals = newBudgetedTotals;
 				this._monthlyOverspendingTotals = newOverspendingTotals;
 
@@ -2378,7 +2612,17 @@ class BudgetRepository {
 						}
 					}
 
-					this._monthlyBudgets = [...this._monthlyBudgets, ...missing];
+					const prevLen = this._monthlyBudgets.length;
+					const nextBudgets = [...this._monthlyBudgets, ...missing];
+					if (this._budgetIdxByKey.size !== prevLen && prevLen > 0) {
+						this.rebuildBudgetIndex(nextBudgets);
+					} else {
+						for (let i = prevLen; i < nextBudgets.length; i++) {
+							const b = nextBudgets[i];
+							this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+						}
+					}
+					this._monthlyBudgets = nextBudgets;
 					this._monthlyBudgetedTotals = newBudgetedTotals;
 					this._monthlyOverspendingTotals = newOverspendingTotals;
 				}

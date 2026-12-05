@@ -10,6 +10,7 @@ const mockState = vi.hoisted(() => ({
 	monthlyMetadata: [] as MonthlyMetadata[],
 	syncQueue: [] as SyncQueueItem[],
 	bulkPutCalls: [] as MonthlyBudget[][],
+	bulkDeleteCalls: [] as [string, string][][],
 	metaBulkPutCalls: [] as MonthlyMetadata[][],
 	recentEditCalls: [] as Array<{ categoryId: string; month: string; budgeted: number; ts?: number }>
 }));
@@ -56,6 +57,9 @@ vi.mock('../db', () => ({
 			})),
 			bulkPut: vi.fn(async (rows: MonthlyBudget[]) => {
 				mockState.bulkPutCalls.push(rows.map((r) => ({ ...r })));
+			}),
+			bulkDelete: vi.fn(async (keys: [string, string][]) => {
+				mockState.bulkDeleteCalls.push(keys.map((k) => [k[0], k[1]]));
 			})
 		},
 		monthly_metadata: {
@@ -199,6 +203,7 @@ beforeEach(() => {
 	mockState.monthlyMetadata = [];
 	mockState.syncQueue = [];
 	mockState.bulkPutCalls = [];
+	mockState.bulkDeleteCalls = [];
 	mockState.metaBulkPutCalls = [];
 	mockState.recentEditCalls = [];
 	// Keep worker offline during unit tests so updateTarget does not spin background worker loop
@@ -486,5 +491,60 @@ describe('syncManager.updateBudget cash overspending metadata propagation', () =
 		expect(novMeta.over_spent).toBe(-100);
 		expect(decMeta.available_to_budget).toBe(400);
 		expect(decMeta.to_be_budgeted).toBe(400);
+	});
+
+	it('excludes and prunes legacy ghost future rows beyond maxMetaMonth so dirtyBudgets stays bounded', async () => {
+		const { adjustMonthStr } = await import('../utils');
+		const startMonth = '2026-12-01';
+		const realMonths: string[] = [];
+		for (let i = 0; i < 6; i++) {
+			realMonths.push(adjustMonthStr(startMonth, i));
+		}
+		const ghostMonths: string[] = [];
+		for (let i = 6; i < 106; i++) {
+			ghostMonths.push(adjustMonthStr(startMonth, i));
+		}
+
+		mockState.activeBudgetId = 'budget-a';
+		mockState.allMonths = [...realMonths, ...ghostMonths];
+		mockState.monthlyMetadata = realMonths.map((m, idx) => ({
+			id: `budget-a_${m}`,
+			budget_id: 'budget-a',
+			month: m,
+			income: idx === 0 ? 1000 : 0,
+			budgeted: idx === 0 ? 100 : 0,
+			to_be_budgeted: 900,
+			available_to_budget: 900,
+			over_spent: 0
+		}));
+		mockState.monthlyBudgets = [
+			...realMonths.map((m, idx) => ({
+				category_id: 'cat-1',
+				budget_id: 'budget-a',
+				month: m,
+				budgeted: idx === 0 ? 100 : 0,
+				activity: 0,
+				balance: 100,
+				cash_outflows: 0,
+				credit_outflows: 0
+			})),
+			...ghostMonths.map((m) => ({
+				category_id: 'cat-1',
+				budget_id: 'budget-a',
+				month: m,
+				budgeted: 0,
+				activity: 0,
+				balance: 100,
+				goal_under_funded: null
+			}))
+		];
+
+		await syncManager.updateBudget('cat-1', startMonth, 150, 'Groceries');
+
+		expect(mockState.bulkDeleteCalls).toHaveLength(1);
+		expect(mockState.bulkDeleteCalls[0]).toHaveLength(100);
+		expect(mockState.bulkPutCalls).toHaveLength(1);
+		expect(mockState.bulkPutCalls[0]).toHaveLength(6);
+		expect(mockState.bulkPutCalls[0].map((r) => r.month)).toEqual(realMonths);
 	});
 });
