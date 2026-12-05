@@ -26,6 +26,7 @@ const KNOWN_BE_COLLECTIONS = new Set<string>([
 	'be_transactions',
 	'be_subtransactions',
 	'be_transaction_groups',
+	'be_transaction_images',
 	'be_scheduled_transactions',
 	'be_scheduled_subtransactions',
 	'be_scheduled_transaction_groups',

@@ -1,13 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Category, CategoryGroup, MonthlyBudget, MonthlyMetadata, SyncQueueItem } from '../db';
+import type {
+	Category,
+	CategoryGroup,
+	MonthlyBudget,
+	MonthlyMetadata,
+	Subtransaction,
+	SyncQueueItem,
+	Transaction
+} from '../db';
 
 const mockState = vi.hoisted(() => ({
 	categoryGroups: new Map<string, CategoryGroup>(),
 	categories: new Map<string, Category>(),
 	monthlyBudgets: new Map<string, MonthlyBudget>(),
 	monthlyMetadata: new Map<string, MonthlyMetadata>(),
+	transactions: new Map<string, Transaction>(),
+	subtransactions: new Map<string, Subtransaction>(),
 	syncQueue: [] as SyncQueueItem[],
 	repoSyncQueue: [] as SyncQueueItem[],
+	allMonths: ['2026-11-01', '2026-12-01'] as string[],
+	txLog: [] as Array<{ mode: string; tables: string[] }>,
+	txBetweenCalls: [] as Array<{ lower: [string, string]; upper: [string, string] }>,
 	events: [] as Array<{
 		scopes?: Record<string, boolean>;
 		immediate?: boolean;
@@ -45,7 +58,17 @@ vi.mock('../db', () => {
 	};
 	return {
 		db: {
-			transaction: async (_mode: string, _tables: unknown[], cb: () => Promise<void>) => cb(),
+			transaction: async (
+				mode: string,
+				tables: Array<{ name?: string }>,
+				cb: () => Promise<void>
+			) => {
+				mockState.txLog.push({
+					mode,
+					tables: Array.isArray(tables) ? tables.map((t) => t?.name || '') : []
+				});
+				return cb();
+			},
 			category_groups: {
 				...makeTable('category_groups'),
 				where: vi.fn(() => ({
@@ -107,6 +130,12 @@ vi.mock('../db', () => {
 									(b) => b.budget_id === lower[0] && b.month >= lower[1] && b.month <= upper[1]
 								)
 							),
+							count: vi.fn(
+								async () =>
+									Array.from(mockState.monthlyBudgets.values()).filter(
+										(b) => b.budget_id === lower[0] && b.month >= lower[1] && b.month <= upper[1]
+									).length
+							),
 							delete: vi.fn(async () => 0)
 						};
 					})
@@ -117,6 +146,11 @@ vi.mock('../db', () => {
 				bulkPut: vi.fn(async (rows: MonthlyBudget[]) => {
 					for (const r of rows) {
 						mockState.monthlyBudgets.set(`${r.category_id}_${r.month}`, { ...r });
+					}
+				}),
+				bulkDelete: vi.fn(async (keys: Array<[string, string]>) => {
+					for (const [catId, month] of keys) {
+						mockState.monthlyBudgets.delete(`${catId}_${month}`);
 					}
 				})
 			},
@@ -155,8 +189,55 @@ vi.mock('../db', () => {
 				toArray: vi.fn(async () => [...mockState.syncQueue]),
 				bulkDelete: vi.fn(async () => {})
 			},
-			transactions: { ...makeTable('transactions'), bulkGet: vi.fn(async () => []) },
-			subtransactions: { ...makeTable('subtransactions'), bulkGet: vi.fn(async () => []) },
+			transactions: {
+				...makeTable('transactions'),
+				where: vi.fn(() => ({
+					between: vi.fn((lower: [string, string], upper: [string, string]) => {
+						mockState.txBetweenCalls.push({ lower, upper });
+						const matching = () =>
+							Array.from(mockState.transactions.values()).filter(
+								(t) =>
+									(!t.budget_id || t.budget_id === lower[0]) &&
+									(t.date || '') >= lower[1] &&
+									(t.date || '') <= upper[1]
+							);
+						return {
+							toArray: vi.fn(async () => matching()),
+							count: vi.fn(async () => matching().length)
+						};
+					})
+				})),
+				bulkGet: vi.fn(async (ids: string[]) => ids.map((id) => mockState.transactions.get(id))),
+				bulkPut: vi.fn(async (rows: Transaction[]) => {
+					for (const r of rows) mockState.transactions.set(r.id, { ...r });
+				}),
+				bulkDelete: vi.fn(async (ids: string[]) => {
+					for (const id of ids) mockState.transactions.delete(id);
+				})
+			},
+			subtransactions: {
+				...makeTable('subtransactions'),
+				where: vi.fn(() => ({
+					equals: vi.fn((budgetId: string) => ({
+						toArray: vi.fn(async () =>
+							Array.from(mockState.subtransactions.values()).filter(
+								(st) => !st.budget_id || st.budget_id === budgetId
+							)
+						)
+					})),
+					anyOf: vi.fn(() => ({
+						filter: vi.fn(() => ({ delete: vi.fn(async () => 0) })),
+						delete: vi.fn(async () => 0)
+					}))
+				})),
+				bulkGet: vi.fn(async (ids: string[]) => ids.map((id) => mockState.subtransactions.get(id))),
+				bulkPut: vi.fn(async (rows: Subtransaction[]) => {
+					for (const r of rows) mockState.subtransactions.set(r.id, { ...r });
+				}),
+				bulkDelete: vi.fn(async (ids: string[]) => {
+					for (const id of ids) mockState.subtransactions.delete(id);
+				})
+			},
 			scheduled_transactions: {
 				...makeTable('scheduled_transactions'),
 				bulkGet: vi.fn(async () => [])
@@ -182,7 +263,9 @@ vi.mock('./history.svelte', () => ({
 vi.mock('./budgetRepository.svelte', () => ({
 	budgetRepository: {
 		categories: [],
-		allMonths: ['2026-11-01', '2026-12-01'],
+		get allMonths() {
+			return mockState.allMonths;
+		},
 		get syncQueue() {
 			return mockState.repoSyncQueue;
 		},
@@ -204,8 +287,13 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		mockState.categories.clear();
 		mockState.monthlyBudgets.clear();
 		mockState.monthlyMetadata.clear();
+		mockState.transactions.clear();
+		mockState.subtransactions.clear();
 		mockState.syncQueue = [];
 		mockState.repoSyncQueue = [];
+		mockState.allMonths = ['2026-11-01', '2026-12-01'];
+		mockState.txLog = [];
+		mockState.txBetweenCalls = [];
 		mockState.events = [];
 		mgr = new EmberSyncManager();
 		(mgr as unknown as { _activeBudgetId: string })._activeBudgetId = 'budget-1';
@@ -726,6 +814,716 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 				delete (globalThis as { CustomEvent?: unknown }).CustomEvent;
 			} else {
 				(globalThis as { CustomEvent?: unknown }).CustomEvent = origCustomEvent;
+			}
+		}
+	});
+
+	it('APPLY_NATIVE_BATCH_WRITE_SUCCESS bumps maxDeviceKnowledgeByBudget so older XHR delta is dropped', async () => {
+		(mgr as unknown as { initPromise: Promise<void> }).initPromise = Promise.resolve();
+		mockState.monthlyBudgets.set('cat-1_2026-12-01', {
+			category_id: 'cat-1',
+			budget_id: 'budget-1',
+			month: '2026-12-01',
+			budgeted: 100,
+			activity: 0,
+			balance: 100
+		});
+
+		const ackSpy = vi.fn();
+		mgr.onBatchAcknowledged = ackSpy;
+
+		await (
+			mgr as unknown as { handleExtensionMessage: (d: unknown) => Promise<void> }
+		).handleExtensionMessage({
+			type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
+			payload: {
+				batchId: 'batch-1',
+				budgetId: 'budget-1',
+				deviceKnowledge: 55
+			}
+		});
+
+		expect(ackSpy).toHaveBeenCalledWith('batch-1', true, undefined, undefined, undefined);
+
+		// Delayed XHR with older deviceKnowledge (50 < 55) must be skipped
+		await (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData({
+			budgetVersionId: 'budget-1',
+			syncType: 'delta',
+			source: 'xhr_intercept',
+			deviceKnowledge: 50,
+			mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 25000 }],
+			mcbcs: [{ id: 'mcbc/2026-12/cat-1', balance: 25000 }]
+		});
+
+		expect(mockState.monthlyBudgets.get('cat-1_2026-12-01')?.budgeted).toBe(100);
+		expect(mockState.monthlyBudgets.get('cat-1_2026-12-01')?.balance).toBe(100);
+	});
+
+	it('preserves optimistic balance, goal_under_funded, and monthly_metadata across stale native_write_ack', async () => {
+		mockState.monthlyBudgets.set('cat-1_2026-12-01', {
+			category_id: 'cat-1',
+			budget_id: 'budget-1',
+			month: '2026-12-01',
+			budgeted: 150,
+			activity: 0,
+			balance: 150,
+			goal_under_funded: 50
+		});
+		mockState.monthlyMetadata.set('2026-12-01', {
+			id: 'budget-1_2026-12-01',
+			budget_id: 'budget-1',
+			month: '2026-12-01',
+			income: 1000,
+			budgeted: 150,
+			to_be_budgeted: 850,
+			available_to_budget: 850,
+			over_spent: 0
+		});
+		mockState.monthlyMetadata.set('2027-01-01', {
+			id: 'budget-1_2027-01-01',
+			budget_id: 'budget-1',
+			month: '2027-01-01',
+			income: 0,
+			budgeted: 0,
+			to_be_budgeted: 850,
+			available_to_budget: 850,
+			over_spent: 0
+		});
+		mgr.recordRecentEdit('cat-1', '2026-12-01', 150, 'budget-1', 2000);
+
+		// Stale 0ms native_write_ack carries new budgeted (150) but pre-edit balance (100), goal_under_funded (100), and pre-edit RTA (900)
+		await (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData({
+			budgetVersionId: 'budget-1',
+			syncType: 'delta',
+			source: 'native_write_ack',
+			mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 150000 }],
+			mcbcs: [{ id: 'mcbc/2026-12/cat-1', balance: 100000, goal_under_funded: 100000 }],
+			monthlyBudgetCalculations: [
+				{ id: 'mbc/2026-12/budget-1', budgeted: 100000, available_to_budget: 900000 },
+				{ id: 'mbc/2027-01/budget-1', budgeted: 0, available_to_budget: 900000 }
+			]
+		});
+
+		const decBudget = mockState.monthlyBudgets.get('cat-1_2026-12-01')!;
+		expect(decBudget.balance).toBe(150);
+		expect(decBudget.goal_under_funded).toBe(50);
+		expect(mockState.monthlyMetadata.get('2026-12-01')?.available_to_budget).toBe(850);
+		expect(mockState.monthlyMetadata.get('2026-12-01')?.budgeted).toBe(150);
+		expect(mockState.monthlyMetadata.get('2027-01-01')?.available_to_budget).toBe(850);
+	});
+
+	it('scoped undo locally propagates rollover balances, cash overspending, and monthly_metadata in one atomic delta while pruning ghost rows', async () => {
+		const origWindow = (globalThis as { window?: unknown }).window;
+		const origCustomEvent = (globalThis as { CustomEvent?: unknown }).CustomEvent;
+		const dispatched: Array<{
+			detail?: { delta?: { budgetsPut: MonthlyBudget[]; metadataPut: MonthlyMetadata[] } };
+		}> = [];
+		class FakeCustomEvent {
+			type: string;
+			detail: unknown;
+			constructor(type: string, init?: { detail?: unknown }) {
+				this.type = type;
+				this.detail = init?.detail;
+			}
+		}
+		(globalThis as { CustomEvent?: unknown }).CustomEvent = FakeCustomEvent;
+		(globalThis as { window?: unknown }).window = {
+			dispatchEvent: (e: {
+				detail?: { delta?: { budgetsPut: MonthlyBudget[]; metadataPut: MonthlyMetadata[] } };
+			}) => {
+				dispatched.push(e);
+				return true;
+			}
+		};
+
+		try {
+			mockState.allMonths = ['2026-11-01', '2026-12-01', '2027-01-01'];
+			// Pre-undo state: user budgeted $100 in Dec covering -$40 cash overspending (bal = +60, Jan rollover = +60)
+			mockState.monthlyBudgets.set('cat-1_2026-12-01', {
+				category_id: 'cat-1',
+				budget_id: 'budget-1',
+				month: '2026-12-01',
+				budgeted: 100,
+				activity: -40,
+				balance: 60,
+				cash_outflows: -40,
+				credit_outflows: 0
+			});
+			mockState.monthlyBudgets.set('cat-1_2027-01-01', {
+				category_id: 'cat-1',
+				budget_id: 'budget-1',
+				month: '2027-01-01',
+				budgeted: 0,
+				activity: 0,
+				balance: 60,
+				cash_outflows: 0,
+				credit_outflows: 0
+			});
+			// Legacy ghost synthetic row far beyond maxMetaMonth (2027-01-01)
+			mockState.monthlyBudgets.set('cat-1_2035-06-01', {
+				category_id: 'cat-1',
+				budget_id: 'budget-1',
+				month: '2035-06-01',
+				budgeted: 0,
+				activity: 0,
+				balance: 60
+			});
+			mockState.monthlyMetadata.set('2026-12-01', {
+				id: 'budget-1_2026-12-01',
+				budget_id: 'budget-1',
+				month: '2026-12-01',
+				income: 1000,
+				budgeted: 100,
+				to_be_budgeted: 900,
+				available_to_budget: 900,
+				over_spent: 0
+			});
+			mockState.monthlyMetadata.set('2027-01-01', {
+				id: 'budget-1_2027-01-01',
+				budget_id: 'budget-1',
+				month: '2027-01-01',
+				income: 0,
+				budgeted: 0,
+				to_be_budgeted: 900,
+				available_to_budget: 900,
+				over_spent: 0
+			});
+
+			// Undo reverts Dec budgeted $100 -> $0 (no mcbcs / no mbcals at 0ms)
+			await (
+				mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+			).ingestCatalogData({
+				budgetVersionId: 'budget-1',
+				syncType: 'delta',
+				source: 'undo',
+				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 0 }],
+				mcbcs: [],
+				monthlyBudgets: [{ id: 'mb/2026-12/budget-1', note: null }],
+				monthlyBudgetCalculations: []
+			});
+
+			// Dec balance drops to -40 (cash overspent -$40); Jan rollover clamps to 0
+			expect(mockState.monthlyBudgets.get('cat-1_2026-12-01')?.budgeted).toBe(0);
+			expect(mockState.monthlyBudgets.get('cat-1_2026-12-01')?.balance).toBe(-40);
+			expect(mockState.monthlyBudgets.get('cat-1_2027-01-01')?.balance).toBe(0);
+			// Ghost row pruned
+			expect(mockState.monthlyBudgets.has('cat-1_2035-06-01')).toBe(false);
+			// Dec RTA +100 -> 1000, over_spent -> -40; Jan RTA +100 - 40 (new cash overspending) -> 960
+			expect(mockState.monthlyMetadata.get('2026-12-01')?.budgeted).toBe(0);
+			expect(mockState.monthlyMetadata.get('2026-12-01')?.available_to_budget).toBe(1000);
+			expect(mockState.monthlyMetadata.get('2026-12-01')?.over_spent).toBe(-40);
+			expect(mockState.monthlyMetadata.get('2027-01-01')?.available_to_budget).toBe(960);
+			// Single atomic delta patch with both budgetsPut and metadataPut
+			expect(dispatched).toHaveLength(1);
+			expect(dispatched[0].detail?.delta?.budgetsPut).toHaveLength(2);
+			expect(dispatched[0].detail?.delta?.metadataPut).toHaveLength(2);
+			// Shield recorded for undone value (0) to block late edit XHRs
+			expect(mgr.getRecentEdit('cat-1', '2026-12-01', 'budget-1')).toBe(0);
+
+			// Late stale edit XHR (budgeted=100, without deviceKnowledge) cannot revert the undo!
+			await (
+				mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+			).ingestCatalogData({
+				budgetVersionId: 'budget-1',
+				syncType: 'delta',
+				source: 'xhr_intercept',
+				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 100000 }],
+				mcbcs: [
+					{ id: 'mcbc/2026-12/cat-1', balance: 60000, cash_outflows: -40000, credit_outflows: 0 }
+				]
+			});
+			expect(mockState.monthlyBudgets.get('cat-1_2026-12-01')?.budgeted).toBe(0);
+			expect(mockState.monthlyBudgets.get('cat-1_2026-12-01')?.balance).toBe(-40);
+
+			// Authoritative undo XHR matches budgeted=0, clears recentEdit, and writes 0 metadata rows
+			dispatched.length = 0;
+			await (
+				mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+			).ingestCatalogData({
+				budgetVersionId: 'budget-1',
+				syncType: 'delta',
+				source: 'xhr_intercept',
+				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 0 }],
+				mcbcs: [
+					{ id: 'mcbc/2026-12/cat-1', balance: -40000, cash_outflows: -40000, credit_outflows: 0 },
+					{ id: 'mcbc/2027-01/cat-1', balance: 0, cash_outflows: 0, credit_outflows: 0 }
+				],
+				monthlyBudgetCalculations: [
+					{
+						id: 'mbc/2026-12/budget-1',
+						budgeted: 0,
+						available_to_budget: 1000000,
+						over_spent: -40000
+					},
+					{ id: 'mbc/2027-01/budget-1', budgeted: 0, available_to_budget: 960000, over_spent: 0 }
+				]
+			});
+			expect(mgr.getRecentEdit('cat-1', '2026-12-01', 'budget-1')).toBeNull();
+			expect(dispatched).toHaveLength(0);
+		} finally {
+			if (origWindow === undefined) {
+				delete (globalThis as { window?: unknown }).window;
+			} else {
+				(globalThis as { window?: unknown }).window = origWindow;
+			}
+			if (origCustomEvent === undefined) {
+				delete (globalThis as { CustomEvent?: unknown }).CustomEvent;
+			} else {
+				(globalThis as { CustomEvent?: unknown }).CustomEvent = origCustomEvent;
+			}
+		}
+	});
+
+	it('scoped undo handles multi-cell Move Money, month note revert, and target goal_* clearing', async () => {
+		mockState.allMonths = ['2026-12-01', '2027-01-01'];
+		mockState.categories.set('cat-a', {
+			category_id: 'cat-a',
+			budget_id: 'budget-1',
+			name: 'Cat A',
+			group_id: 'g1',
+			hidden: false,
+			deleted: false,
+			goal_type: 'MF',
+			goal_target: 200
+		});
+		mockState.monthlyBudgets.set('cat-a_2026-12-01', {
+			category_id: 'cat-a',
+			budget_id: 'budget-1',
+			month: '2026-12-01',
+			budgeted: 50,
+			activity: 0,
+			balance: 50,
+			goal_under_funded: 150
+		});
+		mockState.monthlyBudgets.set('cat-b_2026-12-01', {
+			category_id: 'cat-b',
+			budget_id: 'budget-1',
+			month: '2026-12-01',
+			budgeted: 150,
+			activity: 0,
+			balance: 150
+		});
+		mockState.monthlyMetadata.set('2026-12-01', {
+			id: 'budget-1_2026-12-01',
+			budget_id: 'budget-1',
+			month: '2026-12-01',
+			income: 1000,
+			budgeted: 200,
+			to_be_budgeted: 800,
+			available_to_budget: 800,
+			note: 'new note'
+		});
+
+		// Undo Move Money ($50 from cat-b back to cat-a) -> net RTA delta 0
+		await (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData({
+			budgetVersionId: 'budget-1',
+			syncType: 'delta',
+			source: 'undo',
+			mcbs: [
+				{ id: 'mcb/2026-12/cat-a', budgeted: 100000 },
+				{ id: 'mcb/2026-12/cat-b', budgeted: 100000 }
+			],
+			mcbcs: [],
+			monthlyBudgets: [{ id: 'mb/2026-12/budget-1', note: 'old note' }],
+			monthlyBudgetCalculations: []
+		});
+
+		expect(mockState.monthlyBudgets.get('cat-a_2026-12-01')?.balance).toBe(100);
+		expect(mockState.monthlyBudgets.get('cat-b_2026-12-01')?.balance).toBe(100);
+		expect(mockState.monthlyMetadata.get('2026-12-01')?.available_to_budget).toBe(800);
+		expect(mockState.monthlyMetadata.get('2026-12-01')?.budgeted).toBe(200);
+		expect(mockState.monthlyMetadata.get('2026-12-01')?.note).toBe('old note');
+
+		// Undo target change on cat-a (200 -> 300) without mcbcs clears cached goal_under_funded to null
+		await (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData({
+			budgetVersionId: 'budget-1',
+			syncType: 'delta',
+			source: 'undo',
+			subcategories: [
+				{
+					id: 'cat-a',
+					name: 'Cat A',
+					entities_master_category_id: 'g1',
+					goal_type: 'MF',
+					goal_target_amount: 300000
+				}
+			],
+			mcbs: [],
+			mcbcs: []
+		});
+
+		expect(mockState.categories.get('cat-a')?.goal_target).toBe(300);
+		expect(mockState.monthlyBudgets.get('cat-a_2026-12-01')?.goal_under_funded).toBeNull();
+	});
+
+	it('persists and restores excludedSystemCatIdsByBudget across sessions', async () => {
+		const store: Record<string, unknown> = {};
+		(globalThis as { chrome?: unknown }).chrome = {
+			runtime: { id: 'ext-id-123' },
+			storage: {
+				local: {
+					get: vi.fn(async (keys: string[]) => {
+						const out: Record<string, unknown> = {};
+						for (const k of keys) {
+							if (k in store) out[k] = store[k];
+						}
+						return out;
+					}),
+					set: vi.fn(async (obj: Record<string, unknown>) => {
+						Object.assign(store, obj);
+					})
+				}
+			}
+		};
+
+		const mgr1 = new EmberSyncManager();
+		(mgr1 as unknown as { _activeBudgetId: string })._activeBudgetId = 'budget-1';
+		expect(mgr1.hasExcludedSystemCategoryIds('budget-1')).toBe(false);
+
+		await (
+			mgr1 as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData({
+			budgetVersionId: 'budget-1',
+			syncType: 'bootstrap',
+			source: 'xhr_intercept',
+			masterCategories: [
+				{ id: 'g-int', name: 'Internal', internal_name: 'MasterCategory/__Internal__' },
+				{ id: 'g-bills', name: 'Bills' }
+			],
+			subcategories: [
+				{
+					id: 'c-inc',
+					name: 'Immediate',
+					entities_master_category_id: 'g-int',
+					internal_name: 'Category/__ImmediateIncome__'
+				},
+				{ id: 'c-rent', name: 'Rent', entities_master_category_id: 'g-bills' }
+			]
+		});
+
+		expect(mgr1.hasExcludedSystemCategoryIds('budget-1')).toBe(true);
+		expect(mgr1.getExcludedSystemCategoryIds('budget-1').has('c-inc')).toBe(true);
+
+		// Simulate fresh reload session
+		const mgr2 = new EmberSyncManager();
+		await mgr2.loadSessionState('budget-1');
+		expect(mgr2.hasExcludedSystemCategoryIds('budget-1')).toBe(true);
+		expect(mgr2.getExcludedSystemCategoryIds('budget-1').has('c-inc')).toBe(true);
+	});
+
+	it('never write-locks db.sync_queue on non-undo deltas and skips rw tx on unchanged >50-row SOC budget chunks', async () => {
+		const mcbs: Array<{ id: string; budgeted: number }> = [];
+		const mcbcs: Array<{
+			id: string;
+			balance: number;
+			cash_outflows: number;
+			credit_outflows: number;
+		}> = [];
+		for (let i = 0; i < 60; i++) {
+			const catId = `cat-${i}`;
+			const month = '2026-01-01';
+			mockState.monthlyBudgets.set(`${catId}_${month}`, {
+				category_id: catId,
+				budget_id: 'budget-1',
+				month,
+				budgeted: 100,
+				activity: 0,
+				balance: 100,
+				cash_outflows: 0,
+				credit_outflows: 0,
+				goal_under_funded: null,
+				goal_overall_left: null,
+				goal_percentage_complete: null,
+				goal_target: null,
+				goal_overall_funded: null,
+				goal_snoozed_at: null
+			});
+			mcbs.push({ id: `mcb/2026-01/${catId}`, budgeted: 100000 });
+			mcbcs.push({
+				id: `mcbc/2026-01/${catId}`,
+				balance: 100000,
+				cash_outflows: 0,
+				credit_outflows: 0
+			});
+		}
+
+		mockState.txLog = [];
+		await (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData({
+			budgetVersionId: 'budget-1',
+			syncType: 'delta',
+			source: 'ember_soc_reconcile',
+			mcbs,
+			mcbcs
+		});
+
+		// Zero 'rw' transactions opened for unchanged 60-row SOC chunk!
+		expect(mockState.txLog.filter((t) => t.mode === 'rw')).toHaveLength(0);
+
+		// Small non-undo delta that DOES write must NOT lock db.sync_queue in 'rw'
+		mockState.txLog = [];
+		await (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData({
+			budgetVersionId: 'budget-1',
+			syncType: 'delta',
+			source: 'xhr_intercept',
+			mcbs: [{ id: 'mcb/2026-01/cat-0', budgeted: 250000 }],
+			mcbcs: [{ id: 'mcbc/2026-01/cat-0', balance: 250000, cash_outflows: 0, credit_outflows: 0 }]
+		});
+
+		const rwTxs = mockState.txLog.filter((t) => t.mode === 'rw');
+		expect(rwTxs).toHaveLength(1);
+		expect(rwTxs[0].tables).not.toContain('sync_queue');
+	});
+
+	it('uses bounded [budget_id+date] scan for >500-tx ember_soc_reconcile chunks and handles date-moved txs & tombstones', async () => {
+		const { db } = await import('../db');
+		// Seed 505 transactions in 2025-06 + 1 date-moved tx stored in 2024-01 + 1 tombstone stored in 2023-05
+		const incomingTxs: Array<Record<string, unknown>> = [];
+		for (let i = 0; i < 505; i++) {
+			const day = String((i % 28) + 1).padStart(2, '0');
+			const date = `2025-06-${day}`;
+			const id = `tx-${i}`;
+			mockState.transactions.set(id, {
+				id,
+				budget_id: 'budget-1',
+				category_id: 'cat-1',
+				date,
+				amount: -10,
+				payee: 'Coffee',
+				payee_id: null,
+				memo: '',
+				transfer_account_id: null,
+				deleted: false,
+				account_id: 'acc-1',
+				is_pending: false,
+				matched_transaction_id: null,
+				source: null,
+				ynab_id: null
+			});
+			incomingTxs.push({
+				id,
+				entities_subcategory_id: 'cat-1',
+				date,
+				amount: -10000,
+				imported_payee: 'Coffee',
+				memo: '',
+				entities_account_id: 'acc-1'
+			});
+		}
+		mockState.transactions.set('tx-moved', {
+			id: 'tx-moved',
+			budget_id: 'budget-1',
+			category_id: 'cat-1',
+			date: '2024-01-05',
+			amount: -25,
+			payee: 'Moved',
+			payee_id: null,
+			memo: '',
+			transfer_account_id: null,
+			deleted: false,
+			account_id: 'acc-1',
+			is_pending: false,
+			matched_transaction_id: null,
+			source: null,
+			ynab_id: null
+		});
+		incomingTxs.push({
+			id: 'tx-moved',
+			entities_subcategory_id: 'cat-1',
+			date: '2025-06-15',
+			amount: -25000,
+			imported_payee: 'Moved',
+			memo: '',
+			entities_account_id: 'acc-1'
+		});
+		mockState.transactions.set('tx-deleted', {
+			id: 'tx-deleted',
+			budget_id: 'budget-1',
+			category_id: 'cat-1',
+			date: '2023-05-01',
+			amount: -5,
+			payee: 'Old',
+			payee_id: null,
+			memo: '',
+			transfer_account_id: null,
+			deleted: false,
+			account_id: 'acc-1',
+			is_pending: false,
+			matched_transaction_id: null,
+			source: null,
+			ynab_id: null
+		});
+		incomingTxs.push({ id: 'tx-deleted', is_tombstone: true });
+
+		// Also include 505 subtransactions to verify batched bulkGet (no full table where('budget_id') scan)
+		const incomingSubTxs: Array<Record<string, unknown>> = [];
+		for (let i = 0; i < 505; i++) {
+			const id = `sub-${i}`;
+			mockState.subtransactions.set(id, {
+				id,
+				budget_id: 'budget-1',
+				transaction_id: 'tx-0',
+				category_id: 'cat-1',
+				amount: -5,
+				memo: '',
+				deleted: false
+			});
+			incomingSubTxs.push({
+				id,
+				entities_transaction_id: 'tx-0',
+				entities_subcategory_id: 'cat-1',
+				amount: -5000,
+				memo: ''
+			});
+		}
+
+		vi.mocked(db.subtransactions.where).mockClear();
+		vi.mocked(db.subtransactions.bulkGet).mockClear();
+		mockState.txBetweenCalls = [];
+
+		await (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData({
+			budgetVersionId: 'budget-1',
+			syncType: 'delta',
+			source: 'ember_soc_reconcile',
+			transactions: incomingTxs,
+			subtransactions: incomingSubTxs
+		});
+
+		// Tight [minDate, maxDate] range used instead of ['', '~'] full-table scan
+		expect(mockState.txBetweenCalls).toEqual([
+			{ lower: ['budget-1', '2025-06-01'], upper: ['budget-1', '2025-06-28'] }
+		]);
+		// Date-moved transaction updated to new date & tombstone deleted
+		expect(mockState.transactions.get('tx-moved')?.date).toBe('2025-06-15');
+		expect(mockState.transactions.has('tx-deleted')).toBe(false);
+		// Subtransactions used batched bulkGet, not full table scan
+		expect(db.subtransactions.bulkGet).toHaveBeenCalled();
+	});
+
+	it('persists backfill watermark, verifies Dexie counts before sending in FETCH_BUDGET, and invalidates on wiped DB', async () => {
+		const store: Record<string, unknown> = {};
+		const posted: unknown[] = [];
+		const origWindow = (globalThis as { window?: unknown }).window;
+		(globalThis as { chrome?: unknown }).chrome = {
+			runtime: { id: 'ext-id-123' },
+			storage: {
+				local: {
+					get: vi.fn(async (keys: string[]) => {
+						const out: Record<string, unknown> = {};
+						for (const k of keys) {
+							if (k in store) out[k] = store[k];
+						}
+						return out;
+					}),
+					set: vi.fn(async (obj: Record<string, unknown>) => {
+						Object.assign(store, obj);
+					})
+				}
+			}
+		};
+		(globalThis as { window?: unknown }).window = {
+			location: { origin: 'https://app.ynab.com', pathname: '/budget-1/budget' },
+			postMessage: (msg: unknown) => posted.push(msg),
+			dispatchEvent: () => true
+		};
+
+		try {
+			mockState.monthlyBudgets.set('cat-1_2026-12-01', {
+				category_id: 'cat-1',
+				budget_id: 'budget-1',
+				month: '2026-12-01',
+				budgeted: 100,
+				activity: 0,
+				balance: 100
+			});
+			mockState.transactions.set('tx-1', {
+				id: 'tx-1',
+				budget_id: 'budget-1',
+				category_id: 'cat-1',
+				date: '2026-12-01',
+				amount: -10,
+				payee: 'Cafe',
+				payee_id: null,
+				memo: '',
+				transfer_account_id: null,
+				deleted: false,
+				account_id: 'acc-1',
+				is_pending: false,
+				matched_transaction_id: null,
+				source: null,
+				ynab_id: null
+			});
+
+			const wmMgr = new EmberSyncManager();
+			(wmMgr as unknown as { _activeBudgetId: string })._activeBudgetId = 'budget-1';
+
+			await (
+				wmMgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+			).ingestCatalogData({
+				budgetVersionId: 'budget-1',
+				syncType: 'backfill',
+				source: 'ember_soc_reconcile',
+				serverKnowledge: 999,
+				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 100000 }],
+				backfillWatermarkMeta: {
+					serverKnowledge: 999,
+					txCount: 2,
+					subTxCount: 0,
+					mcbCount: 1
+				}
+			});
+
+			const savedWm = wmMgr.getBackfillWatermark('budget-1');
+			expect(savedWm).toEqual({
+				budgetId: 'budget-1',
+				serverKnowledge: 999,
+				txCount: 2,
+				subTxCount: 0,
+				mcbCount: 1,
+				localTxCount: 1,
+				localMcbCount: 1
+			});
+
+			// Fresh session loads watermark and attaches it to FETCH_BUDGET when Dexie counts match
+			const wmMgr2 = new EmberSyncManager();
+			await wmMgr2.loadSessionState('budget-1');
+			posted.length = 0;
+			wmMgr2.requestBudget('budget-1');
+			await new Promise((r) => setTimeout(r, 10));
+			expect(posted).toHaveLength(1);
+			expect(
+				(posted[0] as { payload?: { backfillWatermark?: unknown } }).payload?.backfillWatermark
+			).toEqual(savedWm);
+
+			// If IndexedDB was wiped, requestBudget verifies count === 0 and sends backfillWatermark: null
+			mockState.monthlyBudgets.clear();
+			mockState.transactions.clear();
+			posted.length = 0;
+			wmMgr2.requestBudget('budget-1');
+			await new Promise((r) => setTimeout(r, 10));
+			expect(posted).toHaveLength(1);
+			expect(
+				(posted[0] as { payload?: { backfillWatermark?: unknown } }).payload?.backfillWatermark
+			).toBeNull();
+			expect(wmMgr2.getBackfillWatermark('budget-1')).toBeNull();
+		} finally {
+			if (origWindow === undefined) {
+				delete (globalThis as { window?: unknown }).window;
+			} else {
+				(globalThis as { window?: unknown }).window = origWindow;
 			}
 		}
 	});

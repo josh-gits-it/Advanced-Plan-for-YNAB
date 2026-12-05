@@ -79,7 +79,8 @@ describe('YNAB schema contract validator', () => {
 				be_onboarding_events: [{ id: 'oe1' }],
 				be_onboarding_targets: [{ id: 'ot1' }],
 				be_expected_income: [{ id: 'ei1' }],
-				be_monthly_account_calculations: [{ id: 'mac1' }]
+				be_monthly_account_calculations: [{ id: 'mac1' }],
+				be_transaction_images: [{ id: 'ti1' }]
 			},
 			'xhr_intercept'
 		);
@@ -334,5 +335,49 @@ describe('YNAB budget math invariant monitor', () => {
 		});
 
 		expect(telemetryService.getRecentEvents()).toHaveLength(0);
+	});
+
+	it('skips only orphan_category_budgets when skipOrphanCheck is true while preserving other checks', () => {
+		const categories: Category[] = [
+			{ category_id: 'c1', name: 'Groceries', group_id: 'g1', hidden: false, deleted: false }
+		];
+		const budgets: MonthlyBudget[] = [
+			{
+				category_id: 'c1',
+				month: '2026-11-01',
+				budgeted: 100,
+				activity: 0,
+				balance: 100,
+				cash_outflows: 0,
+				credit_outflows: 0
+			},
+			{
+				category_id: 'c_unloaded_system',
+				month: '2026-11-01',
+				budgeted: 50,
+				activity: 0,
+				balance: 50,
+				cash_outflows: 0,
+				credit_outflows: 0
+			}
+		];
+		const metadataList: MonthlyMetadata[] = [
+			{ month: '2026-11-01', income: 1000, to_be_budgeted: 800, budgeted: 250 }
+		];
+
+		checkBudgetInvariants({
+			budgetId: 'b1',
+			currentMonthStr: '2026-11-01',
+			activeCutoff: '2024-11-01',
+			categories,
+			budgets,
+			metadataList,
+			budgetedTotals: { '2026-11-01': 150 },
+			skipOrphanCheck: true
+		});
+
+		const names = telemetryService.getRecentEvents().map((e) => e.name);
+		expect(names).not.toContain('invariant.orphan_category_budgets');
+		expect(names).toContain('invariant.budgeted_sum_mismatch');
 	});
 });

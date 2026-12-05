@@ -17,6 +17,7 @@ export interface BudgetInvariantParams {
 	metadataList: MonthlyMetadata[];
 	budgetedTotals: Record<string, number>;
 	ignoredCategoryIds?: ReadonlySet<string>;
+	skipOrphanCheck?: boolean;
 }
 
 const reportedInvariantKeys = new Set<string>();
@@ -60,7 +61,8 @@ export function checkBudgetInvariants(params: BudgetInvariantParams): void {
 		budgets,
 		metadataList,
 		budgetedTotals,
-		ignoredCategoryIds
+		ignoredCategoryIds,
+		skipOrphanCheck
 	} = params;
 
 	// A. Non-finite financial values check
@@ -124,25 +126,27 @@ export function checkBudgetInvariants(params: BudgetInvariantParams): void {
 	}
 
 	// C. Orphaned non-zero category budgets missing from categories list
-	const knownCatIds = new Set<string>();
-	for (const cat of categories) {
-		knownCatIds.add(cat.category_id);
-	}
-	const orphanCatIds = new Set<string>();
-	for (const b of budgets) {
-		if (knownCatIds.has(b.category_id) || ignoredCategoryIds?.has(b.category_id)) continue;
-		if (
-			Math.abs(b.budgeted || 0) > 0.005 ||
-			Math.abs(b.activity || 0) > 0.005 ||
-			Math.abs(b.balance || 0) > 0.005
-		) {
-			orphanCatIds.add(b.category_id);
+	if (!skipOrphanCheck) {
+		const knownCatIds = new Set<string>();
+		for (const cat of categories) {
+			knownCatIds.add(cat.category_id);
 		}
-	}
-	if (orphanCatIds.size > 0) {
-		reportOnce(`orphan:${budgetId}`, 'invariant.orphan_category_budgets', {
-			orphanCats: bucketCount(orphanCatIds.size, [0, 1, 5, 20])
-		});
+		const orphanCatIds = new Set<string>();
+		for (const b of budgets) {
+			if (knownCatIds.has(b.category_id) || ignoredCategoryIds?.has(b.category_id)) continue;
+			if (
+				Math.abs(b.budgeted || 0) > 0.005 ||
+				Math.abs(b.activity || 0) > 0.005 ||
+				Math.abs(b.balance || 0) > 0.005
+			) {
+				orphanCatIds.add(b.category_id);
+			}
+		}
+		if (orphanCatIds.size > 0) {
+			reportOnce(`orphan:${budgetId}`, 'invariant.orphan_category_budgets', {
+				orphanCats: bucketCount(orphanCatIds.size, [0, 1, 5, 20])
+			});
+		}
 	}
 
 	// D. Missing native cash_outflows & credit_outflows on active current-month rows

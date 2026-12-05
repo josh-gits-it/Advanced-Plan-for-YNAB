@@ -107,6 +107,15 @@ interface LocalAckSnapshot {
 }
 let lastLocalAck: LocalAckSnapshot | null = null;
 
+interface BackfillWatermark {
+	budgetId: string;
+	serverKnowledge: number;
+	txCount: number;
+	subTxCount: number;
+	mcbCount: number;
+}
+let clientBackfillWatermark: BackfillWatermark | null = null;
+
 function clearWatchdogTimers(): void {
 	while (watchdogTimers.length > 0) {
 		const id = watchdogTimers.pop();
@@ -1286,20 +1295,18 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 				const expectedBudgeted = id ? lastLocalAck.mcbBudgeted.get(id) : undefined;
 				if (expectedBudgeted === undefined || mcb?.budgeted !== expectedBudgeted) return false;
 			}
-			for (const calc of mcbcs) {
-				const id = String(calc?.id || calc?.entity_id || calc?.entityId || '');
-				const parts = id.split('/');
-				const catId = parts.length >= 3 ? parts[2] : '';
-				if (!catId || !lastLocalAck.catIds.has(catId)) return false;
-			}
+			// Never suppress XHR deltas carrying unverified server calculations (mcbc/mbcal/mb):
+			// Ember does not recompute calc collections at 0ms, so server XHR must deliver authoritative
+			// goal_under_funded, over_spent, CC payment adjustments, and final balances.
+			if (mcbcs.length > 0) return false;
 			for (const mbcal of mbcals) {
 				const id = String(mbcal?.id || mbcal?.entity_id || mbcal?.entityId || '');
 				const parts = id.split('/');
 				const mPrefix = parts.length >= 2 ? parts[1] : '';
 				const expectedRta = mPrefix ? lastLocalAck.monthRta.get(mPrefix) : undefined;
 				if (
-					expectedRta !== undefined &&
-					mbcal?.available_to_budget !== undefined &&
+					expectedRta === undefined ||
+					mbcal?.available_to_budget === undefined ||
 					mbcal.available_to_budget !== expectedRta
 				) {
 					return false;
@@ -1311,7 +1318,7 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 				const mPrefix = parts.length >= 2 ? parts[1] : '';
 				const val = mb?.to_be_budgeted !== undefined ? mb.to_be_budgeted : mb?.toBeBudgeted;
 				const expectedRta = mPrefix ? lastLocalAck.monthRta.get(mPrefix) : undefined;
-				if (expectedRta !== undefined && val !== undefined && val !== expectedRta) {
+				if (expectedRta === undefined || val === undefined || val !== expectedRta) {
 					return false;
 				}
 			}
@@ -1820,7 +1827,11 @@ function scrapeServerObjectCollections(em: any, includeTransactions = true): any
 	}
 }
 
-function dispatchSocPayload(payload: Record<string, any>, isBackfillSnapshot: boolean): number {
+function dispatchSocPayload(
+	payload: Record<string, any>,
+	isBackfillSnapshot: boolean,
+	skipHistoricalMcbs = false
+): number {
 	const postStart = performance.now();
 	const mcbs: any[] = Array.isArray(payload.mcbs) ? payload.mcbs : [];
 	const mcbcs: any[] = Array.isArray(payload.mcbcs) ? payload.mcbcs : [];
@@ -1831,7 +1842,8 @@ function dispatchSocPayload(payload: Record<string, any>, isBackfillSnapshot: bo
 
 	const CHUNK_THRESHOLD = 2500;
 	const CHUNK_SIZE = 3000;
-	const needsChunking = mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD;
+	const needsChunking =
+		skipHistoricalMcbs || mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD;
 
 	if (!needsChunking) {
 		postBudgetDataResponse({
@@ -1848,10 +1860,14 @@ function dispatchSocPayload(payload: Record<string, any>, isBackfillSnapshot: bo
 	const minMonthPrefix = `${minActiveDate.getFullYear()}-${String(minActiveDate.getMonth() + 1).padStart(2, '0')}`;
 	const maxMonthPrefix = `${maxActiveDate.getFullYear()}-${String(maxActiveDate.getMonth() + 1).padStart(2, '0')}`;
 
-	const isWithinActiveWindow = (item: any): boolean => {
+	const extractMonthPrefix = (item: any): string => {
 		const id = String(item?.id || item?.entity_id || item?.entityId || '');
 		const parts = id.split('/');
-		const prefix = parts.length >= 2 ? parts[1] : '';
+		return parts.length >= 2 ? parts[1] : '';
+	};
+
+	const isWithinActiveWindow = (item: any): boolean => {
+		const prefix = extractMonthPrefix(item);
 		if (!prefix || prefix.length < 7) return true;
 		return prefix >= minMonthPrefix && prefix <= maxMonthPrefix;
 	};
@@ -1860,14 +1876,39 @@ function dispatchSocPayload(payload: Record<string, any>, isBackfillSnapshot: bo
 	const histMcbs: any[] = [];
 	for (const m of mcbs) {
 		if (isWithinActiveWindow(m)) activeMcbs.push(m);
-		else histMcbs.push(m);
+		else if (!skipHistoricalMcbs) histMcbs.push(m);
 	}
 	const activeMcbcs: any[] = [];
 	const histMcbcs: any[] = [];
 	for (const c of mcbcs) {
 		if (isWithinActiveWindow(c)) activeMcbcs.push(c);
-		else histMcbcs.push(c);
+		else if (!skipHistoricalMcbs) histMcbcs.push(c);
 	}
+
+	// Sort historical mcbs/mcbcs by month and transactions by date so each 3,000-row chunk
+	// has a tight contiguous index range in Dexie instead of triggering 7x full-table scans.
+	if (histMcbs.length > 1) {
+		histMcbs.sort((a, b) => {
+			const ma = extractMonthPrefix(a);
+			const mb = extractMonthPrefix(b);
+			return ma < mb ? -1 : ma > mb ? 1 : 0;
+		});
+	}
+	if (histMcbcs.length > 1) {
+		histMcbcs.sort((a, b) => {
+			const ma = extractMonthPrefix(a);
+			const mb = extractMonthPrefix(b);
+			return ma < mb ? -1 : ma > mb ? 1 : 0;
+		});
+	}
+	const sortedTransactions =
+		transactions.length > 1
+			? [...transactions].sort((a, b) => {
+					const da = typeof a?.date === 'string' ? a.date : '';
+					const db = typeof b?.date === 'string' ? b.date : '';
+					return da < db ? -1 : da > db ? 1 : 0;
+				})
+			: transactions;
 
 	const expectedBudgetId = payload.budgetVersionId || payload.budgetId || '';
 	const baseMeta = {
@@ -1890,10 +1931,10 @@ function dispatchSocPayload(payload: Record<string, any>, isBackfillSnapshot: bo
 			syncType: 'delta'
 		});
 	}
-	for (let i = 0; i < transactions.length; i += CHUNK_SIZE) {
+	for (let i = 0; i < sortedTransactions.length; i += CHUNK_SIZE) {
 		chunks.push({
 			...baseMeta,
-			transactions: transactions.slice(i, i + CHUNK_SIZE),
+			transactions: sortedTransactions.slice(i, i + CHUNK_SIZE),
 			subtransactions: [],
 			syncType: 'delta'
 		});
@@ -1919,13 +1960,20 @@ function dispatchSocPayload(payload: Record<string, any>, isBackfillSnapshot: bo
 		return Math.round((performance.now() - postStart) * 10) / 10;
 	}
 
-	// Mark final historical chunk as 'backfill' when this reconcile represents a full backfill snapshot
+	// Mark final historical chunk as 'backfill' and carry backfillWatermarkMeta on the final chunk
+	const watermarkMeta = payload.backfillWatermarkMeta;
+	const phase1Payload = { ...payload };
+	delete phase1Payload.backfillWatermarkMeta;
+
 	if (isBackfillSnapshot) {
 		chunks[chunks.length - 1].syncType = 'backfill';
+		if (watermarkMeta) {
+			chunks[chunks.length - 1].backfillWatermarkMeta = watermarkMeta;
+		}
 	}
 
 	postBudgetDataResponse({
-		...payload,
+		...phase1Payload,
 		mcbs: activeMcbs,
 		mcbcs: activeMcbcs,
 		transactions: [],
@@ -2042,8 +2090,22 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			return;
 		}
 
+		const wmMatchesBudget = Boolean(
+			clientBackfillWatermark &&
+			currentBudget &&
+			clientBackfillWatermark.budgetId === currentBudget &&
+			serverKnowledge > 0 &&
+			clientBackfillWatermark.serverKnowledge === serverKnowledge
+		);
+		const wmSkipTxs =
+			wmMatchesBudget &&
+			clientBackfillWatermark!.txCount === txSocCount &&
+			clientBackfillWatermark!.subTxCount === subTxSocCount;
+		const wmSkipHistMcbs = wmSkipTxs && clientBackfillWatermark!.mcbCount === socCount;
+
 		const includeTransactions =
-			socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100;
+			!wmSkipTxs &&
+			(socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100);
 		const scrapeStart = performance.now();
 		const payload = scrapeServerObjectCollections(em, includeTransactions);
 		if (!payload) return;
@@ -2055,6 +2117,15 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			(socCount > liveMcbCount && socCount > 0) ||
 			(Boolean(currentBudget) && nativeBackfillCompletedBudget === currentBudget);
 
+		if (isBackfillSnapshot && serverKnowledge > 0) {
+			payload.backfillWatermarkMeta = {
+				serverKnowledge,
+				txCount: txSocCount,
+				subTxCount: subTxSocCount,
+				mcbCount: socCount
+			};
+		}
+
 		lastSocReconciledBudget = currentBudget;
 		lastSocReconciledFingerprint = socFingerprint;
 		lastSocReconciledTimestamp = Date.now();
@@ -2064,7 +2135,7 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			socBackfillReconciledBudget = currentBudget;
 			clearWatchdogTimers();
 		}
-		if (includeTransactions && currentBudget) {
+		if ((includeTransactions || wmSkipTxs) && currentBudget) {
 			socReconciledTxsBudget = currentBudget;
 			socReconciledTxCount = txSocCount;
 		}
@@ -2074,13 +2145,17 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 			mcbcs: payload.mcbcs.length,
 			monthlyBudgets: payload.monthlyBudgets.length,
 			txs: payload.transactions.length,
+			wmSkipTxs,
+			wmSkipHistMcbs,
 			reason
 		});
 
-		const postMs = dispatchSocPayload(payload, isBackfillSnapshot);
+		const postMs = dispatchSocPayload(payload, isBackfillSnapshot, wmSkipHistMcbs);
 		bridgeLog.metric('bridge.soc_scrape_ms', scrapeMs, {
 			reason,
 			includeTxs: includeTransactions,
+			wmSkipTxs,
+			wmSkipHistMcbs,
 			postMs,
 			mcbs: payload.mcbs.length,
 			txs: payload.transactions.length,
@@ -2132,12 +2207,18 @@ function markNativeUndoStart() {
 	}, 2000);
 }
 
-function handleFetchBudget(requestedBudgetId?: string) {
+function handleFetchBudget(
+	requestedBudgetId?: string,
+	backfillWatermark?: BackfillWatermark | null
+) {
 	const fetchStart = performance.now();
 	hasSvelteListenerConnected = true;
 	tryHookUndoRedo();
 
 	const activeBudget = requestedBudgetId || extractBudgetVersionFromPage();
+	if (backfillWatermark !== undefined) {
+		clientBackfillWatermark = backfillWatermark;
+	}
 	if (activeBudget) {
 		capturedBudgetId = activeBudget;
 		capturedBudgetVersionId = activeBudget;
@@ -2280,6 +2361,7 @@ function resetBudgetPartitionBridgeState(nextBudgetId: string) {
 	lastEmptyUserIdPosted = '';
 	lastPostedScheduledFingerprint = '';
 	lastLocalAck = null;
+	clientBackfillWatermark = null;
 	socRetryCount = 0;
 	clearWatchdogTimers();
 	clearChunkDispatchTimers();
@@ -2539,13 +2621,45 @@ function buildScopedEmberAckPayload(
 		return convertObjectKeysToSnakeCase(serializeEntities(matched));
 	};
 
+	const isImmediateLocalAck = source === 'native_write_ack';
+	const isUndoRedoSource = source === 'undo' || source === 'redo';
+	const omitUnrecalculatedCalcs = isImmediateLocalAck || isUndoRedoSource;
+
 	const ackMcbs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl));
-	const ackMcbcs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
+	// Ember mutates source collections synchronously inside performAsSingleChangeSet / urm.undo(),
+	// but does NOT synchronously recompute calc collections (mcbc, mbcal) at 0ms.
+	// Omit stale calc collections so we never clobber optimistic balances/RTA or bounce Rollover RTA.
+	const ackMcbcs = omitUnrecalculatedCalcs
+		? []
+		: filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
 	cacheBudgetedValues(ackMcbs, source);
 
 	let ackMonthlyBudgets: any[] = [];
 	let ackMonthlyBudgetCalculations: any[] = [];
-	if (hasBudgetOrMonthChange || hasTargetOrCategoryChange) {
+	if (isUndoRedoSource && (hasBudgetOrMonthChange || hasTargetOrCategoryChange)) {
+		// On undo/redo, preserve 0ms month-note revert without sending stale financial fields.
+		const rawMbs = convertObjectKeysToSnakeCase(
+			serializeEntities(em.getAllMonthlyBudgets?.() || getEntitiesFromCollection(mbColl))
+		);
+		const filterMonthPrefix =
+			!hasTargetOrCategoryChange && earliestTouchedMonth ? earliestTouchedMonth : '';
+		const scopedRawMbs = filterMonthPrefix
+			? rawMbs.filter((mb: any) => {
+					const id = typeof mb.id === 'string' ? mb.id : '';
+					const parts = id.split('/');
+					const mp =
+						parts.length >= 2 ? parts[1] : typeof mb.month === 'string' ? mb.month.slice(0, 7) : '';
+					return !mp || mp >= filterMonthPrefix;
+				})
+			: rawMbs;
+		ackMonthlyBudgets = scopedRawMbs
+			.filter((mb: any) => mb && !mb.is_tombstone && (mb.id || mb.month))
+			.map((mb: any) => ({
+				...(mb.id ? { id: mb.id } : {}),
+				...(mb.month ? { month: mb.month } : {}),
+				note: mb.note ?? null
+			}));
+	} else if (!omitUnrecalculatedCalcs && (hasBudgetOrMonthChange || hasTargetOrCategoryChange)) {
 		const rawMbs = convertObjectKeysToSnakeCase(
 			serializeEntities(em.getAllMonthlyBudgets?.() || getEntitiesFromCollection(mbColl))
 		);
@@ -2616,8 +2730,14 @@ function buildScopedEmberAckPayload(
 		capturedBudgetVersionId || activeBudgetVersionId || extractBudgetVersionFromPage();
 	const budgetId = capturedBudgetId || activeBudgetVersionId || extractBudgetVersionFromPage();
 
-	// Record local ack snapshot for strict XHR echo suppression
-	if (budgetVersionId && typeof deviceKnowledge === 'number' && !hasTargetOrCategoryChange) {
+	// Never arm CONFIRM_LOCAL_SYNC echo suppression when calc collections were omitted,
+	// so the authoritative server XHR always delivers recalculated mcbcs/mbcals.
+	if (
+		!omitUnrecalculatedCalcs &&
+		budgetVersionId &&
+		typeof deviceKnowledge === 'number' &&
+		!hasTargetOrCategoryChange
+	) {
 		const mcbBudgeted = new Map<string, number>();
 		const catIds = new Set<string>(touchedCategoryIds);
 		const groupIds = new Set<string>(touchedGroupIds);
@@ -4110,40 +4230,60 @@ function handleApplyNativeBatchWrite(payload: any) {
 
 		bridgeLog.debug('batch_write_applied', { appliedCount, totalCount: items.length });
 
+		const postWriteDeviceKnowledge =
+			em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge;
+		const postWriteBudgetId =
+			capturedBudgetVersionId || activeBudgetVersionId || extractBudgetVersionFromPage();
+
 		if (batchId) {
 			bridgePostMessage({
 				namespace: NAMESPACE,
 				type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
-				payload: { batchId, count: appliedCount, createdCategories, failedItems }
+				payload: {
+					batchId,
+					count: appliedCount,
+					createdCategories,
+					failedItems,
+					budgetId: postWriteBudgetId,
+					...(typeof postWriteDeviceKnowledge === 'number' &&
+					Number.isFinite(postWriteDeviceKnowledge)
+						? { deviceKnowledge: postWriteDeviceKnowledge }
+						: {})
+				}
 			});
 		}
 
-		// Immediate post-write authoritative readback (<10ms delta sync) so YNAB's recalculated
-		// goal_under_funded, goal_overall_funded, balances, and Ready to Assign flow into Dexie
-		// immediately without waiting for the network XHR roundtrip.
+		// For pure budget / snooze / month_note batches, syncQueue already persisted exact optimistic
+		// state and APPLY_NATIVE_BATCH_WRITE_SUCCESS already advances maxDeviceKnowledgeByBudget.
+		// Skipping redundant 0ms readback avoids stale calc clobber (Rollover RTA bounce) and saves
+		// an unnecessary Dexie rw transaction + delta patch; server XHR reconciles authoritatively.
 		let ackBuildMs = 0;
 		let ackMcbsCount = 0;
-		const ackBuildStart = performance.now();
-		try {
-			const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
-				touchedCategoryIds,
-				touchedGroupIds,
-				earliestTouchedMonth,
-				hasBudgetOrMonthChange,
-				hasTargetOrCategoryChange,
-				source: 'native_write_ack',
-				activeBudgetVersionId
-			});
-			ackMcbsCount = mcbsCount;
-			if (ackPayload) {
-				postBudgetDataResponse(ackPayload);
+		if (hasTargetOrCategoryChange) {
+			const ackBuildStart = performance.now();
+			try {
+				const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
+					touchedCategoryIds,
+					touchedGroupIds,
+					earliestTouchedMonth,
+					hasBudgetOrMonthChange,
+					hasTargetOrCategoryChange,
+					source: 'native_write_ack',
+					activeBudgetVersionId
+				});
+				ackMcbsCount = mcbsCount;
+				if (ackPayload) {
+					postBudgetDataResponse(ackPayload);
+				}
+				ackBuildMs = performance.now() - ackBuildStart;
+			} catch (ackErr: unknown) {
+				ackBuildMs = performance.now() - ackBuildStart;
+				bridgeLog.warn('post_write_readback_warning', {
+					reason: getErrorMessage(ackErr)
+				});
 			}
-			ackBuildMs = performance.now() - ackBuildStart;
-		} catch (ackErr: unknown) {
-			ackBuildMs = performance.now() - ackBuildStart;
-			bridgeLog.warn('post_write_readback_warning', {
-				reason: getErrorMessage(ackErr)
-			});
+		} else {
+			lastLocalAck = null;
 		}
 
 		bridgeLog.metric('bridge.native_write_ms', changeSetMs, {
@@ -4434,14 +4574,50 @@ window.addEventListener('message', (event) => {
 		}
 	} else if (type === 'FETCH_BUDGET') {
 		const rawBudgetId = payload?.budgetId;
+		const rawWm = payload?.backfillWatermark;
+		let parsedWatermark: BackfillWatermark | null | undefined = undefined;
+		if (rawWm === null) {
+			parsedWatermark = null;
+		} else if (
+			rawWm &&
+			typeof rawWm === 'object' &&
+			typeof rawWm.serverKnowledge === 'number' &&
+			Number.isFinite(rawWm.serverKnowledge) &&
+			rawWm.serverKnowledge > 0 &&
+			typeof rawWm.txCount === 'number' &&
+			Number.isFinite(rawWm.txCount) &&
+			rawWm.txCount >= 0 &&
+			typeof rawWm.subTxCount === 'number' &&
+			Number.isFinite(rawWm.subTxCount) &&
+			rawWm.subTxCount >= 0 &&
+			typeof rawWm.mcbCount === 'number' &&
+			Number.isFinite(rawWm.mcbCount) &&
+			rawWm.mcbCount >= 0
+		) {
+			const wmBudgetId =
+				(typeof rawWm.budgetId === 'string' && isValidBudgetId(rawWm.budgetId)
+					? rawWm.budgetId
+					: '') ||
+				(typeof rawBudgetId === 'string' && isValidBudgetId(rawBudgetId) ? rawBudgetId : '') ||
+				extractBudgetVersionFromPage();
+			if (wmBudgetId) {
+				parsedWatermark = {
+					budgetId: wmBudgetId,
+					serverKnowledge: rawWm.serverKnowledge,
+					txCount: rawWm.txCount,
+					subTxCount: rawWm.subTxCount,
+					mcbCount: rawWm.mcbCount
+				};
+			}
+		}
 		if (rawBudgetId !== undefined && rawBudgetId !== null && rawBudgetId !== '') {
 			if (!isValidBudgetId(rawBudgetId)) {
 				bridgeLog.warn('fetch_budget_invalid_id');
 				return;
 			}
-			handleFetchBudget(rawBudgetId);
+			handleFetchBudget(rawBudgetId, parsedWatermark);
 		} else {
-			handleFetchBudget();
+			handleFetchBudget(undefined, parsedWatermark);
 		}
 	} else if (type === 'BUDGET_SWITCH_STARTING') {
 		const rawBudgetId = payload?.budgetId;
