@@ -30,7 +30,7 @@ function ensureNativeReconcileStyles(): void {
 			width: 8px;
 			height: 8px;
 			border-radius: 9999px;
-			box-shadow: 0 0 0 1px color-mix(in srgb, var(--sidebarBackground, #1c1f58) 65%, transparent);
+			box-shadow: 0 0 0 1px color-mix(in srgb, var(--sidebarBackground) 65%, transparent);
 			pointer-events: none;
 			transition: opacity 0.15s ease, background-color 0.15s ease;
 		}
@@ -40,11 +40,11 @@ function ensureNativeReconcileStyles(): void {
 		}
 
 		.ap-reconcile-dot[data-status="matched"] {
-			background-color: var(--statusPositive, #77ba21);
+			background-color: var(--statusPositive, var(--ynab-color-positive));
 		}
 
 		.ap-reconcile-dot[data-status="attention"] {
-			background-color: var(--statusWarning, #f6c91d);
+			background-color: var(--statusWarning, var(--ynab-color-warning));
 		}
 
 		.sidebar .navlink-accounts a .ap-all-accounts-reconcile-badge {
@@ -60,9 +60,12 @@ function ensureNativeReconcileStyles(): void {
 			padding: 0 7px;
 			box-sizing: border-box;
 			border-radius: 9999px;
-			border: 1px solid rgba(255, 255, 255, 0.16);
-			background: var(--sidebarButtonSecondaryBackground, rgba(255, 255, 255, 0.12));
-			color: var(--sidebarLabelPrimary, #ffffff);
+			border: 1px solid color-mix(in srgb, var(--sidebarLabelPrimary, currentColor) 16%, transparent);
+			background: var(
+				--sidebarButtonSecondaryBackground,
+				color-mix(in srgb, var(--sidebarLabelPrimary, currentColor) 12%, transparent)
+			);
+			color: var(--sidebarLabelPrimary, var(--buttonPrimaryLabel, currentColor));
 			font-family: Figtree, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
 			font-size: 11px;
 			font-weight: 700;
@@ -74,12 +77,15 @@ function ensureNativeReconcileStyles(): void {
 		}
 
 		.sidebar .navlink-accounts a .ap-all-accounts-reconcile-badge:hover {
-			background: var(--sidebarButtonTertiaryBackground, rgba(255, 255, 255, 0.24));
-			border-color: rgba(255, 255, 255, 0.3);
+			background: var(
+				--sidebarButtonTertiaryBackground,
+				color-mix(in srgb, var(--sidebarLabelPrimary, currentColor) 24%, transparent)
+			);
+			border-color: color-mix(in srgb, var(--sidebarLabelPrimary, currentColor) 30%, transparent);
 		}
 
 		.sidebar .navlink-accounts a .ap-all-accounts-reconcile-badge:focus-visible {
-			outline: 2px solid var(--sidebarLabelPrimary, #ffffff);
+			outline: 2px solid var(--sidebarLabelPrimary, var(--buttonPrimaryLabel, currentColor));
 			outline-offset: 1px;
 		}
 
@@ -91,11 +97,11 @@ function ensureNativeReconcileStyles(): void {
 		}
 
 		.ap-all-accounts-badge-dot[data-status="matched"] {
-			background-color: var(--statusPositive, #77ba21);
+			background-color: var(--statusPositive, var(--ynab-color-positive));
 		}
 
 		.ap-all-accounts-badge-dot[data-status="attention"] {
-			background-color: var(--statusWarning, #f6c91d);
+			background-color: var(--statusWarning, var(--ynab-color-warning));
 		}
 
 		.ap-bulk-reconcile-btn {
@@ -114,7 +120,11 @@ function ensureNativeReconcileStyles(): void {
 			height: 18px;
 			padding: 0 5px;
 			border-radius: 9999px;
-			background: rgba(255, 255, 255, 0.22);
+			background: color-mix(
+				in srgb,
+				var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, currentColor)) 22%,
+				transparent
+			);
 			font-size: 11px;
 			font-weight: 700;
 			line-height: 1;
@@ -165,18 +175,30 @@ function hasVisibleNativeLeftIcon(leftSlot: HTMLElement): boolean {
 	return false;
 }
 
+type SidebarDotPlan =
+	| { kind: 'remove'; dot: HTMLElement }
+	| {
+			kind: 'upsert';
+			leftSlot: HTMLElement;
+			existingDot: HTMLElement | null;
+			status: 'matched' | 'attention';
+			tooltip: string;
+	  };
+
 function syncSidebarAccountDots(): void {
 	const rows = document.querySelectorAll<HTMLElement>('.nav-account-row');
 	const showIndicator = settingsService.showReconcileIndicator;
 	const includeTracking = settingsService.reconcileIncludeTracking;
 	const accountsById = reconcileStore.accountsById;
 
+	// Pass 1: Read all DOM/computed-style/layout state before any DOM mutation
+	const plans: SidebarDotPlan[] = [];
 	for (const row of Array.from(rows)) {
 		const existingDot = row.querySelector<HTMLElement>('[data-ap-reconcile-dot="true"]');
 		const leftSlot = row.querySelector<HTMLElement>('.nav-account-icons-left');
 		if (!leftSlot) {
 			if (existingDot) {
-				existingDot.remove();
+				plans.push({ kind: 'remove', dot: existingDot });
 			}
 			continue;
 		}
@@ -199,29 +221,41 @@ function syncSidebarAccountDots(): void {
 
 		if (!shouldShow || !acc) {
 			if (existingDot) {
-				existingDot.remove();
+				plans.push({ kind: 'remove', dot: existingDot });
 			}
 			continue;
 		}
 
-		const status = acc.bankBalanceMatchesCleared ? 'matched' : 'attention';
-		const tooltip = formatAccountTooltip(acc);
-		const dot = existingDot ?? document.createElement('span');
+		plans.push({
+			kind: 'upsert',
+			leftSlot,
+			existingDot,
+			status: acc.bankBalanceMatchesCleared ? 'matched' : 'attention',
+			tooltip: formatAccountTooltip(acc)
+		});
+	}
 
-		if (!existingDot) {
+	// Pass 2: Apply all DOM mutations together without triggering forced synchronous reflow
+	for (const plan of plans) {
+		if (plan.kind === 'remove') {
+			plan.dot.remove();
+			continue;
+		}
+		const dot = plan.existingDot ?? document.createElement('span');
+		if (!plan.existingDot) {
 			dot.className = 'ap-reconcile-dot';
 			dot.setAttribute('data-ap-reconcile-dot', 'true');
 			dot.setAttribute('role', 'img');
 		}
-		if (dot.parentElement !== leftSlot) {
-			leftSlot.appendChild(dot);
+		if (dot.parentElement !== plan.leftSlot) {
+			plan.leftSlot.appendChild(dot);
 		}
-		if (dot.getAttribute('data-status') !== status) {
-			dot.setAttribute('data-status', status);
+		if (dot.getAttribute('data-status') !== plan.status) {
+			dot.setAttribute('data-status', plan.status);
 		}
-		if (dot.getAttribute('title') !== tooltip) {
-			dot.setAttribute('title', tooltip);
-			dot.setAttribute('aria-label', tooltip);
+		if (dot.getAttribute('title') !== plan.tooltip) {
+			dot.setAttribute('title', plan.tooltip);
+			dot.setAttribute('aria-label', plan.tooltip);
 		}
 	}
 }
@@ -359,9 +393,43 @@ export function syncReconcileDom(): void {
 		reconcileStore.walkthroughStatus === 'paused';
 	document.documentElement.classList.toggle('ap-bulk-reconcile-active', isWalkthroughActive);
 	ensureNativeReconcileStyles();
+	attachDomObservers();
 	syncSidebarAccountDots();
 	syncAllAccountsSidebarBadge();
 	syncAllAccountsHeaderButton();
+}
+
+const EXTENSION_RECONCILE_SELECTOR =
+	'[data-ap-reconcile-dot], [data-ap-reconcile-badge], [data-ap-bulk-reconcile-btn]';
+
+function isExtensionManagedReconcileNode(node: Node | null): boolean {
+	const el = node instanceof Element ? node : (node?.parentElement ?? null);
+	if (!el) return false;
+	return (
+		el.matches(EXTENSION_RECONCILE_SELECTOR) || el.closest(EXTENSION_RECONCILE_SELECTOR) !== null
+	);
+}
+
+function hasNonExtensionMutation(mutations: MutationRecord[]): boolean {
+	for (const mutation of mutations) {
+		if (isExtensionManagedReconcileNode(mutation.target)) {
+			continue;
+		}
+		if (mutation.type === 'childList') {
+			const changedNodes = [
+				...Array.from(mutation.addedNodes),
+				...Array.from(mutation.removedNodes)
+			];
+			if (
+				changedNodes.length > 0 &&
+				changedNodes.every((n) => isExtensionManagedReconcileNode(n))
+			) {
+				continue;
+			}
+		}
+		return true;
+	}
+	return false;
 }
 
 let started = false;
@@ -380,13 +448,27 @@ function scheduleDomSync(): void {
 	}, 60);
 }
 
+export function hasReconcileDomTargetsChanged(): boolean {
+	if (typeof document === 'undefined') return false;
+	return (
+		document.querySelector('.sidebar') !== observedSidebar ||
+		document.querySelector('.accounts-header') !== observedHeader
+	);
+}
+
 function attachDomObservers(): void {
 	const sidebar = document.querySelector('.sidebar');
-	if (sidebar && sidebar !== observedSidebar) {
+	if (sidebar !== observedSidebar) {
 		sidebarObserver?.disconnect();
 		observedSidebar = sidebar;
-		sidebarObserver = new MutationObserver(() => scheduleDomSync());
-		sidebarObserver.observe(sidebar, { childList: true, subtree: true });
+		if (sidebar) {
+			sidebarObserver = new MutationObserver((mutations) => {
+				if (hasNonExtensionMutation(mutations)) {
+					scheduleDomSync();
+				}
+			});
+			sidebarObserver.observe(sidebar, { childList: true, subtree: true });
+		}
 	}
 
 	const header = document.querySelector('.accounts-header');
@@ -394,7 +476,11 @@ function attachDomObservers(): void {
 		headerObserver?.disconnect();
 		observedHeader = header;
 		if (header) {
-			headerObserver = new MutationObserver(() => scheduleDomSync());
+			headerObserver = new MutationObserver((mutations) => {
+				if (hasNonExtensionMutation(mutations)) {
+					scheduleDomSync();
+				}
+			});
 			headerObserver.observe(header, { childList: true, subtree: true });
 		}
 	}

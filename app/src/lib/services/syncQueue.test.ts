@@ -4,8 +4,14 @@ import { roundToCent } from './targetAndAutoAssignEngine';
 
 const mockState = vi.hoisted(() => ({
 	activeBudgetId: 'budget-a',
+	isBridgeReady: true,
+	waitForBridgeReadyResult: true,
 	allMonths: [] as string[],
 	categories: new Map<string, Category>(),
+	categoryGroups: new Map<
+		string,
+		{ group_id: string; budget_id?: string; name: string; hidden: boolean; deleted: boolean }
+	>(),
 	monthlyBudgets: [] as MonthlyBudget[],
 	monthlyMetadata: [] as MonthlyMetadata[],
 	syncQueue: [] as SyncQueueItem[],
@@ -18,13 +24,49 @@ const mockState = vi.hoisted(() => ({
 vi.mock('../db', () => ({
 	db: {
 		transaction: async (_mode: string, _tables: unknown[], cb: () => Promise<void>) => cb(),
+		category_groups: {
+			get: vi.fn(async (id: string) => mockState.categoryGroups.get(id)),
+			put: vi.fn(
+				async (grp: {
+					group_id: string;
+					budget_id?: string;
+					name: string;
+					hidden: boolean;
+					deleted: boolean;
+				}) => {
+					mockState.categoryGroups.set(grp.group_id, { ...grp });
+				}
+			)
+		},
 		categories: {
 			get: vi.fn(async (id: string) => mockState.categories.get(id)),
 			put: vi.fn(async (cat: Category) => {
-				mockState.categories.set(cat.category_id, cat);
-			})
+				mockState.categories.set(cat.category_id, { ...cat });
+			}),
+			bulkPut: vi.fn(async (cats: Category[]) => {
+				for (const c of cats) {
+					mockState.categories.set(c.category_id, { ...c });
+				}
+			}),
+			where: vi.fn(() => ({
+				equals: vi.fn((groupId: string) => ({
+					toArray: vi.fn(async () =>
+						Array.from(mockState.categories.values()).filter((c) => c.group_id === groupId)
+					)
+				}))
+			}))
 		},
 		monthly_budgets: {
+			get: vi.fn(async (key: [string, string]) =>
+				mockState.monthlyBudgets.find((b) => b.category_id === key[0] && b.month === key[1])
+			),
+			put: vi.fn(async (row: MonthlyBudget) => {
+				const idx = mockState.monthlyBudgets.findIndex(
+					(b) => b.category_id === row.category_id && b.month === row.month
+				);
+				if (idx >= 0) mockState.monthlyBudgets[idx] = { ...row };
+				else mockState.monthlyBudgets.push({ ...row });
+			}),
 			where: vi.fn((index: string) => ({
 				equals: vi.fn((val: string) => ({
 					toArray: vi.fn(async () =>
@@ -33,27 +75,44 @@ vi.mock('../db', () => ({
 							: []
 					)
 				})),
-				between: vi.fn((lower: unknown[], upper: unknown[]) => ({
-					toArray: vi.fn(async () => {
-						if (index === '[category_id+month]') {
-							const catId = String(lower[0] ?? '');
-							const minM = String(lower[1] ?? '');
-							const maxM = String(upper[1] ?? '~');
-							return mockState.monthlyBudgets.filter(
-								(b) => b.category_id === catId && b.month >= minM && b.month <= maxM
-							);
-						}
-						if (index === '[budget_id+month]') {
-							const bId = String(lower[0] ?? '');
-							const minM = String(lower[1] ?? '');
-							const maxM = String(upper[1] ?? '~');
-							return mockState.monthlyBudgets.filter(
-								(b) => b.budget_id === bId && b.month >= minM && b.month <= maxM
-							);
-						}
-						return [];
-					})
-				}))
+				between: vi.fn(
+					(lower: unknown[], upper: unknown[], includeLower = true, includeUpper = true) => {
+						const getMatches = () => {
+							if (index === '[category_id+month]') {
+								const catId = String(lower[0] ?? '');
+								const minM = String(lower[1] ?? '');
+								const maxM = String(upper[1] ?? '~');
+								return mockState.monthlyBudgets.filter(
+									(b) =>
+										b.category_id === catId &&
+										(includeLower ? b.month >= minM : b.month > minM) &&
+										(includeUpper ? b.month <= maxM : b.month < maxM)
+								);
+							}
+							if (index === '[budget_id+month]') {
+								const bId = String(lower[0] ?? '');
+								const minM = String(lower[1] ?? '');
+								const maxM = String(upper[1] ?? '~');
+								return mockState.monthlyBudgets.filter(
+									(b) => b.budget_id === bId && b.month >= minM && b.month <= maxM
+								);
+							}
+							return [];
+						};
+						return {
+							toArray: vi.fn(async () => getMatches()),
+							filter: vi.fn((pred: (b: MonthlyBudget) => boolean) => ({
+								toArray: vi.fn(async () => getMatches().filter(pred)),
+								last: vi.fn(async () => {
+									const filtered = getMatches()
+										.filter(pred)
+										.sort((a, b) => a.month.localeCompare(b.month));
+									return filtered[filtered.length - 1];
+								})
+							}))
+						};
+					}
+				)
 			})),
 			bulkPut: vi.fn(async (rows: MonthlyBudget[]) => {
 				mockState.bulkPutCalls.push(rows.map((r) => ({ ...r })));
@@ -115,6 +174,14 @@ vi.mock('../db', () => ({
 						return [...mockState.syncQueue];
 					})
 				})),
+				anyOf: vi.fn((...vals: unknown[]) => ({
+					toArray: vi.fn(async () => {
+						if (index === 'status') {
+							return mockState.syncQueue.filter((i) => vals.includes(i.status));
+						}
+						return [...mockState.syncQueue];
+					})
+				})),
 				between: vi.fn((lower: unknown[], upper: unknown[]) => ({
 					toArray: vi.fn(async () => {
 						if (index === '[category_id+month]') {
@@ -158,9 +225,21 @@ vi.mock('./budgetRepository.svelte', () => ({
 		get allMonths() {
 			return mockState.allMonths;
 		},
+		isEmberSyncMode: true,
+		categories: [] as Category[],
 		optimisticUpdate: vi.fn(),
 		optimisticBulkUpdate: vi.fn(),
 		optimisticUpdateTarget: vi.fn(),
+		optimisticSnoozeUpdate: vi.fn(),
+		optimisticUpdateCategoryNote: vi.fn(),
+		optimisticRenameCategory: vi.fn(),
+		optimisticHideCategory: vi.fn(),
+		optimisticUnhideCategory: vi.fn(),
+		optimisticDeleteCategory: vi.fn(),
+		optimisticRenameCategoryGroup: vi.fn(),
+		optimisticHideCategoryGroup: vi.fn(),
+		optimisticUnhideCategoryGroup: vi.fn(),
+		optimisticDeleteCategoryGroup: vi.fn(),
 		setSyncQueue: vi.fn()
 	},
 	adjustOptimisticGoalUnderFunded: vi.fn(),
@@ -176,6 +255,11 @@ vi.mock('./emberSync.svelte', () => ({
 		get activeBudgetId() {
 			return mockState.activeBudgetId;
 		},
+		get isBridgeReady() {
+			return mockState.isBridgeReady;
+		},
+		waitForBridgeReady: vi.fn(async () => mockState.waitForBridgeReadyResult),
+		applyNativeBatchWrite: vi.fn(async () => {}),
 		extractBudgetIdFromUrl: () => mockState.activeBudgetId,
 		recordRecentEdit: vi.fn((categoryId: string, month: string, budgeted: number) => {
 			mockState.recentEditCalls.push({ categoryId, month, budgeted });
@@ -197,8 +281,11 @@ const { syncManager } = await import('./syncQueue.svelte');
 
 beforeEach(() => {
 	mockState.activeBudgetId = 'budget-a';
+	mockState.isBridgeReady = true;
+	mockState.waitForBridgeReadyResult = true;
 	mockState.allMonths = [];
 	mockState.categories.clear();
+	mockState.categoryGroups.clear();
 	mockState.monthlyBudgets = [];
 	mockState.monthlyMetadata = [];
 	mockState.syncQueue = [];
@@ -546,5 +633,155 @@ describe('syncManager.updateBudget cash overspending metadata propagation', () =
 		expect(mockState.bulkPutCalls).toHaveLength(1);
 		expect(mockState.bulkPutCalls[0]).toHaveLength(6);
 		expect(mockState.bulkPutCalls[0].map((r) => r.month)).toEqual(realMonths);
+	});
+});
+
+describe('syncManager Fresh Start scoping, snooze rollover seeding, and startup bridge readiness', () => {
+	it('seeds snoozeTarget across multi-month unmaterialized gaps while ignoring other budgets', async () => {
+		mockState.activeBudgetId = 'budget-a';
+		mockState.monthlyBudgets = [
+			{
+				category_id: 'cat-vac',
+				budget_id: 'budget-a',
+				month: '2026-03-01',
+				budgeted: 240,
+				activity: -40,
+				balance: 200
+			},
+			{
+				// Colliding Fresh Start row in a later month belonging to budget-b must be ignored
+				category_id: 'cat-vac',
+				budget_id: 'budget-b',
+				month: '2026-05-01',
+				budgeted: 999,
+				activity: 0,
+				balance: 999
+			}
+		];
+
+		await syncManager.snoozeTarget('cat-vac', '2026-06-01', true, 'Vacation');
+
+		const snoozedRow = mockState.monthlyBudgets.find(
+			(b) => b.category_id === 'cat-vac' && b.month === '2026-06-01'
+		);
+		expect(snoozedRow).toBeDefined();
+		expect(snoozedRow?.budget_id).toBe('budget-a');
+		expect(snoozedRow?.balance).toBe(200);
+		expect(snoozedRow?.goal_snoozed_at).toBeTruthy();
+	});
+
+	it('prevents Fresh Start cross-budget Dexie mutations across all 10 direct .get() operations', async () => {
+		mockState.activeBudgetId = 'budget-a';
+		mockState.categories.set('cat-shared', {
+			category_id: 'cat-shared',
+			budget_id: 'budget-b',
+			group_id: 'grp-shared',
+			name: 'Budget B Category',
+			note: 'Budget B Note',
+			hidden: false,
+			deleted: false
+		});
+		mockState.categoryGroups.set('grp-shared', {
+			group_id: 'grp-shared',
+			budget_id: 'budget-b',
+			name: 'Budget B Group',
+			hidden: false,
+			deleted: false
+		});
+		mockState.monthlyBudgets = [
+			{
+				category_id: 'cat-shared',
+				budget_id: 'budget-b',
+				month: '2026-06-01',
+				budgeted: 500,
+				activity: 0,
+				balance: 500,
+				goal_snoozed_at: null
+			}
+		];
+
+		await syncManager.snoozeTarget('cat-shared', '2026-06-01', true, 'Shared');
+		await syncManager.updateNote('cat-shared', 'Hacked Note', 'Shared');
+		await syncManager.renameCategory('cat-shared', 'Hacked Name');
+		await syncManager.hideCategory('cat-shared');
+		await syncManager.unhideCategory('cat-shared');
+		await syncManager.deleteCategory('cat-shared');
+		await syncManager.renameCategoryGroup('grp-shared', 'Hacked Group');
+		await syncManager.hideCategoryGroup('grp-shared');
+		await syncManager.unhideCategoryGroup('grp-shared');
+		await syncManager.deleteCategoryGroup('grp-shared');
+
+		// Every budget-b Dexie record must remain 100% untouched
+		const catB = mockState.categories.get('cat-shared')!;
+		expect(catB.budget_id).toBe('budget-b');
+		expect(catB.name).toBe('Budget B Category');
+		expect(catB.note).toBe('Budget B Note');
+		expect(catB.hidden).toBe(false);
+		expect(catB.deleted).toBe(false);
+
+		const grpB = mockState.categoryGroups.get('grp-shared')!;
+		expect(grpB.budget_id).toBe('budget-b');
+		expect(grpB.name).toBe('Budget B Group');
+		expect(grpB.hidden).toBe(false);
+		expect(grpB.deleted).toBe(false);
+
+		const mbB = mockState.monthlyBudgets[0];
+		expect(mbB.budget_id).toBe('budget-b');
+		expect(mbB.balance).toBe(500);
+		expect(mbB.goal_snoozed_at).toBeNull();
+	});
+
+	it('gates startSyncWorker on waitForBridgeReady and soft-retries boot-time retryable EntityManager errors without burning retries', async () => {
+		const { emberSync } = await import('./emberSync.svelte');
+		vi.mocked(emberSync.applyNativeBatchWrite).mockClear();
+		vi.mocked(emberSync.waitForBridgeReady).mockClear();
+
+		mockState.syncQueue = [
+			{
+				id: 1,
+				budget_id: 'budget-a',
+				category_id: 'cat-1',
+				month: '2026-06-01',
+				operation_type: 'budget',
+				budgeted: 100,
+				status: 'pending',
+				timestamp: 1000
+			}
+		];
+
+		// 1. Bridge not ready yet -> pauses cleanly without marking failed or dispatching batch
+		mockState.isBridgeReady = false;
+		mockState.waitForBridgeReadyResult = false;
+		syncManager._isOnline = true;
+		syncManager.startSyncWorker();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(emberSync.waitForBridgeReady).toHaveBeenCalled();
+		expect(emberSync.applyNativeBatchWrite).not.toHaveBeenCalled();
+		expect(mockState.syncQueue[0].status).toBe('pending');
+		syncManager.isOnline = false;
+
+		// 2. Bridge ready, but Ember EntityManager not booted yet (retryable: true) -> soft-retries back to 'pending' without error status
+		mockState.isBridgeReady = true;
+		mockState.waitForBridgeReadyResult = true;
+		vi.mocked(emberSync.applyNativeBatchWrite).mockImplementationOnce(async (payload) => {
+			const batchId = (payload as { batchId?: string }).batchId!;
+			syncManager.acknowledgeBatch(
+				batchId,
+				false,
+				'EntityManager not found',
+				undefined,
+				undefined,
+				true
+			);
+		});
+
+		syncManager._isOnline = true;
+		syncManager.startSyncWorker();
+		await new Promise((r) => setTimeout(r, 15));
+		expect(emberSync.applyNativeBatchWrite).toHaveBeenCalledTimes(1);
+		expect(mockState.syncQueue[0].status).toBe('pending');
+		expect(syncManager._status).toBe('idle');
+
+		syncManager.isOnline = false;
 	});
 });

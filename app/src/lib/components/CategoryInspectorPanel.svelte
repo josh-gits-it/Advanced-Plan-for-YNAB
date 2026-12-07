@@ -88,7 +88,6 @@
 		targetOriginalCreationMonth: string | null;
 		isAutoAssignSectionOpen?: boolean;
 		isAssigningInProgress: boolean;
-		isCalculatingTotals: boolean;
 		autoAssignOptionTotals: Record<string, number>;
 		isEditingNote?: boolean;
 		isMouseOverNotesCard?: boolean;
@@ -167,7 +166,6 @@
 		targetOriginalCreationMonth,
 		isAutoAssignSectionOpen = $bindable(true),
 		isAssigningInProgress,
-		isCalculatingTotals,
 		autoAssignOptionTotals,
 		isEditingNote = $bindable(false),
 		isMouseOverNotesCard = $bindable(false),
@@ -1313,7 +1311,7 @@
 			{#if isAutoAssignSectionOpen}
 				<div transition:slide={{ duration: 150 }} class="card-body" id="controls-auto-assign">
 					<div class="inspector-quick-budget">
-						{#if !isCalculatingTotals && autoAssignOptionTotals.underfunded > 0}
+						{#if autoAssignOptionTotals.underfunded > 0}
 							<div class="mb-3.5">
 								<button
 									class="budget-inspector-button underfunded"
@@ -1349,9 +1347,7 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.assigned_last || 0)}
 											><span class="user-data currency positive tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
-														autoAssignOptionTotals.assigned_last || 0
-													)}{/if}</span
+												>{formatCurrencyWithSymbol(autoAssignOptionTotals.assigned_last || 0)}</span
 											></strong
 										>
 									</div>
@@ -1368,9 +1364,7 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.spent_last || 0)}
 											><span class="user-data currency positive tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
-														autoAssignOptionTotals.spent_last || 0
-													)}{/if}</span
+												>{formatCurrencyWithSymbol(autoAssignOptionTotals.spent_last || 0)}</span
 											></strong
 										>
 									</div>
@@ -1388,9 +1382,7 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.avg_assigned || 0)}
 											><span class="user-data currency positive tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
-														autoAssignOptionTotals.avg_assigned || 0
-													)}{/if}</span
+												>{formatCurrencyWithSymbol(autoAssignOptionTotals.avg_assigned || 0)}</span
 											></strong
 										>
 									</div>
@@ -1408,9 +1400,7 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.avg_spent || 0)}
 											><span class="user-data currency positive tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
-														autoAssignOptionTotals.avg_spent || 0
-													)}{/if}</span
+												>{formatCurrencyWithSymbol(autoAssignOptionTotals.avg_spent || 0)}</span
 											></strong
 										>
 									</div>
@@ -1430,9 +1420,9 @@
 											class="user-data"
 											title={formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}
 											><span class="user-data currency zero tabular-nums"
-												>{#if isCalculatingTotals}...{:else}{formatCurrencyWithSymbol(
-														autoAssignOptionTotals.reset_available || 0
-													)}{/if}</span
+												>{formatCurrencyWithSymbol(
+													autoAssignOptionTotals.reset_available || 0
+												)}</span
 											></strong
 										>
 									</div>
@@ -1453,7 +1443,7 @@
 										>
 									</div>
 								</button>
-								{#if !isCalculatingTotals && autoAssignOptionTotals.reduce_overfunding > 0}
+								{#if autoAssignOptionTotals.reduce_overfunding > 0}
 									<button
 										class="budget-inspector-button reduce-overfunding"
 										title="Reduce overassigned categories."

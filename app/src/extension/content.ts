@@ -7,7 +7,11 @@ import { settingsService } from '$lib/services/settingsService.svelte';
 import { telemetryService } from '$lib/services/telemetry';
 import ReconcileOverlayHost from '$lib/components/ReconcileOverlayHost.svelte';
 import ExtensionApp from './ExtensionApp.svelte';
-import { startReconcileDomSync, syncReconcileDom } from './reconcileDom.svelte';
+import {
+	hasReconcileDomTargetsChanged,
+	startReconcileDomSync,
+	syncReconcileDom
+} from './reconcileDom.svelte';
 
 const log = createLogger('content');
 const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
@@ -497,11 +501,17 @@ function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningT
 
 // ─── 6. Main injection loop (polling, handles SPA route changes) ─────────────
 // Mirrors Toolkit's _waitForUserSettings poll approach
+let lastSyncedReconcileRoute = '';
+
 function invoke() {
 	checkExtensionContextInvalidated();
 	injectNavLink();
 	injectContentContainer();
-	syncReconcileDom();
+	const currentRouteKey = `${window.location.pathname}${window.location.hash}`;
+	if (currentRouteKey !== lastSyncedReconcileRoute || hasReconcileDomTargetsChanged()) {
+		lastSyncedReconcileRoute = currentRouteKey;
+		syncReconcileDom();
+	}
 
 	// Dynamically update the active budget ID attribute on every poll to handle SPA navigation
 	try {

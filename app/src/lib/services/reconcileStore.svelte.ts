@@ -137,7 +137,6 @@ class ReconcileStore {
 	queue = $state<string[]>([]);
 	currentIndex = $state<number>(0);
 	reconciledIds = $state<string[]>([]);
-	skippedIds = $state<string[]>([]);
 	pauseReason = $state<string>('');
 	completionSummary = $state<{ reconciled: number; total: number } | null>(null);
 
@@ -323,7 +322,6 @@ class ReconcileStore {
 		this.queue = validQueue;
 		this.currentIndex = 0;
 		this.reconciledIds = [];
-		this.skippedIds = [];
 		this.pauseReason = '';
 		this.completionSummary = null;
 		log.debug('reconcile.walkthrough_started', { count: validQueue.length });
@@ -337,7 +335,6 @@ class ReconcileStore {
 		this.queue = [];
 		this.currentIndex = 0;
 		this.reconciledIds = [];
-		this.skippedIds = [];
 		this.pauseReason = '';
 		this.completionSummary = null;
 		this.baseline = null;
@@ -348,10 +345,6 @@ class ReconcileStore {
 	}
 
 	skipCurrent() {
-		const id = this.currentAccountId;
-		if (id && !this.skippedIds.includes(id)) {
-			this.skippedIds = [...this.skippedIds, id];
-		}
 		this.enterStep(this.currentIndex + 1);
 	}
 
@@ -460,6 +453,7 @@ class ReconcileStore {
 
 		const accountId = this.queue[index];
 		const acc = this.accountsById[accountId];
+		const alreadyReconciledInSession = this.reconciledIds.includes(accountId);
 		this.currentIndex = index;
 		this.walkthroughStatus = 'navigating';
 		this.pauseReason = '';
@@ -505,6 +499,14 @@ class ReconcileStore {
 
 				if (this.navTimer) clearInterval(this.navTimer);
 				this.navTimer = null;
+
+				if (alreadyReconciledInSession) {
+					this.walkthroughStatus = 'paused';
+					this.pauseReason =
+						'Already reconciled in this session — review or click Reconcile / Skip';
+					this.startReconcileModalWatcher(gen);
+					return;
+				}
 
 				const clickWhenSettled = () => {
 					if (gen !== this.stepGeneration || this.walkthroughStatus !== 'navigating') return;
@@ -631,7 +633,7 @@ class ReconcileStore {
 		if (!acc) return false;
 
 		const isReconciledNow =
-			acc.clearedUnreconciledCount === 0 ||
+			(this.baseline.clearedCount > 0 && acc.clearedUnreconciledCount === 0) ||
 			(acc.lastReconciledAt !== null && acc.lastReconciledAt !== this.baseline.lastReconciledAt) ||
 			this.isCelebrationModalVisible();
 

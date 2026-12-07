@@ -575,6 +575,71 @@ function applyBudgetDeltaToCollections(
 	return true;
 }
 
+class ReadonlyMapView<K, V> implements ReadonlyMap<K, V> {
+	private readonly map: Map<K, V>;
+
+	constructor(map: Map<K, V>) {
+		this.map = map;
+	}
+
+	get size(): number {
+		return this.map.size;
+	}
+
+	get(key: K): V | undefined {
+		return this.map.get(key);
+	}
+
+	has(key: K): boolean {
+		return this.map.has(key);
+	}
+
+	forEach(callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown): void {
+		this.map.forEach((v, k) => callbackfn.call(thisArg, v, k, this));
+	}
+
+	entries(): MapIterator<[K, V]> {
+		return this.map.entries();
+	}
+
+	keys(): MapIterator<K> {
+		return this.map.keys();
+	}
+
+	values(): MapIterator<V> {
+		return this.map.values();
+	}
+
+	[Symbol.iterator](): MapIterator<[K, V]> {
+		return this.map[Symbol.iterator]();
+	}
+}
+
+function resolvePriorRolloverBalance(
+	categoryId: string,
+	month: string,
+	lookupByKey: ReadonlyMap<string, MonthlyBudget>,
+	fallbackRows: readonly MonthlyBudget[],
+	activeBudgetId?: string
+): number {
+	const existingSame = lookupByKey.get(`${categoryId}_${month}`);
+	if (existingSame) {
+		return Math.max(0, roundToCent(existingSame.balance));
+	}
+	let bestMonth = '';
+	let bestBalance = 0;
+	for (let i = 0; i < fallbackRows.length; i++) {
+		const row = fallbackRows[i];
+		if (row.category_id !== categoryId || row.month >= month) continue;
+		if (activeBudgetId && row.budget_id && row.budget_id !== activeBudgetId) continue;
+		if (row.month > bestMonth) {
+			bestMonth = row.month;
+			bestBalance = row.balance;
+		}
+	}
+	return bestMonth ? Math.max(0, roundToCent(bestBalance)) : 0;
+}
+
 class BudgetRepository {
 	isEmberSyncMode = $state(
 		typeof window !== 'undefined' &&
@@ -595,6 +660,15 @@ class BudgetRepository {
 	_dbVersion = $state(0);
 	_activityHasTransactions = $state.raw(new Set<string>());
 	private _budgetIdxByKey = new Map<string, number>();
+	private _budgetsByKey = new Map<string, MonthlyBudget>();
+	private _monthlyBudgetsByKeyView = $state.raw<ReadonlyMap<string, MonthlyBudget>>(
+		new ReadonlyMapView(this._budgetsByKey)
+	);
+	private _categoryBudgetRevsMap = new Map<string, number>();
+	private _categoryBudgetRevsView = $state.raw<ReadonlyMap<string, number>>(
+		new ReadonlyMapView(this._categoryBudgetRevsMap)
+	);
+	_fullRefreshRev = $state(0);
 	private _metaIdxByMonth = new Map<string, number>();
 	private _hasHydratedHistoryForBudget: string | null = null;
 	private _loadedHistoricalMonths = new Set<string>();
@@ -604,12 +678,32 @@ class BudgetRepository {
 	private _historicalBudgetedTotals: Record<string, number> = {};
 	private _historicalOverspendingTotals: Record<string, number> = {};
 
+	private refreshBudgetsByKeyView() {
+		this._monthlyBudgetsByKeyView = new ReadonlyMapView(this._budgetsByKey);
+	}
+
+	private bumpCategoryBudgetRevs(categoryIds: Iterable<string>) {
+		let changed = false;
+		for (const catId of categoryIds) {
+			if (!catId) continue;
+			this._categoryBudgetRevsMap.set(catId, (this._categoryBudgetRevsMap.get(catId) ?? 0) + 1);
+			changed = true;
+		}
+		if (changed) {
+			this._categoryBudgetRevsView = new ReadonlyMapView(this._categoryBudgetRevsMap);
+		}
+	}
+
 	private rebuildBudgetIndex(budgets: MonthlyBudget[]) {
 		this._budgetIdxByKey.clear();
+		this._budgetsByKey.clear();
 		for (let i = 0; i < budgets.length; i++) {
 			const b = budgets[i];
-			this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+			const key = `${b.category_id}_${b.month}`;
+			this._budgetIdxByKey.set(key, i);
+			this._budgetsByKey.set(key, b);
 		}
+		this.refreshBudgetsByKeyView();
 	}
 
 	private rebuildMetaIndex(metadataList: MonthlyMetadata[]) {
@@ -637,6 +731,11 @@ class BudgetRepository {
 		this._historicalBudgetedTotals = {};
 		this._historicalOverspendingTotals = {};
 		this._budgetIdxByKey.clear();
+		this._budgetsByKey.clear();
+		this.refreshBudgetsByKeyView();
+		this._categoryBudgetRevsMap.clear();
+		this._categoryBudgetRevsView = new ReadonlyMapView(this._categoryBudgetRevsMap);
+		this._fullRefreshRev++;
 		this._metaIdxByMonth.clear();
 		this._pendingRefreshAgain = false;
 		this._pendingRefreshScopes = { full: true };
@@ -772,6 +871,7 @@ class BudgetRepository {
 				this.rebuildBudgetIndex(nextBudgets);
 			}
 			const budgetIdxByKey = this._budgetIdxByKey;
+			const touchedDeltaCatIds = new Set<string>();
 
 			let histIdxByKey: Map<string, number> | null = null;
 			for (const row of delta.budgetsPut) {
@@ -799,6 +899,8 @@ class BudgetRepository {
 					budgetIdxByKey.set(key, nextBudgets.length);
 					nextBudgets.push(row);
 				}
+				this._budgetsByKey.set(key, row);
+				touchedDeltaCatIds.add(row.category_id);
 
 				const oldBudgeted = prev ? prev.budgeted : 0;
 				const budgetDiff = roundToCent(row.budgeted - oldBudgeted);
@@ -846,6 +948,10 @@ class BudgetRepository {
 						);
 					}
 				}
+			}
+			if (touchedDeltaCatIds.size > 0) {
+				this.refreshBudgetsByKeyView();
+				this.bumpCategoryBudgetRevs(touchedDeltaCatIds);
 			}
 		}
 
@@ -1061,6 +1167,7 @@ class BudgetRepository {
 				readTables.push(db.transactions, db.subtransactions);
 			}
 
+			const activeParentIdSet = new Set<string>();
 			const [
 				rawCats,
 				rawGroups,
@@ -1070,9 +1177,18 @@ class BudgetRepository {
 				schedTxs,
 				schedSubtxs,
 				activeWindowTxs,
-				allBudgetSubtxs
-			] = await db.transaction('r', readTables, async () =>
-				Promise.all([
+				scopedSubtxs
+			] = await db.transaction('r', readTables, async () => {
+				const [
+					rCats,
+					rGroups,
+					rBudgets,
+					rMetadata,
+					rQueueRows,
+					rSchedTxs,
+					rSchedSubtxs,
+					rActiveWindowTxs
+				] = await Promise.all([
 					needCats
 						? db.categories.where('budget_id').equals(activeBudgetId).toArray()
 						: Promise.resolve(this._categories),
@@ -1109,12 +1225,52 @@ class BudgetRepository {
 								.where('[budget_id+date]')
 								.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
 								.toArray()
-						: Promise.resolve([] as Transaction[]),
-					needTxRefresh
-						? db.subtransactions.where('budget_id').equals(activeBudgetId).toArray()
-						: Promise.resolve([] as Subtransaction[])
-				])
-			);
+						: Promise.resolve([] as Transaction[])
+				]);
+
+				if (needTxRefresh) {
+					for (const t of rActiveWindowTxs) {
+						if (
+							t.deleted ||
+							t.is_pending ||
+							t.source === 'matched_pending' ||
+							t.source === 'matched_import'
+						) {
+							continue;
+						}
+						activeParentIdSet.add(t.id);
+						if (t.id.includes('_')) {
+							activeParentIdSet.add(t.id.split('_')[0]);
+						}
+						if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
+							activeParentIdSet.add(t.matched_transaction_id);
+							if (t.matched_transaction_id.includes('_')) {
+								activeParentIdSet.add(t.matched_transaction_id.split('_')[0]);
+							}
+						}
+					}
+				}
+
+				const rSubtxs =
+					needTxRefresh && activeParentIdSet.size > 0
+						? await db.subtransactions
+								.where('transaction_id')
+								.anyOf(Array.from(activeParentIdSet))
+								.toArray()
+						: ([] as Subtransaction[]);
+
+				return [
+					rCats,
+					rGroups,
+					rBudgets,
+					rMetadata,
+					rQueueRows,
+					rSchedTxs,
+					rSchedSubtxs,
+					rActiveWindowTxs,
+					rSubtxs
+				] as const;
+			});
 			const rawQueue = allQueueRows.filter(
 				(item) => !item.budget_id || item.budget_id === activeBudgetId
 			);
@@ -1125,34 +1281,9 @@ class BudgetRepository {
 				return;
 			}
 
-			// Filter subtransactions in memory to active window parents (single-tx read, no second IDB round-trip)
-			const activeParentIdSet = new Set<string>();
-			if (needTxRefresh) {
-				for (const t of activeWindowTxs) {
-					if (
-						t.deleted ||
-						t.is_pending ||
-						t.source === 'matched_pending' ||
-						t.source === 'matched_import'
-					) {
-						continue;
-					}
-					activeParentIdSet.add(t.id);
-					if (t.id.includes('_')) {
-						activeParentIdSet.add(t.id.split('_')[0]);
-					}
-					if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
-						activeParentIdSet.add(t.matched_transaction_id);
-						if (t.matched_transaction_id.includes('_')) {
-							activeParentIdSet.add(t.matched_transaction_id.split('_')[0]);
-						}
-					}
-				}
-			}
-
 			const activeWindowSubtxs: Subtransaction[] = [];
 			if (needTxRefresh && activeParentIdSet.size > 0) {
-				for (const st of allBudgetSubtxs) {
+				for (const st of scopedSubtxs) {
 					if (
 						!st.deleted &&
 						(!st.budget_id || st.budget_id === activeBudgetId) &&
@@ -1317,7 +1448,33 @@ class BudgetRepository {
 			let catsOverlayMutated = false;
 			let groupsOverlayMutated = false;
 			let metaOverlayMutated = false;
+			let nextHistoricalCache = this._historicalBudgetsCache;
+			let nextHistoricalBudgetedTotals = this._historicalBudgetedTotals;
+			let nextHistoricalOverspendingTotals = this._historicalOverspendingTotals;
+			let historicalCacheMutated = false;
+
 			if (activeQueueItems.length > 0 || activeRecentEdits.length > 0) {
+				const hasHistoricalEdit =
+					activeRecentEdits.some((e) => e.month && e.month < activeCutoff) ||
+					activeQueueItems.some((item) => {
+						if (isBudgetAssignmentItem(item) && item.month) {
+							return item.month < activeCutoff;
+						}
+						if (item.operation_type === 'snooze' || item.month.endsWith('_snooze')) {
+							return item.month.replace('_snooze', '') < activeCutoff;
+						}
+						return false;
+					});
+
+				if (hasHistoricalEdit && this._historicalBudgetsCache.length > 0) {
+					const activeKeySet = new Set(allBudgets.map((b) => `${b.category_id}_${b.month}`));
+					for (const hb of this._historicalBudgetsCache) {
+						if (!activeKeySet.has(`${hb.category_id}_${hb.month}`)) {
+							allBudgets.push(hb);
+						}
+					}
+				}
+
 				const catsById = new Map<string, Category>();
 				const catsIdxById = new Map<string, number>();
 				for (let i = 0; i < cats.length; i++) {
@@ -1411,13 +1568,20 @@ class BudgetRepository {
 						if (existingB) {
 							existingB.goal_snoozed_at = item.goal_snoozed_at ?? null;
 						} else {
+							const seededRollover = resolvePriorRolloverBalance(
+								item.category_id,
+								realMonth,
+								budgetsByKey,
+								allBudgets,
+								activeBudgetId
+							);
 							const created: MonthlyBudget = {
 								category_id: item.category_id,
 								budget_id: activeBudgetId,
 								month: realMonth,
 								budgeted: 0,
 								activity: 0,
-								balance: 0,
+								balance: seededRollover,
 								goal_snoozed_at: item.goal_snoozed_at ?? null
 							};
 							budgetsIdxByKey.set(snoozeKey, allBudgets.length);
@@ -1554,7 +1718,6 @@ class BudgetRepository {
 						a.month.localeCompare(b.month)
 					);
 					for (const edit of sortedBudgetEdits) {
-						if (edit.month < activeCutoff) continue;
 						const existingB = budgetsByKey.get(`${edit.categoryId}_${edit.month}`);
 						if (!existingB || Math.abs(existingB.budgeted - edit.budgeted) > 0.005) {
 							const didApply = applyBudgetDeltaToCollections(
@@ -1576,6 +1739,66 @@ class BudgetRepository {
 						}
 					}
 				}
+
+				if (hasHistoricalEdit) {
+					const updatedHist: MonthlyBudget[] = [];
+					const activeOnly: MonthlyBudget[] = [];
+					const updatedHistBudgeted: Record<string, number> = {};
+					const updatedHistOverspent: Record<string, number> = {};
+					const excludedForHist =
+						typeof emberSync.getExcludedSystemCategoryIds === 'function'
+							? emberSync.getExcludedSystemCategoryIds(activeBudgetId)
+							: undefined;
+
+					for (const b of allBudgets) {
+						if (b.month < activeCutoff) {
+							updatedHist.push(b);
+							if (!excludedForHist?.has(b.category_id)) {
+								updatedHistBudgeted[b.month] = roundToCent(
+									(updatedHistBudgeted[b.month] || 0) + b.budgeted
+								);
+								if (b.balance < -0.005) {
+									updatedHistOverspent[b.month] = roundToCent(
+										(updatedHistOverspent[b.month] || 0) + Math.abs(b.balance)
+									);
+								}
+							}
+						} else {
+							activeOnly.push(b);
+						}
+					}
+
+					// Preserve any unmerged historical rows from _historicalBudgetsCache
+					if (this._historicalBudgetsCache.length > 0 && updatedHist.length === 0) {
+						nextHistoricalCache = this._historicalBudgetsCache;
+					} else {
+						const updatedHistKeys = new Set(updatedHist.map((b) => `${b.category_id}_${b.month}`));
+						for (const hb of this._historicalBudgetsCache) {
+							if (!updatedHistKeys.has(`${hb.category_id}_${hb.month}`)) {
+								updatedHist.push(hb);
+								if (!excludedForHist?.has(hb.category_id)) {
+									updatedHistBudgeted[hb.month] = roundToCent(
+										(updatedHistBudgeted[hb.month] || 0) + hb.budgeted
+									);
+									if (hb.balance < -0.005) {
+										updatedHistOverspent[hb.month] = roundToCent(
+											(updatedHistOverspent[hb.month] || 0) + Math.abs(hb.balance)
+										);
+									}
+								}
+							}
+						}
+						nextHistoricalCache = updatedHist;
+						nextHistoricalBudgetedTotals = updatedHistBudgeted;
+						nextHistoricalOverspendingTotals = updatedHistOverspent;
+						historicalCacheMutated = true;
+					}
+
+					allBudgets.length = 0;
+					for (const ab of activeOnly) {
+						allBudgets.push(ab);
+					}
+				}
 			}
 
 			log.debug('repository.loaded_active_budgets', {
@@ -1584,13 +1807,43 @@ class BudgetRepository {
 			});
 			const budgetedTotals: Record<string, number> = {};
 			const overspendingTotals: Record<string, number> = {};
+			const excludedCatIds =
+				typeof emberSync.getExcludedSystemCategoryIds === 'function'
+					? emberSync.getExcludedSystemCategoryIds(activeBudgetId)
+					: undefined;
+			const internalCatIds =
+				typeof emberSync.getInternalSystemCategoryIds === 'function'
+					? emberSync.getInternalSystemCategoryIds(activeBudgetId)
+					: undefined;
+			const presentBudgetKeys = new Set<string>();
 
 			for (const b of allBudgets) {
-				budgetedTotals[b.month] = roundToCent((budgetedTotals[b.month] || 0) + b.budgeted);
-				if (b.balance < -0.005) {
+				presentBudgetKeys.add(`${b.category_id}_${b.month}`);
+				if (!internalCatIds?.has(b.category_id)) {
+					budgetedTotals[b.month] = roundToCent((budgetedTotals[b.month] || 0) + b.budgeted);
+				}
+				if (!excludedCatIds?.has(b.category_id) && b.balance < -0.005) {
 					overspendingTotals[b.month] = roundToCent(
 						(overspendingTotals[b.month] || 0) + Math.abs(b.balance)
 					);
+				}
+			}
+
+			const untrackedBudgetedEntries =
+				typeof emberSync.getExcludedBudgetedEntries === 'function'
+					? emberSync.getExcludedBudgetedEntries(activeBudgetId)
+					: undefined;
+			if (untrackedBudgetedEntries && untrackedBudgetedEntries.size > 0) {
+				for (const [uKey, uVal] of untrackedBudgetedEntries.entries()) {
+					if (presentBudgetKeys.has(uKey) || !Number.isFinite(uVal) || Math.abs(uVal) <= 0.005) {
+						continue;
+					}
+					const sep = uKey.lastIndexOf('_');
+					if (sep <= 0) continue;
+					const uMonth = uKey.slice(sep + 1);
+					if (uMonth >= activeCutoff) {
+						budgetedTotals[uMonth] = roundToCent((budgetedTotals[uMonth] || 0) + uVal);
+					}
 				}
 			}
 
@@ -1838,6 +2091,7 @@ class BudgetRepository {
 							payee: parent.payee,
 							memo: st.memo || parent.memo || '',
 							account_id: parent.account_id,
+							upcoming_instances: parent.upcoming_instances,
 							isSubtransaction: true
 						});
 					}
@@ -1880,13 +2134,11 @@ class BudgetRepository {
 
 			// Merge cached historical budgets older than activeCutoff so we avoid scanning/summing them on every cycle
 			const combinedBudgets =
-				this._historicalBudgetsCache.length > 0
-					? [...this._historicalBudgetsCache, ...allBudgets]
-					: allBudgets;
-			for (const [m, total] of Object.entries(this._historicalBudgetedTotals)) {
+				nextHistoricalCache.length > 0 ? [...nextHistoricalCache, ...allBudgets] : allBudgets;
+			for (const [m, total] of Object.entries(nextHistoricalBudgetedTotals)) {
 				budgetedTotals[m] = roundToCent((budgetedTotals[m] || 0) + total);
 			}
-			for (const [m, total] of Object.entries(this._historicalOverspendingTotals)) {
+			for (const [m, total] of Object.entries(nextHistoricalOverspendingTotals)) {
 				overspendingTotals[m] = roundToCent((overspendingTotals[m] || 0) + total);
 			}
 
@@ -1901,6 +2153,11 @@ class BudgetRepository {
 				this._loadedHistoricalMonths.clear();
 				this._loadedBudgetId = activeBudgetId;
 			}
+			if (historicalCacheMutated) {
+				this._historicalBudgetsCache = nextHistoricalCache;
+				this._historicalBudgetedTotals = nextHistoricalBudgetedTotals;
+				this._historicalOverspendingTotals = nextHistoricalOverspendingTotals;
+			}
 			this._loadedActiveCutoff = activeCutoff;
 			if (needCats || catsOverlayMutated) {
 				this._categories = cats;
@@ -1910,6 +2167,7 @@ class BudgetRepository {
 			}
 			this._monthlyBudgets = combinedBudgets;
 			this.rebuildBudgetIndex(combinedBudgets);
+			this._fullRefreshRev++;
 			this._monthlyBudgetedTotals = budgetedTotals;
 			this._monthlyOverspendingTotals = overspendingTotals;
 			const monthsChanged =
@@ -2017,6 +2275,27 @@ class BudgetRepository {
 	get monthlyBudgets() {
 		return this._monthlyBudgets;
 	}
+	get monthlyBudgetsByKey(): ReadonlyMap<string, MonthlyBudget> {
+		const list = this._monthlyBudgets;
+		const view = this._monthlyBudgetsByKeyView;
+		if (this._budgetsByKey.size !== list.length) {
+			this._budgetIdxByKey.clear();
+			this._budgetsByKey.clear();
+			for (let i = 0; i < list.length; i++) {
+				const b = list[i];
+				const key = `${b.category_id}_${b.month}`;
+				this._budgetIdxByKey.set(key, i);
+				this._budgetsByKey.set(key, b);
+			}
+		}
+		return view;
+	}
+	get categoryBudgetRevs(): ReadonlyMap<string, number> {
+		return this._categoryBudgetRevsView;
+	}
+	get fullRefreshRev(): number {
+		return this._fullRefreshRev;
+	}
 	get monthlyMetadataList() {
 		return this._monthlyMetadataList;
 	}
@@ -2069,24 +2348,45 @@ class BudgetRepository {
 		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
 		const touchedCatIds = new Set<string>();
 		const extraMonths = new Set<string>();
+		let minEditedMonth = '';
+		let maxEditedMonth = '';
 		for (const u of sortedUpdates) {
 			touchedCatIds.add(u.categoryId);
 			if (u.month) {
 				extraMonths.add(u.month);
+				if (!minEditedMonth || u.month < minEditedMonth) minEditedMonth = u.month;
+				if (!maxEditedMonth || u.month > maxEditedMonth) maxEditedMonth = u.month;
 				const prevM = adjustMonthStr(u.month, -1);
 				if (prevM) extraMonths.add(prevM);
 			}
 		}
 
+		let effectiveAllMonths = this._allMonths;
+		if (effectiveAllMonths.length > 0 && (minEditedMonth || maxEditedMonth)) {
+			const curStart = effectiveAllMonths[0];
+			const curEnd = effectiveAllMonths[effectiveAllMonths.length - 1];
+			const nextStart = minEditedMonth && minEditedMonth < curStart ? minEditedMonth : curStart;
+			const nextEnd = maxEditedMonth && maxEditedMonth > curEnd ? maxEditedMonth : curEnd;
+			if (nextStart !== curStart || nextEnd !== curEnd) {
+				effectiveAllMonths = generateContinuousMonths(nextStart, nextEnd);
+			}
+		}
+
+		const activeCutoff = this._loadedActiveCutoff;
+		const origHistRowsByKey = new Map<string, MonthlyBudget>();
 		const budgetsMap = new Map<string, MonthlyBudget>();
 		const budgetsIdxMap = new Map<string, number>();
 		for (const catId of touchedCatIds) {
-			for (let i = 0; i < this._allMonths.length; i++) {
-				const key = `${catId}_${this._allMonths[i]}`;
+			for (let i = 0; i < effectiveAllMonths.length; i++) {
+				const key = `${catId}_${effectiveAllMonths[i]}`;
 				const idx = this._budgetIdxByKey.get(key);
 				if (idx !== undefined) {
-					budgetsMap.set(key, budgetsList[idx]);
+					const existingRow = budgetsList[idx];
+					budgetsMap.set(key, existingRow);
 					budgetsIdxMap.set(key, idx);
+					if (activeCutoff && existingRow.month < activeCutoff) {
+						origHistRowsByKey.set(key, existingRow);
+					}
 				}
 			}
 			for (const m of extraMonths) {
@@ -2094,8 +2394,12 @@ class BudgetRepository {
 				if (budgetsMap.has(key)) continue;
 				const idx = this._budgetIdxByKey.get(key);
 				if (idx !== undefined) {
-					budgetsMap.set(key, budgetsList[idx]);
+					const existingRow = budgetsList[idx];
+					budgetsMap.set(key, existingRow);
 					budgetsIdxMap.set(key, idx);
+					if (activeCutoff && existingRow.month < activeCutoff) {
+						origHistRowsByKey.set(key, existingRow);
+					}
 				}
 			}
 		}
@@ -2120,7 +2424,7 @@ class BudgetRepository {
 				budgetsMap,
 				budgetsList,
 				metadataByMonth,
-				this._allMonths,
+				effectiveAllMonths,
 				activeBudgetId,
 				u.categoryId,
 				u.month,
@@ -2140,7 +2444,59 @@ class BudgetRepository {
 			const b = budgetsList[i];
 			this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
 		}
+		for (const [key, row] of budgetsMap.entries()) {
+			this._budgetsByKey.set(key, row);
+		}
+		if (activeCutoff) {
+			let histIdxByKey: Map<string, number> | null = null;
+			for (const [key, row] of budgetsMap.entries()) {
+				if (row.month >= activeCutoff) continue;
+				const prev = origHistRowsByKey.get(key);
+				if (prev === row) continue;
+				if (!histIdxByKey) {
+					this._historicalBudgetsCache = this._historicalBudgetsCache.slice();
+					histIdxByKey = new Map<string, number>();
+					for (let i = 0; i < this._historicalBudgetsCache.length; i++) {
+						const hb = this._historicalBudgetsCache[i];
+						histIdxByKey.set(`${hb.category_id}_${hb.month}`, i);
+					}
+				}
+				const prevHist =
+					prev ??
+					(histIdxByKey.has(key)
+						? this._historicalBudgetsCache[histIdxByKey.get(key)!]
+						: undefined);
+				const hIdx = histIdxByKey.get(key);
+				if (hIdx !== undefined) {
+					this._historicalBudgetsCache[hIdx] = row;
+				} else {
+					histIdxByKey.set(key, this._historicalBudgetsCache.length);
+					this._historicalBudgetsCache.push(row);
+				}
+				const oldBudgeted = prevHist ? prevHist.budgeted : 0;
+				const budgetDiff = roundToCent(row.budgeted - oldBudgeted);
+				if (Math.abs(budgetDiff) > 0.0001) {
+					this._historicalBudgetedTotals[row.month] = roundToCent(
+						(this._historicalBudgetedTotals[row.month] || 0) + budgetDiff
+					);
+				}
+				const oldOver = prevHist && prevHist.balance < -0.005 ? Math.abs(prevHist.balance) : 0;
+				const newOver = row.balance < -0.005 ? Math.abs(row.balance) : 0;
+				const overDiff = roundToCent(newOver - oldOver);
+				if (Math.abs(overDiff) > 0.0001) {
+					this._historicalOverspendingTotals[row.month] = Math.max(
+						0,
+						roundToCent((this._historicalOverspendingTotals[row.month] || 0) + overDiff)
+					);
+				}
+			}
+		}
+		if (effectiveAllMonths !== this._allMonths) {
+			this._allMonths = effectiveAllMonths;
+		}
 		this._monthlyBudgets = budgetsList;
+		this.refreshBudgetsByKeyView();
+		this.bumpCategoryBudgetRevs(touchedCatIds);
 		this._monthlyMetadataList = metadataList;
 		this._monthlyBudgetedTotals = budgetedTotals;
 		this._monthlyOverspendingTotals = overspendingTotals;
@@ -2196,7 +2552,7 @@ class BudgetRepository {
 				if (!nextBudgets) {
 					nextBudgets = this._monthlyBudgets.slice();
 				}
-				nextBudgets[i] = {
+				const clearedRow: MonthlyBudget = {
 					...mb,
 					goal_target: null,
 					goal_under_funded: null,
@@ -2204,11 +2560,15 @@ class BudgetRepository {
 					goal_overall_left: null,
 					goal_overall_funded: null
 				};
+				nextBudgets[i] = clearedRow;
+				this._budgetsByKey.set(`${mb.category_id}_${mb.month}`, clearedRow);
 			}
 		}
 		if (nextBudgets) {
 			this._monthlyBudgets = nextBudgets;
+			this.refreshBudgetsByKeyView();
 		}
+		this.bumpCategoryBudgetRevs([categoryId]);
 	}
 
 	optimisticUpdateCategoryNote(categoryId: string, note: string | null) {
@@ -2267,29 +2627,51 @@ class BudgetRepository {
 		const key = `${categoryId}_${month}`;
 		const targetBudgetIdx = this._budgetIdxByKey.get(key);
 		const snoozeVal = isSnoozed ? new Date().toISOString() : null;
+		let nextRow: MonthlyBudget;
 		if (targetBudgetIdx !== undefined) {
 			const updated = this._monthlyBudgets.slice();
-			updated[targetBudgetIdx] = {
+			nextRow = {
 				...updated[targetBudgetIdx],
 				goal_snoozed_at: snoozeVal
 			};
+			updated[targetBudgetIdx] = nextRow;
 			this._monthlyBudgets = updated;
 		} else {
-			const updated = [
-				...this._monthlyBudgets,
-				{
-					category_id: categoryId,
-					budget_id: activeBudgetId || undefined,
-					month,
-					budgeted: 0,
-					activity: 0,
-					balance: 0,
-					goal_snoozed_at: snoozeVal
-				}
-			];
+			const seededRollover = resolvePriorRolloverBalance(
+				categoryId,
+				month,
+				this._budgetsByKey,
+				this._monthlyBudgets,
+				activeBudgetId
+			);
+			nextRow = {
+				category_id: categoryId,
+				budget_id: activeBudgetId || undefined,
+				month,
+				budgeted: 0,
+				activity: 0,
+				balance: seededRollover,
+				goal_snoozed_at: snoozeVal
+			};
+			const updated = [...this._monthlyBudgets, nextRow];
 			this._budgetIdxByKey.set(key, updated.length - 1);
 			this._monthlyBudgets = updated;
 		}
+		this._budgetsByKey.set(key, nextRow);
+		if (this._loadedActiveCutoff && month < this._loadedActiveCutoff) {
+			const histIdx = this._historicalBudgetsCache.findIndex(
+				(hb) => hb.category_id === categoryId && hb.month === month
+			);
+			if (histIdx !== -1) {
+				const nextHist = this._historicalBudgetsCache.slice();
+				nextHist[histIdx] = nextRow;
+				this._historicalBudgetsCache = nextHist;
+			} else {
+				this._historicalBudgetsCache = [...this._historicalBudgetsCache, nextRow];
+			}
+		}
+		this.refreshBudgetsByKeyView();
+		this.bumpCategoryBudgetRevs([categoryId]);
 	}
 
 	optimisticRenameCategory(categoryId: string, newName: string) {
@@ -2379,6 +2761,7 @@ class BudgetRepository {
 			this._monthlyBudgets = this._monthlyBudgets.filter((b) => b.category_id !== tempCategoryId);
 		}
 		this.rebuildBudgetIndex(this._monthlyBudgets);
+		this._fullRefreshRev++;
 	}
 
 	optimisticUnhideCategoryGroup(groupId: string) {
@@ -2515,12 +2898,16 @@ class BudgetRepository {
 				} else {
 					for (let i = prevLen; i < nextBudgets.length; i++) {
 						const b = nextBudgets[i];
-						this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+						const key = `${b.category_id}_${b.month}`;
+						this._budgetIdxByKey.set(key, i);
+						this._budgetsByKey.set(key, b);
 					}
+					this.refreshBudgetsByKeyView();
 				}
 				this._monthlyBudgets = nextBudgets;
 				this._monthlyBudgetedTotals = newBudgetedTotals;
 				this._monthlyOverspendingTotals = newOverspendingTotals;
+				this._fullRefreshRev++;
 
 				log.debug('repository.background_hydration_complete', {
 					addedCount: missingHistorical.length
@@ -2619,12 +3006,16 @@ class BudgetRepository {
 					} else {
 						for (let i = prevLen; i < nextBudgets.length; i++) {
 							const b = nextBudgets[i];
-							this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+							const key = `${b.category_id}_${b.month}`;
+							this._budgetIdxByKey.set(key, i);
+							this._budgetsByKey.set(key, b);
 						}
+						this.refreshBudgetsByKeyView();
 					}
 					this._monthlyBudgets = nextBudgets;
 					this._monthlyBudgetedTotals = newBudgetedTotals;
 					this._monthlyOverspendingTotals = newOverspendingTotals;
+					this._fullRefreshRev++;
 				}
 			}
 			this._loadedHistoricalMonths.add(month);

@@ -23,7 +23,6 @@
 		onNextPickerYear: () => void;
 		onSelectMonth: (mStr: string) => void;
 		onJumpToToday: () => void;
-		onScrubberStart?: (e: MouseEvent) => void;
 		onSliderMouseMove: (e: MouseEvent) => void;
 		onSliderMouseEnter: () => void;
 		onSliderMouseLeave: () => void;
@@ -55,7 +54,6 @@
 		onNextPickerYear,
 		onSelectMonth,
 		onJumpToToday,
-		onScrubberStart,
 		onSliderMouseMove,
 		onSliderMouseEnter,
 		onSliderMouseLeave,
@@ -226,7 +224,6 @@
 			<div
 				role="presentation"
 				class="relative hidden h-10 flex-1 items-center rounded-xl border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] px-4 text-xs transition-all duration-150 select-none sm:flex"
-				onmousedown={onScrubberStart}
 				onmouseenter={onSliderMouseEnter}
 				onmouseleave={onSliderMouseLeave}
 				onmousemove={onSliderMouseMove}

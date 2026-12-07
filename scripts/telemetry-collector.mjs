@@ -78,9 +78,7 @@ function sanitizeEvent(raw) {
 		clean.error = {
 			name: typeof raw.error.name === 'string' ? scrubText(raw.error.name, 64) : 'Error',
 			message:
-				typeof raw.error.message === 'string'
-					? scrubText(raw.error.message, 300)
-					: 'Unknown error'
+				typeof raw.error.message === 'string' ? scrubText(raw.error.message, 300) : 'Unknown error'
 		};
 		if (typeof raw.error.stack === 'string' && raw.error.stack) {
 			clean.error.stack = scrubText(raw.error.stack, 1000);
@@ -163,14 +161,19 @@ function ensureStorageAndPrune() {
 	}
 }
 
-function setCorsHeaders(res) {
-	res.setHeader('Access-Control-Allow-Origin', '*');
+const ALLOWED_HOST_RE = /^(127\.0\.0\.1|localhost)(:\d+)?$/i;
+const ALLOWED_ORIGIN_RE = /^chrome-extension:\/\/[a-z]{32}$/i;
+
+function setCorsHeaders(res, allowedOrigin) {
+	if (!allowedOrigin) return;
+	res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+	res.setHeader('Vary', 'Origin');
 	res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
 	res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 }
 
-function sendJson(res, statusCode, body) {
-	setCorsHeaders(res);
+function sendJson(res, statusCode, body, allowedOrigin = null) {
+	setCorsHeaders(res, allowedOrigin);
 	res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
 	res.end(JSON.stringify(body));
 }
@@ -209,35 +212,60 @@ const pruneTimer = setInterval(() => {
 pruneTimer.unref?.();
 
 const server = http.createServer(async (req, res) => {
+	const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+	if (!hostHeader || !ALLOWED_HOST_RE.test(hostHeader)) {
+		sendJson(res, 403, { ok: false, error: 'Forbidden host' });
+		return;
+	}
+
+	const rawOrigin = req.headers.origin;
+	let allowedOrigin = null;
+	if (rawOrigin !== undefined) {
+		if (typeof rawOrigin !== 'string' || !ALLOWED_ORIGIN_RE.test(rawOrigin.trim())) {
+			sendJson(res, 403, { ok: false, error: 'Forbidden origin' });
+			return;
+		}
+		allowedOrigin = rawOrigin.trim();
+	}
+
 	const method = req.method || 'GET';
 	const urlPath = (req.url || '/').split('?')[0];
 
 	if (method === 'OPTIONS') {
-		setCorsHeaders(res);
+		setCorsHeaders(res, allowedOrigin);
 		res.writeHead(204);
 		res.end();
 		return;
 	}
 
 	if (method === 'GET' && urlPath === '/health') {
-		sendJson(res, 200, {
-			ok: true,
-			port: PORT,
-			file: TELEMETRY_FILE,
-			pid: process.pid,
-			uptimeSec: Math.floor((Date.now() - startTime) / 1000),
-			totalEvents,
-			lastIngestTs
-		});
+		sendJson(
+			res,
+			200,
+			{
+				ok: true,
+				port: PORT,
+				uptimeSec: Math.floor((Date.now() - startTime) / 1000),
+				totalEvents,
+				lastIngestTs
+			},
+			allowedOrigin
+		);
 		return;
 	}
 
 	if (method === 'POST' && urlPath === '/ingest') {
+		const contentType = String(req.headers['content-type'] || '').toLowerCase();
+		if (!contentType.includes('application/json')) {
+			sendJson(res, 415, { ok: false, error: 'Unsupported Media Type' }, allowedOrigin);
+			return;
+		}
+
 		try {
 			const body = await readJsonBody(req);
 			const events = Array.isArray(body?.events) ? body.events : null;
 			if (!events) {
-				sendJson(res, 400, { ok: false, error: 'Expected { events: [...] }' });
+				sendJson(res, 400, { ok: false, error: 'Expected { events: [...] }' }, allowedOrigin);
 				return;
 			}
 
@@ -263,21 +291,21 @@ const server = http.createServer(async (req, res) => {
 				lastIngestTs = Date.now();
 			}
 
-			sendJson(res, 200, { ok: true, accepted, duplicates });
+			sendJson(res, 200, { ok: true, accepted, duplicates }, allowedOrigin);
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : 'ERROR';
 			if (msg === 'PAYLOAD_TOO_LARGE') {
-				sendJson(res, 413, { ok: false, error: 'Payload too large' });
+				sendJson(res, 413, { ok: false, error: 'Payload too large' }, allowedOrigin);
 			} else if (msg === 'INVALID_JSON') {
-				sendJson(res, 400, { ok: false, error: 'Invalid JSON' });
+				sendJson(res, 400, { ok: false, error: 'Invalid JSON' }, allowedOrigin);
 			} else {
-				sendJson(res, 500, { ok: false, error: 'Internal error' });
+				sendJson(res, 500, { ok: false, error: 'Internal error' }, allowedOrigin);
 			}
 		}
 		return;
 	}
 
-	sendJson(res, 404, { ok: false, error: 'Not found' });
+	sendJson(res, 404, { ok: false, error: 'Not found' }, allowedOrigin);
 });
 
 server.listen(PORT, HOST, () => {

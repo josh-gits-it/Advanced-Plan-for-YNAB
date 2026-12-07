@@ -28,7 +28,6 @@
 		groupTargetAmountInput?: string;
 		isAutoAssignSectionOpen?: boolean;
 		isAssigningInProgress: boolean;
-		isCalculatingTotals: boolean;
 		autoAssignOptionTotals: Record<string, number>;
 		groupNoteText?: string;
 		onCancelSelection: () => void;
@@ -64,7 +63,6 @@
 		groupTargetAmountInput = $bindable(''),
 		isAutoAssignSectionOpen = $bindable(true),
 		isAssigningInProgress,
-		isCalculatingTotals,
 		autoAssignOptionTotals,
 		groupNoteText = $bindable(''),
 		onCancelSelection,
@@ -79,6 +77,26 @@
 	);
 	let groupSettings = $derived(getGroupCompanionSettings(groupCats));
 	let currentGroup = $derived(groups.find((g) => g.group_id === inspectorGroupId));
+
+	async function handleSaveGroupTarget() {
+		if (isSavingTarget) return;
+		const targetGroupId = inspectorGroupId;
+		isSavingTarget = true;
+		try {
+			await onSaveGroupSettings(targetGroupId, {
+				targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
+				targetAmount:
+					groupTargetTypeInput === 'none'
+						? null
+						: evaluateMathExpression(String(groupTargetAmountInput ?? '')) || 0
+			});
+			if (inspectorGroupId === targetGroupId) {
+				editingGroupTarget = false;
+			}
+		} finally {
+			isSavingTarget = false;
+		}
+	}
 </script>
 
 <!-- State C: Group Inspector -->
@@ -235,23 +253,9 @@
 								inputmode="decimal"
 								bind:value={groupTargetAmountInput}
 								disabled={isSavingTarget}
-								onkeydown={async (e) => {
+								onkeydown={(e) => {
 									if (e.key === 'Enter') {
-										if (isSavingTarget) return;
-										isSavingTarget = true;
-										try {
-											await onSaveGroupSettings(inspectorGroupId, {
-												targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
-												targetAmount:
-													groupTargetTypeInput === 'none'
-														? null
-														: evaluateMathExpression(String(groupTargetAmountInput ?? '')) || 0
-											});
-											await new Promise((resolve) => setTimeout(resolve, 150));
-											editingGroupTarget = false;
-										} finally {
-											isSavingTarget = false;
-										}
+										void handleSaveGroupTarget();
 									}
 								}}
 								class="w-full rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-1.5 text-xs text-[var(--ynab-color-text-primary)] tabular-nums outline-none focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] disabled:opacity-60"
@@ -263,23 +267,7 @@
 					<div class="flex items-center space-x-2 pt-2">
 						<button
 							type="button"
-							onclick={async () => {
-								if (isSavingTarget) return;
-								isSavingTarget = true;
-								try {
-									await onSaveGroupSettings(inspectorGroupId, {
-										targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
-										targetAmount:
-											groupTargetTypeInput === 'none'
-												? null
-												: evaluateMathExpression(String(groupTargetAmountInput ?? '')) || 0
-									});
-									await new Promise((resolve) => setTimeout(resolve, 150));
-									editingGroupTarget = false;
-								} finally {
-									isSavingTarget = false;
-								}
-							}}
+							onclick={() => void handleSaveGroupTarget()}
 							disabled={isSavingTarget}
 							class="flex cursor-pointer items-center space-x-1.5 rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-[11px] font-bold tracking-wide text-white shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
 						>
@@ -362,7 +350,7 @@
 	{#if isAutoAssignSectionOpen}
 		<div transition:slide={{ duration: 150 }} class="flex flex-col space-y-3.5 pt-0.5">
 			<!-- Group 1: Underfunded -->
-			{#if !isCalculatingTotals && autoAssignOptionTotals.underfunded > 0}
+			{#if autoAssignOptionTotals.underfunded > 0}
 				<div class="flex flex-col">
 					<button
 						type="button"
@@ -389,9 +377,7 @@
 					>
 						<span>{opt.label}</span>
 						<span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"
-							>{isCalculatingTotals
-								? '...'
-								: formatCurrencyWithSymbol(autoAssignOptionTotals[opt.id] || 0)}</span
+							>{formatCurrencyWithSymbol(autoAssignOptionTotals[opt.id] || 0)}</span
 						>
 					</button>
 				{/each}
@@ -399,7 +385,7 @@
 
 			<!-- Group 3: Resets -->
 			<div class="flex flex-col space-y-1.5">
-				{#if !isCalculatingTotals && autoAssignOptionTotals.reduce_overfunding > 0}
+				{#if autoAssignOptionTotals.reduce_overfunding > 0}
 					<button
 						type="button"
 						onclick={() => onRunGroupAutoAssign('reduce_overfunding')}
@@ -409,11 +395,9 @@
 						<span>Reduce Overfunding</span>
 						<span
 							class="rounded-md bg-[color-mix(in_srgb,var(--ynab-color-positive)_15%,transparent)] px-2 py-0.5 font-mono text-[var(--ynab-color-positive)] tabular-nums"
-							>{isCalculatingTotals
-								? '...'
-								: formatCurrencyWithSymbol(
-										-Math.abs(autoAssignOptionTotals.reduce_overfunding || 0)
-									)}</span
+							>{formatCurrencyWithSymbol(
+								-Math.abs(autoAssignOptionTotals.reduce_overfunding || 0)
+							)}</span
 						>
 					</button>
 				{/if}
@@ -425,9 +409,7 @@
 				>
 					<span>Reset Available Amount</span>
 					<span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"
-						>{isCalculatingTotals
-							? '...'
-							: formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}</span
+						>{formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}</span
 					>
 				</button>
 				<button

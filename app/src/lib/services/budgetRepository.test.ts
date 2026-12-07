@@ -13,13 +13,64 @@ const mockMonthlyBudgetsWhere = vi.fn(() => ({
 }));
 
 const mockMetadataBetweenToArray = vi.fn<() => Promise<MonthlyMetadata[]>>(async () => []);
+const mockSubtxEquals = vi.fn(() => ({ toArray: vi.fn(async () => []) }));
+const mockSubtxAnyOf = vi.fn((ids: string[]) => ({
+	toArray: vi.fn(async () =>
+		mockRepoTables.subtxRows.filter((st) => ids.includes(st.transaction_id))
+	)
+}));
+const mockSubtxWhere = vi.fn(() => ({
+	equals: mockSubtxEquals,
+	anyOf: mockSubtxAnyOf
+}));
 const mockRepoTables = vi.hoisted(() => ({
 	categories: [] as Category[],
 	groups: [] as CategoryGroup[],
 	queue: [] as SyncQueueItem[],
 	excludedIds: new Set<string>(),
 	hasExcludedIds: true,
-	recentEdits: [] as Array<{ categoryId: string; month: string; budgeted: number }>
+	recentEdits: [] as Array<{ categoryId: string; month: string; budgeted: number }>,
+	txRows: [] as Array<{
+		id: string;
+		budget_id: string;
+		category_id: string;
+		date: string;
+		amount: number;
+		payee: string;
+		memo: string;
+		deleted: boolean;
+	}>,
+	subtxRows: [] as Array<{
+		id: string;
+		budget_id: string;
+		transaction_id: string;
+		category_id: string;
+		amount: number;
+		memo: string;
+		deleted: boolean;
+	}>,
+	schedTxRows: [] as Array<{
+		id: string;
+		budget_id: string;
+		category_id: string;
+		date: string;
+		amount: number;
+		payee: string;
+		memo: string;
+		account_id: string;
+		frequency: string;
+		upcoming_instances?: string[];
+		deleted: boolean;
+	}>,
+	schedSubtxRows: [] as Array<{
+		id: string;
+		budget_id: string;
+		transaction_id: string;
+		category_id: string;
+		amount: number;
+		memo: string;
+		deleted: boolean;
+	}>
 }));
 
 const mockEmberSync = {
@@ -64,23 +115,21 @@ vi.mock('../db', () => ({
 		},
 		transactions: {
 			where: vi.fn(() => ({
-				between: vi.fn(() => ({ toArray: vi.fn(async () => []) }))
+				between: vi.fn(() => ({ toArray: vi.fn(async () => [...mockRepoTables.txRows]) }))
 			})),
 			bulkGet: vi.fn(async () => [])
 		},
 		subtransactions: {
-			where: vi.fn(() => ({
-				equals: vi.fn(() => ({ toArray: vi.fn(async () => []) }))
-			}))
+			where: mockSubtxWhere
 		},
 		scheduled_transactions: {
 			where: vi.fn(() => ({
-				equals: vi.fn(() => ({ toArray: vi.fn(async () => []) }))
+				equals: vi.fn(() => ({ toArray: vi.fn(async () => [...mockRepoTables.schedTxRows]) }))
 			}))
 		},
 		scheduled_subtransactions: {
 			where: vi.fn(() => ({
-				equals: vi.fn(() => ({ toArray: vi.fn(async () => []) }))
+				equals: vi.fn(() => ({ toArray: vi.fn(async () => [...mockRepoTables.schedSubtxRows]) }))
 			}))
 		}
 	},
@@ -987,5 +1036,261 @@ describe('budgetRepository.applyCommittedDelta and refreshAllFromDB invariants',
 			budgetRepository.monthlyBudgets.find((b) => b.category_id === 'c1' && b.month === currMonth)
 				?.goal_snoozed_at
 		).toBeTruthy();
+	});
+
+	it('maintains O(1) monthlyBudgetsByKey, categoryBudgetRevs, and fullRefreshRev across edits, deltas, and refreshes', async () => {
+		const today = new Date();
+		const currMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
+		budgetRepository.clearInMemoryState();
+		mockRepoTables.categories = [
+			{
+				category_id: 'c1',
+				budget_id: 'budget-A',
+				group_id: 'g1',
+				name: 'Groceries',
+				hidden: false,
+				deleted: false
+			},
+			{
+				category_id: 'c2',
+				budget_id: 'budget-A',
+				group_id: 'g1',
+				name: 'Dining',
+				hidden: false,
+				deleted: false
+			}
+		];
+		mockRepoTables.groups = [
+			{ group_id: 'g1', budget_id: 'budget-A', name: 'Food', hidden: false, deleted: false }
+		];
+		mockRepoTables.queue = [];
+		mockRepoTables.recentEdits = [];
+		mockRepoTables.txRows = [];
+		mockRepoTables.subtxRows = [];
+		mockRepoTables.schedTxRows = [];
+		mockRepoTables.schedSubtxRows = [];
+		mockMonthlyBudgetsToArray.mockResolvedValue([
+			{
+				category_id: 'c1',
+				budget_id: 'budget-A',
+				month: currMonth,
+				budgeted: 100,
+				activity: 0,
+				balance: 100
+			},
+			{
+				category_id: 'c2',
+				budget_id: 'budget-A',
+				month: currMonth,
+				budgeted: 50,
+				activity: 0,
+				balance: 50
+			}
+		]);
+		mockMetadataBetweenToArray.mockResolvedValue([
+			{
+				id: `budget-A_${currMonth}`,
+				budget_id: 'budget-A',
+				month: currMonth,
+				income: 1000,
+				to_be_budgeted: 850,
+				available_to_budget: 850,
+				budgeted: 150
+			}
+		]);
+
+		const revBeforeRefresh = budgetRepository.fullRefreshRev;
+		await budgetRepository.refreshAllFromDB();
+		expect(budgetRepository.fullRefreshRev).toBeGreaterThan(revBeforeRefresh);
+		expect(budgetRepository.monthlyBudgetsByKey.get(`c1_${currMonth}`)?.budgeted).toBe(100);
+
+		const mapView1 = budgetRepository.monthlyBudgetsByKey;
+		const c2RevBefore = budgetRepository.categoryBudgetRevs.get('c2') ?? 0;
+
+		budgetRepository.optimisticUpdate('c1', currMonth, 140);
+		expect(budgetRepository.monthlyBudgetsByKey).not.toBe(mapView1);
+		expect(budgetRepository.monthlyBudgetsByKey.get(`c1_${currMonth}`)?.budgeted).toBe(140);
+		expect(budgetRepository.categoryBudgetRevs.get('c1')).toBe(1);
+		expect(budgetRepository.categoryBudgetRevs.get('c2') ?? 0).toBe(c2RevBefore);
+
+		const applied = budgetRepository.applyCommittedDelta({
+			budgetId: 'budget-A',
+			budgetsPut: [
+				{
+					category_id: 'c2',
+					budget_id: 'budget-A',
+					month: currMonth,
+					budgeted: 80,
+					activity: 0,
+					balance: 80
+				}
+			],
+			metadataPut: []
+		});
+		expect(applied).toBe(true);
+		expect(budgetRepository.monthlyBudgetsByKey.get(`c2_${currMonth}`)?.budgeted).toBe(80);
+		expect(budgetRepository.categoryBudgetRevs.get('c2')).toBe(c2RevBefore + 1);
+	});
+
+	it('preserves historical (< activeCutoff) edits across refreshAllFromDB, seeds multi-month snooze rollovers, and scopes subtransactions + scheduled split upcoming_instances', async () => {
+		const today = new Date();
+		const currMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
+		const { adjustMonthStr } = await import('../utils');
+		const histMonth = adjustMonthStr(currMonth, -30); // strictly < 24-month activeCutoff
+		const gapStartMonth = adjustMonthStr(currMonth, -3);
+
+		budgetRepository.clearInMemoryState();
+		mockSubtxWhere.mockClear();
+		mockSubtxEquals.mockClear();
+		mockSubtxAnyOf.mockClear();
+
+		mockRepoTables.categories = [
+			{
+				category_id: 'c-roll',
+				budget_id: 'budget-A',
+				group_id: 'g1',
+				name: 'Vacation',
+				hidden: false,
+				deleted: false
+			}
+		];
+		mockRepoTables.groups = [
+			{ group_id: 'g1', budget_id: 'budget-A', name: 'Fun', hidden: false, deleted: false }
+		];
+		mockRepoTables.queue = [];
+		mockRepoTables.recentEdits = [];
+		mockRepoTables.txRows = [
+			{
+				id: 'tx-active-1',
+				budget_id: 'budget-A',
+				category_id: '',
+				date: currMonth,
+				amount: -40,
+				payee: 'Split Store',
+				memo: '',
+				deleted: false
+			}
+		];
+		mockRepoTables.subtxRows = [
+			{
+				id: 'sub-active-1',
+				budget_id: 'budget-A',
+				transaction_id: 'tx-active-1',
+				category_id: 'c-roll',
+				amount: -40,
+				memo: 'Part',
+				deleted: false
+			},
+			{
+				id: 'sub-old-ignored',
+				budget_id: 'budget-A',
+				transaction_id: 'tx-2019-old',
+				category_id: 'c-roll',
+				amount: -999,
+				memo: 'Old',
+				deleted: false
+			}
+		];
+		mockRepoTables.schedTxRows = [
+			{
+				id: 'sched-parent-1',
+				budget_id: 'budget-A',
+				category_id: '',
+				date: currMonth,
+				amount: 2000,
+				payee: 'Payroll',
+				memo: '',
+				account_id: 'acc-1',
+				frequency: 'Monthly',
+				upcoming_instances: [`${currMonth.slice(0, 7)}-25`],
+				deleted: false
+			}
+		];
+		mockRepoTables.schedSubtxRows = [
+			{
+				id: 'sched-sub-1',
+				budget_id: 'budget-A',
+				transaction_id: 'sched-parent-1',
+				category_id: 'c-inc',
+				amount: 2000,
+				memo: 'Net pay',
+				deleted: false
+			}
+		];
+
+		mockMonthlyBudgetsToArray.mockResolvedValue([
+			{
+				category_id: 'c-roll',
+				budget_id: 'budget-A',
+				month: gapStartMonth,
+				budgeted: 200,
+				activity: 0,
+				balance: 200
+			}
+		]);
+		mockMetadataBetweenToArray.mockResolvedValue([
+			{
+				id: `budget-A_${currMonth}`,
+				budget_id: 'budget-A',
+				month: currMonth,
+				income: 1000,
+				to_be_budgeted: 800,
+				available_to_budget: 800,
+				budgeted: 0
+			}
+		]);
+
+		await budgetRepository.refreshAllFromDB();
+
+		// F8: subtransactions queried via transaction_id anyOf(activeParentIds), never equals(budget_id)
+		expect(mockSubtxEquals).not.toHaveBeenCalled();
+		expect(mockSubtxAnyOf).toHaveBeenCalledWith(['tx-active-1']);
+
+		// F11: split scheduled subtransactions inherit upcoming_instances from parent
+		const splitSched = budgetRepository.scheduledTransactions.find((s) => s.id === 'sched-sub-1');
+		expect(splitSched?.upcoming_instances).toEqual([`${currMonth.slice(0, 7)}-25`]);
+
+		// F3: optimisticSnoozeUpdate across a multi-month gap preserves rollover ($200) instead of zeroing
+		budgetRepository.clearInMemoryState();
+		budgetRepository._monthlyBudgets = [
+			{
+				category_id: 'c-roll',
+				budget_id: 'budget-A',
+				month: gapStartMonth,
+				budgeted: 200,
+				activity: 0,
+				balance: 200
+			}
+		];
+		budgetRepository.optimisticSnoozeUpdate('c-roll', currMonth, true);
+		expect(budgetRepository.monthlyBudgetsByKey.get(`c-roll_${currMonth}`)?.balance).toBe(200);
+
+		// F4: editing a historical month (< activeCutoff) updates _historicalBudgetsCache and survives refreshAllFromDB
+		await budgetRepository.refreshAllFromDB();
+		(
+			budgetRepository as unknown as { _historicalBudgetsCache: MonthlyBudget[] }
+		)._historicalBudgetsCache = [
+			{
+				category_id: 'c-roll',
+				budget_id: 'budget-A',
+				month: histMonth,
+				budgeted: 50,
+				activity: -50,
+				balance: 0
+			}
+		];
+		budgetRepository._monthlyBudgets = [
+			...(budgetRepository as unknown as { _historicalBudgetsCache: MonthlyBudget[] })
+				._historicalBudgetsCache,
+			...budgetRepository._monthlyBudgets
+		];
+
+		budgetRepository.optimisticUpdate('c-roll', histMonth, 125);
+		expect(budgetRepository.monthlyBudgetsByKey.get(`c-roll_${histMonth}`)?.budgeted).toBe(125);
+
+		mockRepoTables.recentEdits = [{ categoryId: 'c-roll', month: histMonth, budgeted: 125 }];
+		await budgetRepository.refreshAllFromDB();
+		expect(budgetRepository.monthlyBudgetsByKey.get(`c-roll_${histMonth}`)?.budgeted).toBe(125);
+		mockRepoTables.recentEdits = [];
 	});
 });

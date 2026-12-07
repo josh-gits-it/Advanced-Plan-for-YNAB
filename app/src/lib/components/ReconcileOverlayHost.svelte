@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import {
 		Check,
 		CheckCircle2,
@@ -187,6 +187,15 @@
 	}
 
 	$effect(() => {
+		if (!reconcileStore.checklistOpen) return;
+		void tick().then(() => {
+			if (reconcileStore.checklistOpen) {
+				popoverEl?.focus();
+			}
+		});
+	});
+
+	$effect(() => {
 		if (!reconcileStore.checklistOpen || typeof window === 'undefined') return;
 
 		let listenerAttached = false;
@@ -268,7 +277,15 @@
 			tabindex="-1"
 			onpointerdown={(e) => e.stopPropagation()}
 			onmousedown={(e) => e.stopPropagation()}
-			onkeydown={(e) => e.stopPropagation()}
+			onkeydown={(e) => {
+				if (e.key === 'Escape') {
+					e.preventDefault();
+					e.stopPropagation();
+					reconcileStore.closeChecklist();
+					return;
+				}
+				e.stopPropagation();
+			}}
 		>
 			<div class="ap-rec-header">
 				<div class="ap-rec-header-text">
@@ -790,7 +807,7 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		color: #ffffff;
+		color: var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, #ffffff));
 		transition:
 			background-color 0.12s ease,
 			border-color 0.12s ease;
@@ -874,7 +891,7 @@
 		border: none;
 		border-radius: 6px;
 		background-color: var(--actionPrimary, #545bfe);
-		color: #ffffff;
+		color: var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, #ffffff));
 		font-family: inherit;
 		font-size: 13px;
 		font-weight: 700;
@@ -904,7 +921,7 @@
 		border-radius: 12px;
 		background-color: var(--sidebarBackground, #1c1f58);
 		color: var(--sidebarLabelPrimary, #ffffff);
-		border: 1px solid rgba(255, 255, 255, 0.12);
+		border: 1px solid color-mix(in srgb, var(--sidebarLabelPrimary, #ffffff) 12%, transparent);
 		box-shadow:
 			0 10px 28px rgba(0, 0, 0, 0.32),
 			0 2px 8px rgba(0, 0, 0, 0.18);
@@ -981,14 +998,14 @@
 	}
 
 	.ap-rec-hud-pill-paused {
-		background-color: rgba(246, 201, 29, 0.18);
+		background-color: color-mix(in srgb, var(--statusWarning, #f6c91d) 18%, transparent);
 		color: var(--statusWarning, #f6c91d);
 	}
 
 	.ap-rec-hud-divider {
 		width: 1px;
 		height: 18px;
-		background-color: rgba(255, 255, 255, 0.2);
+		background-color: color-mix(in srgb, var(--sidebarLabelPrimary, #ffffff) 20%, transparent);
 		flex-shrink: 0;
 	}
 
@@ -1028,7 +1045,7 @@
 
 	.ap-rec-hud-btn-primary {
 		background-color: var(--actionPrimary, #545bfe);
-		color: #ffffff;
+		color: var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, #ffffff));
 	}
 
 	.ap-rec-hud-btn-primary:hover:not(:disabled) {
@@ -1038,7 +1055,7 @@
 	.ap-rec-hud-progress-track {
 		width: 100%;
 		height: 2px;
-		background-color: rgba(255, 255, 255, 0.08);
+		background-color: color-mix(in srgb, var(--sidebarLabelPrimary, #ffffff) 8%, transparent);
 	}
 
 	.ap-rec-hud-progress-fill {

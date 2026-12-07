@@ -8,7 +8,6 @@
 		inspectorMonth: string | null;
 		isAutoAssignSectionOpen?: boolean;
 		isAssigningInProgress: boolean;
-		isCalculatingTotals: boolean;
 		autoAssignOptionTotals: Record<string, number>;
 		onRunAutoAssign: (
 			option:
@@ -29,7 +28,6 @@
 		inspectorMonth,
 		isAutoAssignSectionOpen = $bindable(true),
 		isAssigningInProgress,
-		isCalculatingTotals,
 		autoAssignOptionTotals,
 		onRunAutoAssign,
 		onCancelSelection
@@ -89,7 +87,7 @@
 	{#if isAutoAssignSectionOpen}
 		<div transition:slide={{ duration: 150 }} class="flex flex-col space-y-3.5 pt-0.5">
 			<!-- Group 1: Underfunded -->
-			{#if !isCalculatingTotals && autoAssignOptionTotals.underfunded > 0}
+			{#if autoAssignOptionTotals.underfunded > 0}
 				<div class="flex flex-col">
 					<button
 						type="button"
@@ -116,9 +114,7 @@
 					>
 						<span>{opt.label}</span>
 						<span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"
-							>{isCalculatingTotals
-								? '...'
-								: formatCurrencyWithSymbol(autoAssignOptionTotals[opt.id] || 0)}</span
+							>{formatCurrencyWithSymbol(autoAssignOptionTotals[opt.id] || 0)}</span
 						>
 					</button>
 				{/each}
@@ -126,7 +122,7 @@
 
 			<!-- Group 3: Resets -->
 			<div class="flex flex-col space-y-1.5">
-				{#if !isCalculatingTotals && autoAssignOptionTotals.reduce_overfunding > 0}
+				{#if autoAssignOptionTotals.reduce_overfunding > 0}
 					<button
 						type="button"
 						onclick={() => onRunAutoAssign('reduce_overfunding')}
@@ -136,9 +132,7 @@
 						<span>Reduce Overfunding</span>
 						<span
 							class="rounded-md bg-[color-mix(in_srgb,var(--ynab-color-positive)_15%,transparent)] px-2 py-0.5 font-mono text-[var(--ynab-color-positive)] tabular-nums"
-							>{isCalculatingTotals
-								? '...'
-								: formatCurrencyWithSymbol(-(autoAssignOptionTotals.reduce_overfunding || 0))}</span
+							>{formatCurrencyWithSymbol(-(autoAssignOptionTotals.reduce_overfunding || 0))}</span
 						>
 					</button>
 				{/if}
@@ -150,9 +144,7 @@
 				>
 					<span>Reset Available Amount</span>
 					<span class="font-mono text-[var(--ynab-color-text-primary)] tabular-nums"
-						>{isCalculatingTotals
-							? '...'
-							: formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}</span
+						>{formatCurrencyWithSymbol(autoAssignOptionTotals.reset_available || 0)}</span
 					>
 				</button>
 				<button

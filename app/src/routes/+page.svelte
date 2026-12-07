@@ -8,7 +8,6 @@
 	} from '$lib/db';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
 	import { historyManager } from '$lib/services/history.svelte';
-	import { generateMockYnabResponse } from '$lib/services/ynabSync';
 	import {
 		formatCurrency,
 		formatCurrencyWithSymbol,
@@ -36,6 +35,7 @@
 	import AddCategoryModal from '$lib/components/AddCategoryModal.svelte';
 
 	const log = createLogger('budgetPage');
+	const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	import ActivityModal from '$lib/components/ActivityModal.svelte';
 	import SettingsModal from '$lib/components/SettingsModal.svelte';
 	import ReadyToAssignBanner from '$lib/components/ReadyToAssignBanner.svelte';
@@ -49,7 +49,6 @@
 		getProgressPiePath,
 		normalizeDateToYMD,
 		parseTargetAmount,
-		generateSimulatedTransactions as generateSimulatedTransactionsEngine,
 		getAvailablePillClass,
 		getAvailableTooltipText,
 		computeCellTargetStatusEngine,
@@ -337,23 +336,58 @@
 		return sums;
 	});
 
-	// Raw monthly budgets lookup map for base comparisons
-	let rawMonthlyBudgetsMap = $derived.by(() => {
-		const map = new Map<string, MonthlyBudget>();
-		for (const b of monthlyBudgets) {
-			map.set(`${b.category_id}_${b.month}`, b);
+	class OverlayBudgetMap extends Map<string, MonthlyBudget> {
+		readonly #base: ReadonlyMap<string, MonthlyBudget>;
+		readonly #overrides: ReadonlyMap<string, MonthlyBudget> | null;
+
+		constructor(
+			base: ReadonlyMap<string, MonthlyBudget>,
+			overrides: ReadonlyMap<string, MonthlyBudget> | null = null
+		) {
+			super();
+			this.#base = base;
+			this.#overrides = overrides && overrides.size > 0 ? overrides : null;
 		}
-		return map;
+
+		override get(key: string): MonthlyBudget | undefined {
+			if (this.#overrides) {
+				const hit = this.#overrides.get(key);
+				if (hit !== undefined) return hit;
+			}
+			return this.#base.get(key);
+		}
+
+		override has(key: string): boolean {
+			return (this.#overrides?.has(key) ?? false) || this.#base.has(key);
+		}
+
+		override get size(): number {
+			if (!this.#overrides) return this.#base.size;
+			let extra = 0;
+			for (const k of this.#overrides.keys()) {
+				if (!this.#base.has(k)) extra++;
+			}
+			return this.#base.size + extra;
+		}
+	}
+
+	// Raw monthly budgets lookup map backed directly by budgetRepository's incrementally maintained Map
+	// Wrapping in O(1) OverlayBudgetMap preserves Svelte 5 identity invalidation without cloning 20k entries.
+	let rawMonthlyBudgetsMap = $derived.by((): Map<string, MonthlyBudget> => {
+		void budgetRepository.fullRefreshRev;
+		void budgetRepository.categoryBudgetRevs;
+		void monthlyBudgets;
+		return new OverlayBudgetMap(budgetRepository.monthlyBudgetsByKey);
 	});
 
-	// Fast O(1) derived lookup maps to avoid linear searches in loops/cells
-	// Adjusted for scheduled transactions and propagating balances with rollover capping
-	let budgetLookupMap = $derived.by(() => {
+	// Compute only the sparse scheduled-transaction overrides + per-category signatures
+	let scheduledOverlayData = $derived.by(() => {
+		const emptyOverrides = new Map<string, MonthlyBudget>();
+		const emptyPerCatSig = new Map<string, string>();
 		if (!settingsService.enableScheduledInActivity || scheduledCategoryMonthSums.size === 0) {
-			return rawMonthlyBudgetsMap;
+			return { overrides: emptyOverrides, perCatSig: emptyPerCatSig };
 		}
 
-		const map = new Map<string, MonthlyBudget>(rawMonthlyBudgetsMap);
 		// Start propagation at the earliest month present in scheduled sums and only scan
 		// categories that actually have scheduled transactions.
 		let earliestSchedMonth = '';
@@ -369,25 +403,30 @@
 			}
 		}
 		if (!earliestSchedMonth || scheduledCatIds.size === 0) {
-			return map;
+			return { overrides: emptyOverrides, perCatSig: emptyPerCatSig };
 		}
 
 		const sortedMonths = allMonths
 			.filter((m) => m >= earliestSchedMonth)
 			.sort((a, b) => a.localeCompare(b));
 		if (sortedMonths.length === 0) {
-			return map;
+			return { overrides: emptyOverrides, perCatSig: emptyPerCatSig };
 		}
+
+		const overrides = new Map<string, MonthlyBudget>();
+		const perCatSig = new Map<string, string>();
+		const baseMap = rawMonthlyBudgetsMap;
 
 		for (const c of categories) {
 			if (!scheduledCatIds.has(c.category_id)) continue;
 			let prevRawBalance = 0;
 			let prevAdj = 0;
 			let isFirstMonth = true;
+			const sigParts: string[] = [];
 
 			for (const m of sortedMonths) {
 				const key = `${c.category_id}_${m}`;
-				const b = rawMonthlyBudgetsMap.get(key) || {
+				const b = baseMap.get(key) || {
 					category_id: c.category_id,
 					month: m,
 					budgeted: 0,
@@ -408,20 +447,39 @@
 				// The adjustment in this month is the starting difference minus the new scheduled transactions
 				const currentAdj = startDiff - schedSum;
 				if (currentAdj !== 0 || schedSum !== 0) {
+					const adjustedActivity = roundToCent(b.activity + schedSum);
 					const endingBalance = roundToCent(b.balance - currentAdj);
-					map.set(key, {
+					overrides.set(key, {
 						...b,
-						activity: roundToCent(b.activity + schedSum),
+						activity: adjustedActivity,
 						balance: endingBalance,
 						_scheduledAdjusted: true
 					} as MonthlyBudget);
+					sigParts.push(`${m}:${adjustedActivity},${endingBalance}`);
 				}
 
 				prevRawBalance = b.balance;
 				prevAdj = currentAdj;
 			}
+
+			if (sigParts.length > 0) {
+				perCatSig.set(c.category_id, sigParts.join('|'));
+			}
 		}
-		return map;
+
+		return { overrides, perCatSig };
+	});
+
+	// Fast O(1) derived lookup map adjusted for scheduled transactions without cloning the base 20k Map
+	let budgetLookupMap = $derived.by((): Map<string, MonthlyBudget> => {
+		const base = rawMonthlyBudgetsMap;
+		if (scheduledOverlayData.overrides.size === 0) {
+			return base;
+		}
+		return new OverlayBudgetMap(
+			budgetRepository.monthlyBudgetsByKey,
+			scheduledOverlayData.overrides
+		);
 	});
 
 	let syncQueueLookupMap = $derived.by(() => {
@@ -1715,7 +1773,7 @@
 			// Safeguard against async race: re-verify sync mode before loading mock data
 			if (budgetRepository.isEmberSyncMode) return;
 			if (count === 0) {
-				handleResetMockData();
+				void handleResetMockData();
 			}
 		});
 	});
@@ -2320,6 +2378,26 @@
 		return stats;
 	});
 
+	function isEligibleScheduledInflow(
+		tx: (typeof budgetRepository.scheduledTransactions)[number],
+		yearMonth: string
+	): boolean {
+		if (!tx.category_id || !tx.date || tx.deleted) return false;
+		if (!incomeCategoryIds.includes(tx.category_id)) return false;
+		if (!tx.date.startsWith(yearMonth)) return false;
+		// YNAB only populates upcoming_instances for the near term (~30 days), so only
+		// consult it for the current/past month to avoid dropping projected future months.
+		const currentYearMonth = currentMonthStr.slice(0, 7);
+		if (
+			yearMonth <= currentYearMonth &&
+			tx.upcoming_instances &&
+			tx.upcoming_instances.length > 0
+		) {
+			return tx.upcoming_instances.some((d: string) => d.startsWith(yearMonth));
+		}
+		return true;
+	}
+
 	// 5.1 Derive Complete RTA Breakdown and Rollovers for all calendar timeline months
 	let rtaBreakdowns = $derived.by(() => {
 		const breakdowns: Record<
@@ -2340,25 +2418,13 @@
 		> = {};
 
 		// Pre-compute scheduled inflow per month in a single O(k) pass, where k = scheduled
-		// transactions. Previously getScheduledInflowForMonth() was called once per month in
-		// each of the two loops below, running the full .filter().reduce() every time.
-		const currentYearMonth = currentMonthStr.slice(0, 7);
+		// transactions. Shares eligibility logic with loadRtaInflowTransactions.
 		const scheduledInflowByMonth = new Map<string, number>();
 		if (settingsService.enableScheduledInActivity && incomeCategoryIds.length > 0) {
 			for (const tx of budgetRepository.scheduledTransactions) {
-				if (!tx.category_id || !tx.date || tx.deleted) continue;
-				if (!incomeCategoryIds.includes(tx.category_id)) continue;
+				if (!tx.date) continue;
 				const yearMonth = tx.date.slice(0, 7);
-				// YNAB only populates upcoming_instances for the near term (~30 days), so only
-				// consult it for the current/past month to avoid dropping projected future months.
-				if (
-					yearMonth <= currentYearMonth &&
-					tx.upcoming_instances &&
-					tx.upcoming_instances.length > 0
-				) {
-					const stillUpcoming = tx.upcoming_instances.some((d: string) => d.startsWith(yearMonth));
-					if (!stillUpcoming) continue;
-				}
+				if (!isEligibleScheduledInflow(tx, yearMonth)) continue;
 				const month = yearMonth + '-01';
 				scheduledInflowByMonth.set(
 					month,
@@ -2584,7 +2650,11 @@
 
 					// 2. Budget switch detection - prefer budget_version.id (version UUID) to match URL and IndexedDB
 					const incomingBudgetId = budget_version.id || budget_version.budget_id;
-					if (incomingBudgetId && emberSync.activeBudgetId !== incomingBudgetId) {
+					if (
+						incomingBudgetId &&
+						STRICT_UUID_RE.test(incomingBudgetId) &&
+						emberSync.activeBudgetId !== incomingBudgetId
+					) {
 						log.debug('budget_switch_initial_user_data');
 						await emberSync.switchActiveBudget(incomingBudgetId, {
 							requestFreshData: false,
@@ -2595,7 +2665,7 @@
 			} else if (type === 'BUDGET_SWITCH_STARTING') {
 				const data = payload as { budgetId?: string } | undefined;
 				const budgetId = data?.budgetId;
-				if (budgetId && emberSync.activeBudgetId !== budgetId) {
+				if (budgetId && STRICT_UUID_RE.test(budgetId) && emberSync.activeBudgetId !== budgetId) {
 					log.debug('budget_switch_starting');
 					await emberSync.switchActiveBudget(budgetId);
 				}
@@ -2616,18 +2686,20 @@
 					const match = href.match(/^\/([^/]+)\/budget/);
 					if (match) {
 						const budgetId = match[1];
-						const newMonthParam = anchorMonthStr.replace(/-/g, '').slice(0, 6);
-						const targetHref = `/${budgetId}/budget/${newMonthParam}`;
-						if (planLink.getAttribute('href') !== targetHref) {
-							planLink.setAttribute('href', targetHref);
-						}
-						// Synchronize the browser's address bar path and hash as we scroll/navigate months
-						const targetHrefWithHash = `${targetHref}#advanced`;
-						if (
-							window.location.hash.includes('advanced') &&
-							window.location.pathname + window.location.hash !== targetHrefWithHash
-						) {
-							window.history.replaceState(null, '', targetHrefWithHash);
+						if (STRICT_UUID_RE.test(budgetId)) {
+							const newMonthParam = anchorMonthStr.replace(/-/g, '').slice(0, 6);
+							const targetHref = `/${budgetId}/budget/${newMonthParam}`;
+							if (planLink.getAttribute('href') !== targetHref) {
+								planLink.setAttribute('href', targetHref);
+							}
+							// Synchronize the browser's address bar path and hash as we scroll/navigate months
+							const targetHrefWithHash = `${targetHref}#advanced`;
+							if (
+								window.location.hash.includes('advanced') &&
+								window.location.pathname + window.location.hash !== targetHrefWithHash
+							) {
+								window.history.replaceState(null, '', targetHrefWithHash);
+							}
 						}
 					}
 				}
@@ -2815,11 +2887,8 @@
 				isScheduled?: boolean;
 			}> = [];
 			if (settingsService.enableScheduledInActivity) {
-				const matches = budgetRepository.scheduledTransactions.filter(
-					(tx) =>
-						!tx.deleted &&
-						incomeCategoryIds.includes(tx.category_id) &&
-						tx.date.startsWith(yearMonth)
+				const matches = budgetRepository.scheduledTransactions.filter((tx) =>
+					isEligibleScheduledInflow(tx, yearMonth)
 				);
 
 				mappedSchedTxs = matches.map((t) => {
@@ -2883,8 +2952,10 @@
 	});
 
 	// 6. Action Handlers
-	function handleResetMockData() {
+	async function handleResetMockData() {
+		if (!import.meta.env.DEV) return;
 		hasAutoAligned = false;
+		const { generateMockYnabResponse } = await import('$lib/services/ynabSync');
 		const mockResponse = generateMockYnabResponse();
 		syncManager.resetToMockData(mockResponse);
 	}
@@ -3456,12 +3527,6 @@
 		if (id === 'uncategorized') {
 			try {
 				const curBudgetId = emberSync.activeBudgetId;
-				const subtxs = curBudgetId
-					? await db.subtransactions.where('budget_id').equals(curBudgetId).toArray()
-					: await db.subtransactions.toArray();
-				if (requestSeq !== txModalRequestSeq) return;
-				const splitParentIds = new Set(subtxs.map((st) => st.transaction_id));
-
 				const txsInMonth = curBudgetId
 					? await db.transactions
 							.where('[budget_id+date]')
@@ -3485,6 +3550,37 @@
 				const matchedTxsMap = new Map<string, Transaction>(
 					fetchedMatched.filter((t): t is Transaction => t !== undefined).map((t) => [t.id, t])
 				);
+
+				const parentTxIdSet = new Set<string>();
+				for (const t of txsInMonth) {
+					parentTxIdSet.add(t.id);
+					if (t.id.includes('_')) {
+						parentTxIdSet.add(t.id.split('_')[0]);
+					}
+					if (t.matched_transaction_id) {
+						parentTxIdSet.add(t.matched_transaction_id);
+						if (t.matched_transaction_id.includes('_')) {
+							parentTxIdSet.add(t.matched_transaction_id.split('_')[0]);
+						}
+					}
+				}
+				for (const mt of matchedTxsMap.values()) {
+					parentTxIdSet.add(mt.id);
+					if (mt.id.includes('_')) {
+						parentTxIdSet.add(mt.id.split('_')[0]);
+					}
+				}
+				const parentTxIds = [...parentTxIdSet];
+				const subtxs =
+					parentTxIds.length > 0
+						? await db.subtransactions
+								.where('transaction_id')
+								.anyOf(parentTxIds)
+								.filter((st) => !curBudgetId || !st.budget_id || st.budget_id === curBudgetId)
+								.toArray()
+						: [];
+				if (requestSeq !== txModalRequestSeq) return;
+				const splitParentIds = new Set(subtxs.map((st) => st.transaction_id));
 
 				const txs = txsInMonth.filter((t) => {
 					if (
@@ -3519,11 +3615,26 @@
 				});
 
 				const uncatSubtxs = subtxs.filter((st) => !st.deleted && !st.category_id);
-				const parentIds = [...new Set(uncatSubtxs.map((st) => st.transaction_id))];
-				const parentsRaw = await db.transactions.bulkGet(parentIds);
-				if (requestSeq !== txModalRequestSeq) return;
-				const parents = parentsRaw.filter((p): p is Transaction => p !== undefined);
-				const parentMap = new Map(parents.map((p) => [p.id, p]));
+				const parentMap = new Map<string, Transaction>();
+				for (const t of txsInMonth) {
+					parentMap.set(t.id, t);
+					if (t.id.includes('_')) {
+						const baseId = t.id.split('_')[0];
+						if (!parentMap.has(baseId)) parentMap.set(baseId, t);
+					}
+				}
+				const missingParentIds = [
+					...new Set(
+						uncatSubtxs.map((st) => st.transaction_id).filter((pid) => !parentMap.has(pid))
+					)
+				];
+				if (missingParentIds.length > 0) {
+					const parentsRaw = await db.transactions.bulkGet(missingParentIds);
+					if (requestSeq !== txModalRequestSeq) return;
+					for (const p of parentsRaw) {
+						if (p) parentMap.set(p.id, p);
+					}
+				}
 
 				const matchedSubTxs = uncatSubtxs
 					.map((st) => {
@@ -3591,9 +3702,14 @@
 			}
 
 			if (requestSeq !== txModalRequestSeq) return;
-			if (modalTransactions.length === 0 && !budgetRepository.isEmberSyncMode) {
-				generateSimulatedTransactions(id, name, monthStr, activityVal, false);
+			if (
+				import.meta.env.DEV &&
+				modalTransactions.length === 0 &&
+				!budgetRepository.isEmberSyncMode
+			) {
+				await generateSimulatedTransactions(id, name, monthStr, activityVal, false, requestSeq);
 			}
+			if (requestSeq !== txModalRequestSeq) return;
 			isLoadingTransactions = false;
 			return;
 		}
@@ -3802,9 +3918,14 @@
 		}
 
 		if (requestSeq !== txModalRequestSeq) return;
-		if (modalTransactions.length === 0 && !budgetRepository.isEmberSyncMode) {
-			generateSimulatedTransactions(id, name, monthStr, activityVal, isGroup);
+		if (
+			import.meta.env.DEV &&
+			modalTransactions.length === 0 &&
+			!budgetRepository.isEmberSyncMode
+		) {
+			await generateSimulatedTransactions(id, name, monthStr, activityVal, isGroup, requestSeq);
 		}
+		if (requestSeq !== txModalRequestSeq) return;
 		isLoadingTransactions = false;
 	}
 
@@ -3832,13 +3953,18 @@
 		}
 	}
 
-	function generateSimulatedTransactions(
+	async function generateSimulatedTransactions(
 		id: string,
 		name: string,
 		monthStr: string,
 		activityVal: number,
-		isGroup: boolean = false
+		isGroup: boolean = false,
+		requestSeq?: number
 	) {
+		if (!import.meta.env.DEV) return;
+		const { generateSimulatedTransactions: generateSimulatedTransactionsEngine } =
+			await import('$lib/services/targetAndAutoAssignEngine');
+		if (requestSeq !== undefined && requestSeq !== txModalRequestSeq) return;
 		const groupCats = isGroup ? getGroupCategories(id) : [];
 		modalTransactions = generateSimulatedTransactionsEngine(
 			id,
@@ -3908,18 +4034,17 @@
 	const cellTargetStatusMemo = new Map<
 		string,
 		{
-			catSig: string;
+			fullRev: number;
+			catRev: number;
+			goalSig: string;
+			schedSig: string;
 			visibleKey: string;
 			results: Map<string, ReturnType<typeof computeCellTargetStatusEngine>>;
 		}
 	>();
 
-	function buildCategoryTargetSignature(
-		category: Category,
-		groupTargetType: string,
-		monthsToScan: string[]
-	): string {
-		const parts: string[] = [
+	function buildCategoryGoalSignature(category: Category, groupTargetType: string): string {
+		return [
 			category.goal_type ?? '',
 			String(category.goal_target ?? ''),
 			category.goal_creation_month ?? '',
@@ -3931,22 +4056,16 @@
 			String(category.goal_day ?? ''),
 			category.type ?? '',
 			groupTargetType
-		];
-		for (const m of monthsToScan) {
-			const b = budgetLookupMap.get(`${category.category_id}_${m}`) as
-				| (MonthlyBudget & { _scheduledAdjusted?: boolean })
-				| undefined;
-			if (!b) continue;
-			parts.push(
-				`${m}:${b.budgeted},${b.activity},${b.balance},${b.goal_under_funded ?? ''},${b.goal_overall_left ?? ''},${b.goal_percentage_complete ?? ''},${b.goal_target ?? ''},${b.goal_overall_funded ?? ''},${b.goal_snoozed_at ?? ''},${b._scheduledAdjusted ? 1 : 0}`
-			);
-		}
-		return parts.join('|');
+		].join('|');
 	}
 
 	let cellTargetStatusMap = $derived.by(() => {
 		const map = new Map<string, ReturnType<typeof computeCellTargetStatusEngine>>();
 		const visibleKey = visibleMonths.join(',');
+		const fullRev = budgetRepository.fullRefreshRev;
+		const catRevs = budgetRepository.categoryBudgetRevs;
+		const schedPerCatSig = scheduledOverlayData.perCatSig;
+		const lookup = budgetLookupMap;
 
 		for (const group of gridData) {
 			if (isGroupCollapsed(group.group.group_id)) continue;
@@ -3955,12 +4074,19 @@
 
 			for (const row of group.rows) {
 				const cat = row.category;
-				const needsCycleHistory = Boolean(cat.goal_type || cat.type === 'creditCardPayment');
-				const monthsToScan = needsCycleHistory ? allMonths : visibleMonths;
-				const catSig = buildCategoryTargetSignature(cat, groupTargetType, monthsToScan);
+				const catRev = catRevs.get(cat.category_id) ?? 0;
+				const goalSig = buildCategoryGoalSignature(cat, groupTargetType);
+				const schedSig = schedPerCatSig.get(cat.category_id) ?? '';
 				const cached = cellTargetStatusMemo.get(cat.category_id);
 
-				if (cached && cached.catSig === catSig && cached.visibleKey === visibleKey) {
+				if (
+					cached &&
+					cached.fullRev === fullRev &&
+					cached.catRev === catRev &&
+					cached.goalSig === goalSig &&
+					cached.schedSig === schedSig &&
+					cached.visibleKey === visibleKey
+				) {
 					for (const [k, v] of cached.results) {
 						map.set(k, v);
 					}
@@ -3974,13 +4100,20 @@
 						cat,
 						mStr,
 						categories,
-						budgetLookupMap,
+						lookup,
 						groupCompanionSettingsMap
 					);
 					results.set(key, status);
 					map.set(key, status);
 				}
-				cellTargetStatusMemo.set(cat.category_id, { catSig, visibleKey, results });
+				cellTargetStatusMemo.set(cat.category_id, {
+					fullRev,
+					catRev,
+					goalSig,
+					schedSig,
+					visibleKey,
+					results
+				});
 			}
 		}
 
@@ -4066,6 +4199,63 @@
 
 	// Target synchronization effect removed to reflect read-only target status view
 
+	function computeGroupTargetAutoAssign(
+		groupCats: Category[],
+		monthStr: string,
+		groupSettings: GroupCompanionSettings
+	): { currentlyAssigned: number; underfunded: number; reduce_overfunding: number } {
+		if (!groupSettings.groupTargetType || groupSettings.groupTargetAmount === null) {
+			return { currentlyAssigned: 0, underfunded: 0, reduce_overfunding: 0 };
+		}
+
+		let currentlyAssigned = 0;
+		let totalBalance = 0;
+		let totalPositiveAvailable = 0;
+		let totalRollover = 0;
+
+		for (const cat of groupCats) {
+			const b = budgetLookupMap.get(`${cat.category_id}_${monthStr}`);
+			if (!b) continue;
+			currentlyAssigned += b.budgeted;
+			totalBalance += b.balance;
+			if (b.balance > 0) {
+				totalPositiveAvailable += b.balance;
+			}
+			const rollover = roundToCent(b.balance - b.budgeted - b.activity);
+			if (rollover > 0) {
+				totalRollover += rollover;
+			}
+		}
+
+		currentlyAssigned = roundToCent(currentlyAssigned);
+		totalBalance = roundToCent(totalBalance);
+		totalPositiveAvailable = roundToCent(totalPositiveAvailable);
+		totalRollover = roundToCent(totalRollover);
+
+		const targetAmount = roundToCent(groupSettings.groupTargetAmount);
+
+		if (groupSettings.groupTargetType === 'TB' || groupSettings.groupTargetType === 'TBD') {
+			const underfunded = roundToCent(Math.max(0, targetAmount - totalBalance));
+			const rawOverfunding = roundToCent(Math.max(0, totalBalance - targetAmount));
+			const reduce_overfunding = roundToCent(
+				Math.min(rawOverfunding, Math.max(0, currentlyAssigned), totalPositiveAvailable)
+			);
+			return { currentlyAssigned, underfunded, reduce_overfunding };
+		}
+
+		const required =
+			groupSettings.groupTargetType === 'NEED' && !groupSettings.groupTargetNeedsWholeAmount
+				? roundToCent(Math.max(0, targetAmount - totalRollover))
+				: targetAmount;
+
+		const underfunded = roundToCent(Math.max(0, required - currentlyAssigned));
+		const reduce_overfunding = roundToCent(
+			Math.min(Math.max(0, roundToCent(currentlyAssigned - required)), totalPositiveAvailable)
+		);
+
+		return { currentlyAssigned, underfunded, reduce_overfunding };
+	}
+
 	let autoAssignOptionTotals: Record<string, number> = $derived.by(() => {
 		const month = selectedMonth;
 		const catIds =
@@ -4111,20 +4301,9 @@
 				(c) => c.group_id === selectedGroupId && !c.hidden && !c.deleted
 			);
 			const groupSettings = getGroupCompanionSettings(groupCats);
-			if (groupSettings.groupTargetType && groupSettings.groupTargetAmount !== null) {
-				const currentlyAssigned = groupCats.reduce((sum, cat) => {
-					const b = budgetLookupMap.get(`${cat.category_id}_${month}`);
-					return sum + (b ? b.budgeted : 0);
-				}, 0);
-
-				underfunded = roundToCent(Math.max(0, groupSettings.groupTargetAmount - currentlyAssigned));
-				reduce_overfunding = roundToCent(
-					Math.max(0, currentlyAssigned - groupSettings.groupTargetAmount)
-				);
-			} else {
-				underfunded = 0;
-				reduce_overfunding = 0;
-			}
+			const groupTotals = computeGroupTargetAutoAssign(groupCats, month, groupSettings);
+			underfunded = groupTotals.underfunded;
+			reduce_overfunding = groupTotals.reduce_overfunding;
 		}
 
 		return {
@@ -4414,40 +4593,32 @@
 
 			// If using 'underfunded', handle it with group target distribution. If no group target is defined, do nothing (do not fallback to individual category targets)
 			if (option === 'underfunded') {
-				if (groupSettings.groupTargetType && groupSettings.groupTargetAmount !== null) {
-					let currentlyAssigned = 0;
-					groupCats.forEach((cat) => {
-						const b = budgetLookupMap.get(`${cat.category_id}_${monthStr}`);
-						if (b) currentlyAssigned += b.budgeted;
-					});
+				const { currentlyAssigned, underfunded: amountNeeded } = computeGroupTargetAutoAssign(
+					groupCats,
+					monthStr,
+					groupSettings
+				);
+				if (amountNeeded > 0) {
+					const newTotalBudget = roundToCent(currentlyAssigned + amountNeeded);
+					const groupName = groups.find((g) => g.group_id === groupId)?.name || 'Group';
 
-					const amountNeeded = Math.max(0, groupSettings.groupTargetAmount - currentlyAssigned);
-					if (amountNeeded > 0) {
-						const newTotalBudget = currentlyAssigned + amountNeeded;
-						const groupName = groups.find((g) => g.group_id === groupId)?.name || 'Group';
-
-						await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, groupName);
-					}
+					await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, groupName);
 				}
 				return;
 			}
 
-			// If using 'reduce_overfunding', reduce collective group budget down to target. If no group target is defined, do nothing (do not fallback to individual category targets)
+			// If using 'reduce_overfunding', reduce collective group budget down to target (capped by positive available balance). If no group target is defined, do nothing (do not fallback to individual category targets)
 			if (option === 'reduce_overfunding') {
-				if (groupSettings.groupTargetType && groupSettings.groupTargetAmount !== null) {
-					let currentlyAssigned = 0;
-					groupCats.forEach((cat) => {
-						const b = budgetLookupMap.get(`${cat.category_id}_${monthStr}`);
-						if (b) currentlyAssigned += b.budgeted;
-					});
+				const { currentlyAssigned, reduce_overfunding: overfunding } = computeGroupTargetAutoAssign(
+					groupCats,
+					monthStr,
+					groupSettings
+				);
+				if (overfunding > 0) {
+					const newTotalBudget = roundToCent(currentlyAssigned - overfunding);
+					const groupName = groups.find((g) => g.group_id === groupId)?.name || 'Group';
 
-					const overfunding = Math.max(0, currentlyAssigned - groupSettings.groupTargetAmount);
-					if (overfunding > 0) {
-						const newTotalBudget = currentlyAssigned - overfunding;
-						const groupName = groups.find((g) => g.group_id === groupId)?.name || 'Group';
-
-						await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, groupName);
-					}
+					await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, groupName);
 				}
 				return;
 			}
@@ -4461,18 +4632,7 @@
 			}> = [];
 			for (const cat of groupCats) {
 				const catId = cat.category_id;
-				const assignedValue = calculateAutoAssign(catId, monthStr, option);
-				let finalValue = assignedValue;
-
-				if (option === 'underfunded') {
-					const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
-					const currentAmount = currBudget ? currBudget.budgeted : 0;
-					finalValue = roundToCent(currentAmount + assignedValue);
-				} else if (option === 'reduce_overfunding') {
-					const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
-					const currentAmount = currBudget ? currBudget.budgeted : 0;
-					finalValue = roundToCent(currentAmount - assignedValue);
-				}
+				const finalValue = calculateAutoAssign(catId, monthStr, option);
 
 				const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
 				const oldValue = currBudget ? currBudget.budgeted : 0;
@@ -4876,6 +5036,25 @@
 		}
 	}}
 >
+	<!-- Shared SVG definitions for goal progress checkmarks -->
+	<svg
+		width="0"
+		height="0"
+		aria-hidden="true"
+		focusable="false"
+		style="position: absolute; pointer-events: none; overflow: hidden;"
+	>
+		<defs>
+			<clipPath id="ap-goal-check-clip">
+				<path
+					class="checkmark"
+					transform="scale(.015) rotate(90) translate(-35, -28)"
+					d="M62.7217 10.8417L30.1078 58.1502C29.4223 59.1438 28.4948 59.977 27.3909 60.5596C26.2858 61.1429 25.0439 61.454 23.773 61.454C22.5022 61.454 21.2603 61.1429 20.1551 60.5596C19.0513 59.977 18.1247 59.1451 17.4392 58.1515L1.27863 34.7095C0.350892 33.4061 -0.0848857 31.8439 0.0136661 30.2872C0.113302 28.7133 0.756408 27.1933 1.8757 26.0008L1.91649 25.9574L1.95863 25.9151C2.66751 25.2047 3.53559 24.6456 4.50937 24.2916C5.484 23.9373 6.53103 23.8009 7.57331 23.8971C8.61533 23.9933 9.61275 24.3184 10.4957 24.838C11.3768 25.3567 12.1179 26.0535 12.6786 26.8673L23.7732 42.9608L51.3201 3.00222C51.8809 2.18833 52.6235 1.48932 53.5048 0.970699C54.3877 0.451064 55.3851 0.126086 56.4272 0.0299405C57.4695 -0.0662309 58.5165 0.0703119 59.4911 0.424682C60.4648 0.778745 61.3328 1.33782 62.0417 2.04835L62.0837 2.09048L62.1244 2.13382C63.2435 3.32618 63.8866 4.84599 63.9863 6.41967C64.0849 7.97627 63.6493 9.53835 62.7217 10.8417Z"
+				></path>
+			</clipPath>
+		</defs>
+	</svg>
+
 	<!-- MAIN BUDGET SPREADSHEET GRID HEADER -->
 	<div class="flex flex-col">
 		{#if showExtensionUpdateBanner}
@@ -5619,7 +5798,6 @@
 													bind:groupTargetAmountInput
 													bind:isAutoAssignSectionOpen
 													{isAssigningInProgress}
-													isCalculatingTotals={false}
 													{autoAssignOptionTotals}
 													bind:groupNoteText
 													onCancelSelection={handleCancelSelection}
@@ -5657,7 +5835,6 @@
 													{targetOriginalCreationMonth}
 													bind:isAutoAssignSectionOpen
 													{isAssigningInProgress}
-													isCalculatingTotals={false}
 													{autoAssignOptionTotals}
 													bind:isEditingNote
 													bind:isMouseOverNotesCard
@@ -5689,7 +5866,6 @@
 													{inspectorMonth}
 													bind:isAutoAssignSectionOpen
 													{isAssigningInProgress}
-													isCalculatingTotals={false}
 													{autoAssignOptionTotals}
 													onRunAutoAssign={(opt) => runAutoAssign(opt)}
 													onCancelSelection={handleCancelSelection}
@@ -6455,15 +6631,6 @@
 																		class="icon-circle-progress complete"
 																		xmlns="http://www.w3.org/2000/svg"
 																	>
-																		<defs>
-																			<clipPath id="clip-{row.category.category_id}-{mStr}">
-																				<path
-																					class="checkmark"
-																					transform="scale(.015) rotate(90) translate(-35, -28)"
-																					d="M62.7217 10.8417L30.1078 58.1502C29.4223 59.1438 28.4948 59.977 27.3909 60.5596C26.2858 61.1429 25.0439 61.454 23.773 61.454C22.5022 61.454 21.2603 61.1429 20.1551 60.5596C19.0513 59.977 18.1247 59.1451 17.4392 58.1515L1.27863 34.7095C0.350892 33.4061 -0.0848857 31.8439 0.0136661 30.2872C0.113302 28.7133 0.756408 27.1933 1.8757 26.0008L1.91649 25.9574L1.95863 25.9151C2.66751 25.2047 3.53559 24.6456 4.50937 24.2916C5.484 23.9373 6.53103 23.8009 7.57331 23.8971C8.61533 23.9933 9.61275 24.3184 10.4957 24.838C11.3768 25.3567 12.1179 26.0535 12.6786 26.8673L23.7732 42.9608L51.3201 3.00222C51.8809 2.18833 52.6235 1.48932 53.5048 0.970699C54.3877 0.451064 55.3851 0.126086 56.4272 0.0299405C57.4695 -0.0662309 58.5165 0.0703119 59.4911 0.424682C60.4648 0.778745 61.3328 1.33782 62.0417 2.04835L62.0837 2.09048L62.1244 2.13382C63.2435 3.32618 63.8866 4.84599 63.9863 6.41967C64.0849 7.97627 63.6493 9.53835 62.7217 10.8417Z"
-																				></path>
-																			</clipPath>
-																		</defs>
 																		<circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"
 																		></circle>
 																		<circle
@@ -6471,7 +6638,7 @@
 																			cx="0"
 																			cy="0"
 																			class="inner"
-																			clip-path="url(#clip-{row.category.category_id}-{mStr})"
+																			clip-path="url(#ap-goal-check-clip)"
 																		></circle>
 																	</svg>
 																{:else if isSnoozed}
@@ -6495,20 +6662,15 @@
 																		class="icon-circle-progress"
 																		xmlns="http://www.w3.org/2000/svg"
 																	>
-																		<defs>
-																			<clipPath id="clip-{row.category.category_id}-{mStr}">
-																				<path d={getProgressPiePath(progressPercent)}></path>
-																			</clipPath>
-																		</defs>
 																		<circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"
 																		></circle>
-																		<circle
-																			r=".65"
-																			cx="0"
-																			cy="0"
-																			class="inner"
-																			clip-path="url(#clip-{row.category.category_id}-{mStr})"
-																		></circle>
+																		{#if progressPercent > 0}
+																			<path
+																				class="inner"
+																				d={getProgressPiePath(progressPercent)}
+																				transform="scale(0.65)"
+																			></path>
+																		{/if}
 																	</svg>
 																{/if}
 															{/if}

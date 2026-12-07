@@ -296,7 +296,8 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		mockState.txBetweenCalls = [];
 		mockState.events = [];
 		mgr = new EmberSyncManager();
-		(mgr as unknown as { _activeBudgetId: string })._activeBudgetId = 'budget-1';
+		(mgr as unknown as { _activeBudgetId: string })._activeBudgetId =
+			'11111111-1111-4111-8111-111111111111';
 		(mgr as unknown as { hasIngestedRealData: boolean }).hasIngestedRealData = true;
 		(mgr as unknown as { isInitialBackfillComplete: boolean }).isInitialBackfillComplete = true;
 	});
@@ -312,32 +313,48 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 	});
 
 	it('recordRecentEditIfNotStale prevents older completed batch from overwriting a newer edit', () => {
-		mgr.recordRecentEdit('cat-1', '2026-12-01', 50, 'budget-1', 2000);
-		const updatedOld = mgr.recordRecentEditIfNotStale('cat-1', '2026-12-01', 100, 1000, 'budget-1');
+		mgr.recordRecentEdit('cat-1', '2026-12-01', 50, '11111111-1111-4111-8111-111111111111', 2000);
+		const updatedOld = mgr.recordRecentEditIfNotStale(
+			'cat-1',
+			'2026-12-01',
+			100,
+			1000,
+			'11111111-1111-4111-8111-111111111111'
+		);
 		expect(updatedOld).toBe(false);
-		expect(mgr.getRecentEdit('cat-1', '2026-12-01', 'budget-1')).toBe(50);
+		expect(mgr.getRecentEdit('cat-1', '2026-12-01', '11111111-1111-4111-8111-111111111111')).toBe(
+			50
+		);
 
-		const updatedNew = mgr.recordRecentEditIfNotStale('cat-1', '2026-12-01', 75, 2500, 'budget-1');
+		const updatedNew = mgr.recordRecentEditIfNotStale(
+			'cat-1',
+			'2026-12-01',
+			75,
+			2500,
+			'11111111-1111-4111-8111-111111111111'
+		);
 		expect(updatedNew).toBe(true);
-		expect(mgr.getRecentEdit('cat-1', '2026-12-01', 'budget-1')).toBe(75);
+		expect(mgr.getRecentEdit('cat-1', '2026-12-01', '11111111-1111-4111-8111-111111111111')).toBe(
+			75
+		);
 	});
 
 	it('keeps recentEdit shield alive across native_write_ack so delayed XHR delta cannot revert value', async () => {
 		mockState.monthlyBudgets.set('cat-1_2026-12-01', {
 			category_id: 'cat-1',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2026-12-01',
 			budgeted: 50,
 			activity: 0,
 			balance: 50
 		});
-		mgr.recordRecentEdit('cat-1', '2026-12-01', 50, 'budget-1', 2000);
+		mgr.recordRecentEdit('cat-1', '2026-12-01', 50, '11111111-1111-4111-8111-111111111111', 2000);
 
 		// 1. Immediate native_write_ack arrives matching 50
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'native_write_ack',
 			mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 50000 }],
@@ -345,13 +362,15 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		});
 
 		// Shield must still be active
-		expect(mgr.getRecentEdit('cat-1', '2026-12-01', 'budget-1')).toBe(50);
+		expect(mgr.getRecentEdit('cat-1', '2026-12-01', '11111111-1111-4111-8111-111111111111')).toBe(
+			50
+		);
 
 		// 2. Delayed XHR delta arrives with old budgeted = 100
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 100000 }],
@@ -367,7 +386,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			deviceKnowledge: 15,
@@ -378,7 +397,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			deviceKnowledge: 12,
@@ -393,8 +412,8 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 
 	it('preserves monthly_metadata RTA when partial non-ack delta omits unconfirmed recent edit mcb', async () => {
 		mockState.monthlyMetadata.set('2026-12-01', {
-			id: 'budget-1_2026-12-01',
-			budget_id: 'budget-1',
+			id: '11111111-1111-4111-8111-111111111111_2026-12-01',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2026-12-01',
 			income: 1000,
 			budgeted: 50,
@@ -402,20 +421,30 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			available_to_budget: 950,
 			over_spent: 0
 		});
-		mgr.recordRecentEdit('cat-1', '2026-12-01', 50, 'budget-1', 2000);
+		mgr.recordRecentEdit('cat-1', '2026-12-01', 50, '11111111-1111-4111-8111-111111111111', 2000);
 
 		// Partial non-ack delta contains monthlyBudgetCalculations with stale RTA=900, without mcb for cat-1
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			mcbs: [],
 			mcbcs: [],
-			monthlyBudgets: [{ id: 'mb/2026-12/budget-1', income: 1000000, to_be_budgeted: 900000 }],
+			monthlyBudgets: [
+				{
+					id: 'mb/2026-12/11111111-1111-4111-8111-111111111111',
+					income: 1000000,
+					to_be_budgeted: 900000
+				}
+			],
 			monthlyBudgetCalculations: [
-				{ id: 'mbc/2026-12/budget-1', budgeted: 100000, available_to_budget: 900000 }
+				{
+					id: 'mbc/2026-12/11111111-1111-4111-8111-111111111111',
+					budgeted: 100000,
+					available_to_budget: 900000
+				}
 			]
 		});
 
@@ -431,7 +460,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 
 		// Fire two concurrent ingests without awaiting the first before starting the second
 		const p1 = ingest({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'native_write_ack',
 			deviceKnowledge: 20,
@@ -439,7 +468,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			mcbcs: [{ id: 'mcbc/2026-12/cat-1', balance: 100000 }]
 		});
 		const p2 = ingest({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'native_write_ack',
 			deviceKnowledge: 21,
@@ -465,7 +494,8 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		};
 
 		const localMgr = new EmberSyncManager();
-		(localMgr as unknown as { _activeBudgetId: string })._activeBudgetId = 'budget-1';
+		(localMgr as unknown as { _activeBudgetId: string })._activeBudgetId =
+			'11111111-1111-4111-8111-111111111111';
 		(localMgr as unknown as { hasIngestedRealData: boolean }).hasIngestedRealData = true;
 		(localMgr as unknown as { isInitialBackfillComplete: boolean }).isInitialBackfillComplete =
 			true;
@@ -476,7 +506,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		).handleExtensionMessage({
 			type: 'BUDGET_DATA_RESPONSE',
 			payload: {
-				budgetVersionId: 'budget-1',
+				budgetVersionId: '11111111-1111-4111-8111-111111111111',
 				syncType: 'delta',
 				source: 'native_write_ack',
 				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 50000 }],
@@ -514,7 +544,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			masterCategories: [
@@ -550,7 +580,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'native_write_ack',
 			mcbs: [
@@ -583,10 +613,10 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		telemetryService.resetForTests();
 
 		// Pre-seed recent edit and existing monthly metadata
-		mgr.recordRecentEdit('cat-1', '2026-12-01', 250, 'budget-1', 5000);
+		mgr.recordRecentEdit('cat-1', '2026-12-01', 250, '11111111-1111-4111-8111-111111111111', 5000);
 		mockState.monthlyBudgets.set('cat-1_2026-12-01', {
 			category_id: 'cat-1',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2026-12-01',
 			budgeted: 250,
 			activity: 0,
@@ -600,7 +630,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		});
 		mockState.monthlyMetadata.set('2026-12-01', {
 			month: '2026-12-01',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			income: 5000,
 			to_be_budgeted: 1200,
 			available_to_budget: 1200,
@@ -608,7 +638,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		});
 		(
 			mgr as unknown as { maxDeviceKnowledgeByBudget: Map<string, number> }
-		).maxDeviceKnowledgeByBudget.set('budget-1', 100);
+		).maxDeviceKnowledgeByBudget.set('11111111-1111-4111-8111-111111111111', 100);
 
 		const ingest = (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
@@ -616,7 +646,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 
 		// 1. Stale deviceKnowledge delta -> sync.shield_stale_dk
 		await ingest({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			deviceKnowledge: 90,
@@ -624,9 +654,15 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		});
 
 		// 2. Newer XHR delta with stale mcb + partial metadata for another category -> recent_edit + rta_preserved
-		mgr.recordRecentEdit('cat-other', '2026-11-01', 75, 'budget-1', 6000);
+		mgr.recordRecentEdit(
+			'cat-other',
+			'2026-11-01',
+			75,
+			'11111111-1111-4111-8111-111111111111',
+			6000
+		);
 		await ingest({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			deviceKnowledge: 101,
@@ -646,11 +682,17 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		vi.mocked(db.monthly_metadata.bulkPut).mockClear();
 
 		(mgr as unknown as { initPromise: Promise<void> }).initPromise = Promise.resolve();
-		mgr.recordRecentEdit('cat-1', '2026-12-01', 100, 'budget-1', 1000);
-		mgr.recordRecentEdit('cat-pending', '2026-12-01', 200, 'budget-1', 1000);
+		mgr.recordRecentEdit('cat-1', '2026-12-01', 100, '11111111-1111-4111-8111-111111111111', 1000);
+		mgr.recordRecentEdit(
+			'cat-pending',
+			'2026-12-01',
+			200,
+			'11111111-1111-4111-8111-111111111111',
+			1000
+		);
 		mockState.repoSyncQueue = [
 			{
-				budget_id: 'budget-1',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				category_id: 'cat-pending',
 				month: '2026-12-01',
 				budgeted: 200,
@@ -665,18 +707,22 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		).handleExtensionMessage({
 			type: 'CONFIRM_LOCAL_SYNC',
 			payload: {
-				budgetId: 'budget-1',
+				budgetId: '11111111-1111-4111-8111-111111111111',
 				deviceKnowledge: 42,
 				keys: ['mcb/2026-12/cat-1', 'mcb/2026-12/cat-pending']
 			}
 		});
 
-		expect(mgr.getRecentEdit('cat-1', '2026-12-01', 'budget-1')).toBeNull();
-		expect(mgr.getRecentEdit('cat-pending', '2026-12-01', 'budget-1')).toBe(200);
+		expect(
+			mgr.getRecentEdit('cat-1', '2026-12-01', '11111111-1111-4111-8111-111111111111')
+		).toBeNull();
+		expect(
+			mgr.getRecentEdit('cat-pending', '2026-12-01', '11111111-1111-4111-8111-111111111111')
+		).toBe(200);
 		expect(
 			(
 				mgr as unknown as { maxDeviceKnowledgeByBudget: Map<string, number> }
-			).maxDeviceKnowledgeByBudget.get('budget-1')
+			).maxDeviceKnowledgeByBudget.get('11111111-1111-4111-8111-111111111111')
 		).toBe(42);
 		expect(db.monthly_budgets.bulkPut).not.toHaveBeenCalled();
 		expect(db.monthly_metadata.bulkPut).not.toHaveBeenCalled();
@@ -689,7 +735,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		).ingestCatalogData.bind(mgr);
 
 		await ingest({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			masterCategories: [{ id: 'g1', name: 'Bills', sortable_index: 1 }],
@@ -706,7 +752,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 
 		// Repeat identical categories/groups + mcbc flipping 0 -> null
 		await ingest({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'ember_soc',
 			masterCategories: [{ id: 'g1', name: 'Bills', sortable_index: 1 }],
@@ -725,7 +771,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 
 		// Tombstone category in delta should remove both category and its monthly_budgets rows
 		await ingest({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			subcategories: [{ id: 'c1', is_tombstone: true }]
@@ -765,7 +811,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			).ingestCatalogData.bind(mgr);
 
 			await ingest({
-				budgetVersionId: 'budget-1',
+				budgetVersionId: '11111111-1111-4111-8111-111111111111',
 				syncType: 'delta',
 				source: 'xhr_intercept',
 				masterCategories: [
@@ -784,14 +830,14 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 				]
 			});
 
-			const excluded = mgr.getExcludedSystemCategoryIds('budget-1');
+			const excluded = mgr.getExcludedSystemCategoryIds('11111111-1111-4111-8111-111111111111');
 			expect(excluded.has('c-inc')).toBe(true);
 			expect(excluded.has('c-hid')).toBe(true);
 			expect(excluded.has('c-rent')).toBe(false);
 
 			dispatched.length = 0;
 			await ingest({
-				budgetVersionId: 'budget-1',
+				budgetVersionId: '11111111-1111-4111-8111-111111111111',
 				syncType: 'delta',
 				source: 'native_write_ack',
 				mcbs: [{ id: 'mcb/2026-12/c-rent', budgeted: 250000 }],
@@ -801,7 +847,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			});
 
 			expect(dispatched).toHaveLength(1);
-			expect(dispatched[0].detail?.delta?.budgetId).toBe('budget-1');
+			expect(dispatched[0].detail?.delta?.budgetId).toBe('11111111-1111-4111-8111-111111111111');
 			expect(dispatched[0].detail?.delta?.budgetsPut).toHaveLength(1);
 			expect(dispatched[0].detail?.delta?.budgetsPut?.[0].budgeted).toBe(250);
 		} finally {
@@ -822,7 +868,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		(mgr as unknown as { initPromise: Promise<void> }).initPromise = Promise.resolve();
 		mockState.monthlyBudgets.set('cat-1_2026-12-01', {
 			category_id: 'cat-1',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2026-12-01',
 			budgeted: 100,
 			activity: 0,
@@ -838,7 +884,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
 			payload: {
 				batchId: 'batch-1',
-				budgetId: 'budget-1',
+				budgetId: '11111111-1111-4111-8111-111111111111',
 				deviceKnowledge: 55
 			}
 		});
@@ -849,7 +895,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			deviceKnowledge: 50,
@@ -864,7 +910,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 	it('preserves optimistic balance, goal_under_funded, and monthly_metadata across stale native_write_ack', async () => {
 		mockState.monthlyBudgets.set('cat-1_2026-12-01', {
 			category_id: 'cat-1',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2026-12-01',
 			budgeted: 150,
 			activity: 0,
@@ -872,8 +918,8 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			goal_under_funded: 50
 		});
 		mockState.monthlyMetadata.set('2026-12-01', {
-			id: 'budget-1_2026-12-01',
-			budget_id: 'budget-1',
+			id: '11111111-1111-4111-8111-111111111111_2026-12-01',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2026-12-01',
 			income: 1000,
 			budgeted: 150,
@@ -882,8 +928,8 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			over_spent: 0
 		});
 		mockState.monthlyMetadata.set('2027-01-01', {
-			id: 'budget-1_2027-01-01',
-			budget_id: 'budget-1',
+			id: '11111111-1111-4111-8111-111111111111_2027-01-01',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2027-01-01',
 			income: 0,
 			budgeted: 0,
@@ -891,20 +937,28 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			available_to_budget: 850,
 			over_spent: 0
 		});
-		mgr.recordRecentEdit('cat-1', '2026-12-01', 150, 'budget-1', 2000);
+		mgr.recordRecentEdit('cat-1', '2026-12-01', 150, '11111111-1111-4111-8111-111111111111', 2000);
 
 		// Stale 0ms native_write_ack carries new budgeted (150) but pre-edit balance (100), goal_under_funded (100), and pre-edit RTA (900)
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'native_write_ack',
 			mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 150000 }],
 			mcbcs: [{ id: 'mcbc/2026-12/cat-1', balance: 100000, goal_under_funded: 100000 }],
 			monthlyBudgetCalculations: [
-				{ id: 'mbc/2026-12/budget-1', budgeted: 100000, available_to_budget: 900000 },
-				{ id: 'mbc/2027-01/budget-1', budgeted: 0, available_to_budget: 900000 }
+				{
+					id: 'mbc/2026-12/11111111-1111-4111-8111-111111111111',
+					budgeted: 100000,
+					available_to_budget: 900000
+				},
+				{
+					id: 'mbc/2027-01/11111111-1111-4111-8111-111111111111',
+					budgeted: 0,
+					available_to_budget: 900000
+				}
 			]
 		});
 
@@ -945,7 +999,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			// Pre-undo state: user budgeted $100 in Dec covering -$40 cash overspending (bal = +60, Jan rollover = +60)
 			mockState.monthlyBudgets.set('cat-1_2026-12-01', {
 				category_id: 'cat-1',
-				budget_id: 'budget-1',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				month: '2026-12-01',
 				budgeted: 100,
 				activity: -40,
@@ -955,7 +1009,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			});
 			mockState.monthlyBudgets.set('cat-1_2027-01-01', {
 				category_id: 'cat-1',
-				budget_id: 'budget-1',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				month: '2027-01-01',
 				budgeted: 0,
 				activity: 0,
@@ -966,15 +1020,15 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			// Legacy ghost synthetic row far beyond maxMetaMonth (2027-01-01)
 			mockState.monthlyBudgets.set('cat-1_2035-06-01', {
 				category_id: 'cat-1',
-				budget_id: 'budget-1',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				month: '2035-06-01',
 				budgeted: 0,
 				activity: 0,
 				balance: 60
 			});
 			mockState.monthlyMetadata.set('2026-12-01', {
-				id: 'budget-1_2026-12-01',
-				budget_id: 'budget-1',
+				id: '11111111-1111-4111-8111-111111111111_2026-12-01',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				month: '2026-12-01',
 				income: 1000,
 				budgeted: 100,
@@ -983,8 +1037,8 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 				over_spent: 0
 			});
 			mockState.monthlyMetadata.set('2027-01-01', {
-				id: 'budget-1_2027-01-01',
-				budget_id: 'budget-1',
+				id: '11111111-1111-4111-8111-111111111111_2027-01-01',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				month: '2027-01-01',
 				income: 0,
 				budgeted: 0,
@@ -997,12 +1051,12 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			await (
 				mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 			).ingestCatalogData({
-				budgetVersionId: 'budget-1',
+				budgetVersionId: '11111111-1111-4111-8111-111111111111',
 				syncType: 'delta',
 				source: 'undo',
 				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 0 }],
 				mcbcs: [],
-				monthlyBudgets: [{ id: 'mb/2026-12/budget-1', note: null }],
+				monthlyBudgets: [{ id: 'mb/2026-12/11111111-1111-4111-8111-111111111111', note: null }],
 				monthlyBudgetCalculations: []
 			});
 
@@ -1022,13 +1076,15 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			expect(dispatched[0].detail?.delta?.budgetsPut).toHaveLength(2);
 			expect(dispatched[0].detail?.delta?.metadataPut).toHaveLength(2);
 			// Shield recorded for undone value (0) to block late edit XHRs
-			expect(mgr.getRecentEdit('cat-1', '2026-12-01', 'budget-1')).toBe(0);
+			expect(mgr.getRecentEdit('cat-1', '2026-12-01', '11111111-1111-4111-8111-111111111111')).toBe(
+				0
+			);
 
 			// Late stale edit XHR (budgeted=100, without deviceKnowledge) cannot revert the undo!
 			await (
 				mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 			).ingestCatalogData({
-				budgetVersionId: 'budget-1',
+				budgetVersionId: '11111111-1111-4111-8111-111111111111',
 				syncType: 'delta',
 				source: 'xhr_intercept',
 				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 100000 }],
@@ -1044,7 +1100,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			await (
 				mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 			).ingestCatalogData({
-				budgetVersionId: 'budget-1',
+				budgetVersionId: '11111111-1111-4111-8111-111111111111',
 				syncType: 'delta',
 				source: 'xhr_intercept',
 				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 0 }],
@@ -1054,15 +1110,22 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 				],
 				monthlyBudgetCalculations: [
 					{
-						id: 'mbc/2026-12/budget-1',
+						id: 'mbc/2026-12/11111111-1111-4111-8111-111111111111',
 						budgeted: 0,
 						available_to_budget: 1000000,
 						over_spent: -40000
 					},
-					{ id: 'mbc/2027-01/budget-1', budgeted: 0, available_to_budget: 960000, over_spent: 0 }
+					{
+						id: 'mbc/2027-01/11111111-1111-4111-8111-111111111111',
+						budgeted: 0,
+						available_to_budget: 960000,
+						over_spent: 0
+					}
 				]
 			});
-			expect(mgr.getRecentEdit('cat-1', '2026-12-01', 'budget-1')).toBeNull();
+			expect(
+				mgr.getRecentEdit('cat-1', '2026-12-01', '11111111-1111-4111-8111-111111111111')
+			).toBeNull();
 			expect(dispatched).toHaveLength(0);
 		} finally {
 			if (origWindow === undefined) {
@@ -1082,7 +1145,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		mockState.allMonths = ['2026-12-01', '2027-01-01'];
 		mockState.categories.set('cat-a', {
 			category_id: 'cat-a',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			name: 'Cat A',
 			group_id: 'g1',
 			hidden: false,
@@ -1092,7 +1155,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		});
 		mockState.monthlyBudgets.set('cat-a_2026-12-01', {
 			category_id: 'cat-a',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2026-12-01',
 			budgeted: 50,
 			activity: 0,
@@ -1101,15 +1164,15 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		});
 		mockState.monthlyBudgets.set('cat-b_2026-12-01', {
 			category_id: 'cat-b',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2026-12-01',
 			budgeted: 150,
 			activity: 0,
 			balance: 150
 		});
 		mockState.monthlyMetadata.set('2026-12-01', {
-			id: 'budget-1_2026-12-01',
-			budget_id: 'budget-1',
+			id: '11111111-1111-4111-8111-111111111111_2026-12-01',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			month: '2026-12-01',
 			income: 1000,
 			budgeted: 200,
@@ -1122,7 +1185,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'undo',
 			mcbs: [
@@ -1130,7 +1193,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 				{ id: 'mcb/2026-12/cat-b', budgeted: 100000 }
 			],
 			mcbcs: [],
-			monthlyBudgets: [{ id: 'mb/2026-12/budget-1', note: 'old note' }],
+			monthlyBudgets: [{ id: 'mb/2026-12/11111111-1111-4111-8111-111111111111', note: 'old note' }],
 			monthlyBudgetCalculations: []
 		});
 
@@ -1144,7 +1207,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'undo',
 			subcategories: [
@@ -1185,13 +1248,14 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		};
 
 		const mgr1 = new EmberSyncManager();
-		(mgr1 as unknown as { _activeBudgetId: string })._activeBudgetId = 'budget-1';
-		expect(mgr1.hasExcludedSystemCategoryIds('budget-1')).toBe(false);
+		(mgr1 as unknown as { _activeBudgetId: string })._activeBudgetId =
+			'11111111-1111-4111-8111-111111111111';
+		expect(mgr1.hasExcludedSystemCategoryIds('11111111-1111-4111-8111-111111111111')).toBe(false);
 
 		await (
 			mgr1 as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'bootstrap',
 			source: 'xhr_intercept',
 			masterCategories: [
@@ -1209,14 +1273,18 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			]
 		});
 
-		expect(mgr1.hasExcludedSystemCategoryIds('budget-1')).toBe(true);
-		expect(mgr1.getExcludedSystemCategoryIds('budget-1').has('c-inc')).toBe(true);
+		expect(mgr1.hasExcludedSystemCategoryIds('11111111-1111-4111-8111-111111111111')).toBe(true);
+		expect(
+			mgr1.getExcludedSystemCategoryIds('11111111-1111-4111-8111-111111111111').has('c-inc')
+		).toBe(true);
 
 		// Simulate fresh reload session
 		const mgr2 = new EmberSyncManager();
-		await mgr2.loadSessionState('budget-1');
-		expect(mgr2.hasExcludedSystemCategoryIds('budget-1')).toBe(true);
-		expect(mgr2.getExcludedSystemCategoryIds('budget-1').has('c-inc')).toBe(true);
+		await mgr2.loadSessionState('11111111-1111-4111-8111-111111111111');
+		expect(mgr2.hasExcludedSystemCategoryIds('11111111-1111-4111-8111-111111111111')).toBe(true);
+		expect(
+			mgr2.getExcludedSystemCategoryIds('11111111-1111-4111-8111-111111111111').has('c-inc')
+		).toBe(true);
 	});
 
 	it('never write-locks db.sync_queue on non-undo deltas and skips rw tx on unchanged >50-row SOC budget chunks', async () => {
@@ -1232,7 +1300,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			const month = '2026-01-01';
 			mockState.monthlyBudgets.set(`${catId}_${month}`, {
 				category_id: catId,
-				budget_id: 'budget-1',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				month,
 				budgeted: 100,
 				activity: 0,
@@ -1259,7 +1327,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'ember_soc_reconcile',
 			mcbs,
@@ -1274,7 +1342,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'xhr_intercept',
 			mcbs: [{ id: 'mcb/2026-01/cat-0', budgeted: 250000 }],
@@ -1296,7 +1364,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			const id = `tx-${i}`;
 			mockState.transactions.set(id, {
 				id,
-				budget_id: 'budget-1',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				category_id: 'cat-1',
 				date,
 				amount: -10,
@@ -1323,7 +1391,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		}
 		mockState.transactions.set('tx-moved', {
 			id: 'tx-moved',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			category_id: 'cat-1',
 			date: '2024-01-05',
 			amount: -25,
@@ -1349,7 +1417,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		});
 		mockState.transactions.set('tx-deleted', {
 			id: 'tx-deleted',
-			budget_id: 'budget-1',
+			budget_id: '11111111-1111-4111-8111-111111111111',
 			category_id: 'cat-1',
 			date: '2023-05-01',
 			amount: -5,
@@ -1372,7 +1440,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			const id = `sub-${i}`;
 			mockState.subtransactions.set(id, {
 				id,
-				budget_id: 'budget-1',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				transaction_id: 'tx-0',
 				category_id: 'cat-1',
 				amount: -5,
@@ -1395,7 +1463,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		await (
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
-			budgetVersionId: 'budget-1',
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
 			syncType: 'delta',
 			source: 'ember_soc_reconcile',
 			transactions: incomingTxs,
@@ -1404,7 +1472,10 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 
 		// Tight [minDate, maxDate] range used instead of ['', '~'] full-table scan
 		expect(mockState.txBetweenCalls).toEqual([
-			{ lower: ['budget-1', '2025-06-01'], upper: ['budget-1', '2025-06-28'] }
+			{
+				lower: ['11111111-1111-4111-8111-111111111111', '2025-06-01'],
+				upper: ['11111111-1111-4111-8111-111111111111', '2025-06-28']
+			}
 		]);
 		// Date-moved transaction updated to new date & tombstone deleted
 		expect(mockState.transactions.get('tx-moved')?.date).toBe('2025-06-15');
@@ -1435,7 +1506,10 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			}
 		};
 		(globalThis as { window?: unknown }).window = {
-			location: { origin: 'https://app.ynab.com', pathname: '/budget-1/budget' },
+			location: {
+				origin: 'https://app.ynab.com',
+				pathname: '/11111111-1111-4111-8111-111111111111/budget'
+			},
 			postMessage: (msg: unknown) => posted.push(msg),
 			dispatchEvent: () => true
 		};
@@ -1443,7 +1517,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		try {
 			mockState.monthlyBudgets.set('cat-1_2026-12-01', {
 				category_id: 'cat-1',
-				budget_id: 'budget-1',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				month: '2026-12-01',
 				budgeted: 100,
 				activity: 0,
@@ -1451,7 +1525,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			});
 			mockState.transactions.set('tx-1', {
 				id: 'tx-1',
-				budget_id: 'budget-1',
+				budget_id: '11111111-1111-4111-8111-111111111111',
 				category_id: 'cat-1',
 				date: '2026-12-01',
 				amount: -10,
@@ -1468,12 +1542,13 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			});
 
 			const wmMgr = new EmberSyncManager();
-			(wmMgr as unknown as { _activeBudgetId: string })._activeBudgetId = 'budget-1';
+			(wmMgr as unknown as { _activeBudgetId: string })._activeBudgetId =
+				'11111111-1111-4111-8111-111111111111';
 
 			await (
 				wmMgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 			).ingestCatalogData({
-				budgetVersionId: 'budget-1',
+				budgetVersionId: '11111111-1111-4111-8111-111111111111',
 				syncType: 'backfill',
 				source: 'ember_soc_reconcile',
 				serverKnowledge: 999,
@@ -1486,9 +1561,9 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 				}
 			});
 
-			const savedWm = wmMgr.getBackfillWatermark('budget-1');
+			const savedWm = wmMgr.getBackfillWatermark('11111111-1111-4111-8111-111111111111');
 			expect(savedWm).toEqual({
-				budgetId: 'budget-1',
+				budgetId: '11111111-1111-4111-8111-111111111111',
 				serverKnowledge: 999,
 				txCount: 2,
 				subTxCount: 0,
@@ -1499,9 +1574,9 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 
 			// Fresh session loads watermark and attaches it to FETCH_BUDGET when Dexie counts match
 			const wmMgr2 = new EmberSyncManager();
-			await wmMgr2.loadSessionState('budget-1');
+			await wmMgr2.loadSessionState('11111111-1111-4111-8111-111111111111');
 			posted.length = 0;
-			wmMgr2.requestBudget('budget-1');
+			wmMgr2.requestBudget('11111111-1111-4111-8111-111111111111');
 			await new Promise((r) => setTimeout(r, 10));
 			expect(posted).toHaveLength(1);
 			expect(
@@ -1512,13 +1587,185 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			mockState.monthlyBudgets.clear();
 			mockState.transactions.clear();
 			posted.length = 0;
-			wmMgr2.requestBudget('budget-1');
+			wmMgr2.requestBudget('11111111-1111-4111-8111-111111111111');
 			await new Promise((r) => setTimeout(r, 10));
 			expect(posted).toHaveLength(1);
 			expect(
 				(posted[0] as { payload?: { backfillWatermark?: unknown } }).payload?.backfillWatermark
 			).toBeNull();
-			expect(wmMgr2.getBackfillWatermark('budget-1')).toBeNull();
+			expect(wmMgr2.getBackfillWatermark('11111111-1111-4111-8111-111111111111')).toBeNull();
+		} finally {
+			if (origWindow === undefined) {
+				delete (globalThis as { window?: unknown }).window;
+			} else {
+				(globalThis as { window?: unknown }).window = origWindow;
+			}
+		}
+	});
+
+	it('filters tombstoned/excluded MCBs on full snapshots, records untracked budgeted entries, and prunes orphans on chunked SOC isCategorySnapshot', async () => {
+		const bId = '11111111-1111-4111-8111-111111111111';
+		// Seed a stale orphan category, a stale hidden-category MCB, and a deleted-category MCB
+		mockState.categories.set('c-stale-orphan', {
+			category_id: 'c-stale-orphan',
+			budget_id: bId,
+			group_id: 'g-bills',
+			name: 'Stale Orphan',
+			hidden: false,
+			deleted: false
+		});
+		mockState.monthlyBudgets.set('c-stale-orphan_2026-11-01', {
+			category_id: 'c-stale-orphan',
+			budget_id: bId,
+			month: '2026-11-01',
+			budgeted: 30,
+			activity: 0,
+			balance: 30
+		});
+		mockState.monthlyBudgets.set('c-hidden_2026-11-01', {
+			category_id: 'c-hidden',
+			budget_id: bId,
+			month: '2026-11-01',
+			budgeted: 40,
+			activity: 0,
+			balance: 40
+		});
+		mockState.monthlyBudgets.set('c-deleted_2026-10-01', {
+			category_id: 'c-deleted',
+			budget_id: bId,
+			month: '2026-10-01',
+			budgeted: 75,
+			activity: -75,
+			balance: 0
+		});
+
+		(mgr as unknown as { pendingOrphanPruneBudgetId: string | null }).pendingOrphanPruneBudgetId =
+			bId;
+
+		// Chunked SOC Phase 1 sends syncType: 'delta' with isCategorySnapshot: true
+		await (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData({
+			budgetVersionId: bId,
+			syncType: 'delta',
+			source: 'ember_soc_reconcile',
+			isCategorySnapshot: true,
+			masterCategories: [
+				{ id: 'g-int', name: 'Internal', internal_name: 'MasterCategory/__Internal__' },
+				{ id: 'g-hid', name: 'Hidden', internal_name: 'MasterCategory/__Hidden__' },
+				{ id: 'g-debt', name: 'CC Payments', internal_name: 'MasterCategory/__DebtPayment__' },
+				{ id: 'g-bills', name: 'Bills' }
+			],
+			subcategories: [
+				{
+					id: 'c-inc',
+					name: 'Immediate Income',
+					entities_master_category_id: 'g-int',
+					internal_name: 'Category/__ImmediateIncome__'
+				},
+				{ id: 'c-hidden', name: 'Old Sub', entities_master_category_id: 'g-hid' },
+				{ id: 'c-cc', name: 'Visa Payment', entities_master_category_id: 'g-debt' },
+				{ id: 'c-deleted', name: 'Deleted Cat', is_tombstone: true },
+				{ id: 'c-rent', name: 'Rent', entities_master_category_id: 'g-bills' }
+			],
+			mcbs: [
+				{ id: 'mcb/2026-11/c-rent', budgeted: 1200000 },
+				{ id: 'mcb/2026-11/c-cc', budgeted: 150000 },
+				{ id: 'mcb/2026-11/c-hidden', budgeted: 40000 },
+				{ id: 'mcb/2026-11/c-inc', budgeted: 999000 }
+			],
+			mcbcs: [
+				{ id: 'mcbc/2026-11/c-rent', balance: 1200000 },
+				{ id: 'mcbc/2026-11/c-cc', balance: 150000 },
+				{ id: 'mcbc/2026-11/c-deleted', balance: 0 }
+			]
+		});
+
+		// Orphan prune ran and cleared pendingOrphanPruneBudgetId despite syncType === 'delta'
+		expect(
+			(mgr as unknown as { pendingOrphanPruneBudgetId: string | null }).pendingOrphanPruneBudgetId
+		).toBeNull();
+		expect(mockState.categories.has('c-stale-orphan')).toBe(false);
+		expect(mockState.monthlyBudgets.has('c-stale-orphan_2026-11-01')).toBe(false);
+
+		// Excluded & tombstoned categories were purged/filtered out of db.monthly_budgets
+		expect(mockState.monthlyBudgets.has('c-hidden_2026-11-01')).toBe(false);
+		expect(mockState.monthlyBudgets.has('c-cc_2026-11-01')).toBe(false);
+		expect(mockState.monthlyBudgets.has('c-deleted_2026-10-01')).toBe(false);
+		expect(mockState.monthlyBudgets.has('c-inc_2026-11-01')).toBe(false);
+		expect(mockState.monthlyBudgets.get('c-rent_2026-11-01')?.budgeted).toBe(1200);
+
+		// Non-internal untracked budgeted amounts (CC + hidden + deleted historical) are preserved, while c-inc is ignored
+		const untrackedTotals = mgr.getExcludedBudgetedTotals(bId);
+		expect(untrackedTotals['2026-11-01']).toBe(190); // 150 (c-cc) + 40 (c-hidden)
+		expect(untrackedTotals['2026-10-01']).toBe(75); // preserved from c-deleted before purge
+	});
+
+	it('enforces STRICT_UUID_RE on INITIAL_USER_DATA and BUDGET_DATA_RESPONSE and resolves waitForBridgeReady + retryable batch acks', async () => {
+		const posted: unknown[] = [];
+		const origWindow = (globalThis as { window?: unknown }).window;
+		(globalThis as { window?: unknown }).window = {
+			location: { origin: 'https://app.ynab.com', pathname: '/budget' },
+			postMessage: (msg: unknown) => posted.push(msg),
+			dispatchEvent: () => true
+		};
+
+		try {
+			const localMgr = new EmberSyncManager();
+			expect(localMgr.activeBudgetId).toBe('');
+			expect(localMgr.isBridgeReady).toBe(false);
+
+			const handleMsg = (
+				localMgr as unknown as { handleExtensionMessage: (d: unknown) => Promise<void> }
+			).handleExtensionMessage.bind(localMgr);
+
+			// Malformed INITIAL_USER_DATA budget ID must be rejected
+			await handleMsg({
+				type: 'INITIAL_USER_DATA',
+				payload: { budget_version: { id: '../evil-key', budget_id: 'not-a-uuid' } }
+			});
+			expect(localMgr.activeBudgetId).toBe('');
+			expect(localMgr.isBridgeReady).toBe(true); // message from bridge still marks bridge ready
+
+			// Malformed BUDGET_DATA_RESPONSE budgetVersionId must be rejected without DB writes
+			await handleMsg({
+				type: 'BUDGET_DATA_RESPONSE',
+				payload: {
+					budgetVersionId: 'not-a-valid-uuid',
+					syncType: 'delta',
+					mcbs: [{ id: 'mcb/2026-12/cat-x', budgeted: 50000 }]
+				}
+			});
+			expect(mockState.monthlyBudgets.has('cat-x_2026-12-01')).toBe(false);
+
+			// waitForBridgeReady sends PING_BRIDGE and resolves true when PAGE_SCRIPT_READY arrives
+			const freshMgr = new EmberSyncManager();
+			posted.length = 0;
+			const waitPromise = freshMgr.waitForBridgeReady(2000);
+			expect(posted).toEqual([{ namespace: 'YNAB_EXT_DELTA_SYNC', type: 'PING_BRIDGE' }]);
+
+			await (
+				freshMgr as unknown as { handleExtensionMessage: (d: unknown) => Promise<void> }
+			).handleExtensionMessage({ type: 'PAGE_SCRIPT_READY' });
+			await expect(waitPromise).resolves.toBe(true);
+
+			// APPLY_NATIVE_BATCH_WRITE_ERROR forwards retryable flag
+			const ackSpy = vi.fn();
+			freshMgr.onBatchAcknowledged = ackSpy;
+			await (
+				freshMgr as unknown as { handleExtensionMessage: (d: unknown) => Promise<void> }
+			).handleExtensionMessage({
+				type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+				payload: { batchId: 'b-1', error: 'EntityManager not found', retryable: true }
+			});
+			expect(ackSpy).toHaveBeenCalledWith(
+				'b-1',
+				false,
+				'EntityManager not found',
+				undefined,
+				undefined,
+				true
+			);
 		} finally {
 			if (origWindow === undefined) {
 				delete (globalThis as { window?: unknown }).window;

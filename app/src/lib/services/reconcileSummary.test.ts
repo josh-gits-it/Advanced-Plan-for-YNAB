@@ -260,3 +260,87 @@ describe('computeAccountReconcileSummaryFromEntities', () => {
 		);
 	});
 });
+
+describe('reconcileStore walkthrough Prev navigation and zero-count baseline guard', () => {
+	it('does not auto-advance when stepping backwards onto an already-reconciled account and removes unused skippedIds', async () => {
+		const { reconcileStore } = await import('./reconcileStore.svelte');
+
+		expect('skippedIds' in (reconcileStore as unknown as Record<string, unknown>)).toBe(false);
+
+		reconcileStore.accountsById = {
+			'acc-1': {
+				accountId: 'acc-1',
+				name: 'Checking',
+				onBudget: true,
+				closed: false,
+				accountType: 'Checking',
+				isLoan: false,
+				sortableIndex: 1,
+				clearedUnreconciledCount: 0,
+				unclearedCount: 0,
+				unapprovedCount: 0,
+				clearedBalance: 1000,
+				isLinked: true,
+				isDirectImportError: false,
+				directImportBalance: 1000,
+				directImportBalanceUpdatedRecently: true,
+				bankBalanceMatchesCleared: true,
+				lastReconciledAt: '2026-12-06T12:00:00.000Z'
+			},
+			'acc-2': {
+				accountId: 'acc-2',
+				name: 'Savings',
+				onBudget: true,
+				closed: false,
+				accountType: 'Savings',
+				isLoan: false,
+				sortableIndex: 2,
+				clearedUnreconciledCount: 3,
+				unclearedCount: 0,
+				unapprovedCount: 0,
+				clearedBalance: 5000,
+				isLinked: true,
+				isDirectImportError: false,
+				directImportBalance: 5000,
+				directImportBalanceUpdatedRecently: true,
+				bankBalanceMatchesCleared: true,
+				lastReconciledAt: '2026-11-01T12:00:00.000Z'
+			}
+		};
+
+		// Simulate session at step 1 ('acc-2') where 'acc-1' was already reconciled
+		const storeInternal = reconcileStore as unknown as {
+			queue: string[];
+			currentIndex: number;
+			reconciledIds: string[];
+			walkthroughStatus: string;
+			stepGeneration: number;
+			baseline: { accountId: string; clearedCount: number; lastReconciledAt: string | null } | null;
+			checkCurrentStepCompletion: (gen: number) => boolean;
+		};
+		storeInternal.queue = ['acc-1', 'acc-2'];
+		storeInternal.currentIndex = 0;
+		storeInternal.reconciledIds = ['acc-1'];
+		storeInternal.walkthroughStatus = 'paused';
+		storeInternal.stepGeneration = 7;
+		storeInternal.baseline = {
+			accountId: 'acc-1',
+			clearedCount: 0,
+			lastReconciledAt: '2026-12-06T12:00:00.000Z'
+		};
+
+		// With baseline.clearedCount === 0 and unchanged lastReconciledAt, checkCurrentStepCompletion must return false
+		expect(storeInternal.checkCurrentStepCompletion(7)).toBe(false);
+		expect(reconcileStore.currentIndex).toBe(0);
+
+		// When baseline.clearedCount > 0 and clearedUnreconciledCount drops to 0, completion triggers
+		storeInternal.baseline = {
+			accountId: 'acc-1',
+			clearedCount: 2,
+			lastReconciledAt: '2026-12-06T12:00:00.000Z'
+		};
+		expect(storeInternal.checkCurrentStepCompletion(7)).toBe(true);
+
+		reconcileStore.stopWalkthrough();
+	});
+});

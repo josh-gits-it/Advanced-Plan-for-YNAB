@@ -20,7 +20,7 @@ import { budgetRepository } from './budgetRepository.svelte';
 import { isGhostSyntheticBudgetRow, propagateBudgetEditsToRows } from '../utils/budgetHorizon';
 import { emberSync } from './emberSync.svelte';
 import { createLogger } from './logger';
-import { ingestYnabBudget } from './ynabSync';
+import type { ingestYnabBudget as IngestYnabBudgetFn } from './ynabSync';
 import { roundToCent } from './targetAndAutoAssignEngine';
 
 const log = createLogger('syncQueue');
@@ -53,7 +53,22 @@ class SyncManager {
 	_lastDeltaSyncTimestamp = 0;
 
 	private static readonly MAX_AUTO_RETRIES = 3;
+	private static readonly MAX_SOFT_BOOT_RETRIES = 6;
 	private failedRetryCounts = new Map<number, number>();
+	private softBootRetries = 0;
+	private deferredWorkerTimer: ReturnType<typeof setTimeout> | null = null;
+
+	private scheduleDeferredWorkerRetry(delayMs: number) {
+		if (this.deferredWorkerTimer) {
+			clearTimeout(this.deferredWorkerTimer);
+		}
+		this.deferredWorkerTimer = setTimeout(() => {
+			this.deferredWorkerTimer = null;
+			if (this._isOnline && !this._isWorkerRunning) {
+				this.startSyncWorker();
+			}
+		}, delayMs);
+	}
 
 	private isEligibleForSync(item: SyncQueueItem): boolean {
 		if (item.status === 'pending') return true;
@@ -84,6 +99,7 @@ class SyncManager {
 			error?: string;
 			createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>;
 			failedItems?: Array<{ index: number; error: string }>;
+			retryable?: boolean;
 		}) => void
 	>();
 
@@ -92,11 +108,12 @@ class SyncManager {
 		success: boolean,
 		error?: string,
 		createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>,
-		failedItems?: Array<{ index: number; error: string }>
+		failedItems?: Array<{ index: number; error: string }>,
+		retryable?: boolean
 	) {
 		const resolver = this.inFlightBatchResolvers.get(batchId);
 		if (resolver) {
-			resolver({ success, error, createdCategories, failedItems });
+			resolver({ success, error, createdCategories, failedItems, retryable });
 			this.inFlightBatchResolvers.delete(batchId);
 		}
 	}
@@ -108,9 +125,20 @@ class SyncManager {
 				success: boolean,
 				error?: string,
 				createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>,
-				failedItems?: Array<{ index: number; error: string }>
+				failedItems?: Array<{ index: number; error: string }>,
+				retryable?: boolean
 			) => {
-				this.acknowledgeBatch(batchId, success, error, createdCategories, failedItems);
+				this.acknowledgeBatch(batchId, success, error, createdCategories, failedItems, retryable);
+			};
+
+			emberSync.onBridgeReady = () => {
+				if (this._queueLength > 0 && this._isOnline && !this._isWorkerRunning) {
+					if (this.deferredWorkerTimer) {
+						clearTimeout(this.deferredWorkerTimer);
+						this.deferredWorkerTimer = null;
+					}
+					this.startSyncWorker();
+				}
 			};
 
 			emberSync.onBudgetSwitched = () => {
@@ -163,6 +191,10 @@ class SyncManager {
 			this._status = 'idle';
 			this.startSyncWorker();
 		} else {
+			if (this.deferredWorkerTimer) {
+				clearTimeout(this.deferredWorkerTimer);
+				this.deferredWorkerTimer = null;
+			}
 			this.addLog('Connection state changed: OFFLINE. Local edits will queue.', 'warn');
 			this._status = 'offline';
 		}
@@ -690,20 +722,38 @@ class SyncManager {
 		budgetRepository.optimisticSnoozeUpdate(categoryId, apiMonth, isSnoozed);
 
 		await db.transaction('rw', [db.sync_queue, db.monthly_budgets], async () => {
-			// 1. Update local monthly budget record optimistically
+			// 1. Update local monthly budget record optimistically (scoped to active budget)
 			const budget = await db.monthly_budgets.get([categoryId, apiMonth]);
 			if (budget) {
-				budget.goal_snoozed_at = snoozeVal;
-				if (!budget.budget_id && currentBudgetId) budget.budget_id = currentBudgetId;
-				await db.monthly_budgets.put(budget);
+				if (!currentBudgetId || !budget.budget_id || budget.budget_id === currentBudgetId) {
+					budget.goal_snoozed_at = snoozeVal;
+					if (!budget.budget_id && currentBudgetId) budget.budget_id = currentBudgetId;
+					await db.monthly_budgets.put(budget);
+				}
 			} else {
+				const rangeQuery = db.monthly_budgets
+					.where('[category_id+month]')
+					.between([categoryId, ''], [categoryId, apiMonth], true, false);
+				let prevRow: MonthlyBudget | undefined;
+				if (typeof rangeQuery.filter === 'function') {
+					prevRow = await rangeQuery
+						.filter((r) => !currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId)
+						.last();
+				} else {
+					const priorRows = await rangeQuery.toArray();
+					const scopedPrior = priorRows.filter(
+						(r) => !currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId
+					);
+					prevRow = scopedPrior[scopedPrior.length - 1];
+				}
+				const seededBalance = Math.max(0, roundToCent(prevRow?.balance ?? 0));
 				await db.monthly_budgets.put({
 					category_id: categoryId,
 					budget_id: currentBudgetId,
 					month: apiMonth,
 					budgeted: 0,
 					activity: 0,
-					balance: 0,
+					balance: seededBalance,
 					goal_snoozed_at: snoozeVal
 				});
 			}
@@ -750,9 +800,12 @@ class SyncManager {
 		budgetRepository.optimisticUpdateCategoryNote(categoryId, note);
 
 		await db.transaction('rw', [db.sync_queue, db.categories], async () => {
-			// 2. Update local category note in Dexie
+			// 2. Update local category note in Dexie (scoped to active budget)
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (
+				category &&
+				(!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)
+			) {
 				category.note = note;
 				await db.categories.put(category);
 			}
@@ -945,9 +998,12 @@ class SyncManager {
 		budgetRepository.optimisticRenameCategory(categoryId, trimmedName);
 
 		await db.transaction('rw', [db.sync_queue, db.categories], async () => {
-			// 2. Update local category model
+			// 2. Update local category model (scoped to active budget)
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (
+				category &&
+				(!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)
+			) {
 				category.name = trimmedName;
 				await db.categories.put(category);
 			}
@@ -1050,9 +1106,12 @@ class SyncManager {
 		budgetRepository.optimisticHideCategory(categoryId);
 
 		await db.transaction('rw', [db.sync_queue, db.categories], async () => {
-			// 2. Update local category in Dexie
+			// 2. Update local category in Dexie (scoped to active budget)
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (
+				category &&
+				(!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)
+			) {
 				category.hidden = true;
 				await db.categories.put(category);
 			}
@@ -1085,9 +1144,12 @@ class SyncManager {
 		budgetRepository.optimisticUnhideCategory(categoryId);
 
 		await db.transaction('rw', [db.sync_queue, db.categories], async () => {
-			// 2. Update local category model in Dexie
+			// 2. Update local category model in Dexie (scoped to active budget)
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (
+				category &&
+				(!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)
+			) {
 				category.hidden = false;
 				await db.categories.put(category);
 			}
@@ -1121,7 +1183,10 @@ class SyncManager {
 
 		await db.transaction('rw', [db.sync_queue, db.categories], async () => {
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (
+				category &&
+				(!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)
+			) {
 				category.deleted = true;
 				await db.categories.put(category);
 			}
@@ -1317,9 +1382,9 @@ class SyncManager {
 		budgetRepository.optimisticRenameCategoryGroup(groupId, trimmedName);
 
 		await db.transaction('rw', [db.sync_queue, db.category_groups], async () => {
-			// 2. Update local category group model
+			// 2. Update local category group model (scoped to active budget)
 			const group = await db.category_groups.get(groupId);
-			if (group) {
+			if (group && (!currentBudgetId || !group.budget_id || group.budget_id === currentBudgetId)) {
 				group.name = trimmedName;
 				await db.category_groups.put(group);
 			}
@@ -1363,9 +1428,9 @@ class SyncManager {
 		budgetRepository.optimisticHideCategoryGroup(groupId);
 
 		await db.transaction('rw', [db.sync_queue, db.category_groups], async () => {
-			// 2. Update local category group in Dexie
+			// 2. Update local category group in Dexie (scoped to active budget)
 			const group = await db.category_groups.get(groupId);
-			if (group) {
+			if (group && (!currentBudgetId || !group.budget_id || group.budget_id === currentBudgetId)) {
 				group.hidden = true;
 				await db.category_groups.put(group);
 			}
@@ -1398,9 +1463,9 @@ class SyncManager {
 		budgetRepository.optimisticUnhideCategoryGroup(groupId);
 
 		await db.transaction('rw', [db.sync_queue, db.category_groups], async () => {
-			// 2. Update local category group in Dexie
+			// 2. Update local category group in Dexie (scoped to active budget)
 			const group = await db.category_groups.get(groupId);
-			if (group) {
+			if (group && (!currentBudgetId || !group.budget_id || group.budget_id === currentBudgetId)) {
 				group.hidden = false;
 				await db.category_groups.put(group);
 			}
@@ -1434,7 +1499,7 @@ class SyncManager {
 
 		await db.transaction('rw', [db.sync_queue, db.category_groups, db.categories], async () => {
 			const group = await db.category_groups.get(groupId);
-			if (group) {
+			if (group && (!currentBudgetId || !group.budget_id || group.budget_id === currentBudgetId)) {
 				group.deleted = true;
 				await db.category_groups.put(group);
 			}
@@ -1625,6 +1690,16 @@ class SyncManager {
 					break;
 				}
 
+				if (typeof emberSync.waitForBridgeReady === 'function' && !emberSync.isBridgeReady) {
+					const bridgeReady = await emberSync.waitForBridgeReady(5000);
+					if (!bridgeReady) {
+						log.debug('sync.waiting_for_bridge_ready', { pendingCount: pendingItems.length });
+						this._status = 'idle';
+						this.scheduleDeferredWorkerRetry(1500);
+						break;
+					}
+				}
+
 				for (const item of pendingItems) {
 					if (item.status === 'pending' && item.id !== undefined) {
 						this.failedRetryCounts.delete(item.id);
@@ -1794,6 +1869,7 @@ class SyncManager {
 					error?: string;
 					createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>;
 					failedItems?: Array<{ index: number; error: string }>;
+					retryable?: boolean;
 				}>((resolve) => {
 					this.inFlightBatchResolvers.set(batchId, resolve);
 				});
@@ -1804,6 +1880,7 @@ class SyncManager {
 					error?: string;
 					createdCategories?: Array<{ tempCategoryId: string; realCategoryId: string | null }>;
 					failedItems?: Array<{ index: number; error: string }>;
+					retryable?: boolean;
 				}>((resolve) => {
 					timeoutId = setTimeout(() => {
 						resolve({
@@ -1837,6 +1914,7 @@ class SyncManager {
 					}
 
 					if (result.success) {
+						this.softBootRetries = 0;
 						const failedByIndex = new Map<number, string>(
 							(result.failedItems ?? []).map((f) => [f.index, f.error])
 						);
@@ -2046,6 +2124,28 @@ class SyncManager {
 							);
 						}
 					} else {
+						const isSoftBootRetry =
+							Boolean(result.retryable) ||
+							(typeof result.error === 'string' &&
+								/entitymanager not found|entity_manager_not_ready/i.test(result.error));
+						if (isSoftBootRetry && this.softBootRetries < SyncManager.MAX_SOFT_BOOT_RETRIES) {
+							this.softBootRetries++;
+							await db.transaction('rw', [db.sync_queue], async () => {
+								for (const item of pendingItems) {
+									item.status = 'pending';
+									item.errorMessage = undefined;
+									await db.sync_queue.put(item);
+								}
+							});
+							log.debug('sync.soft_boot_retry', {
+								attempt: this.softBootRetries,
+								reason: result.error || 'EntityManager not ready'
+							});
+							this._status = 'idle';
+							this.scheduleDeferredWorkerRetry(500 * this.softBootRetries);
+							break;
+						}
+
 						await db.transaction('rw', [db.sync_queue], async () => {
 							for (const item of pendingItems) {
 								item.status = 'failed';
@@ -2203,7 +2303,7 @@ class SyncManager {
 	/**
 	 * Wipes the database and loads the programmatic mock YNAB response.
 	 */
-	async resetToMockData(payload: Parameters<typeof ingestYnabBudget>[0]) {
+	async resetToMockData(payload: Parameters<typeof IngestYnabBudgetFn>[0]) {
 		this.addLog('Resetting IndexedDB and applying standard YNAB mock response...', 'warn');
 
 		await db.transaction(
@@ -2218,7 +2318,10 @@ class SyncManager {
 			}
 		);
 
-		await ingestYnabBudget(payload);
+		if (import.meta.env.DEV) {
+			const { ingestYnabBudget } = await import('./ynabSync');
+			await ingestYnabBudget(payload);
+		}
 
 		// Run group budget redistribution check!
 		await this.redistributeAllActiveGroupBudgets();

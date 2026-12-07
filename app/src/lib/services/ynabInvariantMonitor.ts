@@ -16,6 +16,7 @@ export interface BudgetInvariantParams {
 	budgets: MonthlyBudget[];
 	metadataList: MonthlyMetadata[];
 	budgetedTotals: Record<string, number>;
+	excludedBudgetedTotals?: Readonly<Record<string, number>>;
 	ignoredCategoryIds?: ReadonlySet<string>;
 	skipOrphanCheck?: boolean;
 }
@@ -61,6 +62,7 @@ export function checkBudgetInvariants(params: BudgetInvariantParams): void {
 		budgets,
 		metadataList,
 		budgetedTotals,
+		excludedBudgetedTotals,
 		ignoredCategoryIds,
 		skipOrphanCheck
 	} = params;
@@ -114,7 +116,8 @@ export function checkBudgetInvariants(params: BudgetInvariantParams): void {
 		if (meta.month < activeCutoff || meta.month > currentMonthStr) {
 			continue;
 		}
-		const sumBudgeted = budgetedTotals[meta.month] ?? 0;
+		const untrackedBudgeted = excludedBudgetedTotals?.[meta.month] ?? 0;
+		const sumBudgeted = (budgetedTotals[meta.month] ?? 0) + untrackedBudgeted;
 		const diff = Math.abs(sumBudgeted - meta.budgeted);
 		if (diff > 0.02) {
 			const offset = monthOffsetFrom(meta.month, currentMonthStr);
@@ -153,7 +156,7 @@ export function checkBudgetInvariants(params: BudgetInvariantParams): void {
 	let activeCurrentRows = 0;
 	let missingNativeCalcsRows = 0;
 	for (const b of budgets) {
-		if (b.month !== currentMonthStr) continue;
+		if (b.month !== currentMonthStr || ignoredCategoryIds?.has(b.category_id)) continue;
 		if (Math.abs(b.budgeted || 0) > 0.005 || Math.abs(b.activity || 0) > 0.005) {
 			activeCurrentRows++;
 			if (b.cash_outflows == null && b.credit_outflows == null) {

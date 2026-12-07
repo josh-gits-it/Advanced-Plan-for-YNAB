@@ -24,6 +24,7 @@ import {
 	getRecordFromEm,
 	getStoreService,
 	getWebpackRequire,
+	normalizeServerObjectDates,
 	safeGet,
 	safeGetDateString,
 	serializeEntities
@@ -79,8 +80,24 @@ function isIsoMonthStr(value: unknown): value is string {
 const pageSessionStartTime = Date.now();
 const previousBudgetedValues = new Map<string, number>();
 const sessionEditedMcbs = new Set<string>();
-const lastUndoChangesetMovementIds = new Set<string>();
-const lastUndoChangesetMcbIds = new Set<string>();
+const pendingUndoMovementIds = new Set<string>();
+const pendingUndoMcbIds = new Set<string>();
+const pendingUndoStepDeltas: Array<{ mcbId: string; delta: number }> = [];
+const PENDING_UNDO_TTL_MS = 30_000;
+let pendingUndoExpiresAt = 0;
+
+function clearPendingUndoTracking(): void {
+	pendingUndoMovementIds.clear();
+	pendingUndoMcbIds.clear();
+	pendingUndoStepDeltas.length = 0;
+	pendingUndoExpiresAt = 0;
+}
+
+function pruneExpiredPendingUndoTracking(now = Date.now()): void {
+	if (pendingUndoExpiresAt > 0 && now > pendingUndoExpiresAt) {
+		clearPendingUndoTracking();
+	}
+}
 
 let bridgePayloadSeq = 0;
 let nativeBackfillInFlight = false;
@@ -902,14 +919,22 @@ function getRecentMovesData(): any {
 			}
 		} catch (e) {}
 
-		// Debug logging to help identify any field mismatches in YNAB console
+		// Redacted summary metadata only (never dump raw movement models or member display names)
 		if (movementsList.length > 0) {
+			const sample = serializedMovements[0];
 			bridgeLog.debug('recent_moves_sample', {
-				raw: movementsList[0],
-				serialized: serializedMovements[0]
+				movementCount: serializedMovements.length,
+				groupCount: serializedGroups.length,
+				hasId: Boolean(sample?.id || sample?.entityId),
+				hasAmount: typeof sample?.amount === 'number',
+				hasFromMcb: Boolean(sample?.fromMonthlySubcategoryBudgetId),
+				hasToMcb: Boolean(sample?.toMonthlySubcategoryBudgetId)
 			});
 		}
-		bridgeLog.debug('recent_moves_member_map', memberMap);
+		bridgeLog.debug('recent_moves_member_summary', {
+			memberCount: Object.keys(memberMap).length,
+			hasActiveUser: Boolean(activeUserId)
+		});
 
 		return {
 			movements: serializedMovements,
@@ -1462,6 +1487,8 @@ function forwardCatalogResponse(data: any, requestBodyStr: string, source = 'xhr
 
 	if (!hasSvelteListenerConnected) {
 		cachedPayloads.push(payload);
+	} else if (source === 'extension_fetch' || syncType === 'backfill') {
+		dispatchSocPayload(payload, syncType === 'backfill');
 	} else {
 		postBudgetDataResponse(payload);
 	}
@@ -1496,15 +1523,16 @@ function getScheduledEntitiesFromEmber(emOverride?: any): {
 		if (!Array.isArray(rawSchedTxs)) return null;
 
 		const scheduledTransactions = rawSchedTxs.map((e: any) => {
-			let base = e;
+			let snake: any;
 			if (e && typeof e.toServerObject === 'function') {
-				base = { ...e.toServerObject() };
+				snake = normalizeServerObjectDates({ ...e.toServerObject() });
 			} else if (e && typeof e.toDatabaseObject === 'function') {
-				base = { ...e.toDatabaseObject() };
+				snake = convertObjectKeysToSnakeCase({ ...e.toDatabaseObject() });
 			} else if (e && typeof e === 'object') {
-				base = { ...e };
+				snake = convertObjectKeysToSnakeCase({ ...e });
+			} else {
+				snake = convertObjectKeysToSnakeCase(e);
 			}
-			const snake = convertObjectKeysToSnakeCase(base);
 			const id =
 				getPropertyValue(e, 'entityId') || getPropertyValue(e, 'id') || snake.id || snake.entity_id;
 			const socEntry = id ? socDict[id] : null;
@@ -1581,15 +1609,16 @@ function getScheduledEntitiesFromEmber(emOverride?: any): {
 
 		const scheduledSubtransactions = (Array.isArray(rawSchedSubTxs) ? rawSchedSubTxs : []).map(
 			(st: any) => {
-				let base = st;
+				let snake: any;
 				if (st && typeof st.toServerObject === 'function') {
-					base = { ...st.toServerObject() };
+					snake = normalizeServerObjectDates({ ...st.toServerObject() });
 				} else if (st && typeof st.toDatabaseObject === 'function') {
-					base = { ...st.toDatabaseObject() };
+					snake = convertObjectKeysToSnakeCase({ ...st.toDatabaseObject() });
 				} else if (st && typeof st === 'object') {
-					base = { ...st };
+					snake = convertObjectKeysToSnakeCase({ ...st });
+				} else {
+					snake = convertObjectKeysToSnakeCase(st);
 				}
-				const snake = convertObjectKeysToSnakeCase(base);
 				const id =
 					getPropertyValue(st, 'entityId') ||
 					getPropertyValue(st, 'id') ||
@@ -1717,8 +1746,40 @@ function scheduleSocReconciliation(delay = 100, reason = 'backfill_xhr_completio
 	}, delay);
 }
 
-function scrapeServerObjectCollections(em: any, includeTransactions = true): any {
+interface SocScrapeOptions {
+	includeTransactions?: boolean;
+	skipHistoricalMcbs?: boolean;
+	activeCutoffMonth?: string;
+}
+
+function getActiveCutoffMonthPrefix(now = new Date()): string {
+	const minActiveDate = new Date(now.getFullYear(), now.getMonth() - 12, 1);
+	return `${minActiveDate.getFullYear()}-${String(minActiveDate.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function extractMcbMonthPrefixFromId(rawId: unknown): string {
+	if (typeof rawId !== 'string' || !rawId) return '';
+	const firstSlash = rawId.indexOf('/');
+	if (firstSlash === -1) return '';
+	const prefix = rawId.slice(firstSlash + 1, firstSlash + 8);
+	return prefix.length === 7 ? prefix : '';
+}
+
+function scrapeServerObjectCollections(
+	em: any,
+	optionsOrIncludeTxs: boolean | SocScrapeOptions = true
+): any {
 	try {
+		const opts: SocScrapeOptions =
+			typeof optionsOrIncludeTxs === 'boolean'
+				? { includeTransactions: optionsOrIncludeTxs }
+				: optionsOrIncludeTxs;
+		const includeTransactions = opts.includeTransactions ?? true;
+		const skipHistoricalMcbs = Boolean(opts.skipHistoricalMcbs);
+		const mcbCutoffMonth = skipHistoricalMcbs
+			? opts.activeCutoffMonth || getActiveCutoffMonthPrefix()
+			: '';
+
 		const mcbColl = em.budgetSourceCollections?.map?.['monthlySubCategoryBudgetsCollection'];
 		const mcbcColl =
 			em.budgetCalcCollections?.map?.['monthlySubCategoryBudgetCalculationsCollection'];
@@ -1744,25 +1805,50 @@ function scrapeServerObjectCollections(em: any, includeTransactions = true): any
 			return merged;
 		};
 
-		const mergeSocAndLiveCollection = (coll: any, convertSnake = true) => {
-			const mergedDict: Record<string, any> = {
-				...(coll?.serverObjectCollection?.collectionById?.dictionaryObj || {})
-			};
-			const rawLive = Object.values(coll?.collectionByEntityId?.dictionaryObj || {});
+		const isHistoricalMcbId = (rawId: unknown, minCutoff: string): boolean => {
+			if (!minCutoff) return false;
+			const prefix = extractMcbMonthPrefixFromId(rawId);
+			return prefix.length === 7 && prefix < minCutoff;
+		};
+
+		const mergeSocAndLiveCollection = (coll: any, convertSnake = true, minCutoff = '') => {
+			const socSource: Record<string, any> =
+				coll?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			let mergedDict: Record<string, any>;
+			if (!minCutoff) {
+				mergedDict = { ...socSource };
+			} else {
+				mergedDict = {};
+				for (const [dictKey, val] of Object.entries(socSource)) {
+					const checkId = dictKey || val?.id || val?.entity_id || val?.entityId;
+					if (isHistoricalMcbId(checkId, minCutoff)) continue;
+					mergedDict[dictKey] = val;
+				}
+			}
+
+			let rawLive = Object.values(coll?.collectionByEntityId?.dictionaryObj || {});
+			if (minCutoff && rawLive.length > 0) {
+				rawLive = rawLive.filter((item: any) => {
+					const rawId = item?.entityId || item?.id || item?.entity_id;
+					return !isHistoricalMcbId(rawId, minCutoff);
+				});
+			}
+
 			const liveItems = convertSnake
 				? convertObjectKeysToSnakeCase(serializeEntities(rawLive))
 				: rawLive.map((item: any) => (item?.toServerObject ? item.toServerObject() : item));
 			for (const item of liveItems) {
 				const key = item?.id || item?.entity_id || item?.entityId;
 				if (key && typeof item === 'object') {
+					if (minCutoff && isHistoricalMcbId(key, minCutoff)) continue;
 					mergedDict[key] = mergeDefinedFields(mergedDict[key], item);
 				}
 			}
 			return Object.values(mergedDict);
 		};
 
-		const mcbs = mergeSocAndLiveCollection(mcbColl, true);
-		const mcbcs = mergeSocAndLiveCollection(mcbcColl, true);
+		const mcbs = mergeSocAndLiveCollection(mcbColl, true, mcbCutoffMonth);
+		const mcbcs = mergeSocAndLiveCollection(mcbcColl, true, mcbCutoffMonth);
 
 		cacheBudgetedValues(mcbs);
 
@@ -1778,16 +1864,12 @@ function scrapeServerObjectCollections(em: any, includeTransactions = true): any
 		const scheduledTransactions =
 			liveSched?.scheduledTransactions ||
 			convertObjectKeysToSnakeCase(
-				Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {}).map((st: any) =>
-					st.toServerObject ? st.toServerObject() : st
-				)
+				serializeEntities(Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {}))
 			);
 		const scheduledSubtransactions =
 			liveSched?.scheduledSubtransactions ||
 			convertObjectKeysToSnakeCase(
-				Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {}).map((sst: any) =>
-					sst.toServerObject ? sst.toServerObject() : sst
-				)
+				serializeEntities(Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {}))
 			);
 
 		const serverKnowledge =
@@ -1948,6 +2030,12 @@ function dispatchSocPayload(
 		});
 	}
 
+	const hasCategorySnapshot =
+		Array.isArray(payload.masterCategories) &&
+		payload.masterCategories.length > 0 &&
+		Array.isArray(payload.subcategories) &&
+		payload.subcategories.length > 0;
+
 	if (chunks.length === 0) {
 		postBudgetDataResponse({
 			...payload,
@@ -1955,6 +2043,7 @@ function dispatchSocPayload(
 			mcbcs: activeMcbcs,
 			transactions: [],
 			subtransactions: [],
+			...(hasCategorySnapshot ? { isCategorySnapshot: true } : {}),
 			syncType: isBackfillSnapshot ? 'backfill' : 'delta'
 		});
 		return Math.round((performance.now() - postStart) * 10) / 10;
@@ -1978,10 +2067,12 @@ function dispatchSocPayload(
 		mcbcs: activeMcbcs,
 		transactions: [],
 		subtransactions: [],
+		...(hasCategorySnapshot ? { isCategorySnapshot: true } : {}),
 		syncType: 'delta'
 	});
 	const phase1PostMs = Math.round((performance.now() - postStart) * 10) / 10;
 
+	const CHUNK_PACE_MS = 120;
 	let idx = 0;
 	const pumpNextChunk = () => {
 		if (idx >= chunks.length) return;
@@ -1993,11 +2084,11 @@ function dispatchSocPayload(
 		postBudgetDataResponse(chunks[idx]);
 		idx++;
 		if (idx < chunks.length) {
-			const t = setTimeout(pumpNextChunk, 0);
+			const t = setTimeout(pumpNextChunk, CHUNK_PACE_MS);
 			chunkDispatchTimers.push(t);
 		}
 	};
-	const firstTimer = setTimeout(pumpNextChunk, 0);
+	const firstTimer = setTimeout(pumpNextChunk, CHUNK_PACE_MS);
 	chunkDispatchTimers.push(firstTimer);
 
 	return phase1PostMs;
@@ -2106,8 +2197,13 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 		const includeTransactions =
 			!wmSkipTxs &&
 			(socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100);
+		const activeCutoffMonth = getActiveCutoffMonthPrefix();
 		const scrapeStart = performance.now();
-		const payload = scrapeServerObjectCollections(em, includeTransactions);
+		const payload = scrapeServerObjectCollections(em, {
+			includeTransactions,
+			skipHistoricalMcbs: wmSkipHistMcbs,
+			activeCutoffMonth
+		});
 		if (!payload) return;
 		const scrapeMs = performance.now() - scrapeStart;
 
@@ -2192,6 +2288,7 @@ function isAdvancedPlanViewActive(): boolean {
 
 function clearNativeUndoState() {
 	isPerformingNativeUndo = false;
+	clearPendingUndoTracking();
 	if (nativeUndoTimer) {
 		clearTimeout(nativeUndoTimer);
 		nativeUndoTimer = null;
@@ -2310,7 +2407,11 @@ function handleFetchBudget(
 				bridgeLog.debug('fetch_budget_discard_cached_delta');
 				continue;
 			}
-			postBudgetDataResponse(payload);
+			if (payload.source === 'extension_fetch' || payload.syncType === 'backfill') {
+				dispatchSocPayload(payload, payload.syncType === 'backfill');
+			} else {
+				postBudgetDataResponse(payload);
+			}
 		}
 		cachedPayloads = [];
 	}
@@ -2369,8 +2470,7 @@ function resetBudgetPartitionBridgeState(nextBudgetId: string) {
 	cachedPayloads = [];
 	previousBudgetedValues.clear();
 	sessionEditedMcbs.clear();
-	lastUndoChangesetMovementIds.clear();
-	lastUndoChangesetMcbIds.clear();
+	clearPendingUndoTracking();
 	resetReconcileSummaryState();
 }
 
@@ -2932,12 +3032,16 @@ function hookUndoRedoManager(urm: any) {
 					lastUndoRedoHadTxChange = false;
 					pendingUndoRedoScope = null;
 				}
+				const preUndoMcbBudgeted = new Map<string, number>();
+				let undoEm: any = null;
 				if (methodName === 'undo') {
 					markNativeUndoStart();
 					isInsideUrmUndo = true;
-					lastUndoChangesetMovementIds.clear();
-					lastUndoChangesetMcbIds.clear();
+					pruneExpiredPendingUndoTracking();
+					pendingUndoExpiresAt = Date.now() + PENDING_UNDO_TTL_MS;
 					try {
+						const owner = getEmberOwner();
+						undoEm = owner?.lookup('service:budget')?.budgetViewModel?.getEntityManager?.();
 						const stack = (this as any)?._undoStack;
 						const topChangeSet =
 							Array.isArray(stack) && stack.length > 0 ? stack[stack.length - 1] : null;
@@ -2960,9 +3064,16 @@ function hookUndoRedoManager(urm: any) {
 								).toLowerCase();
 								if (typeof eId === 'string' && eId) {
 									if (eType.includes('moneymovement') || eType.includes('money_movement')) {
-										lastUndoChangesetMovementIds.add(eId);
+										pendingUndoMovementIds.add(eId);
 									} else if (eId.startsWith('mcb/')) {
-										lastUndoChangesetMcbIds.add(eId);
+										pendingUndoMcbIds.add(eId);
+										if (undoEm && !preUndoMcbBudgeted.has(eId)) {
+											const liveMcb = getRecordFromEm(undoEm, 'monthlySubCategoryBudget', eId);
+											const preVal = liveMcb ? getPropertyValue(liveMcb, 'budgeted') : undefined;
+											if (typeof preVal === 'number') {
+												preUndoMcbBudgeted.set(eId, preVal);
+											}
+										}
 									}
 								}
 							}
@@ -2991,8 +3102,24 @@ function hookUndoRedoManager(urm: any) {
 					clearNativeUndoState();
 				}
 
+				const recordPostUndoStepDeltas = () => {
+					if (methodName !== 'undo' || !undoEm || preUndoMcbBudgeted.size === 0) return;
+					try {
+						for (const [mcbId, preVal] of preUndoMcbBudgeted.entries()) {
+							const liveMcb = getRecordFromEm(undoEm, 'monthlySubCategoryBudget', mcbId);
+							const postVal = liveMcb ? getPropertyValue(liveMcb, 'budgeted') : undefined;
+							if (typeof postVal === 'number' && postVal !== preVal) {
+								pendingUndoStepDeltas.push({ mcbId, delta: postVal - preVal });
+							}
+						}
+					} catch {}
+				};
+
 				const finalizeUndoRedo = (ok: boolean) => {
-					if (methodName === 'undo') isInsideUrmUndo = false;
+					if (methodName === 'undo') {
+						if (ok) recordPostUndoStepDeltas();
+						isInsideUrmUndo = false;
+					}
 					if (methodName === 'redo') isInsideUrmRedo = false;
 					if (isUndoOrRedo) {
 						bridgeLog.metric('bridge.undo_redo_ms', performance.now() - opStart, {
@@ -3423,14 +3550,19 @@ function handleApplyNativeBatchWrite(payload: any) {
 	if (items.length === 0) return;
 	tryHookUndoRedo();
 	try {
+		const isInitialBootWindow = Date.now() - pageSessionStartTime < 30_000;
 		const owner = getEmberOwner();
 		if (!owner) {
-			bridgeLog.error('bridge.owner_missing', undefined, { op: 'native_batch_write' });
+			if (isInitialBootWindow) {
+				bridgeLog.warn('bridge.owner_not_ready', { op: 'native_batch_write' });
+			} else {
+				bridgeLog.error('bridge.owner_missing', undefined, { op: 'native_batch_write' });
+			}
 			if (batchId) {
 				bridgePostMessage({
 					namespace: NAMESPACE,
 					type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
-					payload: { batchId, error: 'Ember owner not found' }
+					payload: { batchId, error: 'Ember owner not found', retryable: true }
 				});
 			}
 			return;
@@ -3438,12 +3570,16 @@ function handleApplyNativeBatchWrite(payload: any) {
 
 		const budgetSvc = owner.lookup('service:budget');
 		if (!budgetSvc) {
-			bridgeLog.error('bridge.budget_service_missing', undefined, { op: 'native_batch_write' });
+			if (isInitialBootWindow) {
+				bridgeLog.warn('bridge.budget_service_not_ready', { op: 'native_batch_write' });
+			} else {
+				bridgeLog.error('bridge.budget_service_missing', undefined, { op: 'native_batch_write' });
+			}
 			if (batchId) {
 				bridgePostMessage({
 					namespace: NAMESPACE,
 					type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
-					payload: { batchId, error: 'Budget service not found' }
+					payload: { batchId, error: 'Budget service not found', retryable: true }
 				});
 			}
 			return;
@@ -3452,12 +3588,16 @@ function handleApplyNativeBatchWrite(payload: any) {
 		const bvm = budgetSvc.budgetViewModel;
 		const em = bvm?.getEntityManager();
 		if (!em) {
-			bridgeLog.error('bridge.entity_manager_missing', undefined, { op: 'native_batch_write' });
+			if (isInitialBootWindow) {
+				bridgeLog.warn('bridge.entity_manager_not_ready', { op: 'native_batch_write' });
+			} else {
+				bridgeLog.error('bridge.entity_manager_missing', undefined, { op: 'native_batch_write' });
+			}
 			if (batchId) {
 				bridgePostMessage({
 					namespace: NAMESPACE,
 					type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
-					payload: { batchId, error: 'EntityManager not found' }
+					payload: { batchId, error: 'EntityManager not found', retryable: true }
 				});
 			}
 			return;
@@ -4362,7 +4502,62 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 			existingMovements.map((m: any) => m?.id).filter((id: unknown): id is string => Boolean(id))
 		);
 		const now = Date.now();
+		pruneExpiredPendingUndoTracking(now);
 		const MAX_UNDO_RECENCY_MS = 120_000; // 2 minutes maximum recency to prevent matching old historical moves
+		const movementFields = [
+			'id',
+			'entityId',
+			'isTombstone',
+			'toMonthlySubcategoryBudgetId',
+			'fromMonthlySubcategoryBudgetId',
+			'moneyMovementGroupId',
+			'entitiesMoneyMovementGroupId',
+			'amount',
+			'performedByUserId',
+			'note',
+			'source',
+			'moveStartedAt',
+			'moveAcceptedAt'
+		];
+		const queueMovementTombstone = (movement: any) => {
+			const serialized = serializeEmberModel(movement, movementFields);
+			const snakeObj = {
+				id: serialized.id || serialized.entityId,
+				is_tombstone: true,
+				to_entities_monthly_subcategory_budget_id: serialized.toMonthlySubcategoryBudgetId,
+				from_entities_monthly_subcategory_budget_id: serialized.fromMonthlySubcategoryBudgetId,
+				entities_money_movement_group_id:
+					serialized.moneyMovementGroupId ?? serialized.entitiesMoneyMovementGroupId ?? null,
+				amount: serialized.amount,
+				performed_by_user_id: serialized.performedByUserId,
+				note: serialized.note,
+				source: serialized.source,
+				move_started_at: serialized.moveStartedAt,
+				move_accepted_at: serialized.moveAcceptedAt
+			};
+			if (snakeObj.id && !queuedMovementIds.has(snakeObj.id)) {
+				queuedMovementIds.add(snakeObj.id);
+				movementsToTombstone.push(snakeObj);
+				bridgeLog.debug('auto_tombstone_movement');
+			}
+		};
+
+		// Tier 1: Directly tombstone all accumulated movement IDs captured across rapid consecutive undos
+		if (pendingUndoMovementIds.size > 0) {
+			for (const m of activeMovements) {
+				const mId = getPropertyValue(m, 'entityId') || getPropertyValue(m, 'id');
+				if (typeof mId === 'string' && pendingUndoMovementIds.has(mId)) {
+					queueMovementTombstone(m);
+				}
+			}
+		}
+
+		const getMoveTime = (m: any): number => {
+			const moveStartedAtStr =
+				getPropertyValue(m, 'moveStartedAt') || getPropertyValue(m, 'move_started_at');
+			return moveStartedAtStr ? new Date(moveStartedAtStr).getTime() : 0;
+		};
+		const sortNewestFirst = (a: any, b: any) => getMoveTime(b) - getMoveTime(a);
 
 		for (const mcb of mcbs) {
 			const mcbId = mcb.id;
@@ -4385,129 +4580,75 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 			// Cache the new value for future calculations
 			previousBudgetedValues.set(mcbId, budgetedNew);
 
-			if (delta === 0) continue;
+			// Build candidate deltas: individual per-undo step deltas (for coalesced rapid undos)
+			// followed by the overall MCB delta.
+			const stepDeltasForMcb = pendingUndoStepDeltas
+				.filter((s) => s.mcbId === mcbId && s.delta !== 0)
+				.map((s) => s.delta);
+			const candidateDeltas =
+				stepDeltasForMcb.length > 0 ? stepDeltasForMcb : delta !== 0 ? [delta] : [];
+			if (candidateDeltas.length === 0) continue;
 
-			// Find matching active money movement in Ember's store:
-			// Tier 1: Exact movement ID from the undone changeset (no age limit).
-			// Tier 2: Matching amount + endpoint within the 2-minute recency window.
-			// Tier 3: Session-lifetime fallback for edits made earlier in this session (>2 min ago),
-			//         guarded by pageSessionStartTime, session/changeset MCB membership, and active user.
-			const targetAmount = Math.abs(delta);
-			const matchesEndpointAndAmount = (m: any): boolean => {
-				const amount = getPropertyValue(m, 'amount') || 0;
-				if (amount !== targetAmount) return false;
-				if (delta < 0) {
-					const toId =
-						getPropertyValue(m, 'toMonthlySubcategoryBudgetId') ||
-						getPropertyValue(m, 'to_entities_monthly_subcategory_budget_id');
-					return toId === mcbId;
-				} else {
-					const fromId =
-						getPropertyValue(m, 'fromMonthlySubcategoryBudgetId') ||
-						getPropertyValue(m, 'from_entities_monthly_subcategory_budget_id');
-					return fromId === mcbId;
-				}
-			};
-			const getMoveTime = (m: any): number => {
-				const moveStartedAtStr =
-					getPropertyValue(m, 'moveStartedAt') || getPropertyValue(m, 'move_started_at');
-				return moveStartedAtStr ? new Date(moveStartedAtStr).getTime() : 0;
-			};
-			const sortNewestFirst = (a: any, b: any) => getMoveTime(b) - getMoveTime(a);
+			for (const candDelta of candidateDeltas) {
+				const targetAmount = Math.abs(candDelta);
+				const matchesEndpointAndAmount = (m: any): boolean => {
+					const mId = getPropertyValue(m, 'entityId') || getPropertyValue(m, 'id');
+					if (typeof mId === 'string' && queuedMovementIds.has(mId)) return false;
+					const amount = getPropertyValue(m, 'amount') || 0;
+					if (amount !== targetAmount) return false;
+					if (candDelta < 0) {
+						const toId =
+							getPropertyValue(m, 'toMonthlySubcategoryBudgetId') ||
+							getPropertyValue(m, 'to_entities_monthly_subcategory_budget_id');
+						return toId === mcbId;
+					} else {
+						const fromId =
+							getPropertyValue(m, 'fromMonthlySubcategoryBudgetId') ||
+							getPropertyValue(m, 'from_entities_monthly_subcategory_budget_id');
+						return fromId === mcbId;
+					}
+				};
 
-			let matchingMovement =
-				lastUndoChangesetMovementIds.size > 0
-					? activeMovements
-							.filter((m: any) => {
-								const mId = getPropertyValue(m, 'entityId') || getPropertyValue(m, 'id');
-								return (
-									typeof mId === 'string' &&
-									lastUndoChangesetMovementIds.has(mId) &&
-									matchesEndpointAndAmount(m)
-								);
-							})
-							.sort(sortNewestFirst)[0]
-					: undefined;
-
-			if (!matchingMovement) {
-				matchingMovement = activeMovements
+				let matchingMovement = activeMovements
 					.filter((m: any) => {
 						if (!matchesEndpointAndAmount(m)) return false;
 						const moveTime = getMoveTime(m);
 						return moveTime > 0 && now - moveTime <= MAX_UNDO_RECENCY_MS && now - moveTime >= -5000;
 					})
 					.sort(sortNewestFirst)[0];
-			}
 
-			if (
-				!matchingMovement &&
-				(sessionEditedMcbs.has(mcbId) || lastUndoChangesetMcbIds.has(mcbId))
-			) {
-				matchingMovement = activeMovements
-					.filter((m: any) => {
-						if (!matchesEndpointAndAmount(m)) return false;
-						const moveTime = getMoveTime(m);
-						if (!moveTime || moveTime < pageSessionStartTime - 5000 || now - moveTime < -5000) {
-							return false;
-						}
-						if (capturedActiveUserId) {
-							const performedBy = getPropertyValue(m, 'performedByUserId');
-							if (performedBy && performedBy !== capturedActiveUserId) {
+				if (!matchingMovement && (sessionEditedMcbs.has(mcbId) || pendingUndoMcbIds.has(mcbId))) {
+					matchingMovement = activeMovements
+						.filter((m: any) => {
+							if (!matchesEndpointAndAmount(m)) return false;
+							const moveTime = getMoveTime(m);
+							if (!moveTime || moveTime < pageSessionStartTime - 5000 || now - moveTime < -5000) {
 								return false;
 							}
-						}
-						return true;
-					})
-					.sort(sortNewestFirst)[0];
-			}
+							if (capturedActiveUserId) {
+								const performedBy = getPropertyValue(m, 'performedByUserId');
+								if (performedBy && performedBy !== capturedActiveUserId) {
+									return false;
+								}
+							}
+							return true;
+						})
+						.sort(sortNewestFirst)[0];
+				}
 
-			if (matchingMovement) {
-				const fields = [
-					'id',
-					'entityId',
-					'isTombstone',
-					'toMonthlySubcategoryBudgetId',
-					'fromMonthlySubcategoryBudgetId',
-					'moneyMovementGroupId',
-					'entitiesMoneyMovementGroupId',
-					'amount',
-					'performedByUserId',
-					'note',
-					'source',
-					'moveStartedAt',
-					'moveAcceptedAt'
-				];
-				const serialized = serializeEmberModel(matchingMovement, fields);
-				const snakeObj = {
-					id: serialized.id || serialized.entityId,
-					is_tombstone: true,
-					to_entities_monthly_subcategory_budget_id: serialized.toMonthlySubcategoryBudgetId,
-					from_entities_monthly_subcategory_budget_id: serialized.fromMonthlySubcategoryBudgetId,
-					entities_money_movement_group_id:
-						serialized.moneyMovementGroupId ?? serialized.entitiesMoneyMovementGroupId ?? null,
-					amount: serialized.amount,
-					performed_by_user_id: serialized.performedByUserId,
-					note: serialized.note,
-					source: serialized.source,
-					move_started_at: serialized.moveStartedAt,
-					move_accepted_at: serialized.moveAcceptedAt
-				};
-
-				if (snakeObj.id && !queuedMovementIds.has(snakeObj.id)) {
-					queuedMovementIds.add(snakeObj.id);
-					movementsToTombstone.push(snakeObj);
-					bridgeLog.debug('auto_tombstone_movement');
+				if (matchingMovement) {
+					queueMovementTombstone(matchingMovement);
 				}
 			}
 		}
 
+		// Always clear pending undo state once the undo XHR has been processed
+		clearNativeUndoState();
 		if (movementsToTombstone.length > 0) {
 			if (!reqData.changed_entities.be_money_movements) {
 				reqData.changed_entities.be_money_movements = [];
 			}
 			reqData.changed_entities.be_money_movements.push(...movementsToTombstone);
-			// Reset undo flag once handled for this request
-			clearNativeUndoState();
 			return true;
 		}
 	} catch (e: unknown) {
@@ -4520,6 +4661,7 @@ function autoTombstoneMoneyMovements(reqData: any): boolean {
 
 const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	'PING',
+	'PING_BRIDGE',
 	'ACTIVATED',
 	'FETCH_BUDGET',
 	'BUDGET_SWITCH_STARTING',
@@ -4548,7 +4690,7 @@ window.addEventListener('message', (event) => {
 		}
 		return;
 	}
-	if (type === 'PING') {
+	if (type === 'PING' || type === 'PING_BRIDGE') {
 		bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
 	} else if (type === 'ACTIVATED') {
 		const liveSched = getScheduledEntitiesFromEmber();

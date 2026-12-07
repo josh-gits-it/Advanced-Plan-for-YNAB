@@ -130,20 +130,63 @@ export function extractDateStr(val: unknown): string | null {
 	return null;
 }
 
+const serverSerializedObjects = new WeakSet<object>();
+
+export function normalizeServerObjectDates(obj: any): any {
+	if (obj === null || typeof obj !== 'object' || obj instanceof Date) return obj;
+	const dateStr = extractDateStr(obj);
+	if (dateStr) return dateStr;
+	if (Array.isArray(obj)) {
+		let mutated: any[] | null = null;
+		for (let i = 0; i < obj.length; i++) {
+			const orig = obj[i];
+			const norm = normalizeServerObjectDates(orig);
+			if (norm !== orig && !mutated) {
+				mutated = obj.slice(0, i);
+			}
+			if (mutated) {
+				mutated.push(norm);
+			}
+		}
+		return mutated ?? obj;
+	}
+	const rec = obj as Record<string, any>;
+	let clone: Record<string, any> | null = null;
+	for (const key of Object.keys(rec)) {
+		const orig = rec[key];
+		if (orig !== null && typeof orig === 'object') {
+			const norm = normalizeServerObjectDates(orig);
+			if (norm !== orig) {
+				const target: Record<string, any> = clone ?? { ...rec };
+				target[key] = norm;
+				clone = target;
+			}
+		}
+	}
+	return clone ?? obj;
+}
+
 export function serializeEntities(entities: any[]): Record<string, any>[] {
 	if (!entities || !Array.isArray(entities)) return [];
 	return entities.map((e) => {
 		let obj = e;
+		let fromServerObject = false;
 		if (e && typeof e.toServerObject === 'function') {
 			obj = e.toServerObject();
+			fromServerObject = true;
 		} else if (e && typeof e.toDatabaseObject === 'function') {
 			obj = e.toDatabaseObject();
 		}
-		if (obj && typeof obj === 'object' && !obj.id) {
-			if (obj.entityId) {
-				obj.id = obj.entityId;
-			} else if (obj.entity_id) {
-				obj.id = obj.entity_id;
+		if (obj && typeof obj === 'object') {
+			if (!obj.id) {
+				if (obj.entityId) {
+					obj.id = obj.entityId;
+				} else if (obj.entity_id) {
+					obj.id = obj.entity_id;
+				}
+			}
+			if (fromServerObject) {
+				serverSerializedObjects.add(obj);
 			}
 		}
 		return obj;
@@ -177,6 +220,15 @@ export function getEntitiesFromCollection(coll: any): any[] {
 }
 
 export function camelToSnake(str: string): string {
+	let hasUpper = false;
+	for (let i = 0; i < str.length; i++) {
+		const code = str.charCodeAt(i);
+		if (code >= 65 && code <= 90) {
+			hasUpper = true;
+			break;
+		}
+	}
+	if (!hasUpper) return str;
 	return str.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
 }
 
@@ -184,6 +236,9 @@ export function convertObjectKeysToSnakeCase(obj: any): any {
 	if (obj === null || typeof obj !== 'object' || obj instanceof Date) return obj;
 	const dateStr = extractDateStr(obj);
 	if (dateStr) return dateStr;
+	if (serverSerializedObjects.has(obj)) {
+		return normalizeServerObjectDates(obj);
+	}
 	if (Array.isArray(obj)) {
 		return obj.map(convertObjectKeysToSnakeCase);
 	}

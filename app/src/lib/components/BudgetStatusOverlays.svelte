@@ -10,8 +10,6 @@
 		syncStatus: string;
 		errorMessage?: string | null;
 		targetThemeColor: 'light' | 'dark';
-		isSwitchingBudget?: boolean;
-		switchingBudgetName?: string;
 		onRetry: () => void;
 	}
 
@@ -21,8 +19,6 @@
 		syncStatus,
 		errorMessage = '',
 		targetThemeColor,
-		isSwitchingBudget = false,
-		switchingBudgetName = '',
 		onRetry
 	}: Props = $props();
 
@@ -155,11 +151,7 @@
 					<h1
 						class="font-sans text-base font-bold tracking-tight text-[var(--ynab-color-text-primary)] transition-colors duration-300"
 					>
-						{#if isSwitchingBudget && switchingBudgetName}
-							Switching to {switchingBudgetName}...
-						{:else}
-							Initializing Advanced Plan...
-						{/if}
+						Initializing Advanced Plan...
 					</h1>
 					<p
 						class="font-sans text-xs font-medium text-[var(--ynab-color-text-secondary)] transition-colors duration-300"
