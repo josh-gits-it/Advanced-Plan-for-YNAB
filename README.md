@@ -185,7 +185,7 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
 2. **Manifest V3 Context Bridge (`app/src/extension/`)**
    - [`page_script.ts`](app/src/extension/page_script.ts) and helpers in [`bridge/`](app/src/extension/bridge/) run in the page's main world to read YNAB's `EntityManager` / Server Object Collections (`SOC`) and execute transactional writes via `em.performAsSingleChangeSet(...)`.
    - All cross-world IPC strictly uses `window.postMessage` under `namespace: 'YNAB_EXT_DELTA_SYNC'` with `event.source === window` validation; `extension/background.js` validates `sender.id === chrome.runtime.id`.
-   - Every native batch write immediately emits an authoritative `native_write_ack` delta readback (`<10ms`) carrying YNAB's recalculated `mcb`, `mcbc`, and `monthlyBudgetCalculations`, while `scrapeServerObjectCollections` overlays live `collectionByEntityId` models onto `serverObjectCollection` snapshots so periodic watchdogs never emit stale values.
+   - Native batch writes advance `deviceKnowledge` immediately via `APPLY_NATIVE_BATCH_WRITE_SUCCESS` and omit un-recalculated `0ms` `mcbc` / `monthlyBudgetCalculations` snapshots from `native_write_ack` (preserving optimistic Rollover RTA until authoritative XHR deltas reconcile), while `scrapeServerObjectCollections` overlays live `collectionByEntityId` models onto `serverObjectCollection` snapshots so watchdogs never emit stale values.
 
 3. **Unified Target & Auto-Assign Engine (`app/src/lib/services/targetAndAutoAssignEngine.ts`)**
    - Single source of truth (`computeUnifiedTargetStatus`) shared across grid cells (`computeCellTargetStatusEngine`), the category inspector (`computeInspectorTargetStatusEngine`), and 1-click Auto-Assign (`calculateAutoAssignEngine`).

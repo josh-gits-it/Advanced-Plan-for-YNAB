@@ -196,15 +196,51 @@ function extractDateStr(val) {
 	}
 	return null;
 }
+var serverSerializedObjects = /* @__PURE__ */ new WeakSet();
+function normalizeServerObjectDates(obj) {
+	if (obj === null || typeof obj !== "object" || obj instanceof Date) return obj;
+	const dateStr = extractDateStr(obj);
+	if (dateStr) return dateStr;
+	if (Array.isArray(obj)) {
+		let mutated = null;
+		for (let i = 0; i < obj.length; i++) {
+			const orig = obj[i];
+			const norm = normalizeServerObjectDates(orig);
+			if (norm !== orig && !mutated) mutated = obj.slice(0, i);
+			if (mutated) mutated.push(norm);
+		}
+		return mutated ?? obj;
+	}
+	const rec = obj;
+	let clone = null;
+	for (const key of Object.keys(rec)) {
+		const orig = rec[key];
+		if (orig !== null && typeof orig === "object") {
+			const norm = normalizeServerObjectDates(orig);
+			if (norm !== orig) {
+				const target = clone ?? { ...rec };
+				target[key] = norm;
+				clone = target;
+			}
+		}
+	}
+	return clone ?? obj;
+}
 function serializeEntities(entities) {
 	if (!entities || !Array.isArray(entities)) return [];
 	return entities.map((e) => {
 		let obj = e;
-		if (e && typeof e.toServerObject === "function") obj = e.toServerObject();
-		else if (e && typeof e.toDatabaseObject === "function") obj = e.toDatabaseObject();
-		if (obj && typeof obj === "object" && !obj.id) {
-			if (obj.entityId) obj.id = obj.entityId;
-			else if (obj.entity_id) obj.id = obj.entity_id;
+		let fromServerObject = false;
+		if (e && typeof e.toServerObject === "function") {
+			obj = e.toServerObject();
+			fromServerObject = true;
+		} else if (e && typeof e.toDatabaseObject === "function") obj = e.toDatabaseObject();
+		if (obj && typeof obj === "object") {
+			if (!obj.id) {
+				if (obj.entityId) obj.id = obj.entityId;
+				else if (obj.entity_id) obj.id = obj.entity_id;
+			}
+			if (fromServerObject) serverSerializedObjects.add(obj);
 		}
 		return obj;
 	});
@@ -228,12 +264,22 @@ function getEntitiesFromCollection(coll) {
 	return [];
 }
 function camelToSnake(str) {
+	let hasUpper = false;
+	for (let i = 0; i < str.length; i++) {
+		const code = str.charCodeAt(i);
+		if (code >= 65 && code <= 90) {
+			hasUpper = true;
+			break;
+		}
+	}
+	if (!hasUpper) return str;
 	return str.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
 }
 function convertObjectKeysToSnakeCase(obj) {
 	if (obj === null || typeof obj !== "object" || obj instanceof Date) return obj;
 	const dateStr = extractDateStr(obj);
 	if (dateStr) return dateStr;
+	if (serverSerializedObjects.has(obj)) return normalizeServerObjectDates(obj);
 	if (Array.isArray(obj)) return obj.map(convertObjectKeysToSnakeCase);
 	const newObj = {};
 	for (const key of Object.keys(obj)) {
@@ -1688,8 +1734,20 @@ function isIsoMonthStr(value) {
 var pageSessionStartTime = Date.now();
 var previousBudgetedValues = /* @__PURE__ */ new Map();
 var sessionEditedMcbs = /* @__PURE__ */ new Set();
-var lastUndoChangesetMovementIds = /* @__PURE__ */ new Set();
-var lastUndoChangesetMcbIds = /* @__PURE__ */ new Set();
+var pendingUndoMovementIds = /* @__PURE__ */ new Set();
+var pendingUndoMcbIds = /* @__PURE__ */ new Set();
+var pendingUndoStepDeltas = [];
+var PENDING_UNDO_TTL_MS = 3e4;
+var pendingUndoExpiresAt = 0;
+function clearPendingUndoTracking() {
+	pendingUndoMovementIds.clear();
+	pendingUndoMcbIds.clear();
+	pendingUndoStepDeltas.length = 0;
+	pendingUndoExpiresAt = 0;
+}
+function pruneExpiredPendingUndoTracking(now = Date.now()) {
+	if (pendingUndoExpiresAt > 0 && now > pendingUndoExpiresAt) clearPendingUndoTracking();
+}
 var bridgePayloadSeq = 0;
 var nativeBackfillInFlight = false;
 var nativeBackfillCompletedBudget = "";
@@ -2214,11 +2272,21 @@ function getRecentMovesData() {
 				initial: activeUserInitial
 			};
 		} catch (e) {}
-		if (movementsList.length > 0) bridgeLog.debug("recent_moves_sample", {
-			raw: movementsList[0],
-			serialized: serializedMovements[0]
+		if (movementsList.length > 0) {
+			const sample = serializedMovements[0];
+			bridgeLog.debug("recent_moves_sample", {
+				movementCount: serializedMovements.length,
+				groupCount: serializedGroups.length,
+				hasId: Boolean(sample?.id || sample?.entityId),
+				hasAmount: typeof sample?.amount === "number",
+				hasFromMcb: Boolean(sample?.fromMonthlySubcategoryBudgetId),
+				hasToMcb: Boolean(sample?.toMonthlySubcategoryBudgetId)
+			});
+		}
+		bridgeLog.debug("recent_moves_member_summary", {
+			memberCount: Object.keys(memberMap).length,
+			hasActiveUser: Boolean(activeUserId)
 		});
-		bridgeLog.debug("recent_moves_member_map", memberMap);
 		return {
 			movements: serializedMovements,
 			groups: serializedGroups,
@@ -2598,6 +2666,7 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		isFullScheduledSnapshot
 	};
 	if (!hasSvelteListenerConnected) cachedPayloads.push(payload);
+	else if (source === "extension_fetch" || syncType === "backfill") dispatchSocPayload(payload, syncType === "backfill");
 	else postBudgetDataResponse(payload);
 	scheduleReconcileSummaryBroadcast(`catalog_${syncType}`);
 }
@@ -2618,11 +2687,11 @@ function getScheduledEntitiesFromEmber(emOverride) {
 		if (!Array.isArray(rawSchedTxs)) return null;
 		return {
 			scheduledTransactions: rawSchedTxs.map((e) => {
-				let base = e;
-				if (e && typeof e.toServerObject === "function") base = { ...e.toServerObject() };
-				else if (e && typeof e.toDatabaseObject === "function") base = { ...e.toDatabaseObject() };
-				else if (e && typeof e === "object") base = { ...e };
-				const snake = convertObjectKeysToSnakeCase(base);
+				let snake;
+				if (e && typeof e.toServerObject === "function") snake = normalizeServerObjectDates({ ...e.toServerObject() });
+				else if (e && typeof e.toDatabaseObject === "function") snake = convertObjectKeysToSnakeCase({ ...e.toDatabaseObject() });
+				else if (e && typeof e === "object") snake = convertObjectKeysToSnakeCase({ ...e });
+				else snake = convertObjectKeysToSnakeCase(e);
 				const id = getPropertyValue(e, "entityId") || getPropertyValue(e, "id") || snake.id || snake.entity_id;
 				const socEntry = id ? socDict[id] : null;
 				const date = extractDateStr(getPropertyValue(e, "date")) || extractDateStr(snake.date) || extractDateStr(socEntry?.date);
@@ -2659,11 +2728,11 @@ function getScheduledEntitiesFromEmber(emOverride) {
 				};
 			}),
 			scheduledSubtransactions: (Array.isArray(rawSchedSubTxs) ? rawSchedSubTxs : []).map((st) => {
-				let base = st;
-				if (st && typeof st.toServerObject === "function") base = { ...st.toServerObject() };
-				else if (st && typeof st.toDatabaseObject === "function") base = { ...st.toDatabaseObject() };
-				else if (st && typeof st === "object") base = { ...st };
-				const snake = convertObjectKeysToSnakeCase(base);
+				let snake;
+				if (st && typeof st.toServerObject === "function") snake = normalizeServerObjectDates({ ...st.toServerObject() });
+				else if (st && typeof st.toDatabaseObject === "function") snake = convertObjectKeysToSnakeCase({ ...st.toDatabaseObject() });
+				else if (st && typeof st === "object") snake = convertObjectKeysToSnakeCase({ ...st });
+				else snake = convertObjectKeysToSnakeCase(st);
 				const id = getPropertyValue(st, "entityId") || getPropertyValue(st, "id") || snake.id || snake.entity_id;
 				const amount = getPropertyValue(st, "amount") ?? snake.amount;
 				const memo = getPropertyValue(st, "memo") ?? snake.memo;
@@ -2742,8 +2811,22 @@ function scheduleSocReconciliation(delay = 100, reason = "backfill_xhr_completio
 		triggerSocReconciliation(reason);
 	}, delay);
 }
-function scrapeServerObjectCollections(em, includeTransactions = true) {
+function getActiveCutoffMonthPrefix(now = /* @__PURE__ */ new Date()) {
+	const minActiveDate = new Date(now.getFullYear(), now.getMonth() - 12, 1);
+	return `${minActiveDate.getFullYear()}-${String(minActiveDate.getMonth() + 1).padStart(2, "0")}`;
+}
+function extractMcbMonthPrefixFromId(rawId) {
+	if (typeof rawId !== "string" || !rawId) return "";
+	const firstSlash = rawId.indexOf("/");
+	if (firstSlash === -1) return "";
+	const prefix = rawId.slice(firstSlash + 1, firstSlash + 8);
+	return prefix.length === 7 ? prefix : "";
+}
+function scrapeServerObjectCollections(em, optionsOrIncludeTxs = true) {
 	try {
+		const opts = typeof optionsOrIncludeTxs === "boolean" ? { includeTransactions: optionsOrIncludeTxs } : optionsOrIncludeTxs;
+		const includeTransactions = opts.includeTransactions ?? true;
+		const mcbCutoffMonth = Boolean(opts.skipHistoricalMcbs) ? opts.activeCutoffMonth || getActiveCutoffMonthPrefix() : "";
 		const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
 		const mcbcColl = em.budgetCalcCollections?.map?.["monthlySubCategoryBudgetCalculationsCollection"];
 		const mbColl = em.budgetSourceCollections?.map?.["monthlyBudgetsCollection"];
@@ -2762,18 +2845,38 @@ function scrapeServerObjectCollections(em, includeTransactions = true) {
 			for (const [k, v] of Object.entries(overlay || {})) if (v !== void 0) merged[k] = v;
 			return merged;
 		};
-		const mergeSocAndLiveCollection = (coll, convertSnake = true) => {
-			const mergedDict = { ...coll?.serverObjectCollection?.collectionById?.dictionaryObj || {} };
-			const rawLive = Object.values(coll?.collectionByEntityId?.dictionaryObj || {});
+		const isHistoricalMcbId = (rawId, minCutoff) => {
+			if (!minCutoff) return false;
+			const prefix = extractMcbMonthPrefixFromId(rawId);
+			return prefix.length === 7 && prefix < minCutoff;
+		};
+		const mergeSocAndLiveCollection = (coll, convertSnake = true, minCutoff = "") => {
+			const socSource = coll?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			let mergedDict;
+			if (!minCutoff) mergedDict = { ...socSource };
+			else {
+				mergedDict = {};
+				for (const [dictKey, val] of Object.entries(socSource)) {
+					if (isHistoricalMcbId(dictKey || val?.id || val?.entity_id || val?.entityId, minCutoff)) continue;
+					mergedDict[dictKey] = val;
+				}
+			}
+			let rawLive = Object.values(coll?.collectionByEntityId?.dictionaryObj || {});
+			if (minCutoff && rawLive.length > 0) rawLive = rawLive.filter((item) => {
+				return !isHistoricalMcbId(item?.entityId || item?.id || item?.entity_id, minCutoff);
+			});
 			const liveItems = convertSnake ? convertObjectKeysToSnakeCase(serializeEntities(rawLive)) : rawLive.map((item) => item?.toServerObject ? item.toServerObject() : item);
 			for (const item of liveItems) {
 				const key = item?.id || item?.entity_id || item?.entityId;
-				if (key && typeof item === "object") mergedDict[key] = mergeDefinedFields(mergedDict[key], item);
+				if (key && typeof item === "object") {
+					if (minCutoff && isHistoricalMcbId(key, minCutoff)) continue;
+					mergedDict[key] = mergeDefinedFields(mergedDict[key], item);
+				}
 			}
 			return Object.values(mergedDict);
 		};
-		const mcbs = mergeSocAndLiveCollection(mcbColl, true);
-		const mcbcs = mergeSocAndLiveCollection(mcbcColl, true);
+		const mcbs = mergeSocAndLiveCollection(mcbColl, true, mcbCutoffMonth);
+		const mcbcs = mergeSocAndLiveCollection(mcbcColl, true, mcbCutoffMonth);
 		cacheBudgetedValues(mcbs);
 		const monthlyBudgets = mergeSocAndLiveCollection(mbColl, true);
 		const monthlyBudgetCalculations = mergeSocAndLiveCollection(mbcColl, true);
@@ -2784,8 +2887,8 @@ function scrapeServerObjectCollections(em, includeTransactions = true) {
 		const payees = mergeSocAndLiveCollection(payeeColl, false);
 		const accounts = mergeSocAndLiveCollection(accColl, false);
 		const liveSched = getScheduledEntitiesFromEmber(em);
-		const scheduledTransactions = liveSched?.scheduledTransactions || convertObjectKeysToSnakeCase(Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {}).map((st) => st.toServerObject ? st.toServerObject() : st));
-		const scheduledSubtransactions = liveSched?.scheduledSubtransactions || convertObjectKeysToSnakeCase(Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {}).map((sst) => sst.toServerObject ? sst.toServerObject() : sst));
+		const scheduledTransactions = liveSched?.scheduledTransactions || convertObjectKeysToSnakeCase(serializeEntities(Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {})));
+		const scheduledSubtransactions = liveSched?.scheduledSubtransactions || convertObjectKeysToSnakeCase(serializeEntities(Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {})));
 		const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
 		const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
 		const budgetVersionId = capturedBudgetVersionId || extractBudgetVersionFromPage();
@@ -2899,6 +3002,7 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 		subtransactions: subtransactions.slice(i, i + CHUNK_SIZE),
 		syncType: "delta"
 	});
+	const hasCategorySnapshot = Array.isArray(payload.masterCategories) && payload.masterCategories.length > 0 && Array.isArray(payload.subcategories) && payload.subcategories.length > 0;
 	if (chunks.length === 0) {
 		postBudgetDataResponse({
 			...payload,
@@ -2906,6 +3010,7 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 			mcbcs: activeMcbcs,
 			transactions: [],
 			subtransactions: [],
+			...hasCategorySnapshot ? { isCategorySnapshot: true } : {},
 			syncType: isBackfillSnapshot ? "backfill" : "delta"
 		});
 		return Math.round((performance.now() - postStart) * 10) / 10;
@@ -2923,9 +3028,11 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 		mcbcs: activeMcbcs,
 		transactions: [],
 		subtransactions: [],
+		...hasCategorySnapshot ? { isCategorySnapshot: true } : {},
 		syncType: "delta"
 	});
 	const phase1PostMs = Math.round((performance.now() - postStart) * 10) / 10;
+	const CHUNK_PACE_MS = 120;
 	let idx = 0;
 	const pumpNextChunk = () => {
 		if (idx >= chunks.length) return;
@@ -2934,11 +3041,11 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 		postBudgetDataResponse(chunks[idx]);
 		idx++;
 		if (idx < chunks.length) {
-			const t = setTimeout(pumpNextChunk, 0);
+			const t = setTimeout(pumpNextChunk, CHUNK_PACE_MS);
 			chunkDispatchTimers.push(t);
 		}
 	};
-	const firstTimer = setTimeout(pumpNextChunk, 0);
+	const firstTimer = setTimeout(pumpNextChunk, CHUNK_PACE_MS);
 	chunkDispatchTimers.push(firstTimer);
 	return phase1PostMs;
 }
@@ -2996,8 +3103,13 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		const wmSkipTxs = Boolean(clientBackfillWatermark && currentBudget && clientBackfillWatermark.budgetId === currentBudget && serverKnowledge > 0 && clientBackfillWatermark.serverKnowledge === serverKnowledge) && clientBackfillWatermark.txCount === txSocCount && clientBackfillWatermark.subTxCount === subTxSocCount;
 		const wmSkipHistMcbs = wmSkipTxs && clientBackfillWatermark.mcbCount === socCount;
 		const includeTransactions = !wmSkipTxs && (socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100);
+		const activeCutoffMonth = getActiveCutoffMonthPrefix();
 		const scrapeStart = performance.now();
-		const payload = scrapeServerObjectCollections(em, includeTransactions);
+		const payload = scrapeServerObjectCollections(em, {
+			includeTransactions,
+			skipHistoricalMcbs: wmSkipHistMcbs,
+			activeCutoffMonth
+		});
 		if (!payload) return;
 		const scrapeMs = performance.now() - scrapeStart;
 		const isBackfillSnapshot = reason === "backfill_xhr_completion" || reason === "backfill_fetch_completion" || socCount > liveMcbCount && socCount > 0 || Boolean(currentBudget) && nativeBackfillCompletedBudget === currentBudget;
@@ -3062,6 +3174,7 @@ function isAdvancedPlanViewActive() {
 }
 function clearNativeUndoState() {
 	isPerformingNativeUndo = false;
+	clearPendingUndoTracking();
 	if (nativeUndoTimer) {
 		clearTimeout(nativeUndoTimer);
 		nativeUndoTimer = null;
@@ -3137,7 +3250,8 @@ function handleFetchBudget(requestedBudgetId, backfillWatermark) {
 				bridgeLog.debug("fetch_budget_discard_cached_delta");
 				continue;
 			}
-			postBudgetDataResponse(payload);
+			if (payload.source === "extension_fetch" || payload.syncType === "backfill") dispatchSocPayload(payload, payload.syncType === "backfill");
+			else postBudgetDataResponse(payload);
 		}
 		cachedPayloads = [];
 	}
@@ -3182,8 +3296,7 @@ function resetBudgetPartitionBridgeState(nextBudgetId) {
 	cachedPayloads = [];
 	previousBudgetedValues.clear();
 	sessionEditedMcbs.clear();
-	lastUndoChangesetMovementIds.clear();
-	lastUndoChangesetMcbIds.clear();
+	clearPendingUndoTracking();
 	resetReconcileSummaryState();
 }
 async function triggerBackfill() {
@@ -3543,12 +3656,15 @@ function hookUndoRedoManager(urm) {
 				lastUndoRedoHadTxChange = false;
 				pendingUndoRedoScope = null;
 			}
+			const preUndoMcbBudgeted = /* @__PURE__ */ new Map();
+			let undoEm = null;
 			if (methodName === "undo") {
 				markNativeUndoStart();
 				isInsideUrmUndo = true;
-				lastUndoChangesetMovementIds.clear();
-				lastUndoChangesetMcbIds.clear();
+				pruneExpiredPendingUndoTracking();
+				pendingUndoExpiresAt = Date.now() + PENDING_UNDO_TTL_MS;
 				try {
+					undoEm = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager?.();
 					const stack = this?._undoStack;
 					const changes = (Array.isArray(stack) && stack.length > 0 ? stack[stack.length - 1] : null)?.changes;
 					pendingUndoRedoScope = extractChangesetScope(changes);
@@ -3558,8 +3674,15 @@ function hookUndoRedoManager(urm) {
 						const eId = getPropertyValue(entity, "entityId") || getPropertyValue(entity, "id") || (typeof ch?.entityId === "string" ? ch.entityId : "");
 						const eType = String(ch?.entityType || ch?.type || entity?.entityType || entity?.constructor?.name || "").toLowerCase();
 						if (typeof eId === "string" && eId) {
-							if (eType.includes("moneymovement") || eType.includes("money_movement")) lastUndoChangesetMovementIds.add(eId);
-							else if (eId.startsWith("mcb/")) lastUndoChangesetMcbIds.add(eId);
+							if (eType.includes("moneymovement") || eType.includes("money_movement")) pendingUndoMovementIds.add(eId);
+							else if (eId.startsWith("mcb/")) {
+								pendingUndoMcbIds.add(eId);
+								if (undoEm && !preUndoMcbBudgeted.has(eId)) {
+									const liveMcb = getRecordFromEm(undoEm, "monthlySubCategoryBudget", eId);
+									const preVal = liveMcb ? getPropertyValue(liveMcb, "budgeted") : void 0;
+									if (typeof preVal === "number") preUndoMcbBudgeted.set(eId, preVal);
+								}
+							}
 						}
 					}
 				} catch {}
@@ -3576,8 +3699,24 @@ function hookUndoRedoManager(urm) {
 				}
 				clearNativeUndoState();
 			}
+			const recordPostUndoStepDeltas = () => {
+				if (methodName !== "undo" || !undoEm || preUndoMcbBudgeted.size === 0) return;
+				try {
+					for (const [mcbId, preVal] of preUndoMcbBudgeted.entries()) {
+						const liveMcb = getRecordFromEm(undoEm, "monthlySubCategoryBudget", mcbId);
+						const postVal = liveMcb ? getPropertyValue(liveMcb, "budgeted") : void 0;
+						if (typeof postVal === "number" && postVal !== preVal) pendingUndoStepDeltas.push({
+							mcbId,
+							delta: postVal - preVal
+						});
+					}
+				} catch {}
+			};
 			const finalizeUndoRedo = (ok) => {
-				if (methodName === "undo") isInsideUrmUndo = false;
+				if (methodName === "undo") {
+					if (ok) recordPostUndoStepDeltas();
+					isInsideUrmUndo = false;
+				}
 				if (methodName === "redo") isInsideUrmRedo = false;
 				if (isUndoOrRedo) bridgeLog.metric("bridge.undo_redo_ms", performance.now() - opStart, {
 					action: methodName,
@@ -3899,28 +4038,33 @@ function handleApplyNativeBatchWrite(payload) {
 	if (items.length === 0) return;
 	tryHookUndoRedo();
 	try {
+		const isInitialBootWindow = Date.now() - pageSessionStartTime < 3e4;
 		const owner = getEmberOwner();
 		if (!owner) {
-			bridgeLog.error("bridge.owner_missing", void 0, { op: "native_batch_write" });
+			if (isInitialBootWindow) bridgeLog.warn("bridge.owner_not_ready", { op: "native_batch_write" });
+			else bridgeLog.error("bridge.owner_missing", void 0, { op: "native_batch_write" });
 			if (batchId) bridgePostMessage({
 				namespace: NAMESPACE,
 				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
 				payload: {
 					batchId,
-					error: "Ember owner not found"
+					error: "Ember owner not found",
+					retryable: true
 				}
 			});
 			return;
 		}
 		const budgetSvc = owner.lookup("service:budget");
 		if (!budgetSvc) {
-			bridgeLog.error("bridge.budget_service_missing", void 0, { op: "native_batch_write" });
+			if (isInitialBootWindow) bridgeLog.warn("bridge.budget_service_not_ready", { op: "native_batch_write" });
+			else bridgeLog.error("bridge.budget_service_missing", void 0, { op: "native_batch_write" });
 			if (batchId) bridgePostMessage({
 				namespace: NAMESPACE,
 				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
 				payload: {
 					batchId,
-					error: "Budget service not found"
+					error: "Budget service not found",
+					retryable: true
 				}
 			});
 			return;
@@ -3928,13 +4072,15 @@ function handleApplyNativeBatchWrite(payload) {
 		const bvm = budgetSvc.budgetViewModel;
 		const em = bvm?.getEntityManager();
 		if (!em) {
-			bridgeLog.error("bridge.entity_manager_missing", void 0, { op: "native_batch_write" });
+			if (isInitialBootWindow) bridgeLog.warn("bridge.entity_manager_not_ready", { op: "native_batch_write" });
+			else bridgeLog.error("bridge.entity_manager_missing", void 0, { op: "native_batch_write" });
 			if (batchId) bridgePostMessage({
 				namespace: NAMESPACE,
 				type: "APPLY_NATIVE_BATCH_WRITE_ERROR",
 				payload: {
 					batchId,
-					error: "EntityManager not found"
+					error: "EntityManager not found",
+					retryable: true
 				}
 			});
 			return;
@@ -4488,7 +4634,53 @@ function autoTombstoneMoneyMovements(reqData) {
 		const existingMovements = reqData.changed_entities.be_money_movements || [];
 		const queuedMovementIds = new Set(existingMovements.map((m) => m?.id).filter((id) => Boolean(id)));
 		const now = Date.now();
+		pruneExpiredPendingUndoTracking(now);
 		const MAX_UNDO_RECENCY_MS = 12e4;
+		const movementFields = [
+			"id",
+			"entityId",
+			"isTombstone",
+			"toMonthlySubcategoryBudgetId",
+			"fromMonthlySubcategoryBudgetId",
+			"moneyMovementGroupId",
+			"entitiesMoneyMovementGroupId",
+			"amount",
+			"performedByUserId",
+			"note",
+			"source",
+			"moveStartedAt",
+			"moveAcceptedAt"
+		];
+		const queueMovementTombstone = (movement) => {
+			const serialized = serializeEmberModel(movement, movementFields);
+			const snakeObj = {
+				id: serialized.id || serialized.entityId,
+				is_tombstone: true,
+				to_entities_monthly_subcategory_budget_id: serialized.toMonthlySubcategoryBudgetId,
+				from_entities_monthly_subcategory_budget_id: serialized.fromMonthlySubcategoryBudgetId,
+				entities_money_movement_group_id: serialized.moneyMovementGroupId ?? serialized.entitiesMoneyMovementGroupId ?? null,
+				amount: serialized.amount,
+				performed_by_user_id: serialized.performedByUserId,
+				note: serialized.note,
+				source: serialized.source,
+				move_started_at: serialized.moveStartedAt,
+				move_accepted_at: serialized.moveAcceptedAt
+			};
+			if (snakeObj.id && !queuedMovementIds.has(snakeObj.id)) {
+				queuedMovementIds.add(snakeObj.id);
+				movementsToTombstone.push(snakeObj);
+				bridgeLog.debug("auto_tombstone_movement");
+			}
+		};
+		if (pendingUndoMovementIds.size > 0) for (const m of activeMovements) {
+			const mId = getPropertyValue(m, "entityId") || getPropertyValue(m, "id");
+			if (typeof mId === "string" && pendingUndoMovementIds.has(mId)) queueMovementTombstone(m);
+		}
+		const getMoveTime = (m) => {
+			const moveStartedAtStr = getPropertyValue(m, "moveStartedAt") || getPropertyValue(m, "move_started_at");
+			return moveStartedAtStr ? new Date(moveStartedAtStr).getTime() : 0;
+		};
+		const sortNewestFirst = (a, b) => getMoveTime(b) - getMoveTime(a);
 		for (const mcb of mcbs) {
 			const mcbId = mcb.id;
 			const budgetedNew = mcb.budgeted;
@@ -4498,77 +4690,40 @@ function autoTombstoneMoneyMovements(reqData) {
 			const budgetedCurrent = getPropertyValue(currentMcb, "budgeted") || 0;
 			const delta = budgetedNew - (previousBudgetedValues.has(mcbId) ? previousBudgetedValues.get(mcbId) : budgetedCurrent);
 			previousBudgetedValues.set(mcbId, budgetedNew);
-			if (delta === 0) continue;
-			const targetAmount = Math.abs(delta);
-			const matchesEndpointAndAmount = (m) => {
-				if ((getPropertyValue(m, "amount") || 0) !== targetAmount) return false;
-				if (delta < 0) return (getPropertyValue(m, "toMonthlySubcategoryBudgetId") || getPropertyValue(m, "to_entities_monthly_subcategory_budget_id")) === mcbId;
-				else return (getPropertyValue(m, "fromMonthlySubcategoryBudgetId") || getPropertyValue(m, "from_entities_monthly_subcategory_budget_id")) === mcbId;
-			};
-			const getMoveTime = (m) => {
-				const moveStartedAtStr = getPropertyValue(m, "moveStartedAt") || getPropertyValue(m, "move_started_at");
-				return moveStartedAtStr ? new Date(moveStartedAtStr).getTime() : 0;
-			};
-			const sortNewestFirst = (a, b) => getMoveTime(b) - getMoveTime(a);
-			let matchingMovement = lastUndoChangesetMovementIds.size > 0 ? activeMovements.filter((m) => {
-				const mId = getPropertyValue(m, "entityId") || getPropertyValue(m, "id");
-				return typeof mId === "string" && lastUndoChangesetMovementIds.has(mId) && matchesEndpointAndAmount(m);
-			}).sort(sortNewestFirst)[0] : void 0;
-			if (!matchingMovement) matchingMovement = activeMovements.filter((m) => {
-				if (!matchesEndpointAndAmount(m)) return false;
-				const moveTime = getMoveTime(m);
-				return moveTime > 0 && now - moveTime <= MAX_UNDO_RECENCY_MS && now - moveTime >= -5e3;
-			}).sort(sortNewestFirst)[0];
-			if (!matchingMovement && (sessionEditedMcbs.has(mcbId) || lastUndoChangesetMcbIds.has(mcbId))) matchingMovement = activeMovements.filter((m) => {
-				if (!matchesEndpointAndAmount(m)) return false;
-				const moveTime = getMoveTime(m);
-				if (!moveTime || moveTime < pageSessionStartTime - 5e3 || now - moveTime < -5e3) return false;
-				if (capturedActiveUserId) {
-					const performedBy = getPropertyValue(m, "performedByUserId");
-					if (performedBy && performedBy !== capturedActiveUserId) return false;
-				}
-				return true;
-			}).sort(sortNewestFirst)[0];
-			if (matchingMovement) {
-				const serialized = serializeEmberModel(matchingMovement, [
-					"id",
-					"entityId",
-					"isTombstone",
-					"toMonthlySubcategoryBudgetId",
-					"fromMonthlySubcategoryBudgetId",
-					"moneyMovementGroupId",
-					"entitiesMoneyMovementGroupId",
-					"amount",
-					"performedByUserId",
-					"note",
-					"source",
-					"moveStartedAt",
-					"moveAcceptedAt"
-				]);
-				const snakeObj = {
-					id: serialized.id || serialized.entityId,
-					is_tombstone: true,
-					to_entities_monthly_subcategory_budget_id: serialized.toMonthlySubcategoryBudgetId,
-					from_entities_monthly_subcategory_budget_id: serialized.fromMonthlySubcategoryBudgetId,
-					entities_money_movement_group_id: serialized.moneyMovementGroupId ?? serialized.entitiesMoneyMovementGroupId ?? null,
-					amount: serialized.amount,
-					performed_by_user_id: serialized.performedByUserId,
-					note: serialized.note,
-					source: serialized.source,
-					move_started_at: serialized.moveStartedAt,
-					move_accepted_at: serialized.moveAcceptedAt
+			const stepDeltasForMcb = pendingUndoStepDeltas.filter((s) => s.mcbId === mcbId && s.delta !== 0).map((s) => s.delta);
+			const candidateDeltas = stepDeltasForMcb.length > 0 ? stepDeltasForMcb : delta !== 0 ? [delta] : [];
+			if (candidateDeltas.length === 0) continue;
+			for (const candDelta of candidateDeltas) {
+				const targetAmount = Math.abs(candDelta);
+				const matchesEndpointAndAmount = (m) => {
+					const mId = getPropertyValue(m, "entityId") || getPropertyValue(m, "id");
+					if (typeof mId === "string" && queuedMovementIds.has(mId)) return false;
+					if ((getPropertyValue(m, "amount") || 0) !== targetAmount) return false;
+					if (candDelta < 0) return (getPropertyValue(m, "toMonthlySubcategoryBudgetId") || getPropertyValue(m, "to_entities_monthly_subcategory_budget_id")) === mcbId;
+					else return (getPropertyValue(m, "fromMonthlySubcategoryBudgetId") || getPropertyValue(m, "from_entities_monthly_subcategory_budget_id")) === mcbId;
 				};
-				if (snakeObj.id && !queuedMovementIds.has(snakeObj.id)) {
-					queuedMovementIds.add(snakeObj.id);
-					movementsToTombstone.push(snakeObj);
-					bridgeLog.debug("auto_tombstone_movement");
-				}
+				let matchingMovement = activeMovements.filter((m) => {
+					if (!matchesEndpointAndAmount(m)) return false;
+					const moveTime = getMoveTime(m);
+					return moveTime > 0 && now - moveTime <= MAX_UNDO_RECENCY_MS && now - moveTime >= -5e3;
+				}).sort(sortNewestFirst)[0];
+				if (!matchingMovement && (sessionEditedMcbs.has(mcbId) || pendingUndoMcbIds.has(mcbId))) matchingMovement = activeMovements.filter((m) => {
+					if (!matchesEndpointAndAmount(m)) return false;
+					const moveTime = getMoveTime(m);
+					if (!moveTime || moveTime < pageSessionStartTime - 5e3 || now - moveTime < -5e3) return false;
+					if (capturedActiveUserId) {
+						const performedBy = getPropertyValue(m, "performedByUserId");
+						if (performedBy && performedBy !== capturedActiveUserId) return false;
+					}
+					return true;
+				}).sort(sortNewestFirst)[0];
+				if (matchingMovement) queueMovementTombstone(matchingMovement);
 			}
 		}
+		clearNativeUndoState();
 		if (movementsToTombstone.length > 0) {
 			if (!reqData.changed_entities.be_money_movements) reqData.changed_entities.be_money_movements = [];
 			reqData.changed_entities.be_money_movements.push(...movementsToTombstone);
-			clearNativeUndoState();
 			return true;
 		}
 	} catch (e) {
@@ -4578,6 +4733,7 @@ function autoTombstoneMoneyMovements(reqData) {
 }
 var ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
 	"PING",
+	"PING_BRIDGE",
 	"ACTIVATED",
 	"FETCH_BUDGET",
 	"BUDGET_SWITCH_STARTING",
@@ -4603,7 +4759,7 @@ window.addEventListener("message", (event) => {
 		if (payload && typeof payload === "object" && typeof payload.enabled === "boolean") setBridgeDebugLogging(payload.enabled);
 		return;
 	}
-	if (type === "PING") bridgePostMessage({
+	if (type === "PING" || type === "PING_BRIDGE") bridgePostMessage({
 		namespace: NAMESPACE,
 		type: "PAGE_SCRIPT_READY"
 	});

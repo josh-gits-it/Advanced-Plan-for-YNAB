@@ -7445,13 +7445,6 @@ var ReconcileStore = class {
 	set reconciledIds(value) {
 		set(this.#reconciledIds, value, true);
 	}
-	#skippedIds = /* @__PURE__ */ state(proxy([]));
-	get skippedIds() {
-		return get(this.#skippedIds);
-	}
-	set skippedIds(value) {
-		set(this.#skippedIds, value, true);
-	}
 	#pauseReason = /* @__PURE__ */ state("");
 	get pauseReason() {
 		return get(this.#pauseReason);
@@ -7638,7 +7631,6 @@ var ReconcileStore = class {
 		this.queue = validQueue;
 		this.currentIndex = 0;
 		this.reconciledIds = [];
-		this.skippedIds = [];
 		this.pauseReason = "";
 		this.completionSummary = null;
 		log$6.debug("reconcile.walkthrough_started", { count: validQueue.length });
@@ -7651,7 +7643,6 @@ var ReconcileStore = class {
 		this.queue = [];
 		this.currentIndex = 0;
 		this.reconciledIds = [];
-		this.skippedIds = [];
 		this.pauseReason = "";
 		this.completionSummary = null;
 		this.baseline = null;
@@ -7660,8 +7651,6 @@ var ReconcileStore = class {
 		this.stopWalkthrough();
 	}
 	skipCurrent() {
-		const id = this.currentAccountId;
-		if (id && !this.skippedIds.includes(id)) this.skippedIds = [...this.skippedIds, id];
 		this.enterStep(this.currentIndex + 1);
 	}
 	goPrevious() {
@@ -7743,6 +7732,7 @@ var ReconcileStore = class {
 		}
 		const accountId = this.queue[index];
 		const acc = this.accountsById[accountId];
+		const alreadyReconciledInSession = this.reconciledIds.includes(accountId);
 		this.currentIndex = index;
 		this.walkthroughStatus = "navigating";
 		this.pauseReason = "";
@@ -7776,6 +7766,12 @@ var ReconcileStore = class {
 				}
 				if (this.navTimer) clearInterval(this.navTimer);
 				this.navTimer = null;
+				if (alreadyReconciledInSession) {
+					this.walkthroughStatus = "paused";
+					this.pauseReason = "Already reconciled in this session — review or click Reconcile / Skip";
+					this.startReconcileModalWatcher(gen);
+					return;
+				}
 				const clickWhenSettled = () => {
 					if (gen !== this.stepGeneration || this.walkthroughStatus !== "navigating") return;
 					const freshBtn = document.querySelector("button.accounts-header-reconcile") || reconcileBtn;
@@ -7854,7 +7850,7 @@ var ReconcileStore = class {
 		if (this.walkthroughStatus !== "awaiting_reconcile" && this.walkthroughStatus !== "paused") return false;
 		const acc = this.accountsById[this.baseline.accountId];
 		if (!acc) return false;
-		if (!(acc.clearedUnreconciledCount === 0 || acc.lastReconciledAt !== null && acc.lastReconciledAt !== this.baseline.lastReconciledAt || this.isCelebrationModalVisible())) return false;
+		if (!(this.baseline.clearedCount > 0 && acc.clearedUnreconciledCount === 0 || acc.lastReconciledAt !== null && acc.lastReconciledAt !== this.baseline.lastReconciledAt || this.isCelebrationModalVisible())) return false;
 		this.clearStepWatchers();
 		if (!this.reconciledIds.includes(this.baseline.accountId)) this.reconciledIds = [...this.reconciledIds, this.baseline.accountId];
 		this.dismissNativeReconcileModal();
@@ -8574,6 +8570,12 @@ function ReconcileOverlayHost($$anchor, $$props) {
 		return false;
 	}
 	user_effect(() => {
+		if (!reconcileStore.checklistOpen) return;
+		tick().then(() => {
+			if (reconcileStore.checklistOpen) get(popoverEl)?.focus();
+		});
+	});
+	user_effect(() => {
 		if (!reconcileStore.checklistOpen || typeof window === "undefined") return;
 		let listenerAttached = false;
 		const handleOutsidePointerDown = (e) => {
@@ -8781,7 +8783,15 @@ function ReconcileOverlayHost($$anchor, $$props) {
 			});
 			delegated("pointerdown", div, (e) => e.stopPropagation());
 			delegated("mousedown", div, (e) => e.stopPropagation());
-			delegated("keydown", div, (e) => e.stopPropagation());
+			delegated("keydown", div, (e) => {
+				if (e.key === "Escape") {
+					e.preventDefault();
+					e.stopPropagation();
+					reconcileStore.closeChecklist();
+					return;
+				}
+				e.stopPropagation();
+			});
 			delegated("click", button, () => reconcileStore.closeChecklist());
 			delegated("click", button_1, selectAll);
 			delegated("click", button_2, selectNone);
@@ -13384,165 +13394,6 @@ function parseTargetAmount(val) {
 	const mathVal = evaluateMathExpression(sanitized);
 	return mathVal !== null && !isNaN(mathVal) ? mathVal : 0;
 }
-function generateCategorySimulatedTransactions(categoryName, monthStr, absVal) {
-	const txList = [];
-	const [year, month] = monthStr.split("-");
-	const dayString = (day) => `${year}-${month}-${String(day).padStart(2, "0")}`;
-	const catLower = categoryName.toLowerCase();
-	let payees = [
-		"General Retailer",
-		"Online Merchant",
-		"Corner Store"
-	];
-	let memos = [
-		"Regular expense",
-		"Monthly charge",
-		"Uncategorized"
-	];
-	if (catLower.includes("groceries")) {
-		payees = [
-			"Whole Foods Market",
-			"Kroger Supermarket",
-			"Trader Joe's",
-			"Local Farmers Market"
-		];
-		memos = [
-			"Weekly grocery haul",
-			"Stocking pantry",
-			"Fresh produce",
-			"Snacks & organic vegetables"
-		];
-	} else if (catLower.includes("electric") || catLower.includes("power") || catLower.includes("utility")) {
-		payees = ["Metropolitan Electric Utility"];
-		memos = ["Grid usage & service charge"];
-	} else if (catLower.includes("water") || catLower.includes("sewer")) {
-		payees = ["Municipal Water District"];
-		memos = ["Water consumption billing"];
-	} else if (catLower.includes("rent") || catLower.includes("mortgage")) {
-		payees = ["Apex Property Holdings"];
-		memos = ["Residential lease payment"];
-	} else if (catLower.includes("internet") || catLower.includes("cable") || catLower.includes("phone")) {
-		payees = ["Gigabit Fiber Broadband", "Apex Wireless"];
-		memos = ["High-speed internet bill", "Unlimited cell plan service"];
-	} else if (catLower.includes("auto") || catLower.includes("gas") || catLower.includes("fuel")) {
-		payees = [
-			"Shell Fueling Station",
-			"ExxonMobil Store",
-			"Chevron Gas"
-		];
-		memos = [
-			"Fuel fill-up",
-			"Premium unleaded auto fuel",
-			"Highway toll recharge"
-		];
-	} else if (catLower.includes("dining") || catLower.includes("restaurants") || catLower.includes("food")) {
-		payees = [
-			"The Daily Grind Cafe",
-			"Bella Italia Ristorante",
-			"Tokyo Sushi Express",
-			"UberEats Delivery"
-		];
-		memos = [
-			"Morning espresso & bagel",
-			"Dinner with client",
-			"Sushi bento box lunch",
-			"Weekend delivery order"
-		];
-	} else if (catLower.includes("medical") || catLower.includes("health") || catLower.includes("doctor")) {
-		payees = [
-			"Walgreens Pharmacy",
-			"Community Health Clinic",
-			"Downtown Dental Care"
-		];
-		memos = [
-			"Prescription refill",
-			"Annual physical exam co-pay",
-			"Routine dental cleaning"
-		];
-	} else if (catLower.includes("subs") || catLower.includes("software") || catLower.includes("netflix") || catLower.includes("spotify")) {
-		payees = [
-			"Netflix Inc.",
-			"Spotify Premium",
-			"GitHub Premium",
-			"Google One Cloud"
-		];
-		memos = [
-			"4K Family streaming service",
-			"Unlimited audio music plan",
-			"Developer premium organization seat",
-			"1TB cloud storage flat rate"
-		];
-	}
-	const numTransactions = absVal > 150 ? Math.floor(Math.random() * 2) + 2 : 1;
-	let remaining = absVal;
-	for (let i = 0; i < numTransactions; i++) {
-		const date = dayString(Math.floor(Math.random() * 20) + 5);
-		const payee = payees[i % payees.length];
-		const memo = memos[Math.floor(Math.random() * memos.length)];
-		let amount;
-		if (i === numTransactions - 1) amount = remaining;
-		else {
-			amount = parseFloat((remaining * (.25 + Math.random() * .4)).toFixed(2));
-			remaining = parseFloat((remaining - amount).toFixed(2));
-		}
-		txList.push({
-			date,
-			payee,
-			memo,
-			amount
-		});
-	}
-	return txList;
-}
-function generateSimulatedTransactions(_id, name, monthStr, activityVal, isGroup = false, groupCats = []) {
-	const txList = [];
-	const absVal = Math.abs(activityVal);
-	if (isGroup) {
-		if (groupCats.length > 0) {
-			let remainingVal = absVal;
-			const activeCats = groupCats.filter(() => Math.random() > .3 || groupCats.length === 1);
-			const targetCats = activeCats.length > 0 ? activeCats : [groupCats[0]];
-			targetCats.forEach((cat, index) => {
-				let catVal;
-				if (index === targetCats.length - 1) catVal = remainingVal;
-				else {
-					catVal = parseFloat((remainingVal * (.2 + Math.random() * .5)).toFixed(2));
-					remainingVal = parseFloat((remainingVal - catVal).toFixed(2));
-				}
-				if (catVal > 0) generateCategorySimulatedTransactions(cat.name, monthStr, catVal).forEach((tx) => {
-					txList.push({
-						date: tx.date,
-						payee: `[${cat.name}] ${tx.payee}`,
-						memo: tx.memo,
-						amount: tx.amount
-					});
-				});
-			});
-		}
-	} else generateCategorySimulatedTransactions(name, monthStr, absVal).forEach((tx) => {
-		txList.push({
-			date: tx.date,
-			payee: tx.payee,
-			memo: tx.memo,
-			amount: tx.amount
-		});
-	});
-	const mockAccounts = [
-		"Citi Custom Cash",
-		"Citi CostCo Visa Card",
-		"Citi Double Cash Card",
-		"Cash",
-		"Walmart OnePlus Card"
-	];
-	const finalSign = activityVal < 0 ? -1 : 1;
-	return txList.map((tx, idx) => ({
-		...tx,
-		id: `mock-tx-${idx}`,
-		accountId: `mock-acc-${idx % mockAccounts.length}`,
-		accountName: mockAccounts[idx % mockAccounts.length],
-		amount: Math.abs(tx.amount) * finalSign
-	})).sort((a, b) => b.date.localeCompare(a.date));
-}
 function getOrdinal(day) {
 	const s = [
 		"th",
@@ -14031,6 +13882,11 @@ var log$4 = createLogger("emberSync");
 var NAMESPACE$1 = "YNAB_EXT_DELTA_SYNC";
 var RECENT_EDIT_TTL_MS = 6e3;
 var EMPTY_READONLY_SET = /* @__PURE__ */ new Set();
+var EMPTY_READONLY_NUMBER_MAP = /* @__PURE__ */ new Map();
+var STRICT_UUID_RE$1 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function isValidBudgetUuid(val) {
+	return typeof val === "string" && STRICT_UUID_RE$1.test(val.trim());
+}
 var SYSTEM_MASTER_CATEGORY_INTERNAL_NAMES = new Set([
 	"MasterCategory/__Internal__",
 	"MasterCategory/__Hidden__",
@@ -14078,7 +13934,13 @@ var EmberSyncManager = class {
 	ingestChain = Promise.resolve();
 	maxDeviceKnowledgeByBudget = /* @__PURE__ */ new Map();
 	excludedSystemCatIdsByBudget = /* @__PURE__ */ new Map();
+	internalSystemCatIdsByBudget = /* @__PURE__ */ new Map();
 	excludedSystemCatIdsVersion = 0;
+	tombstonedCatIdsByBudget = /* @__PURE__ */ new Map();
+	untrackedBudgetedByBudget = /* @__PURE__ */ new Map();
+	untrackedBudgetedVersion = 0;
+	bridgeReady = false;
+	bridgeReadyWaiters = /* @__PURE__ */ new Set();
 	backfillWatermarkByBudget = /* @__PURE__ */ new Map();
 	backfillWatermarkVersion = 0;
 	lastSavedSessionSig = "";
@@ -14086,13 +13948,66 @@ var EmberSyncManager = class {
 	payeesVersion = 0;
 	startedWithExtensionRuntime = typeof chrome !== "undefined" && Boolean(chrome.runtime?.id);
 	boundCheckExtensionContext = null;
+	get isBridgeReady() {
+		return this.bridgeReady;
+	}
+	markBridgeReady() {
+		const wasReady = this.bridgeReady;
+		this.bridgeReady = true;
+		if (this.bridgeReadyWaiters.size > 0) {
+			for (const waiter of Array.from(this.bridgeReadyWaiters)) waiter(true);
+			this.bridgeReadyWaiters.clear();
+		}
+		if (!wasReady) this.onBridgeReady?.();
+	}
+	waitForBridgeReady(timeoutMs = 5e3) {
+		if (this.bridgeReady) return Promise.resolve(true);
+		if (typeof window !== "undefined" && window.location?.origin) window.postMessage({
+			namespace: NAMESPACE$1,
+			type: "PING_BRIDGE"
+		}, window.location.origin);
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (ready) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				this.bridgeReadyWaiters.delete(finish);
+				resolve(ready);
+			};
+			const timer = setTimeout(() => finish(this.bridgeReady), timeoutMs);
+			this.bridgeReadyWaiters.add(finish);
+		});
+	}
 	getExcludedSystemCategoryIds(budgetId) {
 		const bId = budgetId || this._activeBudgetId || "";
 		return bId && this.excludedSystemCatIdsByBudget.get(bId) || EMPTY_READONLY_SET;
 	}
+	getInternalSystemCategoryIds(budgetId) {
+		const bId = budgetId || this._activeBudgetId || "";
+		return bId && this.internalSystemCatIdsByBudget.get(bId) || EMPTY_READONLY_SET;
+	}
+	getExcludedBudgetedEntries(budgetId) {
+		const bId = budgetId || this._activeBudgetId || "";
+		return bId && this.untrackedBudgetedByBudget.get(bId) || EMPTY_READONLY_NUMBER_MAP;
+	}
 	hasExcludedSystemCategoryIds(budgetId) {
 		const bId = budgetId || this._activeBudgetId || "";
 		return Boolean(bId && this.excludedSystemCatIdsByBudget.has(bId));
+	}
+	getExcludedBudgetedTotals(budgetId) {
+		const bId = budgetId || this._activeBudgetId || "";
+		const untrackedMap = bId ? this.untrackedBudgetedByBudget.get(bId) : void 0;
+		if (!untrackedMap || untrackedMap.size === 0) return {};
+		const totals = {};
+		for (const [key, val] of untrackedMap.entries()) {
+			if (!Number.isFinite(val) || Math.abs(val) <= .005) continue;
+			const sep = key.lastIndexOf("_");
+			if (sep <= 0) continue;
+			const month = key.slice(sep + 1);
+			totals[month] = roundToCent((totals[month] || 0) + val);
+		}
+		return totals;
 	}
 	getBackfillWatermark(budgetId) {
 		const bId = budgetId || this._activeBudgetId || "";
@@ -14123,6 +14038,7 @@ var EmberSyncManager = class {
 	}
 	onStatusChange;
 	onBatchAcknowledged;
+	onBridgeReady;
 	onBudgetSwitched;
 	onQueueChanged;
 	recentlyEditedBudgets = new SvelteMap();
@@ -14210,7 +14126,7 @@ var EmberSyncManager = class {
 		if (typeof window === "undefined") return "";
 		try {
 			const match = window.location.pathname.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i);
-			if (match && /^[0-9a-f-]{36}$/i.test(match[1])) return match[1].trim();
+			if (match && STRICT_UUID_RE$1.test(match[1])) return match[1].trim();
 		} catch {}
 		return "";
 	}
@@ -14239,7 +14155,7 @@ var EmberSyncManager = class {
 	*/
 	async switchActiveBudget(budgetId, options = {}) {
 		const targetId = typeof budgetId === "string" ? budgetId.trim() : "";
-		if (!targetId) return false;
+		if (!isValidBudgetUuid(targetId)) return false;
 		if (this.activeSwitchPromise?.budgetId === targetId) return this.activeSwitchPromise.promise;
 		if (this._activeBudgetId === targetId) return false;
 		const { requestFreshData = true, setLoadingStatus = true } = options;
@@ -14257,6 +14173,9 @@ var EmberSyncManager = class {
 		this.recentlyEditedBudgets.clear();
 		this.maxDeviceKnowledgeByBudget.delete(targetId);
 		this.excludedSystemCatIdsByBudget.delete(targetId);
+		this.internalSystemCatIdsByBudget.delete(targetId);
+		this.tombstonedCatIdsByBudget.delete(targetId);
+		this.untrackedBudgetedByBudget.delete(targetId);
 		this.backfillWatermarkByBudget.delete(targetId);
 		this.backfillWatermarkVersion++;
 		this.pendingOrphanPruneBudgetId = targetId;
@@ -14322,9 +14241,10 @@ var EmberSyncManager = class {
 		set(this.#isInitialBackfillComplete, value, true);
 	}
 	saveSessionState(budgetId) {
-		const bId = budgetId || this.activeBudgetId || this.extractBudgetIdFromUrl();
+		const rawId = budgetId || this.activeBudgetId || this.extractBudgetIdFromUrl();
+		const bId = isValidBudgetUuid(rawId) ? rawId.trim() : "";
 		if (!bId) return;
-		const sig = `${bId}|${this.accountsVersion}|${this.payeesVersion}|${this.excludedSystemCatIdsVersion}|${this.backfillWatermarkVersion}|${this.hasIngestedRealData ? 1 : 0}|${this.isInitialBackfillComplete ? 1 : 0}`;
+		const sig = `${bId}|${this.accountsVersion}|${this.payeesVersion}|${this.excludedSystemCatIdsVersion}|${this.untrackedBudgetedVersion}|${this.backfillWatermarkVersion}|${this.hasIngestedRealData ? 1 : 0}|${this.isInitialBackfillComplete ? 1 : 0}`;
 		if (this.lastSavedSessionSig === sig) return;
 		this.lastSavedSessionSig = sig;
 		const accountsKey = `ynab_accounts_${bId}`;
@@ -14333,8 +14253,10 @@ var EmberSyncManager = class {
 		const backfillKey = `ynab_initial_backfill_complete_${bId}`;
 		const ingestedKey = `ynab_has_ingested_real_data_${bId}`;
 		const excludedCatsKey = `ynab_excluded_system_cats_${bId}`;
+		const untrackedBudgetedKey = `ynab_untracked_budgeted_${bId}`;
 		const watermarkKey = `ynab_backfill_watermark_${bId}`;
 		const excludedCatsArr = this.excludedSystemCatIdsByBudget.has(bId) ? Array.from(this.excludedSystemCatIdsByBudget.get(bId)) : null;
+		const untrackedBudgetedObj = this.untrackedBudgetedByBudget.has(bId) ? Object.fromEntries(this.untrackedBudgetedByBudget.get(bId)) : null;
 		const watermark = this.backfillWatermarkByBudget.get(bId) ?? null;
 		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) if (this.checkExtensionContext()) {} else try {
 			const storagePayload = {
@@ -14347,6 +14269,7 @@ var EmberSyncManager = class {
 				ynab_last_visited_budget_id: bId
 			};
 			if (excludedCatsArr !== null) storagePayload[excludedCatsKey] = excludedCatsArr;
+			if (untrackedBudgetedObj !== null) storagePayload[untrackedBudgetedKey] = untrackedBudgetedObj;
 			const maybePromise = chrome.storage.local.set(storagePayload);
 			if (maybePromise && typeof maybePromise.catch === "function") maybePromise.catch((err) => {
 				if (this.isContextInvalidatedError(err)) this.extensionUpdateRequired = true;
@@ -14363,6 +14286,7 @@ var EmberSyncManager = class {
 			localStorage.setItem(backfillKey, String(this.isInitialBackfillComplete));
 			localStorage.setItem(ingestedKey, String(this.hasIngestedRealData));
 			if (excludedCatsArr !== null) localStorage.setItem(excludedCatsKey, JSON.stringify(excludedCatsArr));
+			if (untrackedBudgetedObj !== null) localStorage.setItem(untrackedBudgetedKey, JSON.stringify(untrackedBudgetedObj));
 			if (watermark) localStorage.setItem(watermarkKey, JSON.stringify(watermark));
 			else localStorage.removeItem(watermarkKey);
 			localStorage.setItem("ynab_last_visited_budget_id", bId);
@@ -14385,17 +14309,20 @@ var EmberSyncManager = class {
 		return null;
 	}
 	loadSessionState(targetBudgetId) {
+		const validTargetId = isValidBudgetUuid(targetBudgetId) ? targetBudgetId.trim() : "";
 		const urlBudgetId = this.extractBudgetIdFromUrl();
-		const bId = targetBudgetId || urlBudgetId || this._activeBudgetId;
-		if (bId && this._activeBudgetId !== bId) this._activeBudgetId = bId;
+		const bId = validTargetId || urlBudgetId || this._activeBudgetId;
+		if (bId && isValidBudgetUuid(bId) && this._activeBudgetId !== bId) this._activeBudgetId = bId;
 		this.initPromise = (async () => {
-			const currentId = targetBudgetId || this._activeBudgetId || bId;
+			const rawCurrentId = validTargetId || this._activeBudgetId || bId;
+			const currentId = isValidBudgetUuid(rawCurrentId) ? rawCurrentId : "";
 			const accountsKey = currentId ? `ynab_accounts_${currentId}` : "ynab_accounts";
 			const accountMetaKey = currentId ? `ynab_account_meta_${currentId}` : "ynab_account_meta";
 			const payeesKey = currentId ? `ynab_payees_${currentId}` : "ynab_payees";
 			const backfillKey = currentId ? `ynab_initial_backfill_complete_${currentId}` : "ynab_initial_backfill_complete";
 			const ingestedKey = currentId ? `ynab_has_ingested_real_data_${currentId}` : "ynab_has_ingested_real_data";
 			const excludedCatsKey = currentId ? `ynab_excluded_system_cats_${currentId}` : "";
+			const untrackedBudgetedKey = currentId ? `ynab_untracked_budgeted_${currentId}` : "";
 			const watermarkKey = currentId ? `ynab_backfill_watermark_${currentId}` : "";
 			let loadedFromChromeStorage = false;
 			if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local && !this.checkExtensionContext()) try {
@@ -14413,10 +14340,11 @@ var EmberSyncManager = class {
 					"ynab_last_visited_budget_id"
 				];
 				if (excludedCatsKey) keysToGet.push(excludedCatsKey);
+				if (untrackedBudgetedKey) keysToGet.push(untrackedBudgetedKey);
 				if (watermarkKey) keysToGet.push(watermarkKey);
 				const data = await chrome.storage.local.get(keysToGet);
 				if (currentId && this._activeBudgetId && this._activeBudgetId !== currentId) return;
-				if (!this._activeBudgetId && data.ynab_last_visited_budget_id) this._activeBudgetId = data.ynab_last_visited_budget_id;
+				if (!this._activeBudgetId && isValidBudgetUuid(data.ynab_last_visited_budget_id)) this._activeBudgetId = data.ynab_last_visited_budget_id.trim();
 				this.accounts = currentId ? data[accountsKey] || {} : data[accountsKey] || data.ynab_accounts || {};
 				this.accountMeta = currentId ? data[accountMetaKey] || {} : data[accountMetaKey] || data.ynab_account_meta || {};
 				this.payees = currentId ? data[payeesKey] || {} : data[payeesKey] || data.ynab_payees || {};
@@ -14425,6 +14353,12 @@ var EmberSyncManager = class {
 				if (currentId && excludedCatsKey && Array.isArray(data[excludedCatsKey])) {
 					this.excludedSystemCatIdsByBudget.set(currentId, new Set(data[excludedCatsKey].filter((id) => typeof id === "string" && id.length > 0)));
 					this.excludedSystemCatIdsVersion++;
+				}
+				if (currentId && untrackedBudgetedKey && data[untrackedBudgetedKey] && typeof data[untrackedBudgetedKey] === "object" && !Array.isArray(data[untrackedBudgetedKey])) {
+					const restoredMap = /* @__PURE__ */ new Map();
+					for (const [k, v] of Object.entries(data[untrackedBudgetedKey])) if (typeof v === "number" && Number.isFinite(v) && Math.abs(v) > .005) restoredMap.set(k, v);
+					this.untrackedBudgetedByBudget.set(currentId, restoredMap);
+					this.untrackedBudgetedVersion++;
 				}
 				if (currentId && watermarkKey) {
 					const parsedWm = this.parsePersistedWatermark(data[watermarkKey], currentId);
@@ -14446,7 +14380,10 @@ var EmberSyncManager = class {
 				else log$4.warn("ember_sync.load_session_chrome_failed", { reason: err instanceof Error ? err.message : String(err) });
 			}
 			if (!loadedFromChromeStorage && typeof localStorage !== "undefined") {
-				if (!this._activeBudgetId) this._activeBudgetId = localStorage.getItem("ynab_last_visited_budget_id") || "";
+				if (!this._activeBudgetId) {
+					const storedLastId = localStorage.getItem("ynab_last_visited_budget_id") || "";
+					if (isValidBudgetUuid(storedLastId)) this._activeBudgetId = storedLastId.trim();
+				}
 				this.hasIngestedRealData = (currentId ? localStorage.getItem(ingestedKey) : localStorage.getItem(ingestedKey) ?? localStorage.getItem("ynab_has_ingested_real_data")) === "true";
 				this.isInitialBackfillComplete = (currentId ? localStorage.getItem(backfillKey) : localStorage.getItem(backfillKey) ?? localStorage.getItem("ynab_initial_backfill_complete")) === "true";
 				try {
@@ -14474,6 +14411,18 @@ var EmberSyncManager = class {
 						if (Array.isArray(parsed)) {
 							this.excludedSystemCatIdsByBudget.set(currentId, new Set(parsed.filter((id) => typeof id === "string" && id.length > 0)));
 							this.excludedSystemCatIdsVersion++;
+						}
+					}
+				} catch {}
+				if (currentId && untrackedBudgetedKey) try {
+					const rawUntracked = localStorage.getItem(untrackedBudgetedKey);
+					if (rawUntracked) {
+						const parsed = JSON.parse(rawUntracked);
+						if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+							const restoredMap = /* @__PURE__ */ new Map();
+							for (const [k, v] of Object.entries(parsed)) if (typeof v === "number" && Number.isFinite(v) && Math.abs(v) > .005) restoredMap.set(k, v);
+							this.untrackedBudgetedByBudget.set(currentId, restoredMap);
+							this.untrackedBudgetedVersion++;
 						}
 					}
 				} catch {}
@@ -14621,8 +14570,9 @@ var EmberSyncManager = class {
 		const requestId = typeof detail?.requestId === "string" ? detail.requestId : void 0;
 		try {
 			this.checkExtensionContext();
+			if (type === "PAGE_SCRIPT_READY" || type === "BUDGET_DATA_RESPONSE" || type === "EMBER_SYNC_PAYLOAD" || type === "INITIAL_USER_DATA") this.markBridgeReady();
 			if (type === "BUDGET_SWITCH_STARTING") {
-				const budgetId = typeof payload?.budgetId === "string" ? payload.budgetId : "";
+				const budgetId = isValidBudgetUuid(payload?.budgetId) ? payload.budgetId.trim() : "";
 				if (budgetId) await this.switchActiveBudget(budgetId, {
 					requestFreshData: true,
 					setLoadingStatus: true
@@ -14631,7 +14581,9 @@ var EmberSyncManager = class {
 			}
 			if (type === "INITIAL_USER_DATA") {
 				const budgetVersion = payload?.budget_version;
-				const incomingBudgetId = typeof budgetVersion?.id === "string" && budgetVersion.id ? budgetVersion.id : typeof budgetVersion?.budget_id === "string" ? budgetVersion.budget_id : "";
+				const rawVersionId = isValidBudgetUuid(budgetVersion?.id) ? budgetVersion.id.trim() : "";
+				const rawFamilyId = isValidBudgetUuid(budgetVersion?.budget_id) ? budgetVersion.budget_id.trim() : "";
+				const incomingBudgetId = rawVersionId || rawFamilyId;
 				if (incomingBudgetId) {
 					if (this._activeBudgetId && this._activeBudgetId !== incomingBudgetId) await this.switchActiveBudget(incomingBudgetId, {
 						requestFreshData: false,
@@ -14656,7 +14608,7 @@ var EmberSyncManager = class {
 				}
 			} else if (type === "ACTIVATED") this.requestUndoRedoState();
 			else if (type === "CONFIRM_LOCAL_SYNC") {
-				const incomingConfirmBudgetId = typeof payload?.budgetId === "string" && payload.budgetId || this._activeBudgetId;
+				const incomingConfirmBudgetId = (isValidBudgetUuid(payload?.budgetId) ? payload.budgetId.trim() : "") || this._activeBudgetId;
 				const dk = payload?.deviceKnowledge;
 				if (incomingConfirmBudgetId && typeof dk === "number" && Number.isFinite(dk) && dk > 0) {
 					if (dk > (this.maxDeviceKnowledgeByBudget.get(incomingConfirmBudgetId) ?? 0)) this.maxDeviceKnowledgeByBudget.set(incomingConfirmBudgetId, dk);
@@ -14680,7 +14632,8 @@ var EmberSyncManager = class {
 				const syncType = payload.syncType || "delta";
 				await this.ingestCatalogData(payload);
 				if (syncType === "bootstrap") {
-					const activeId = this._activeBudgetId || payload?.budgetVersionId || payload?.budgetId;
+					const validBootstrapId = isValidBudgetUuid(payload?.budgetVersionId) ? payload.budgetVersionId.trim() : isValidBudgetUuid(payload?.budgetId) ? payload.budgetId.trim() : "";
+					const activeId = this._activeBudgetId || validBootstrapId;
 					const categoriesCount = activeId ? await db.categories.where("budget_id").equals(activeId).count() : await db.categories.count();
 					if (!this.hasIngestedRealData || categoriesCount === 0) {
 						this.setStatus("loading");
@@ -14715,14 +14668,14 @@ var EmberSyncManager = class {
 				if (payload) historyManager.setUndoRedoState(Boolean(payload.canUndo), Boolean(payload.canRedo));
 			} else if (type === "APPLY_NATIVE_BATCH_WRITE_SUCCESS") {
 				const { batchId, createdCategories, failedItems, deviceKnowledge, budgetId: ackBudgetId } = payload || {};
-				const targetAckBudgetId = typeof ackBudgetId === "string" && ackBudgetId || this._activeBudgetId;
+				const targetAckBudgetId = (isValidBudgetUuid(ackBudgetId) ? ackBudgetId.trim() : "") || this._activeBudgetId;
 				if (targetAckBudgetId && typeof deviceKnowledge === "number" && Number.isFinite(deviceKnowledge) && deviceKnowledge > 0) {
 					if (deviceKnowledge > (this.maxDeviceKnowledgeByBudget.get(targetAckBudgetId) ?? 0)) this.maxDeviceKnowledgeByBudget.set(targetAckBudgetId, deviceKnowledge);
 				}
 				if (batchId && this.onBatchAcknowledged) this.onBatchAcknowledged(batchId, true, void 0, createdCategories, failedItems);
 			} else if (type === "APPLY_NATIVE_BATCH_WRITE_ERROR") {
-				const { batchId, error: batchError } = payload || {};
-				if (batchId && this.onBatchAcknowledged) this.onBatchAcknowledged(batchId, false, batchError);
+				const { batchId, error: batchError, retryable } = payload || {};
+				if (batchId && this.onBatchAcknowledged) this.onBatchAcknowledged(batchId, false, batchError, void 0, void 0, Boolean(retryable));
 			}
 		} catch (err) {
 			if (this.isContextInvalidatedError(err)) {
@@ -14817,19 +14770,31 @@ var EmberSyncManager = class {
 		};
 	}
 	computeMonthlyBudgetDiffs(params) {
-		const { mcbs, mcbcs, existingBudgetsMap, pendingQueueMap, pendingSnoozeMap, pendingTargetMap, incomingId, source, isUndoRedo, mutateRecentEdits } = params;
+		const { mcbs, mcbcs, existingBudgetsMap, pendingQueueMap, pendingSnoozeMap, pendingTargetMap, incomingId, source, isUndoRedo, mutateRecentEdits, ignoredCatIds, internalCatIds, untrackedBudgetedUpdates } = params;
 		const unresolvedBudgetDiffByMonth = /* @__PURE__ */ new Map();
 		const confirmedMcbKeys = /* @__PURE__ */ new Set();
 		let shieldedCellCount = 0;
 		const budgetUpdatesMap = /* @__PURE__ */ new Map();
 		for (const mcb of mcbs) {
 			const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
-			if (!id || mcb.is_tombstone) continue;
+			if (!id) continue;
 			const parts = id.split("/");
 			if (parts.length < 3) continue;
 			const month = parseMonthFromId(id);
 			const catId = parts[2];
+			if (!month || !catId) continue;
 			const key = `${catId}_${month}`;
+			if (mcb.is_tombstone) {
+				untrackedBudgetedUpdates?.set(key, null);
+				continue;
+			}
+			if (ignoredCatIds?.has(catId)) {
+				if (!internalCatIds?.has(catId)) {
+					const untrackedVal = roundToCent((mcb.budgeted || 0) / 1e3);
+					untrackedBudgetedUpdates?.set(key, Math.abs(untrackedVal) > .005 ? untrackedVal : null);
+				}
+				continue;
+			}
 			budgetUpdatesMap.set(key, {
 				catId,
 				month,
@@ -14844,6 +14809,7 @@ var EmberSyncManager = class {
 			if (parts.length < 3) continue;
 			const month = parseMonthFromId(id);
 			const catId = parts[2];
+			if (!month || !catId || ignoredCatIds?.has(catId)) continue;
 			const key = `${catId}_${month}`;
 			const existingUpdate = budgetUpdatesMap.get(key);
 			if (existingUpdate) existingUpdate.calc = calc;
@@ -15009,7 +14975,13 @@ var EmberSyncManager = class {
 			serverKnowledge,
 			deviceKnowledge
 		});
-		const incomingId = budgetVersionId || budgetId;
+		const validBudgetVersionId = isValidBudgetUuid(budgetVersionId) ? budgetVersionId.trim() : "";
+		const validBudgetId = isValidBudgetUuid(budgetId) ? budgetId.trim() : "";
+		const incomingId = validBudgetVersionId || validBudgetId || this._activeBudgetId;
+		if (!incomingId || !STRICT_UUID_RE$1.test(incomingId)) {
+			log$4.warn("ingest.invalid_budget_id");
+			return;
+		}
 		const pendingSwitch = this.activeSwitchPromise;
 		if (incomingId && pendingSwitch && pendingSwitch.budgetId === incomingId) await pendingSwitch.promise;
 		const isBudgetSwitch = !!(this._activeBudgetId && incomingId && this._activeBudgetId !== incomingId);
@@ -15021,12 +14993,12 @@ var EmberSyncManager = class {
 			requestFreshData: false,
 			setLoadingStatus: false
 		});
-		const idToStore = budgetVersionId || budgetId;
+		const idToStore = validBudgetVersionId || validBudgetId;
 		if (idToStore) {
 			if (this._activeBudgetId !== idToStore) this._activeBudgetId = idToStore;
 			this.saveSessionState(idToStore);
 		}
-		if (budgetVersionId) this.activeBudgetVersionId = budgetVersionId;
+		if (validBudgetVersionId) this.activeBudgetVersionId = validBudgetVersionId;
 		if (activeUserId) this.activeUserId = activeUserId;
 		if (payload.scheduledTransactions !== void 0 && (Boolean(payload.isFullScheduledSnapshot) || syncType !== "delta" || scheduledTransactions.length > 0)) this.scheduledTransactions = scheduledTransactions;
 		const hasRealCatalogData = mcbs.length > 0 || mcbcs.length > 0 || masterCategories.length > 0 || serverKnowledge > 0;
@@ -15335,7 +15307,7 @@ var EmberSyncManager = class {
 				deleted: false
 			});
 		}
-		const isFullSnapshot = (!isDelta && (syncType === "bootstrap" || syncType === "backfill") || source === "ember_memory_ingest") && masterCategories.length > 0 && subcategories.length > 0;
+		const isFullSnapshot = (!isDelta && (syncType === "bootstrap" || syncType === "backfill") || source === "ember_memory_ingest" || Boolean(payload.isCategorySnapshot)) && masterCategories.length > 0 && subcategories.length > 0;
 		const shouldPruneOrphans = isFullSnapshot && (isBudgetSwitch || Boolean(incomingId) && this.pendingOrphanPruneBudgetId === incomingId);
 		let hasDBChanges = false;
 		const changedScopes = {
@@ -15510,10 +15482,71 @@ var EmberSyncManager = class {
 				}
 			}
 		}
+		const applyUntrackedBudgetedUpdates = (updates, liveCatIds) => {
+			if (!incomingId || updates.size === 0 && (!liveCatIds || liveCatIds.size === 0)) return;
+			let untrackedMap = this.untrackedBudgetedByBudget.get(incomingId);
+			if (!untrackedMap) {
+				untrackedMap = /* @__PURE__ */ new Map();
+				this.untrackedBudgetedByBudget.set(incomingId, untrackedMap);
+			}
+			let mutated = false;
+			if (liveCatIds && liveCatIds.size > 0 && untrackedMap.size > 0) for (const key of Array.from(untrackedMap.keys())) {
+				const sep = key.lastIndexOf("_");
+				if (sep > 0 && liveCatIds.has(key.slice(0, sep))) {
+					untrackedMap.delete(key);
+					mutated = true;
+				}
+			}
+			for (const [key, val] of updates.entries()) if (val === null || Math.abs(val) <= .005) {
+				if (untrackedMap.delete(key)) mutated = true;
+			} else if (untrackedMap.get(key) !== val) {
+				untrackedMap.set(key, val);
+				mutated = true;
+			}
+			if (mutated) this.untrackedBudgetedVersion++;
+		};
+		const previewValidGroupIds = /* @__PURE__ */ new Set();
+		for (const group of masterCategories) {
+			if (!group?.id || group.is_tombstone) continue;
+			if (typeof group.internal_name === "string" && SYSTEM_MASTER_CATEGORY_INTERNAL_NAMES.has(group.internal_name)) continue;
+			previewValidGroupIds.add(group.id);
+		}
+		const previewExcludedSet = isFullSnapshot ? /* @__PURE__ */ new Set() : new Set(this.excludedSystemCatIdsByBudget.get(incomingId));
+		const previewInternalSet = isFullSnapshot ? /* @__PURE__ */ new Set() : new Set(this.internalSystemCatIdsByBudget.get(incomingId));
+		const previewTombstonedSet = isFullSnapshot ? /* @__PURE__ */ new Set() : new Set(this.tombstonedCatIdsByBudget.get(incomingId));
+		const prevExcludedSnapshot = this.excludedSystemCatIdsByBudget.get(incomingId);
+		let hasTombstonedSubcatInPayload = false;
+		let hasNewlyExcludedSubcatInPayload = false;
+		for (const cat of subcategories) {
+			if (!cat?.id) continue;
+			if (cat.is_tombstone) {
+				previewExcludedSet.delete(cat.id);
+				previewInternalSet.delete(cat.id);
+				previewTombstonedSet.add(cat.id);
+				hasTombstonedSubcatInPayload = true;
+				continue;
+			}
+			previewTombstonedSet.delete(cat.id);
+			if (cat.internal_name) {
+				if (!prevExcludedSnapshot?.has(cat.id)) hasNewlyExcludedSubcatInPayload = true;
+				previewExcludedSet.add(cat.id);
+				previewInternalSet.add(cat.id);
+			} else if (previewValidGroupIds.size > 0 && !previewValidGroupIds.has(cat.entities_master_category_id)) {
+				if (!prevExcludedSnapshot?.has(cat.id)) hasNewlyExcludedSubcatInPayload = true;
+				previewExcludedSet.add(cat.id);
+				previewInternalSet.delete(cat.id);
+			} else {
+				previewExcludedSet.delete(cat.id);
+				previewInternalSet.delete(cat.id);
+			}
+		}
+		const previewIgnoredCatIds = new Set([...previewExcludedSet, ...previewTombstonedSet]);
+		const needsExcludedOrTombstoneBudgetPurge = hasTombstonedSubcatInPayload || hasNewlyExcludedSubcatInPayload || isFullSnapshot && previewExcludedSet.size > 0;
 		const preQueueLookups = !isUndoRedoSource ? this.buildPendingQueueLookups(preReadSyncQueue, incomingId, source, false) : null;
 		let skipUnchangedBudgetsRw = false;
+		const preUntrackedUpdates = /* @__PURE__ */ new Map();
 		let preBudgetDiffResult = null;
-		if (shouldPreDiffLargeBudgets && preQueueLookups) {
+		if (shouldPreDiffLargeBudgets && preQueueLookups && !needsExcludedOrTombstoneBudgetPurge) {
 			preBudgetDiffResult = this.computeMonthlyBudgetDiffs({
 				mcbs,
 				mcbcs,
@@ -15524,7 +15557,10 @@ var EmberSyncManager = class {
 				incomingId,
 				source,
 				isUndoRedo: false,
-				mutateRecentEdits: false
+				mutateRecentEdits: false,
+				ignoredCatIds: previewIgnoredCatIds,
+				internalCatIds: previewInternalSet,
+				untrackedBudgetedUpdates: preUntrackedUpdates
 			});
 			if (preBudgetDiffResult.budgetsToPut.length === 0) skipUnchangedBudgetsRw = true;
 		}
@@ -15551,7 +15587,7 @@ var EmberSyncManager = class {
 			addTable(db.categories);
 			addTable(db.category_groups);
 			if (isUndoRedoSource) addTable(db.sync_queue);
-			if (shouldPruneOrphans || isBudgetSwitch || isUndoWithCategoryChanges || isDelta && subcategories.some((c) => Boolean(c?.is_tombstone))) addTable(db.monthly_budgets);
+			if (shouldPruneOrphans || isBudgetSwitch || isUndoWithCategoryChanges || needsExcludedOrTombstoneBudgetPurge) addTable(db.monthly_budgets);
 		}
 		if (txsToPut.length > 0 || txsToDelete.length > 0) {
 			addTable(db.transactions);
@@ -15568,6 +15604,7 @@ var EmberSyncManager = class {
 		}
 		if (schedSubTxsToPut.length > 0 || schedSubTxsToDelete.length > 0) addTable(db.scheduled_subtransactions);
 		if (transactionTables.length === 0) {
+			if (preUntrackedUpdates.size > 0) applyUntrackedBudgetedUpdates(preUntrackedUpdates);
 			const preTxMs = performance.now() - ingestStart;
 			const scaleMeta = {
 				syncType: String(syncType),
@@ -15654,7 +15691,7 @@ var EmberSyncManager = class {
 			}
 			const needGroupsRead = masterCategories.length > 0 || subcategories.length > 0;
 			const needCatsRead = subcategories.length > 0;
-			const incomingCatIdsForRead = needCatsRead && isDelta && !shouldPruneOrphans && subcategories.length <= 100 ? Array.from(new Set(subcategories.map((c) => c?.id).filter(Boolean))) : [];
+			const incomingCatIdsForRead = needCatsRead && isDelta && !isFullSnapshot && !shouldPruneOrphans && subcategories.length <= 100 ? Array.from(new Set(subcategories.map((c) => c?.id).filter(Boolean))) : [];
 			const [, , pendingQueueItems] = await Promise.all([
 				(async () => {
 					if (isScopedUndoBudgetPropagation && undoCatIds.length > 0 && minUndoMonth) {
@@ -15749,16 +15786,23 @@ var EmberSyncManager = class {
 			if (subcategories.length > 0 && (isDelta || validGroupIdSet.size === 0)) {
 				for (const eg of existingGroupsMap.values()) if (!eg.deleted) validGroupIdSet.add(eg.group_id);
 			}
-			const excludedSet = isFullSnapshot ? /* @__PURE__ */ new Set() : new Set(this.excludedSystemCatIdsByBudget.get(incomingId));
+			const prevExcludedForTx = this.excludedSystemCatIdsByBudget.get(incomingId);
+			const excludedSet = isFullSnapshot ? /* @__PURE__ */ new Set() : new Set(prevExcludedForTx);
+			const internalSet = isFullSnapshot ? /* @__PURE__ */ new Set() : new Set(this.internalSystemCatIdsByBudget.get(incomingId));
+			const tombstonedSet = isFullSnapshot ? /* @__PURE__ */ new Set() : new Set(this.tombstonedCatIdsByBudget.get(incomingId));
 			for (const cat of subcategories) {
 				if (!cat?.id) continue;
 				if (cat.is_tombstone) {
 					excludedSet.delete(cat.id);
-					if (isDelta) tombstonedCatIds.push(cat.id);
+					internalSet.delete(cat.id);
+					tombstonedSet.add(cat.id);
+					tombstonedCatIds.push(cat.id);
 					continue;
 				}
+				tombstonedSet.delete(cat.id);
 				if (cat.internal_name === "Category/__ImmediateIncome__") {
 					excludedSet.add(cat.id);
+					internalSet.add(cat.id);
 					if (typeof localStorage !== "undefined") {
 						localStorage.setItem(`ynab_immediate_income_category_id_${incomingId}`, cat.id);
 						localStorage.setItem("ynab_immediate_income_category_id", cat.id);
@@ -15766,6 +15810,7 @@ var EmberSyncManager = class {
 					continue;
 				} else if (cat.internal_name === "Category/__DeferredIncome__") {
 					excludedSet.add(cat.id);
+					internalSet.add(cat.id);
 					if (typeof localStorage !== "undefined") {
 						localStorage.setItem(`ynab_deferred_income_category_id_${incomingId}`, cat.id);
 						localStorage.setItem("ynab_deferred_income_category_id", cat.id);
@@ -15774,13 +15819,16 @@ var EmberSyncManager = class {
 				}
 				if (cat.internal_name) {
 					excludedSet.add(cat.id);
+					internalSet.add(cat.id);
 					continue;
 				}
 				if (validGroupIdSet.size > 0 && !validGroupIdSet.has(cat.entities_master_category_id)) {
 					excludedSet.add(cat.id);
+					internalSet.delete(cat.id);
 					continue;
 				}
 				excludedSet.delete(cat.id);
+				internalSet.delete(cat.id);
 				const rawCatType = typeof cat.type === "string" ? cat.type : "";
 				const resolvedCatType = rawCatType === "DEBT" || rawCatType === "creditCardPayment" || Boolean(cat.entities_account_id) ? "creditCardPayment" : rawCatType || void 0;
 				const catRecord = {
@@ -15838,14 +15886,52 @@ var EmberSyncManager = class {
 					this.excludedSystemCatIdsByBudget.set(incomingId, excludedSet);
 					this.excludedSystemCatIdsVersion++;
 				}
+				this.internalSystemCatIdsByBudget.set(incomingId, internalSet);
+				this.tombstonedCatIdsByBudget.set(incomingId, tombstonedSet);
 			}
+			const txUntrackedUpdates = /* @__PURE__ */ new Map();
+			const incomingExplicitMcbKeys = /* @__PURE__ */ new Set();
+			for (const mcb of mcbs) {
+				const id = mcb?.id || mcb?.entity_id || mcb?.entityId;
+				if (!id) continue;
+				const parts = id.split("/");
+				if (parts.length < 3) continue;
+				const month = parseMonthFromId(id);
+				const catId = parts[2];
+				if (month && catId) incomingExplicitMcbKeys.add(`${catId}_${month}`);
+			}
+			const purgeCatMonthlyBudgets = async (catIds, preserveBudgeted) => {
+				if (catIds.length === 0 || !transactionTables.includes(db.monthly_budgets)) return false;
+				let deletedAny = false;
+				for (const cid of catIds) {
+					const scopedRows = (await db.monthly_budgets.where("[category_id+month]").between([cid, ""], [cid, "~"], true, true).toArray()).filter((b) => !b.budget_id || b.budget_id === incomingId);
+					if (scopedRows.length === 0) continue;
+					if (preserveBudgeted) for (const row of scopedRows) {
+						const rowKey = `${row.category_id}_${row.month}`;
+						if (!internalSet.has(row.category_id) && !incomingExplicitMcbKeys.has(rowKey) && Math.abs(row.budgeted || 0) > .005) txUntrackedUpdates.set(rowKey, roundToCent(row.budgeted));
+					}
+					else for (const row of scopedRows) txUntrackedUpdates.set(`${row.category_id}_${row.month}`, null);
+					await db.monthly_budgets.bulkDelete(scopedRows.map((r) => [r.category_id, r.month]));
+					deletedAny = true;
+				}
+				return deletedAny;
+			};
 			if (tombstonedCatIds.length > 0) {
 				const scopedCatIds = (await db.categories.bulkGet(tombstonedCatIds)).filter((c) => !!c && (!c.budget_id || c.budget_id === incomingId)).map((c) => c.category_id);
 				if (scopedCatIds.length > 0) {
 					await db.categories.bulkDelete(scopedCatIds);
-					for (const cid of scopedCatIds) await db.monthly_budgets.where("[category_id+month]").between([cid, ""], [cid, "~"], true, true).filter((b) => !b.budget_id || b.budget_id === incomingId).delete();
 					hasDBChanges = true;
 					changedScopes.categories = true;
+				}
+				if (await purgeCatMonthlyBudgets(tombstonedCatIds, true)) {
+					hasDBChanges = true;
+					changedScopes.budgets = true;
+				}
+			}
+			const excludedIdsToPurge = subcategories.length > 0 ? isFullSnapshot ? Array.from(excludedSet) : Array.from(excludedSet).filter((id) => !prevExcludedForTx?.has(id)) : [];
+			if (excludedIdsToPurge.length > 0) {
+				if (await purgeCatMonthlyBudgets(excludedIdsToPurge, true)) {
+					hasDBChanges = true;
 					changedScopes.budgets = true;
 				}
 			}
@@ -15873,7 +15959,7 @@ var EmberSyncManager = class {
 					if (orphanedCatIds.length > 0) {
 						log$4.debug("ingest.purge_orphaned_categories", { count: orphanedCatIds.length });
 						await db.categories.bulkDelete(orphanedCatIds);
-						for (const cid of orphanedCatIds) await db.monthly_budgets.where("[category_id+month]").between([cid, ""], [cid, "~"], true, true).filter((b) => !b.budget_id || b.budget_id === incomingId).delete();
+						await purgeCatMonthlyBudgets(orphanedCatIds, false);
 						hasDBChanges = true;
 						changedScopes.categories = true;
 						changedScopes.budgets = true;
@@ -15886,6 +15972,7 @@ var EmberSyncManager = class {
 					changedScopes.categories = true;
 				}
 			}
+			const ignoredCatIdsForDiff = new Set([...excludedSet, ...this.tombstonedCatIdsByBudget.get(incomingId) ?? []]);
 			let unresolvedBudgetDiffByMonth = /* @__PURE__ */ new Map();
 			let confirmedMcbKeys = /* @__PURE__ */ new Set();
 			const undoPropagatedMetaByMonth = /* @__PURE__ */ new Map();
@@ -15970,6 +16057,7 @@ var EmberSyncManager = class {
 						changedScopes.budgets = true;
 					}
 				} else if (skipUnchangedBudgetsRw && preBudgetDiffResult) {
+					for (const [k, v] of preUntrackedUpdates.entries()) txUntrackedUpdates.set(k, v);
 					unresolvedBudgetDiffByMonth = preBudgetDiffResult.unresolvedBudgetDiffByMonth;
 					confirmedMcbKeys = preBudgetDiffResult.confirmedMcbKeys;
 					shieldedCellCount += preBudgetDiffResult.shieldedCellCount;
@@ -15984,7 +16072,10 @@ var EmberSyncManager = class {
 						incomingId,
 						source,
 						isUndoRedo,
-						mutateRecentEdits: true
+						mutateRecentEdits: true,
+						ignoredCatIds: ignoredCatIdsForDiff,
+						internalCatIds: internalSet,
+						untrackedBudgetedUpdates: txUntrackedUpdates
 					});
 					unresolvedBudgetDiffByMonth = diffResult.unresolvedBudgetDiffByMonth;
 					confirmedMcbKeys = diffResult.confirmedMcbKeys;
@@ -15996,6 +16087,7 @@ var EmberSyncManager = class {
 						changedScopes.budgets = true;
 					}
 				}
+				applyUntrackedBudgetedUpdates(txUntrackedUpdates, categoriesToPut.length > 0 ? new Set(categoriesToPut.map((c) => c.category_id)) : void 0);
 				if (isUndoRedo && undoTargetChangedCatIds.length > 0 && mcbcs.length === 0) {
 					const committedByKey = /* @__PURE__ */ new Map();
 					for (const cb of committedBudgetsDelta) committedByKey.set(`${cb.category_id}_${cb.month}`, cb);
@@ -16237,7 +16329,7 @@ function monthOffsetFrom(monthStr, currentMonthStr) {
 	return (y1 - y2) * 12 + (m1 - m2);
 }
 function checkBudgetInvariants(params) {
-	const { budgetId, currentMonthStr, activeCutoff, categories, budgets, metadataList, budgetedTotals, ignoredCategoryIds, skipOrphanCheck } = params;
+	const { budgetId, currentMonthStr, activeCutoff, categories, budgets, metadataList, budgetedTotals, excludedBudgetedTotals, ignoredCategoryIds, skipOrphanCheck } = params;
 	const budgetFields = [
 		"budgeted",
 		"activity",
@@ -16273,7 +16365,8 @@ function checkBudgetInvariants(params) {
 	for (const meta of metadataList) {
 		if (meta.budgeted === void 0 || meta.budgeted === null || !Number.isFinite(meta.budgeted)) continue;
 		if (meta.month < activeCutoff || meta.month > currentMonthStr) continue;
-		const sumBudgeted = budgetedTotals[meta.month] ?? 0;
+		const untrackedBudgeted = excludedBudgetedTotals?.[meta.month] ?? 0;
+		const sumBudgeted = (budgetedTotals[meta.month] ?? 0) + untrackedBudgeted;
 		const diff = Math.abs(sumBudgeted - meta.budgeted);
 		if (diff > .02) {
 			const offset = monthOffsetFrom(meta.month, currentMonthStr);
@@ -16301,7 +16394,7 @@ function checkBudgetInvariants(params) {
 	let activeCurrentRows = 0;
 	let missingNativeCalcsRows = 0;
 	for (const b of budgets) {
-		if (b.month !== currentMonthStr) continue;
+		if (b.month !== currentMonthStr || ignoredCategoryIds?.has(b.category_id)) continue;
 		if (Math.abs(b.budgeted || 0) > .005 || Math.abs(b.activity || 0) > .005) {
 			activeCurrentRows++;
 			if (b.cash_outflows == null && b.credit_outflows == null) missingNativeCalcsRows++;
@@ -16648,6 +16741,52 @@ function applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth,
 	if (budgetedTotals) budgetedTotals[month] = roundToCent((budgetedTotals[month] || 0) + diff);
 	return true;
 }
+var ReadonlyMapView = class {
+	map;
+	constructor(map) {
+		this.map = map;
+	}
+	get size() {
+		return this.map.size;
+	}
+	get(key) {
+		return this.map.get(key);
+	}
+	has(key) {
+		return this.map.has(key);
+	}
+	forEach(callbackfn, thisArg) {
+		this.map.forEach((v, k) => callbackfn.call(thisArg, v, k, this));
+	}
+	entries() {
+		return this.map.entries();
+	}
+	keys() {
+		return this.map.keys();
+	}
+	values() {
+		return this.map.values();
+	}
+	[Symbol.iterator]() {
+		return this.map[Symbol.iterator]();
+	}
+};
+function resolvePriorRolloverBalance(categoryId, month, lookupByKey, fallbackRows, activeBudgetId) {
+	const existingSame = lookupByKey.get(`${categoryId}_${month}`);
+	if (existingSame) return Math.max(0, roundToCent(existingSame.balance));
+	let bestMonth = "";
+	let bestBalance = 0;
+	for (let i = 0; i < fallbackRows.length; i++) {
+		const row = fallbackRows[i];
+		if (row.category_id !== categoryId || row.month >= month) continue;
+		if (activeBudgetId && row.budget_id && row.budget_id !== activeBudgetId) continue;
+		if (row.month > bestMonth) {
+			bestMonth = row.month;
+			bestBalance = row.balance;
+		}
+	}
+	return bestMonth ? Math.max(0, roundToCent(bestBalance)) : 0;
+}
 var BudgetRepository = class {
 	#isEmberSyncMode = /* @__PURE__ */ state(proxy(typeof window !== "undefined" && (window.location.hostname.includes("ynab.com") || Boolean(window.isEmberSyncMode))));
 	get isEmberSyncMode() {
@@ -16748,6 +16887,29 @@ var BudgetRepository = class {
 		set(this.#_activityHasTransactions, value);
 	}
 	_budgetIdxByKey = /* @__PURE__ */ new Map();
+	_budgetsByKey = /* @__PURE__ */ new Map();
+	#_monthlyBudgetsByKeyView = /* @__PURE__ */ state(new ReadonlyMapView(this._budgetsByKey));
+	get _monthlyBudgetsByKeyView() {
+		return get(this.#_monthlyBudgetsByKeyView);
+	}
+	set _monthlyBudgetsByKeyView(value) {
+		set(this.#_monthlyBudgetsByKeyView, value);
+	}
+	_categoryBudgetRevsMap = /* @__PURE__ */ new Map();
+	#_categoryBudgetRevsView = /* @__PURE__ */ state(new ReadonlyMapView(this._categoryBudgetRevsMap));
+	get _categoryBudgetRevsView() {
+		return get(this.#_categoryBudgetRevsView);
+	}
+	set _categoryBudgetRevsView(value) {
+		set(this.#_categoryBudgetRevsView, value);
+	}
+	#_fullRefreshRev = /* @__PURE__ */ state(0);
+	get _fullRefreshRev() {
+		return get(this.#_fullRefreshRev);
+	}
+	set _fullRefreshRev(value) {
+		set(this.#_fullRefreshRev, value, true);
+	}
 	_metaIdxByMonth = /* @__PURE__ */ new Map();
 	_hasHydratedHistoryForBudget = null;
 	_loadedHistoricalMonths = /* @__PURE__ */ new Set();
@@ -16756,12 +16918,28 @@ var BudgetRepository = class {
 	_historicalBudgetsCache = [];
 	_historicalBudgetedTotals = {};
 	_historicalOverspendingTotals = {};
+	refreshBudgetsByKeyView() {
+		this._monthlyBudgetsByKeyView = new ReadonlyMapView(this._budgetsByKey);
+	}
+	bumpCategoryBudgetRevs(categoryIds) {
+		let changed = false;
+		for (const catId of categoryIds) {
+			if (!catId) continue;
+			this._categoryBudgetRevsMap.set(catId, (this._categoryBudgetRevsMap.get(catId) ?? 0) + 1);
+			changed = true;
+		}
+		if (changed) this._categoryBudgetRevsView = new ReadonlyMapView(this._categoryBudgetRevsMap);
+	}
 	rebuildBudgetIndex(budgets) {
 		this._budgetIdxByKey.clear();
+		this._budgetsByKey.clear();
 		for (let i = 0; i < budgets.length; i++) {
 			const b = budgets[i];
-			this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+			const key = `${b.category_id}_${b.month}`;
+			this._budgetIdxByKey.set(key, i);
+			this._budgetsByKey.set(key, b);
 		}
+		this.refreshBudgetsByKeyView();
 	}
 	rebuildMetaIndex(metadataList) {
 		this._metaIdxByMonth.clear();
@@ -16785,6 +16963,11 @@ var BudgetRepository = class {
 		this._historicalBudgetedTotals = {};
 		this._historicalOverspendingTotals = {};
 		this._budgetIdxByKey.clear();
+		this._budgetsByKey.clear();
+		this.refreshBudgetsByKeyView();
+		this._categoryBudgetRevsMap.clear();
+		this._categoryBudgetRevsView = new ReadonlyMapView(this._categoryBudgetRevsMap);
+		this._fullRefreshRev++;
 		this._metaIdxByMonth.clear();
 		this._pendingRefreshAgain = false;
 		this._pendingRefreshScopes = { full: true };
@@ -16865,6 +17048,7 @@ var BudgetRepository = class {
 			nextOverspendingTotals = { ...this._monthlyOverspendingTotals };
 			if (this._budgetIdxByKey.size !== nextBudgets.length && nextBudgets.length > 0) this.rebuildBudgetIndex(nextBudgets);
 			const budgetIdxByKey = this._budgetIdxByKey;
+			const touchedDeltaCatIds = /* @__PURE__ */ new Set();
 			let histIdxByKey = null;
 			for (const row of delta.budgetsPut) {
 				if (!minTouchedMonth || row.month < minTouchedMonth) minTouchedMonth = row.month;
@@ -16879,6 +17063,8 @@ var BudgetRepository = class {
 					budgetIdxByKey.set(key, nextBudgets.length);
 					nextBudgets.push(row);
 				}
+				this._budgetsByKey.set(key, row);
+				touchedDeltaCatIds.add(row.category_id);
 				const oldBudgeted = prev ? prev.budgeted : 0;
 				const budgetDiff = roundToCent(row.budgeted - oldBudgeted);
 				if (Math.abs(budgetDiff) > 1e-4) nextBudgetedTotals[row.month] = roundToCent((nextBudgetedTotals[row.month] || 0) + budgetDiff);
@@ -16903,6 +17089,10 @@ var BudgetRepository = class {
 					if (Math.abs(budgetDiff) > 1e-4) this._historicalBudgetedTotals[row.month] = roundToCent((this._historicalBudgetedTotals[row.month] || 0) + budgetDiff);
 					if (Math.abs(overDiff) > 1e-4) this._historicalOverspendingTotals[row.month] = Math.max(0, roundToCent((this._historicalOverspendingTotals[row.month] || 0) + overDiff));
 				}
+			}
+			if (touchedDeltaCatIds.size > 0) {
+				this.refreshBudgetsByKeyView();
+				this.bumpCategoryBudgetRevs(touchedDeltaCatIds);
 			}
 		}
 		let nextMetadata = this._monthlyMetadataList;
@@ -17032,33 +17222,45 @@ var BudgetRepository = class {
 			if (needMetadata) readTables.push(db.monthly_metadata);
 			if (needSchedRefresh) readTables.push(db.scheduled_transactions, db.scheduled_subtransactions);
 			if (needTxRefresh) readTables.push(db.transactions, db.subtransactions);
-			const [rawCats, rawGroups, rawBudgets, rawMetadata, allQueueRows, schedTxs, schedSubtxs, activeWindowTxs, allBudgetSubtxs] = await db.transaction("r", readTables, async () => Promise.all([
-				needCats ? db.categories.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._categories),
-				needGroups ? db.category_groups.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._groups),
-				needBudgets ? db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve(this._monthlyBudgets.filter((b) => b.month >= activeCutoff && !b._syntheticFutureRollover)),
-				needMetadata ? db.monthly_metadata.where("[budget_id+month]").between([activeBudgetId, ""], [activeBudgetId, "~"], true, true).toArray() : Promise.resolve(this._monthlyMetadataList.slice()),
-				db.sync_queue.toArray(),
-				needSchedRefresh ? db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
-				needSchedRefresh ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
-				needTxRefresh ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve([]),
-				needTxRefresh ? db.subtransactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([])
-			]));
+			const activeParentIdSet = /* @__PURE__ */ new Set();
+			const [rawCats, rawGroups, rawBudgets, rawMetadata, allQueueRows, schedTxs, schedSubtxs, activeWindowTxs, scopedSubtxs] = await db.transaction("r", readTables, async () => {
+				const [rCats, rGroups, rBudgets, rMetadata, rQueueRows, rSchedTxs, rSchedSubtxs, rActiveWindowTxs] = await Promise.all([
+					needCats ? db.categories.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._categories),
+					needGroups ? db.category_groups.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._groups),
+					needBudgets ? db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve(this._monthlyBudgets.filter((b) => b.month >= activeCutoff && !b._syntheticFutureRollover)),
+					needMetadata ? db.monthly_metadata.where("[budget_id+month]").between([activeBudgetId, ""], [activeBudgetId, "~"], true, true).toArray() : Promise.resolve(this._monthlyMetadataList.slice()),
+					db.sync_queue.toArray(),
+					needSchedRefresh ? db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
+					needSchedRefresh ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
+					needTxRefresh ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve([])
+				]);
+				if (needTxRefresh) for (const t of rActiveWindowTxs) {
+					if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import") continue;
+					activeParentIdSet.add(t.id);
+					if (t.id.includes("_")) activeParentIdSet.add(t.id.split("_")[0]);
+					if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
+						activeParentIdSet.add(t.matched_transaction_id);
+						if (t.matched_transaction_id.includes("_")) activeParentIdSet.add(t.matched_transaction_id.split("_")[0]);
+					}
+				}
+				return [
+					rCats,
+					rGroups,
+					rBudgets,
+					rMetadata,
+					rQueueRows,
+					rSchedTxs,
+					rSchedSubtxs,
+					rActiveWindowTxs,
+					needTxRefresh && activeParentIdSet.size > 0 ? await db.subtransactions.where("transaction_id").anyOf(Array.from(activeParentIdSet)).toArray() : []
+				];
+			});
 			const rawQueue = allQueueRows.filter((item) => !item.budget_id || item.budget_id === activeBudgetId);
 			const currentActiveBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 			if (currentActiveBudgetId && currentActiveBudgetId !== activeBudgetId) return;
-			const activeParentIdSet = /* @__PURE__ */ new Set();
-			if (needTxRefresh) for (const t of activeWindowTxs) {
-				if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import") continue;
-				activeParentIdSet.add(t.id);
-				if (t.id.includes("_")) activeParentIdSet.add(t.id.split("_")[0]);
-				if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
-					activeParentIdSet.add(t.matched_transaction_id);
-					if (t.matched_transaction_id.includes("_")) activeParentIdSet.add(t.matched_transaction_id.split("_")[0]);
-				}
-			}
 			const activeWindowSubtxs = [];
 			if (needTxRefresh && activeParentIdSet.size > 0) {
-				for (const st of allBudgetSubtxs) if (!st.deleted && (!st.budget_id || st.budget_id === activeBudgetId) && activeParentIdSet.has(st.transaction_id)) activeWindowSubtxs.push(st);
+				for (const st of scopedSubtxs) if (!st.deleted && (!st.budget_id || st.budget_id === activeBudgetId) && activeParentIdSet.has(st.transaction_id)) activeWindowSubtxs.push(st);
 			}
 			const idbMs = performance.now() - idbStart;
 			const cats = needCats ? rawCats : rawCats.slice();
@@ -17137,7 +17339,20 @@ var BudgetRepository = class {
 			let catsOverlayMutated = false;
 			let groupsOverlayMutated = false;
 			let metaOverlayMutated = false;
+			let nextHistoricalCache = this._historicalBudgetsCache;
+			let nextHistoricalBudgetedTotals = this._historicalBudgetedTotals;
+			let nextHistoricalOverspendingTotals = this._historicalOverspendingTotals;
+			let historicalCacheMutated = false;
 			if (activeQueueItems.length > 0 || activeRecentEdits.length > 0) {
+				const hasHistoricalEdit = activeRecentEdits.some((e) => e.month && e.month < activeCutoff) || activeQueueItems.some((item) => {
+					if (isBudgetAssignmentItem(item) && item.month) return item.month < activeCutoff;
+					if (item.operation_type === "snooze" || item.month.endsWith("_snooze")) return item.month.replace("_snooze", "") < activeCutoff;
+					return false;
+				});
+				if (hasHistoricalEdit && this._historicalBudgetsCache.length > 0) {
+					const activeKeySet = new Set(allBudgets.map((b) => `${b.category_id}_${b.month}`));
+					for (const hb of this._historicalBudgetsCache) if (!activeKeySet.has(`${hb.category_id}_${hb.month}`)) allBudgets.push(hb);
+				}
 				const catsById = /* @__PURE__ */ new Map();
 				const catsIdxById = /* @__PURE__ */ new Map();
 				for (let i = 0; i < cats.length; i++) {
@@ -17217,13 +17432,14 @@ var BudgetRepository = class {
 						const existingB = cloneBudgetForOverlay(snoozeKey);
 						if (existingB) existingB.goal_snoozed_at = item.goal_snoozed_at ?? null;
 						else {
+							const seededRollover = resolvePriorRolloverBalance(item.category_id, realMonth, budgetsByKey, allBudgets, activeBudgetId);
 							const created = {
 								category_id: item.category_id,
 								budget_id: activeBudgetId,
 								month: realMonth,
 								budgeted: 0,
 								activity: 0,
-								balance: 0,
+								balance: seededRollover,
 								goal_snoozed_at: item.goal_snoozed_at ?? null
 							};
 							budgetsIdxByKey.set(snoozeKey, allBudgets.length);
@@ -17318,12 +17534,42 @@ var BudgetRepository = class {
 				if (expectedBudgetEdits.size > 0) {
 					const sortedBudgetEdits = Array.from(expectedBudgetEdits.values()).sort((a, b) => a.month.localeCompare(b.month));
 					for (const edit of sortedBudgetEdits) {
-						if (edit.month < activeCutoff) continue;
 						const existingB = budgetsByKey.get(`${edit.categoryId}_${edit.month}`);
 						if (!existingB || Math.abs(existingB.budgeted - edit.budgeted) > .005) {
 							if (applyBudgetDeltaToCollections(budgetsByKey, allBudgets, metaByMonth, computedAllMonths, activeBudgetId, edit.categoryId, edit.month, edit.budgeted, void 0, void 0, budgetsIdxByKey, metadataList, metaIdxByMonth)) metaOverlayMutated = true;
 						}
 					}
+				}
+				if (hasHistoricalEdit) {
+					const updatedHist = [];
+					const activeOnly = [];
+					const updatedHistBudgeted = {};
+					const updatedHistOverspent = {};
+					const excludedForHist = typeof emberSync.getExcludedSystemCategoryIds === "function" ? emberSync.getExcludedSystemCategoryIds(activeBudgetId) : void 0;
+					for (const b of allBudgets) if (b.month < activeCutoff) {
+						updatedHist.push(b);
+						if (!excludedForHist?.has(b.category_id)) {
+							updatedHistBudgeted[b.month] = roundToCent((updatedHistBudgeted[b.month] || 0) + b.budgeted);
+							if (b.balance < -.005) updatedHistOverspent[b.month] = roundToCent((updatedHistOverspent[b.month] || 0) + Math.abs(b.balance));
+						}
+					} else activeOnly.push(b);
+					if (this._historicalBudgetsCache.length > 0 && updatedHist.length === 0) nextHistoricalCache = this._historicalBudgetsCache;
+					else {
+						const updatedHistKeys = new Set(updatedHist.map((b) => `${b.category_id}_${b.month}`));
+						for (const hb of this._historicalBudgetsCache) if (!updatedHistKeys.has(`${hb.category_id}_${hb.month}`)) {
+							updatedHist.push(hb);
+							if (!excludedForHist?.has(hb.category_id)) {
+								updatedHistBudgeted[hb.month] = roundToCent((updatedHistBudgeted[hb.month] || 0) + hb.budgeted);
+								if (hb.balance < -.005) updatedHistOverspent[hb.month] = roundToCent((updatedHistOverspent[hb.month] || 0) + Math.abs(hb.balance));
+							}
+						}
+						nextHistoricalCache = updatedHist;
+						nextHistoricalBudgetedTotals = updatedHistBudgeted;
+						nextHistoricalOverspendingTotals = updatedHistOverspent;
+						historicalCacheMutated = true;
+					}
+					allBudgets.length = 0;
+					for (const ab of activeOnly) allBudgets.push(ab);
 				}
 			}
 			log$2.debug("repository.loaded_active_budgets", {
@@ -17332,9 +17578,21 @@ var BudgetRepository = class {
 			});
 			const budgetedTotals = {};
 			const overspendingTotals = {};
+			const excludedCatIds = typeof emberSync.getExcludedSystemCategoryIds === "function" ? emberSync.getExcludedSystemCategoryIds(activeBudgetId) : void 0;
+			const internalCatIds = typeof emberSync.getInternalSystemCategoryIds === "function" ? emberSync.getInternalSystemCategoryIds(activeBudgetId) : void 0;
+			const presentBudgetKeys = /* @__PURE__ */ new Set();
 			for (const b of allBudgets) {
-				budgetedTotals[b.month] = roundToCent((budgetedTotals[b.month] || 0) + b.budgeted);
-				if (b.balance < -.005) overspendingTotals[b.month] = roundToCent((overspendingTotals[b.month] || 0) + Math.abs(b.balance));
+				presentBudgetKeys.add(`${b.category_id}_${b.month}`);
+				if (!internalCatIds?.has(b.category_id)) budgetedTotals[b.month] = roundToCent((budgetedTotals[b.month] || 0) + b.budgeted);
+				if (!excludedCatIds?.has(b.category_id) && b.balance < -.005) overspendingTotals[b.month] = roundToCent((overspendingTotals[b.month] || 0) + Math.abs(b.balance));
+			}
+			const untrackedBudgetedEntries = typeof emberSync.getExcludedBudgetedEntries === "function" ? emberSync.getExcludedBudgetedEntries(activeBudgetId) : void 0;
+			if (untrackedBudgetedEntries && untrackedBudgetedEntries.size > 0) for (const [uKey, uVal] of untrackedBudgetedEntries.entries()) {
+				if (presentBudgetKeys.has(uKey) || !Number.isFinite(uVal) || Math.abs(uVal) <= .005) continue;
+				const sep = uKey.lastIndexOf("_");
+				if (sep <= 0) continue;
+				const uMonth = uKey.slice(sep + 1);
+				if (uMonth >= activeCutoff) budgetedTotals[uMonth] = roundToCent((budgetedTotals[uMonth] || 0) + uVal);
 			}
 			const hasTxsKeys = /* @__PURE__ */ new Set();
 			let computedUncategorizedTransactions = this._uncategorizedTransactions;
@@ -17471,6 +17729,7 @@ var BudgetRepository = class {
 						payee: parent.payee,
 						memo: st.memo || parent.memo || "",
 						account_id: parent.account_id,
+						upcoming_instances: parent.upcoming_instances,
 						isSubtransaction: true
 					});
 				}
@@ -17491,20 +17750,26 @@ var BudgetRepository = class {
 				}
 				computedScheduledTransactions = [...mappedSchedTxs, ...mappedSchedSubTxs];
 			}
-			const combinedBudgets = this._historicalBudgetsCache.length > 0 ? [...this._historicalBudgetsCache, ...allBudgets] : allBudgets;
-			for (const [m, total] of Object.entries(this._historicalBudgetedTotals)) budgetedTotals[m] = roundToCent((budgetedTotals[m] || 0) + total);
-			for (const [m, total] of Object.entries(this._historicalOverspendingTotals)) overspendingTotals[m] = roundToCent((overspendingTotals[m] || 0) + total);
+			const combinedBudgets = nextHistoricalCache.length > 0 ? [...nextHistoricalCache, ...allBudgets] : allBudgets;
+			for (const [m, total] of Object.entries(nextHistoricalBudgetedTotals)) budgetedTotals[m] = roundToCent((budgetedTotals[m] || 0) + total);
+			for (const [m, total] of Object.entries(nextHistoricalOverspendingTotals)) overspendingTotals[m] = roundToCent((overspendingTotals[m] || 0) + total);
 			const postAwaitBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 			if (postAwaitBudgetId && postAwaitBudgetId !== activeBudgetId) return;
 			if (this._loadedBudgetId !== activeBudgetId) {
 				this._loadedHistoricalMonths.clear();
 				this._loadedBudgetId = activeBudgetId;
 			}
+			if (historicalCacheMutated) {
+				this._historicalBudgetsCache = nextHistoricalCache;
+				this._historicalBudgetedTotals = nextHistoricalBudgetedTotals;
+				this._historicalOverspendingTotals = nextHistoricalOverspendingTotals;
+			}
 			this._loadedActiveCutoff = activeCutoff;
 			if (needCats || catsOverlayMutated) this._categories = cats;
 			if (needGroups || groupsOverlayMutated) this._groups = groups;
 			this._monthlyBudgets = combinedBudgets;
 			this.rebuildBudgetIndex(combinedBudgets);
+			this._fullRefreshRev++;
 			this._monthlyBudgetedTotals = budgetedTotals;
 			this._monthlyOverspendingTotals = overspendingTotals;
 			if (computedAllMonths.length !== this._allMonths.length || computedAllMonths[0] !== this._allMonths[0] || computedAllMonths[computedAllMonths.length - 1] !== this._allMonths[this._allMonths.length - 1]) this._allMonths = computedAllMonths;
@@ -17571,6 +17836,27 @@ var BudgetRepository = class {
 	get monthlyBudgets() {
 		return this._monthlyBudgets;
 	}
+	get monthlyBudgetsByKey() {
+		const list = this._monthlyBudgets;
+		const view = this._monthlyBudgetsByKeyView;
+		if (this._budgetsByKey.size !== list.length) {
+			this._budgetIdxByKey.clear();
+			this._budgetsByKey.clear();
+			for (let i = 0; i < list.length; i++) {
+				const b = list[i];
+				const key = `${b.category_id}_${b.month}`;
+				this._budgetIdxByKey.set(key, i);
+				this._budgetsByKey.set(key, b);
+			}
+		}
+		return view;
+	}
+	get categoryBudgetRevs() {
+		return this._categoryBudgetRevsView;
+	}
+	get fullRefreshRev() {
+		return this._fullRefreshRev;
+	}
 	get monthlyMetadataList() {
 		return this._monthlyMetadataList;
 	}
@@ -17620,23 +17906,39 @@ var BudgetRepository = class {
 		const sortedUpdates = [...updates].sort((a, b) => a.month.localeCompare(b.month));
 		const touchedCatIds = /* @__PURE__ */ new Set();
 		const extraMonths = /* @__PURE__ */ new Set();
+		let minEditedMonth = "";
+		let maxEditedMonth = "";
 		for (const u of sortedUpdates) {
 			touchedCatIds.add(u.categoryId);
 			if (u.month) {
 				extraMonths.add(u.month);
+				if (!minEditedMonth || u.month < minEditedMonth) minEditedMonth = u.month;
+				if (!maxEditedMonth || u.month > maxEditedMonth) maxEditedMonth = u.month;
 				const prevM = adjustMonthStr(u.month, -1);
 				if (prevM) extraMonths.add(prevM);
 			}
 		}
+		let effectiveAllMonths = this._allMonths;
+		if (effectiveAllMonths.length > 0 && (minEditedMonth || maxEditedMonth)) {
+			const curStart = effectiveAllMonths[0];
+			const curEnd = effectiveAllMonths[effectiveAllMonths.length - 1];
+			const nextStart = minEditedMonth && minEditedMonth < curStart ? minEditedMonth : curStart;
+			const nextEnd = maxEditedMonth && maxEditedMonth > curEnd ? maxEditedMonth : curEnd;
+			if (nextStart !== curStart || nextEnd !== curEnd) effectiveAllMonths = generateContinuousMonths(nextStart, nextEnd);
+		}
+		const activeCutoff = this._loadedActiveCutoff;
+		const origHistRowsByKey = /* @__PURE__ */ new Map();
 		const budgetsMap = /* @__PURE__ */ new Map();
 		const budgetsIdxMap = /* @__PURE__ */ new Map();
 		for (const catId of touchedCatIds) {
-			for (let i = 0; i < this._allMonths.length; i++) {
-				const key = `${catId}_${this._allMonths[i]}`;
+			for (let i = 0; i < effectiveAllMonths.length; i++) {
+				const key = `${catId}_${effectiveAllMonths[i]}`;
 				const idx = this._budgetIdxByKey.get(key);
 				if (idx !== void 0) {
-					budgetsMap.set(key, budgetsList[idx]);
+					const existingRow = budgetsList[idx];
+					budgetsMap.set(key, existingRow);
 					budgetsIdxMap.set(key, idx);
+					if (activeCutoff && existingRow.month < activeCutoff) origHistRowsByKey.set(key, existingRow);
 				}
 			}
 			for (const m of extraMonths) {
@@ -17644,8 +17946,10 @@ var BudgetRepository = class {
 				if (budgetsMap.has(key)) continue;
 				const idx = this._budgetIdxByKey.get(key);
 				if (idx !== void 0) {
-					budgetsMap.set(key, budgetsList[idx]);
+					const existingRow = budgetsList[idx];
+					budgetsMap.set(key, existingRow);
 					budgetsIdxMap.set(key, idx);
+					if (activeCutoff && existingRow.month < activeCutoff) origHistRowsByKey.set(key, existingRow);
 				}
 			}
 		}
@@ -17658,14 +17962,47 @@ var BudgetRepository = class {
 		let anyChanged = false;
 		for (const u of sortedUpdates) {
 			const parsed = isNaN(u.newBudgeted) ? 0 : roundToCent(u.newBudgeted);
-			if (applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth, this._allMonths, activeBudgetId, u.categoryId, u.month, parsed, budgetedTotals, overspendingTotals, budgetsIdxMap, metadataList, this._metaIdxByMonth)) anyChanged = true;
+			if (applyBudgetDeltaToCollections(budgetsMap, budgetsList, metadataByMonth, effectiveAllMonths, activeBudgetId, u.categoryId, u.month, parsed, budgetedTotals, overspendingTotals, budgetsIdxMap, metadataList, this._metaIdxByMonth)) anyChanged = true;
 		}
 		if (!anyChanged) return;
 		for (let i = prevBudgetsLen; i < budgetsList.length; i++) {
 			const b = budgetsList[i];
 			this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
 		}
+		for (const [key, row] of budgetsMap.entries()) this._budgetsByKey.set(key, row);
+		if (activeCutoff) {
+			let histIdxByKey = null;
+			for (const [key, row] of budgetsMap.entries()) {
+				if (row.month >= activeCutoff) continue;
+				const prev = origHistRowsByKey.get(key);
+				if (prev === row) continue;
+				if (!histIdxByKey) {
+					this._historicalBudgetsCache = this._historicalBudgetsCache.slice();
+					histIdxByKey = /* @__PURE__ */ new Map();
+					for (let i = 0; i < this._historicalBudgetsCache.length; i++) {
+						const hb = this._historicalBudgetsCache[i];
+						histIdxByKey.set(`${hb.category_id}_${hb.month}`, i);
+					}
+				}
+				const prevHist = prev ?? (histIdxByKey.has(key) ? this._historicalBudgetsCache[histIdxByKey.get(key)] : void 0);
+				const hIdx = histIdxByKey.get(key);
+				if (hIdx !== void 0) this._historicalBudgetsCache[hIdx] = row;
+				else {
+					histIdxByKey.set(key, this._historicalBudgetsCache.length);
+					this._historicalBudgetsCache.push(row);
+				}
+				const oldBudgeted = prevHist ? prevHist.budgeted : 0;
+				const budgetDiff = roundToCent(row.budgeted - oldBudgeted);
+				if (Math.abs(budgetDiff) > 1e-4) this._historicalBudgetedTotals[row.month] = roundToCent((this._historicalBudgetedTotals[row.month] || 0) + budgetDiff);
+				const oldOver = prevHist && prevHist.balance < -.005 ? Math.abs(prevHist.balance) : 0;
+				const overDiff = roundToCent((row.balance < -.005 ? Math.abs(row.balance) : 0) - oldOver);
+				if (Math.abs(overDiff) > 1e-4) this._historicalOverspendingTotals[row.month] = Math.max(0, roundToCent((this._historicalOverspendingTotals[row.month] || 0) + overDiff));
+			}
+		}
+		if (effectiveAllMonths !== this._allMonths) this._allMonths = effectiveAllMonths;
 		this._monthlyBudgets = budgetsList;
+		this.refreshBudgetsByKeyView();
+		this.bumpCategoryBudgetRevs(touchedCatIds);
 		this._monthlyMetadataList = metadataList;
 		this._monthlyBudgetedTotals = budgetedTotals;
 		this._monthlyOverspendingTotals = overspendingTotals;
@@ -17698,7 +18035,7 @@ var BudgetRepository = class {
 			if (mb.category_id !== categoryId) continue;
 			if (mb.goal_target !== null || mb.goal_under_funded !== null || mb.goal_percentage_complete !== null || mb.goal_overall_left !== null || mb.goal_overall_funded !== null) {
 				if (!nextBudgets) nextBudgets = this._monthlyBudgets.slice();
-				nextBudgets[i] = {
+				const clearedRow = {
 					...mb,
 					goal_target: null,
 					goal_under_funded: null,
@@ -17706,9 +18043,15 @@ var BudgetRepository = class {
 					goal_overall_left: null,
 					goal_overall_funded: null
 				};
+				nextBudgets[i] = clearedRow;
+				this._budgetsByKey.set(`${mb.category_id}_${mb.month}`, clearedRow);
 			}
 		}
-		if (nextBudgets) this._monthlyBudgets = nextBudgets;
+		if (nextBudgets) {
+			this._monthlyBudgets = nextBudgets;
+			this.refreshBudgetsByKeyView();
+		}
+		this.bumpCategoryBudgetRevs([categoryId]);
 	}
 	optimisticUpdateCategoryNote(categoryId, note) {
 		const catIdx = this._categories.findIndex((c) => c.category_id === categoryId);
@@ -17751,26 +18094,41 @@ var BudgetRepository = class {
 		const key = `${categoryId}_${month}`;
 		const targetBudgetIdx = this._budgetIdxByKey.get(key);
 		const snoozeVal = isSnoozed ? (/* @__PURE__ */ new Date()).toISOString() : null;
+		let nextRow;
 		if (targetBudgetIdx !== void 0) {
 			const updated = this._monthlyBudgets.slice();
-			updated[targetBudgetIdx] = {
+			nextRow = {
 				...updated[targetBudgetIdx],
 				goal_snoozed_at: snoozeVal
 			};
+			updated[targetBudgetIdx] = nextRow;
 			this._monthlyBudgets = updated;
 		} else {
-			const updated = [...this._monthlyBudgets, {
+			const seededRollover = resolvePriorRolloverBalance(categoryId, month, this._budgetsByKey, this._monthlyBudgets, activeBudgetId);
+			nextRow = {
 				category_id: categoryId,
 				budget_id: activeBudgetId || void 0,
 				month,
 				budgeted: 0,
 				activity: 0,
-				balance: 0,
+				balance: seededRollover,
 				goal_snoozed_at: snoozeVal
-			}];
+			};
+			const updated = [...this._monthlyBudgets, nextRow];
 			this._budgetIdxByKey.set(key, updated.length - 1);
 			this._monthlyBudgets = updated;
 		}
+		this._budgetsByKey.set(key, nextRow);
+		if (this._loadedActiveCutoff && month < this._loadedActiveCutoff) {
+			const histIdx = this._historicalBudgetsCache.findIndex((hb) => hb.category_id === categoryId && hb.month === month);
+			if (histIdx !== -1) {
+				const nextHist = this._historicalBudgetsCache.slice();
+				nextHist[histIdx] = nextRow;
+				this._historicalBudgetsCache = nextHist;
+			} else this._historicalBudgetsCache = [...this._historicalBudgetsCache, nextRow];
+		}
+		this.refreshBudgetsByKeyView();
+		this.bumpCategoryBudgetRevs([categoryId]);
 	}
 	optimisticRenameCategory(categoryId, newName) {
 		const catIdx = this._categories.findIndex((c) => c.category_id === categoryId);
@@ -17850,6 +18208,7 @@ var BudgetRepository = class {
 			this._monthlyBudgets = this._monthlyBudgets.filter((b) => b.category_id !== tempCategoryId);
 		}
 		this.rebuildBudgetIndex(this._monthlyBudgets);
+		this._fullRefreshRev++;
 	}
 	optimisticUnhideCategoryGroup(groupId) {
 		const gIdx = this._groups.findIndex((g) => g.group_id === groupId);
@@ -17935,13 +18294,19 @@ var BudgetRepository = class {
 				const prevLen = this._monthlyBudgets.length;
 				const nextBudgets = [...this._monthlyBudgets, ...missingHistorical];
 				if (this._budgetIdxByKey.size !== prevLen && prevLen > 0) this.rebuildBudgetIndex(nextBudgets);
-				else for (let i = prevLen; i < nextBudgets.length; i++) {
-					const b = nextBudgets[i];
-					this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+				else {
+					for (let i = prevLen; i < nextBudgets.length; i++) {
+						const b = nextBudgets[i];
+						const key = `${b.category_id}_${b.month}`;
+						this._budgetIdxByKey.set(key, i);
+						this._budgetsByKey.set(key, b);
+					}
+					this.refreshBudgetsByKeyView();
 				}
 				this._monthlyBudgets = nextBudgets;
 				this._monthlyBudgetedTotals = newBudgetedTotals;
 				this._monthlyOverspendingTotals = newOverspendingTotals;
+				this._fullRefreshRev++;
 				log$2.debug("repository.background_hydration_complete", { addedCount: missingHistorical.length });
 			}
 		} catch (err) {
@@ -17996,13 +18361,19 @@ var BudgetRepository = class {
 					const prevLen = this._monthlyBudgets.length;
 					const nextBudgets = [...this._monthlyBudgets, ...missing];
 					if (this._budgetIdxByKey.size !== prevLen && prevLen > 0) this.rebuildBudgetIndex(nextBudgets);
-					else for (let i = prevLen; i < nextBudgets.length; i++) {
-						const b = nextBudgets[i];
-						this._budgetIdxByKey.set(`${b.category_id}_${b.month}`, i);
+					else {
+						for (let i = prevLen; i < nextBudgets.length; i++) {
+							const b = nextBudgets[i];
+							const key = `${b.category_id}_${b.month}`;
+							this._budgetIdxByKey.set(key, i);
+							this._budgetsByKey.set(key, b);
+						}
+						this.refreshBudgetsByKeyView();
 					}
 					this._monthlyBudgets = nextBudgets;
 					this._monthlyBudgetedTotals = newBudgetedTotals;
 					this._monthlyOverspendingTotals = newOverspendingTotals;
+					this._fullRefreshRev++;
 				}
 			}
 			this._loadedHistoricalMonths.add(month);
@@ -18024,127 +18395,6 @@ var BudgetRepository = class {
 	}
 };
 var budgetRepository = new BudgetRepository();
-//#endregion
-//#region src/lib/services/ynabSync.ts
-/**
-* Ingests a YNAB GET /plans/{plan_id} payload into IndexedDB (Dexie).
-* Flattens the hierarchical groups and months arrays.
-*/
-async function ingestYnabBudget(payload) {
-	const planData = payload?.data?.plan || payload?.data?.budget;
-	if (!payload || !payload.data || !planData) throw new Error("Invalid YNAB plan details payload");
-	const { id: budgetId, category_groups, months } = planData;
-	const currentBudgetId = budgetId || "mock_budget";
-	const categoryGroups = category_groups || [];
-	const apiMonths = months || [];
-	await db.transaction("rw", [
-		db.category_groups,
-		db.categories,
-		db.monthly_budgets,
-		db.monthly_metadata
-	], async () => {
-		const groupsToPut = [];
-		const categoriesToPut = [];
-		let groupIdx = 0;
-		for (const group of categoryGroups) {
-			if (!group || !group.id) continue;
-			const groupName = group.name || "";
-			if (groupName.startsWith("Internal")) continue;
-			groupsToPut.push({
-				group_id: group.id,
-				budget_id: currentBudgetId,
-				name: groupName || "Unnamed Group",
-				hidden: !!group.hidden,
-				deleted: !!group.deleted,
-				sort_order: groupIdx++
-			});
-		}
-		const flatCategories = planData.categories;
-		let catIdx = 0;
-		if (flatCategories && Array.isArray(flatCategories) && flatCategories.length > 0) for (const category of flatCategories) {
-			if (!category || !category.id) continue;
-			if (!groupsToPut.some((g) => g.group_id === category.category_group_id)) continue;
-			categoriesToPut.push({
-				category_id: category.id,
-				budget_id: currentBudgetId,
-				name: category.name || "Unnamed Category",
-				group_id: category.category_group_id,
-				hidden: !!category.hidden,
-				deleted: !!category.deleted,
-				goal_type: category.goal_type || null,
-				goal_target: category.goal_target ? category.goal_target / 1e3 : null,
-				goal_creation_month: category.goal_creation_month || null,
-				goal_target_month: category.goal_target_month || category.goal_target_date || null,
-				goal_needs_whole_amount: category.goal_needs_whole_amount || false,
-				goal_cadence: category.goal_cadence !== void 0 ? category.goal_cadence : null,
-				goal_cadence_frequency: category.goal_cadence_frequency !== void 0 ? category.goal_cadence_frequency : null,
-				goal_snoozed_at: category.goal_snoozed_at || null,
-				note: category.note || null,
-				sort_order: catIdx++
-			});
-		}
-		else for (const group of categoryGroups) {
-			if (!group || !group.id) continue;
-			if (!groupsToPut.some((g) => g.group_id === group.id)) continue;
-			if (group.categories && Array.isArray(group.categories)) for (const category of group.categories) {
-				if (!category || !category.id) continue;
-				categoriesToPut.push({
-					category_id: category.id,
-					budget_id: currentBudgetId,
-					name: category.name || "Unnamed Category",
-					group_id: group.id,
-					hidden: !!category.hidden,
-					deleted: !!category.deleted,
-					goal_type: category.goal_type || null,
-					goal_target: category.goal_target ? category.goal_target / 1e3 : null,
-					goal_creation_month: category.goal_creation_month || null,
-					goal_target_month: category.goal_target_month || category.goal_target_date || null,
-					goal_needs_whole_amount: category.goal_needs_whole_amount || false,
-					goal_cadence: category.goal_cadence !== void 0 ? category.goal_cadence : null,
-					goal_cadence_frequency: category.goal_cadence_frequency !== void 0 ? category.goal_cadence_frequency : null,
-					goal_snoozed_at: category.goal_snoozed_at || null,
-					note: category.note || null,
-					sort_order: catIdx++
-				});
-			}
-		}
-		await db.category_groups.bulkPut(groupsToPut);
-		await db.categories.bulkPut(categoriesToPut);
-		const budgetsToPut = [];
-		for (const month of apiMonths) {
-			if (!month || !month.month) continue;
-			const monthDateStr = month.month;
-			if (month.categories && Array.isArray(month.categories)) for (const mCat of month.categories) {
-				if (!mCat || !mCat.id) continue;
-				const budgeted = (mCat.budgeted || 0) / 1e3;
-				const activity = (mCat.activity || 0) / 1e3;
-				const balance = (mCat.balance || 0) / 1e3;
-				budgetsToPut.push({
-					category_id: mCat.id,
-					budget_id: currentBudgetId,
-					month: monthDateStr,
-					budgeted,
-					activity,
-					balance,
-					goal_snoozed_at: mCat.goal_snoozed_at || null
-				});
-			}
-		}
-		await db.monthly_budgets.bulkPut(budgetsToPut);
-		const metadataToPut = [];
-		for (const month of apiMonths) {
-			if (!month || !month.month) continue;
-			metadataToPut.push({
-				id: `${currentBudgetId}_${month.month}`,
-				budget_id: currentBudgetId,
-				month: month.month,
-				income: (month.income || 0) / 1e3,
-				to_be_budgeted: (month.to_be_budgeted || 0) / 1e3
-			});
-		}
-		await db.monthly_metadata.bulkPut(metadataToPut);
-	});
-}
 //#endregion
 //#region src/lib/services/syncQueue.svelte.ts
 var log$1 = createLogger("syncQueue");
@@ -18202,7 +18452,17 @@ var syncManager = new class SyncManager {
 	_lastRequestTimestamp = 0;
 	_lastDeltaSyncTimestamp = 0;
 	static MAX_AUTO_RETRIES = 3;
+	static MAX_SOFT_BOOT_RETRIES = 6;
 	failedRetryCounts = /* @__PURE__ */ new Map();
+	softBootRetries = 0;
+	deferredWorkerTimer = null;
+	scheduleDeferredWorkerRetry(delayMs) {
+		if (this.deferredWorkerTimer) clearTimeout(this.deferredWorkerTimer);
+		this.deferredWorkerTimer = setTimeout(() => {
+			this.deferredWorkerTimer = null;
+			if (this._isOnline && !this._isWorkerRunning) this.startSyncWorker();
+		}, delayMs);
+	}
 	isEligibleForSync(item) {
 		if (item.status === "pending") return true;
 		if (item.status !== "failed") return false;
@@ -18219,22 +18479,32 @@ var syncManager = new class SyncManager {
 		return exhaustedCount;
 	}
 	inFlightBatchResolvers = new SvelteMap();
-	acknowledgeBatch(batchId, success, error, createdCategories, failedItems) {
+	acknowledgeBatch(batchId, success, error, createdCategories, failedItems, retryable) {
 		const resolver = this.inFlightBatchResolvers.get(batchId);
 		if (resolver) {
 			resolver({
 				success,
 				error,
 				createdCategories,
-				failedItems
+				failedItems,
+				retryable
 			});
 			this.inFlightBatchResolvers.delete(batchId);
 		}
 	}
 	constructor() {
 		if (browser) {
-			emberSync.onBatchAcknowledged = (batchId, success, error, createdCategories, failedItems) => {
-				this.acknowledgeBatch(batchId, success, error, createdCategories, failedItems);
+			emberSync.onBatchAcknowledged = (batchId, success, error, createdCategories, failedItems, retryable) => {
+				this.acknowledgeBatch(batchId, success, error, createdCategories, failedItems, retryable);
+			};
+			emberSync.onBridgeReady = () => {
+				if (this._queueLength > 0 && this._isOnline && !this._isWorkerRunning) {
+					if (this.deferredWorkerTimer) {
+						clearTimeout(this.deferredWorkerTimer);
+						this.deferredWorkerTimer = null;
+					}
+					this.startSyncWorker();
+				}
 			};
 			emberSync.onBudgetSwitched = () => {
 				this.updateQueueLength();
@@ -18268,6 +18538,10 @@ var syncManager = new class SyncManager {
 			this._status = "idle";
 			this.startSyncWorker();
 		} else {
+			if (this.deferredWorkerTimer) {
+				clearTimeout(this.deferredWorkerTimer);
+				this.deferredWorkerTimer = null;
+			}
 			this.addLog("Connection state changed: OFFLINE. Local edits will queue.", "warn");
 			this._status = "offline";
 		}
@@ -18580,18 +18854,30 @@ var syncManager = new class SyncManager {
 		await db.transaction("rw", [db.sync_queue, db.monthly_budgets], async () => {
 			const budget = await db.monthly_budgets.get([categoryId, apiMonth]);
 			if (budget) {
-				budget.goal_snoozed_at = snoozeVal;
-				if (!budget.budget_id && currentBudgetId) budget.budget_id = currentBudgetId;
-				await db.monthly_budgets.put(budget);
-			} else await db.monthly_budgets.put({
-				category_id: categoryId,
-				budget_id: currentBudgetId,
-				month: apiMonth,
-				budgeted: 0,
-				activity: 0,
-				balance: 0,
-				goal_snoozed_at: snoozeVal
-			});
+				if (!currentBudgetId || !budget.budget_id || budget.budget_id === currentBudgetId) {
+					budget.goal_snoozed_at = snoozeVal;
+					if (!budget.budget_id && currentBudgetId) budget.budget_id = currentBudgetId;
+					await db.monthly_budgets.put(budget);
+				}
+			} else {
+				const rangeQuery = db.monthly_budgets.where("[category_id+month]").between([categoryId, ""], [categoryId, apiMonth], true, false);
+				let prevRow;
+				if (typeof rangeQuery.filter === "function") prevRow = await rangeQuery.filter((r) => !currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId).last();
+				else {
+					const scopedPrior = (await rangeQuery.toArray()).filter((r) => !currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId);
+					prevRow = scopedPrior[scopedPrior.length - 1];
+				}
+				const seededBalance = Math.max(0, roundToCent(prevRow?.balance ?? 0));
+				await db.monthly_budgets.put({
+					category_id: categoryId,
+					budget_id: currentBudgetId,
+					month: apiMonth,
+					budgeted: 0,
+					activity: 0,
+					balance: seededBalance,
+					goal_snoozed_at: snoozeVal
+				});
+			}
 			const queueMonthKey = `${apiMonth}_snooze`;
 			await this.upsertPendingQueueItem(categoryId, queueMonthKey, currentBudgetId, (existingItem) => {
 				existingItem.goal_snoozed_at = snoozeVal;
@@ -18619,7 +18905,7 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticUpdateCategoryNote(categoryId, note);
 		await db.transaction("rw", [db.sync_queue, db.categories], async () => {
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (category && (!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)) {
 				category.note = note;
 				await db.categories.put(category);
 			}
@@ -18730,7 +19016,7 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticRenameCategory(categoryId, trimmedName);
 		await db.transaction("rw", [db.sync_queue, db.categories], async () => {
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (category && (!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)) {
 				category.name = trimmedName;
 				await db.categories.put(category);
 			}
@@ -18792,7 +19078,7 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticHideCategory(categoryId);
 		await db.transaction("rw", [db.sync_queue, db.categories], async () => {
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (category && (!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)) {
 				category.hidden = true;
 				await db.categories.put(category);
 			}
@@ -18810,7 +19096,7 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticUnhideCategory(categoryId);
 		await db.transaction("rw", [db.sync_queue, db.categories], async () => {
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (category && (!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)) {
 				category.hidden = false;
 				await db.categories.put(category);
 			}
@@ -18828,7 +19114,7 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticDeleteCategory(categoryId);
 		await db.transaction("rw", [db.sync_queue, db.categories], async () => {
 			const category = await db.categories.get(categoryId);
-			if (category) {
+			if (category && (!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)) {
 				category.deleted = true;
 				await db.categories.put(category);
 			}
@@ -18948,7 +19234,7 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticRenameCategoryGroup(groupId, trimmedName);
 		await db.transaction("rw", [db.sync_queue, db.category_groups], async () => {
 			const group = await db.category_groups.get(groupId);
-			if (group) {
+			if (group && (!currentBudgetId || !group.budget_id || group.budget_id === currentBudgetId)) {
 				group.name = trimmedName;
 				await db.category_groups.put(group);
 			}
@@ -18977,7 +19263,7 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticHideCategoryGroup(groupId);
 		await db.transaction("rw", [db.sync_queue, db.category_groups], async () => {
 			const group = await db.category_groups.get(groupId);
-			if (group) {
+			if (group && (!currentBudgetId || !group.budget_id || group.budget_id === currentBudgetId)) {
 				group.hidden = true;
 				await db.category_groups.put(group);
 			}
@@ -18995,7 +19281,7 @@ var syncManager = new class SyncManager {
 		budgetRepository.optimisticUnhideCategoryGroup(groupId);
 		await db.transaction("rw", [db.sync_queue, db.category_groups], async () => {
 			const group = await db.category_groups.get(groupId);
-			if (group) {
+			if (group && (!currentBudgetId || !group.budget_id || group.budget_id === currentBudgetId)) {
 				group.hidden = false;
 				await db.category_groups.put(group);
 			}
@@ -19017,7 +19303,7 @@ var syncManager = new class SyncManager {
 			db.categories
 		], async () => {
 			const group = await db.category_groups.get(groupId);
-			if (group) {
+			if (group && (!currentBudgetId || !group.budget_id || group.budget_id === currentBudgetId)) {
 				group.deleted = true;
 				await db.category_groups.put(group);
 			}
@@ -19133,6 +19419,14 @@ var syncManager = new class SyncManager {
 				this._processingId = void 0;
 				this.addLog(hasExhaustedFailures ? "Sync worker paused: failed operations reached retry limit." : "Queue processed completely. Sync worker idling.", hasExhaustedFailures ? "warn" : "success");
 				break;
+			}
+			if (typeof emberSync.waitForBridgeReady === "function" && !emberSync.isBridgeReady) {
+				if (!await emberSync.waitForBridgeReady(5e3)) {
+					log$1.debug("sync.waiting_for_bridge_ready", { pendingCount: pendingItems.length });
+					this._status = "idle";
+					this.scheduleDeferredWorkerRetry(1500);
+					break;
+				}
 			}
 			for (const item of pendingItems) if (item.status === "pending" && item.id !== void 0) this.failedRetryCounts.delete(item.id);
 			this._status = "syncing";
@@ -19260,6 +19554,7 @@ var syncManager = new class SyncManager {
 					break;
 				}
 				if (result.success) {
+					this.softBootRetries = 0;
 					const failedByIndex = new Map((result.failedItems ?? []).map((f) => [f.index, f.error]));
 					const succeededItems = [];
 					const failedBatchItems = [];
@@ -19366,6 +19661,23 @@ var syncManager = new class SyncManager {
 						this.addLog(`YNAB API Accepted patch! Synced "${catName}" for ${pendingItems[0].month}.`, "success");
 					} else this.addLog(`YNAB API Accepted batch! Synced ${succeededItems.length} category operations in 1 pass.`, "success");
 				} else {
+					if ((Boolean(result.retryable) || typeof result.error === "string" && /entitymanager not found|entity_manager_not_ready/i.test(result.error)) && this.softBootRetries < SyncManager.MAX_SOFT_BOOT_RETRIES) {
+						this.softBootRetries++;
+						await db.transaction("rw", [db.sync_queue], async () => {
+							for (const item of pendingItems) {
+								item.status = "pending";
+								item.errorMessage = void 0;
+								await db.sync_queue.put(item);
+							}
+						});
+						log$1.debug("sync.soft_boot_retry", {
+							attempt: this.softBootRetries,
+							reason: result.error || "EntityManager not ready"
+						});
+						this._status = "idle";
+						this.scheduleDeferredWorkerRetry(500 * this.softBootRetries);
+						break;
+					}
 					await db.transaction("rw", [db.sync_queue], async () => {
 						for (const item of pendingItems) {
 							item.status = "failed";
@@ -19477,7 +19789,6 @@ var syncManager = new class SyncManager {
 			await db.sync_queue.clear();
 			await db.monthly_metadata.clear();
 		});
-		await ingestYnabBudget(payload);
 		await this.redistributeAllActiveGroupBudgets();
 		await this.updateQueueLength();
 		this.addLog("Database re-populated successfully. Ready!", "success");
@@ -22986,9 +23297,6 @@ function BudgetHeaderToolbar($$anchor, $$props) {
 	delegated("click", button_6, function(...$$args) {
 		$$props.onJumpToToday?.apply(this, $$args);
 	});
-	delegated("mousedown", div_14, function(...$$args) {
-		$$props.onScrubberStart?.apply(this, $$args);
-	});
 	event("mouseenter", div_14, function(...$$args) {
 		$$props.onSliderMouseEnter?.apply(this, $$args);
 	});
@@ -23015,7 +23323,6 @@ function BudgetHeaderToolbar($$anchor, $$props) {
 }
 delegate([
 	"click",
-	"mousedown",
 	"mousemove",
 	"input"
 ]);
@@ -23159,12 +23466,12 @@ function AdvancedPlanMark($$anchor, $$props) {
 //#region src/lib/components/BudgetStatusOverlays.svelte
 var root_2$1 = /* @__PURE__ */ from_html(`<div><div class="flex h-16 w-16 items-center justify-center rounded-2xl border border-[color-mix(in_srgb,var(--ynab-color-negative)_25%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-negative)_10%,transparent)]"><!></div> <div class="space-y-2"><h1 class="font-sans text-lg font-extrabold tracking-tight text-[var(--ynab-color-text-primary)] transition-colors duration-300">Budget Data Unavailable</h1> <p class="font-sans text-sm leading-relaxed text-[var(--ynab-color-text-secondary)] transition-colors duration-300"> </p></div> <button type="button" class="ap-overlay-retry-btn cursor-pointer rounded-xl bg-[var(--ynab-color-accent)] px-5 py-2.5 text-sm font-bold text-white transition hover:opacity-90 svelte-enseqm">Try Again</button></div>`);
 var root_4$2 = /* @__PURE__ */ from_svg(`<path stroke-width="3.4" stroke-linecap="round" fill="none"></path>`);
-var root_3$2 = /* @__PURE__ */ from_html(`<div><div class="relative mb-3 flex h-36 w-36 items-center justify-center"><svg class="absolute inset-0 h-full w-full animate-[spin_1.6s_linear_infinite]" viewBox="0 0 120 120" aria-hidden="true"><defs><linearGradient x1="60" y1="8" x2="100" y2="93" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-opacity="1"></stop><stop offset="65%" stop-opacity="0.72"></stop><stop offset="100%" stop-opacity="0"></stop></linearGradient></defs><!><path stroke-width="3.6" stroke-linecap="round" fill="none"></path></svg> <div class="relative z-10 transition-transform duration-300 hover:scale-105"><!></div></div> <div class="space-y-1 px-4 text-center"><h1 class="font-sans text-base font-bold tracking-tight text-[var(--ynab-color-text-primary)] transition-colors duration-300"><!></h1> <p class="font-sans text-xs font-medium text-[var(--ynab-color-text-secondary)] transition-colors duration-300"><!></p></div></div>`);
+var root_3$2 = /* @__PURE__ */ from_html(`<div><div class="relative mb-3 flex h-36 w-36 items-center justify-center"><svg class="absolute inset-0 h-full w-full animate-[spin_1.6s_linear_infinite]" viewBox="0 0 120 120" aria-hidden="true"><defs><linearGradient x1="60" y1="8" x2="100" y2="93" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-opacity="1"></stop><stop offset="65%" stop-opacity="0.72"></stop><stop offset="100%" stop-opacity="0"></stop></linearGradient></defs><!><path stroke-width="3.6" stroke-linecap="round" fill="none"></path></svg> <div class="relative z-10 transition-transform duration-300 hover:scale-105"><!></div></div> <div class="space-y-1 px-4 text-center"><h1 class="font-sans text-base font-bold tracking-tight text-[var(--ynab-color-text-primary)] transition-colors duration-300">Initializing Advanced Plan...</h1> <p class="font-sans text-xs font-medium text-[var(--ynab-color-text-secondary)] transition-colors duration-300"><!></p></div></div>`);
 var root_1$6 = /* @__PURE__ */ from_html(`<div class="absolute inset-0 z-[9999] flex flex-col items-center justify-center bg-[var(--ynab-color-background)] transition-colors duration-300 select-none"><!></div>`);
 function BudgetStatusOverlays($$anchor, $$props) {
 	const uid = props_id();
 	push($$props, true);
-	let errorMessage = prop($$props, "errorMessage", 3, ""), isSwitchingBudget = prop($$props, "isSwitchingBudget", 3, false), switchingBudgetName = prop($$props, "switchingBudgetName", 3, "");
+	let errorMessage = prop($$props, "errorMessage", 3, "");
 	const ringGradId = /* @__PURE__ */ user_derived(() => `ap-ring-grad-${uid}`);
 	const RING_CX = 60;
 	const RING_CY = 60;
@@ -23204,7 +23511,7 @@ function BudgetStatusOverlays($$anchor, $$props) {
 	});
 	var fragment = comment();
 	var node = first_child(fragment);
-	var consequent_4 = ($$anchor) => {
+	var consequent_3 = ($$anchor) => {
 		var div = root_1$6();
 		var node_1 = child(div);
 		var consequent = ($$anchor) => {
@@ -23229,7 +23536,7 @@ function BudgetStatusOverlays($$anchor, $$props) {
 			});
 			append($$anchor, div_1);
 		};
-		var alternate_3 = ($$anchor) => {
+		var alternate_2 = ($$anchor) => {
 			var div_4 = root_3$2();
 			var div_5 = child(div_4);
 			var svg = child(div_5);
@@ -23260,44 +23567,29 @@ function BudgetStatusOverlays($$anchor, $$props) {
 			reset(div_6);
 			reset(div_5);
 			var div_7 = sibling(div_5, 2);
-			var h1 = child(div_7);
-			var node_5 = child(h1);
-			var consequent_1 = ($$anchor) => {
-				var text_1 = text();
-				template_effect(() => set_text(text_1, `Switching to ${switchingBudgetName() ?? ""}...`));
-				append($$anchor, text_1);
-			};
-			var alternate = ($$anchor) => {
-				append($$anchor, text("Initializing Advanced Plan..."));
-			};
-			if_block(node_5, ($$render) => {
-				if (isSwitchingBudget() && switchingBudgetName()) $$render(consequent_1);
-				else $$render(alternate, -1);
-			});
-			reset(h1);
-			var p_1 = sibling(h1, 2);
-			var node_6 = child(p_1);
-			var consequent_3 = ($$anchor) => {
-				var fragment_2 = comment();
-				var node_7 = first_child(fragment_2);
-				var consequent_2 = ($$anchor) => {
+			var p_1 = sibling(child(div_7), 2);
+			var node_5 = child(p_1);
+			var consequent_2 = ($$anchor) => {
+				var fragment_1 = comment();
+				var node_6 = first_child(fragment_1);
+				var consequent_1 = ($$anchor) => {
 					append($$anchor, text("Connecting to YNAB and preparing active budget..."));
 				};
-				var alternate_1 = ($$anchor) => {
+				var alternate = ($$anchor) => {
 					append($$anchor, text("Synchronizing budget history and transaction calculations..."));
 				};
-				if_block(node_7, ($$render) => {
-					if ($$props.syncStatus === "loading") $$render(consequent_2);
-					else $$render(alternate_1, -1);
+				if_block(node_6, ($$render) => {
+					if ($$props.syncStatus === "loading") $$render(consequent_1);
+					else $$render(alternate, -1);
 				});
-				append($$anchor, fragment_2);
+				append($$anchor, fragment_1);
 			};
-			var alternate_2 = ($$anchor) => {
+			var alternate_1 = ($$anchor) => {
 				append($$anchor, text("Reading local Dexie IndexedDB cache..."));
 			};
-			if_block(node_6, ($$render) => {
-				if ($$props.isEmberSyncMode) $$render(consequent_3);
-				else $$render(alternate_2, -1);
+			if_block(node_5, ($$render) => {
+				if ($$props.isEmberSyncMode) $$render(consequent_2);
+				else $$render(alternate_1, -1);
 			});
 			reset(p_1);
 			reset(div_7);
@@ -23316,14 +23608,14 @@ function BudgetStatusOverlays($$anchor, $$props) {
 		};
 		if_block(node_1, ($$render) => {
 			if ($$props.isEmberSyncMode && $$props.syncStatus === "error") $$render(consequent);
-			else $$render(alternate_3, -1);
+			else $$render(alternate_2, -1);
 		});
 		reset(div);
 		transition(3, div, () => fade, () => ({ duration: 300 }));
 		append($$anchor, div);
 	};
 	if_block(node, ($$render) => {
-		if ($$props.isInitialLoading || $$props.isEmberSyncMode && $$props.syncStatus === "error") $$render(consequent_4);
+		if ($$props.isInitialLoading || $$props.isEmberSyncMode && $$props.syncStatus === "error") $$render(consequent_3);
 	});
 	append($$anchor, fragment);
 	pop();
@@ -23408,7 +23700,7 @@ function BulkSelectionInspector($$anchor, $$props) {
 			append($$anchor, div_5);
 		};
 		if_block(node_6, ($$render) => {
-			if (!$$props.isCalculatingTotals && $$props.autoAssignOptionTotals.underfunded > 0) $$render(consequent_2);
+			if ($$props.autoAssignOptionTotals.underfunded > 0) $$render(consequent_2);
 		});
 		var div_6 = sibling(node_6, 2);
 		each(div_6, 20, () => [
@@ -23441,7 +23733,7 @@ function BulkSelectionInspector($$anchor, $$props) {
 				button_3.disabled = $$props.isAssigningInProgress;
 				set_text(text_2, opt.label);
 				set_text(text_3, $0);
-			}, [() => $$props.isCalculatingTotals ? "..." : formatCurrencyWithSymbol($$props.autoAssignOptionTotals[opt.id] || 0)]);
+			}, [() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals[opt.id] || 0)]);
 			delegated("click", button_3, () => $$props.onRunAutoAssign(opt.id));
 			append($$anchor, button_3);
 		});
@@ -23457,12 +23749,12 @@ function BulkSelectionInspector($$anchor, $$props) {
 			template_effect(($0) => {
 				button_4.disabled = $$props.isAssigningInProgress;
 				set_text(text_4, $0);
-			}, [() => $$props.isCalculatingTotals ? "..." : formatCurrencyWithSymbol(-($$props.autoAssignOptionTotals.reduce_overfunding || 0))]);
+			}, [() => formatCurrencyWithSymbol(-($$props.autoAssignOptionTotals.reduce_overfunding || 0))]);
 			delegated("click", button_4, () => $$props.onRunAutoAssign("reduce_overfunding"));
 			append($$anchor, button_4);
 		};
 		if_block(node_7, ($$render) => {
-			if (!$$props.isCalculatingTotals && $$props.autoAssignOptionTotals.reduce_overfunding > 0) $$render(consequent_3);
+			if ($$props.autoAssignOptionTotals.reduce_overfunding > 0) $$render(consequent_3);
 		});
 		var button_5 = sibling(node_7, 2);
 		var span_4 = sibling(child(button_5), 2);
@@ -23483,7 +23775,7 @@ function BulkSelectionInspector($$anchor, $$props) {
 			button_6.disabled = $$props.isAssigningInProgress;
 			set_text(text_6, $1);
 			button_7.disabled = $$props.isAssigningInProgress;
-		}, [() => $$props.isCalculatingTotals ? "..." : formatCurrencyWithSymbol($$props.autoAssignOptionTotals.reset_available || 0), () => formatCurrencyWithSymbol(0)]);
+		}, [() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.reset_available || 0), () => formatCurrencyWithSymbol(0)]);
 		delegated("click", button_5, () => $$props.onRunAutoAssign("reset_available"));
 		delegated("click", button_6, () => $$props.onRunAutoAssign("reset_assigned"));
 		delegated("click", button_7, function(...$$args) {
@@ -23646,6 +23938,20 @@ function GroupInspectorPanel($$anchor, $$props) {
 	let groupCats = /* @__PURE__ */ user_derived(() => $$props.categories.filter((c) => c.group_id === $$props.inspectorGroupId && !c.hidden && !c.deleted));
 	let groupSettings = /* @__PURE__ */ user_derived(() => getGroupCompanionSettings(get(groupCats)));
 	let currentGroup = /* @__PURE__ */ user_derived(() => $$props.groups.find((g) => g.group_id === $$props.inspectorGroupId));
+	async function handleSaveGroupTarget() {
+		if (isSavingTarget()) return;
+		const targetGroupId = $$props.inspectorGroupId;
+		isSavingTarget(true);
+		try {
+			await $$props.onSaveGroupSettings(targetGroupId, {
+				targetType: groupTargetTypeInput() === "none" ? null : groupTargetTypeInput(),
+				targetAmount: groupTargetTypeInput() === "none" ? null : evaluateMathExpression(String(groupTargetAmountInput() ?? "")) || 0
+			});
+			if ($$props.inspectorGroupId === targetGroupId) editingGroupTarget(false);
+		} finally {
+			isSavingTarget(false);
+		}
+	}
 	var fragment = root$1();
 	var div = first_child(fragment);
 	var div_1 = child(div);
@@ -23748,21 +24054,8 @@ function GroupInspectorPanel($$anchor, $$props) {
 				remove_input_defaults(input);
 				reset(div_11);
 				template_effect(() => input.disabled = isSavingTarget());
-				delegated("keydown", input, async (e) => {
-					if (e.key === "Enter") {
-						if (isSavingTarget()) return;
-						isSavingTarget(true);
-						try {
-							await $$props.onSaveGroupSettings($$props.inspectorGroupId, {
-								targetType: groupTargetTypeInput() === "none" ? null : groupTargetTypeInput(),
-								targetAmount: groupTargetTypeInput() === "none" ? null : evaluateMathExpression(String(groupTargetAmountInput() ?? "")) || 0
-							});
-							await new Promise((resolve) => setTimeout(resolve, 150));
-							editingGroupTarget(false);
-						} finally {
-							isSavingTarget(false);
-						}
-					}
+				delegated("keydown", input, (e) => {
+					if (e.key === "Enter") handleSaveGroupTarget();
 				});
 				bind_value(input, groupTargetAmountInput);
 				append($$anchor, div_11);
@@ -23790,20 +24083,7 @@ function GroupInspectorPanel($$anchor, $$props) {
 				button_6.disabled = isSavingTarget();
 			});
 			bind_select_value(select, groupTargetTypeInput);
-			delegated("click", button_5, async () => {
-				if (isSavingTarget()) return;
-				isSavingTarget(true);
-				try {
-					await $$props.onSaveGroupSettings($$props.inspectorGroupId, {
-						targetType: groupTargetTypeInput() === "none" ? null : groupTargetTypeInput(),
-						targetAmount: groupTargetTypeInput() === "none" ? null : evaluateMathExpression(String(groupTargetAmountInput() ?? "")) || 0
-					});
-					await new Promise((resolve) => setTimeout(resolve, 150));
-					editingGroupTarget(false);
-				} finally {
-					isSavingTarget(false);
-				}
-			});
+			delegated("click", button_5, () => void handleSaveGroupTarget());
 			delegated("click", button_6, () => editingGroupTarget(false));
 			append($$anchor, div_9);
 		};
@@ -23896,7 +24176,7 @@ function GroupInspectorPanel($$anchor, $$props) {
 			append($$anchor, div_19);
 		};
 		if_block(node_14, ($$render) => {
-			if (!$$props.isCalculatingTotals && $$props.autoAssignOptionTotals.underfunded > 0) $$render(consequent_10);
+			if ($$props.autoAssignOptionTotals.underfunded > 0) $$render(consequent_10);
 		});
 		var div_20 = sibling(node_14, 2);
 		each(div_20, 20, () => [
@@ -23929,7 +24209,7 @@ function GroupInspectorPanel($$anchor, $$props) {
 				button_10.disabled = $$props.isAssigningInProgress;
 				set_text(text_5, opt.label);
 				set_text(text_6, $0);
-			}, [() => $$props.isCalculatingTotals ? "..." : formatCurrencyWithSymbol($$props.autoAssignOptionTotals[opt.id] || 0)]);
+			}, [() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals[opt.id] || 0)]);
 			delegated("click", button_10, () => $$props.onRunGroupAutoAssign(opt.id));
 			append($$anchor, button_10);
 		});
@@ -23945,12 +24225,12 @@ function GroupInspectorPanel($$anchor, $$props) {
 			template_effect(($0) => {
 				button_11.disabled = $$props.isAssigningInProgress;
 				set_text(text_7, $0);
-			}, [() => $$props.isCalculatingTotals ? "..." : formatCurrencyWithSymbol(-Math.abs($$props.autoAssignOptionTotals.reduce_overfunding || 0))]);
+			}, [() => formatCurrencyWithSymbol(-Math.abs($$props.autoAssignOptionTotals.reduce_overfunding || 0))]);
 			delegated("click", button_11, () => $$props.onRunGroupAutoAssign("reduce_overfunding"));
 			append($$anchor, button_11);
 		};
 		if_block(node_15, ($$render) => {
-			if (!$$props.isCalculatingTotals && $$props.autoAssignOptionTotals.reduce_overfunding > 0) $$render(consequent_11);
+			if ($$props.autoAssignOptionTotals.reduce_overfunding > 0) $$render(consequent_11);
 		});
 		var button_12 = sibling(node_15, 2);
 		var span_6 = sibling(child(button_12), 2);
@@ -23969,7 +24249,7 @@ function GroupInspectorPanel($$anchor, $$props) {
 			set_text(text_8, $0);
 			button_13.disabled = $$props.isAssigningInProgress;
 			set_text(text_9, $1);
-		}, [() => $$props.isCalculatingTotals ? "..." : formatCurrencyWithSymbol($$props.autoAssignOptionTotals.reset_available || 0), () => formatCurrencyWithSymbol(0)]);
+		}, [() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.reset_available || 0), () => formatCurrencyWithSymbol(0)]);
 		delegated("click", button_12, () => $$props.onRunGroupAutoAssign("reset_available"));
 		delegated("click", button_13, () => $$props.onRunGroupAutoAssign("reset_assigned"));
 		transition(3, div_18, () => slide, () => ({ duration: 150 }));
@@ -24053,8 +24333,8 @@ var root_42 = /* @__PURE__ */ from_html(`<div class="goal-snooze"><button role="
 var root_28 = /* @__PURE__ */ from_html(`<div class="target-inspector-header"><div class="header-bottom"><h2 class="target-behavior"> </h2> <div class="target-by-date"> </div></div></div> <hr/> <div class="donut-container"><div class="donut-wrapper"><!> <div class="shadow"></div></div></div> <div><div class="impact-message-content"><!></div></div> <div class="target-breakdown"><div class="target-breakdown-item"><div class="target-breakdown-item-label"><!></div> <div class="target-breakdown-item-value"><span> </span></div></div> <div class="target-breakdown-item"><div class="target-breakdown-item-label"><!></div> <div class="target-breakdown-item-value"><span> </span></div></div> <hr/> <div class="target-breakdown-item font-bold"><div class="target-breakdown-item-label">To Go</div> <div class="target-breakdown-item-value"><span> </span></div></div></div> <button class="ynab-button secondary w-full cursor-pointer" type="button">Edit Target</button> <!>`, 1);
 var root_11$1 = /* @__PURE__ */ from_html(`<div class="card-body" id="controls-target"><div class="target-inspector"><!></div></div>`);
 var root_44$1 = /* @__PURE__ */ from_html(`<div class="mb-3.5"><button class="budget-inspector-button underfunded" type="button"><div>Underfunded</div> <div><strong class="user-data"><span class="user-data currency warning tabular-nums"> </span></strong></div></button></div>`);
-var root_55 = /* @__PURE__ */ from_html(`<button class="budget-inspector-button reduce-overfunding" title="Reduce overassigned categories." type="button"><div>Reduce Overfunding</div> <div><strong class="user-data"><span class="user-data currency negative tabular-nums"> </span></strong></div></button>`);
-var root_43$1 = /* @__PURE__ */ from_html(`<div class="card-body" id="controls-auto-assign"><div class="inspector-quick-budget"><!> <div class="option-groups"><div><button class="budget-inspector-button assigned-last month" type="button"><div>Assigned Last Month</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"><!></span></strong></div></button> <button class="budget-inspector-button spent-last month" type="button"><div>Spent Last Month</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"><!></span></strong></div></button> <button class="budget-inspector-button average-assigned" title="Feeling average? Fund all of your categories with your historical average assigned." type="button"><div>Average Assigned</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"><!></span></strong></div></button> <button class="budget-inspector-button average-spent" title="Assign your historical average spent. Though you're above average in my book." type="button"><div>Average Spent</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"><!></span></strong></div></button></div> <div><button class="budget-inspector-button set-available-amount-to-zero" title="Want to start from zero?" type="button"><div>Reset Available Amount</div> <div><strong class="user-data"><span class="user-data currency zero tabular-nums"><!></span></strong></div></button> <button class="budget-inspector-button reset-assigned-amount" title="Reset all assigned amounts for this month, in case you want a do-over." type="button"><div>Reset Assigned Amount</div> <div><strong class="user-data"><span class="user-data currency zero tabular-nums"> </span></strong></div></button> <!></div></div></div></div>`);
+var root_45 = /* @__PURE__ */ from_html(`<button class="budget-inspector-button reduce-overfunding" title="Reduce overassigned categories." type="button"><div>Reduce Overfunding</div> <div><strong class="user-data"><span class="user-data currency negative tabular-nums"> </span></strong></div></button>`);
+var root_43$1 = /* @__PURE__ */ from_html(`<div class="card-body" id="controls-auto-assign"><div class="inspector-quick-budget"><!> <div class="option-groups"><div><button class="budget-inspector-button assigned-last month" type="button"><div>Assigned Last Month</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"> </span></strong></div></button> <button class="budget-inspector-button spent-last month" type="button"><div>Spent Last Month</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"> </span></strong></div></button> <button class="budget-inspector-button average-assigned" title="Feeling average? Fund all of your categories with your historical average assigned." type="button"><div>Average Assigned</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"> </span></strong></div></button> <button class="budget-inspector-button average-spent" title="Assign your historical average spent. Though you're above average in my book." type="button"><div>Average Spent</div> <div><strong class="user-data"><span class="user-data currency positive tabular-nums"> </span></strong></div></button></div> <div><button class="budget-inspector-button set-available-amount-to-zero" title="Want to start from zero?" type="button"><div>Reset Available Amount</div> <div><strong class="user-data"><span class="user-data currency zero tabular-nums"> </span></strong></div></button> <button class="budget-inspector-button reset-assigned-amount" title="Reset all assigned amounts for this month, in case you want a do-over." type="button"><div>Reset Assigned Amount</div> <div><strong class="user-data"><span class="user-data currency zero tabular-nums"> </span></strong></div></button> <!></div></div></div></div>`);
 var root_1$2 = /* @__PURE__ */ from_html(`<div class="budget-breakdown"><div class="budget-inspector-category-header"><div class="budget-inspector-category flex w-full items-center justify-between"><div class="inspector-category-name user-data group mr-1.5 flex min-w-0 flex-1 items-center space-x-1.5"><div class="user-entered-text min-w-0 flex-1"><h1 class="pr-1 text-sm leading-snug font-bold break-words whitespace-normal text-[var(--labelHeading,var(--ynab-color-text-primary))]"><button type="button" class="w-full cursor-pointer border-0 bg-transparent p-0 text-left break-words whitespace-normal" style="font: inherit; color: inherit;"> </button></h1></div> <button class="inspector-category-edit inline-flex shrink-0 cursor-pointer items-center justify-center p-0.5 text-[var(--ynab-color-text-secondary)] transition hover:text-[var(--ynab-color-text-primary)]" type="button"><svg class="ynab-new-icon fill-secondary" width="16" height="16"><use href="#icon_sprite_pencil"></use></svg></button></div> <button type="button" class="shrink-0 cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]" title="Collapse Inspector" aria-label="Collapse Inspector"><!></button></div></div> <section class="card budget-breakdown-available-balance"><div class="card-roll-up flex w-full items-center justify-between gap-2"><h2 class="min-w-0 flex-1"><button class="flex w-full cursor-pointer items-center rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]" style="font: inherit; color: inherit;" type="button" aria-controls="controls-available-balance">Available Balance <svg width="12" height="12"><use href="#icon_sprite_chevron_down"></use></svg></button></h2> <button type="button" title="Click to move money"><!> <span> </span></button></div> <!></section> <section class="card target-inspector-card"><div class="ynab-new-inspector-goals"><div class="card-roll-up flex w-full items-center justify-between"><h2 class="min-w-0 flex-1"><button class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]" style="font: inherit; color: inherit;" type="button" aria-controls="controls-target"><span class="flex items-center"><!> <span class="align-middle">Target</span> <svg width="12" height="12"><use href="#icon_sprite_chevron_down"></use></svg></span></button></h2></div> <!></div></section> <section class="card budget-breakdown-auto-assign"><div class="card-roll-up flex w-full items-center justify-between"><h2 class="min-w-0 flex-1"><button class="flex w-full cursor-pointer items-center justify-between rounded border-0 bg-transparent p-0 text-left focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]" style="font: inherit; color: inherit;" type="button" aria-controls="controls-auto-assign"><span class="flex items-center"><svg class="ynab-new-icon mr-1.5 align-middle" width="16" height="16"><use href="#icon_sprite_lightning"></use></svg> <span class="align-middle">Auto-Assign</span> <svg width="12" height="12"><use href="#icon_sprite_chevron_down"></use></svg></span></button></h2></div> <!></section> <section class="card"><div role="presentation"><h2>Notes</h2> <p class="inspector-category-note user-data"><textarea placeholder="Click to enter a note..."></textarea></p></div></section></div>`);
 function CategoryInspectorPanel($$anchor, $$props) {
 	push($$props, true);
@@ -24067,7 +24347,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 	}
 	var fragment = comment();
 	var node = first_child(fragment);
-	var consequent_38 = ($$anchor) => {
+	var consequent_33 = ($$anchor) => {
 		var div = root_1$2();
 		var div_1 = child(div);
 		var div_2 = child(div_1);
@@ -24965,7 +25245,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 		reset(h2_3);
 		reset(div_81);
 		var node_25 = sibling(div_81, 2);
-		var consequent_37 = ($$anchor) => {
+		var consequent_32 = ($$anchor) => {
 			var div_82 = root_43$1();
 			var div_83 = child(div_82);
 			var node_26 = child(div_83);
@@ -24990,7 +25270,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 				append($$anchor, div_84);
 			};
 			if_block(node_26, ($$render) => {
-				if (!$$props.isCalculatingTotals && $$props.autoAssignOptionTotals.underfunded > 0) $$render(consequent_30);
+				if ($$props.autoAssignOptionTotals.underfunded > 0) $$render(consequent_30);
 			});
 			var div_86 = sibling(node_26, 2);
 			var div_87 = child(div_86);
@@ -24998,19 +25278,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 			var div_88 = sibling(child(button_22), 2);
 			var strong_2 = child(div_88);
 			var span_23 = child(strong_2);
-			var node_27 = child(span_23);
-			var consequent_31 = ($$anchor) => {
-				append($$anchor, text("..."));
-			};
-			var alternate_9 = ($$anchor) => {
-				var text_49 = text();
-				template_effect(($0) => set_text(text_49, $0), [() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.assigned_last || 0)]);
-				append($$anchor, text_49);
-			};
-			if_block(node_27, ($$render) => {
-				if ($$props.isCalculatingTotals) $$render(consequent_31);
-				else $$render(alternate_9, -1);
-			});
+			var text_48 = child(span_23, true);
 			reset(span_23);
 			reset(strong_2);
 			reset(div_88);
@@ -25019,19 +25287,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 			var div_89 = sibling(child(button_23), 2);
 			var strong_3 = child(div_89);
 			var span_24 = child(strong_3);
-			var node_28 = child(span_24);
-			var consequent_32 = ($$anchor) => {
-				append($$anchor, text("..."));
-			};
-			var alternate_10 = ($$anchor) => {
-				var text_51 = text();
-				template_effect(($0) => set_text(text_51, $0), [() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.spent_last || 0)]);
-				append($$anchor, text_51);
-			};
-			if_block(node_28, ($$render) => {
-				if ($$props.isCalculatingTotals) $$render(consequent_32);
-				else $$render(alternate_10, -1);
-			});
+			var text_49 = child(span_24, true);
 			reset(span_24);
 			reset(strong_3);
 			reset(div_89);
@@ -25040,19 +25296,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 			var div_90 = sibling(child(button_24), 2);
 			var strong_4 = child(div_90);
 			var span_25 = child(strong_4);
-			var node_29 = child(span_25);
-			var consequent_33 = ($$anchor) => {
-				append($$anchor, text("..."));
-			};
-			var alternate_11 = ($$anchor) => {
-				var text_53 = text();
-				template_effect(($0) => set_text(text_53, $0), [() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.avg_assigned || 0)]);
-				append($$anchor, text_53);
-			};
-			if_block(node_29, ($$render) => {
-				if ($$props.isCalculatingTotals) $$render(consequent_33);
-				else $$render(alternate_11, -1);
-			});
+			var text_50 = child(span_25, true);
 			reset(span_25);
 			reset(strong_4);
 			reset(div_90);
@@ -25061,19 +25305,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 			var div_91 = sibling(child(button_25), 2);
 			var strong_5 = child(div_91);
 			var span_26 = child(strong_5);
-			var node_30 = child(span_26);
-			var consequent_34 = ($$anchor) => {
-				append($$anchor, text("..."));
-			};
-			var alternate_12 = ($$anchor) => {
-				var text_55 = text();
-				template_effect(($0) => set_text(text_55, $0), [() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.avg_spent || 0)]);
-				append($$anchor, text_55);
-			};
-			if_block(node_30, ($$render) => {
-				if ($$props.isCalculatingTotals) $$render(consequent_34);
-				else $$render(alternate_12, -1);
-			});
+			var text_51 = child(span_26, true);
 			reset(span_26);
 			reset(strong_5);
 			reset(div_91);
@@ -25084,19 +25316,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 			var div_93 = sibling(child(button_26), 2);
 			var strong_6 = child(div_93);
 			var span_27 = child(strong_6);
-			var node_31 = child(span_27);
-			var consequent_35 = ($$anchor) => {
-				append($$anchor, text("..."));
-			};
-			var alternate_13 = ($$anchor) => {
-				var text_57 = text();
-				template_effect(($0) => set_text(text_57, $0), [() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.reset_available || 0)]);
-				append($$anchor, text_57);
-			};
-			if_block(node_31, ($$render) => {
-				if ($$props.isCalculatingTotals) $$render(consequent_35);
-				else $$render(alternate_13, -1);
-			});
+			var text_52 = child(span_27, true);
 			reset(span_27);
 			reset(strong_6);
 			reset(div_93);
@@ -25105,18 +25325,18 @@ function CategoryInspectorPanel($$anchor, $$props) {
 			var div_94 = sibling(child(button_27), 2);
 			var strong_7 = child(div_94);
 			var span_28 = child(strong_7);
-			var text_58 = child(span_28, true);
+			var text_53 = child(span_28, true);
 			reset(span_28);
 			reset(strong_7);
 			reset(div_94);
 			reset(button_27);
-			var node_32 = sibling(button_27, 2);
-			var consequent_36 = ($$anchor) => {
-				var button_28 = root_55();
+			var node_27 = sibling(button_27, 2);
+			var consequent_31 = ($$anchor) => {
+				var button_28 = root_45();
 				var div_95 = sibling(child(button_28), 2);
 				var strong_8 = child(div_95);
 				var span_29 = child(strong_8);
-				var text_59 = child(span_29, true);
+				var text_54 = child(span_29, true);
 				reset(span_29);
 				reset(strong_8);
 				reset(div_95);
@@ -25124,37 +25344,47 @@ function CategoryInspectorPanel($$anchor, $$props) {
 				template_effect(($0, $1) => {
 					button_28.disabled = $$props.isAssigningInProgress;
 					set_attribute(strong_8, "title", $0);
-					set_text(text_59, $1);
+					set_text(text_54, $1);
 				}, [() => formatCurrencyWithSymbol(-($$props.autoAssignOptionTotals.reduce_overfunding || 0)), () => formatCurrencyWithSymbol(-($$props.autoAssignOptionTotals.reduce_overfunding || 0))]);
 				delegated("click", button_28, () => $$props.onRunAutoAssign("reduce_overfunding"));
 				append($$anchor, button_28);
 			};
-			if_block(node_32, ($$render) => {
-				if (!$$props.isCalculatingTotals && $$props.autoAssignOptionTotals.reduce_overfunding > 0) $$render(consequent_36);
+			if_block(node_27, ($$render) => {
+				if ($$props.autoAssignOptionTotals.reduce_overfunding > 0) $$render(consequent_31);
 			});
 			reset(div_92);
 			reset(div_86);
 			reset(div_83);
 			reset(div_82);
-			template_effect(($0, $1, $2, $3, $4, $5, $6) => {
+			template_effect(($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) => {
 				button_22.disabled = $$props.isAssigningInProgress;
 				set_attribute(strong_2, "title", $0);
+				set_text(text_48, $1);
 				button_23.disabled = $$props.isAssigningInProgress;
-				set_attribute(strong_3, "title", $1);
+				set_attribute(strong_3, "title", $2);
+				set_text(text_49, $3);
 				button_24.disabled = $$props.isAssigningInProgress;
-				set_attribute(strong_4, "title", $2);
+				set_attribute(strong_4, "title", $4);
+				set_text(text_50, $5);
 				button_25.disabled = $$props.isAssigningInProgress;
-				set_attribute(strong_5, "title", $3);
+				set_attribute(strong_5, "title", $6);
+				set_text(text_51, $7);
 				button_26.disabled = $$props.isAssigningInProgress;
-				set_attribute(strong_6, "title", $4);
+				set_attribute(strong_6, "title", $8);
+				set_text(text_52, $9);
 				button_27.disabled = $$props.isAssigningInProgress;
-				set_attribute(strong_7, "title", $5);
-				set_text(text_58, $6);
+				set_attribute(strong_7, "title", $10);
+				set_text(text_53, $11);
 			}, [
 				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.assigned_last || 0),
+				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.assigned_last || 0),
+				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.spent_last || 0),
 				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.spent_last || 0),
 				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.avg_assigned || 0),
+				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.avg_assigned || 0),
 				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.avg_spent || 0),
+				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.avg_spent || 0),
+				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.reset_available || 0),
 				() => formatCurrencyWithSymbol($$props.autoAssignOptionTotals.reset_available || 0),
 				() => formatCurrencyWithSymbol(0),
 				() => formatCurrencyWithSymbol(0)
@@ -25169,7 +25399,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 			append($$anchor, div_82);
 		};
 		if_block(node_25, ($$render) => {
-			if (isAutoAssignSectionOpen()) $$render(consequent_37);
+			if (isAutoAssignSectionOpen()) $$render(consequent_32);
 		});
 		reset(section_2);
 		var section_3 = sibling(section_2, 2);
@@ -25264,7 +25494,7 @@ function CategoryInspectorPanel($$anchor, $$props) {
 		append($$anchor, div);
 	};
 	if_block(node, ($$render) => {
-		if ($$props.status) $$render(consequent_38);
+		if ($$props.status) $$render(consequent_33);
 	});
 	append($$anchor, fragment);
 	pop();
@@ -25505,16 +25735,18 @@ var root_47 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"><
 var root_48 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><button class="budget-number user-data" tabindex="0" type="button"><span> </span></button></div>`);
 var root_49 = /* @__PURE__ */ from_html(`<div class="budget-table-cell-activity budget-table-cell-flexed w-full justify-end"><div class="budget-number user-data px-1" aria-disabled="true"><span class="user-data currency zero font-medium text-[color:var(--labelTertiary)] tabular-nums"> </span></div></div>`);
 var root_50 = /* @__PURE__ */ from_html(`<span class="scheduled-indicator-dot"></span>`);
-var root_52 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" viewBox="-1 -1 2 2" class="icon-circle-progress complete" xmlns="http://www.w3.org/2000/svg"><defs><clipPath><path class="checkmark" transform="scale(.015) rotate(90) translate(-35, -28)" d="M62.7217 10.8417L30.1078 58.1502C29.4223 59.1438 28.4948 59.977 27.3909 60.5596C26.2858 61.1429 25.0439 61.454 23.773 61.454C22.5022 61.454 21.2603 61.1429 20.1551 60.5596C19.0513 59.977 18.1247 59.1451 17.4392 58.1515L1.27863 34.7095C0.350892 33.4061 -0.0848857 31.8439 0.0136661 30.2872C0.113302 28.7133 0.756408 27.1933 1.8757 26.0008L1.91649 25.9574L1.95863 25.9151C2.66751 25.2047 3.53559 24.6456 4.50937 24.2916C5.484 23.9373 6.53103 23.8009 7.57331 23.8971C8.61533 23.9933 9.61275 24.3184 10.4957 24.838C11.3768 25.3567 12.1179 26.0535 12.6786 26.8673L23.7732 42.9608L51.3201 3.00222C51.8809 2.18833 52.6235 1.48932 53.5048 0.970699C54.3877 0.451064 55.3851 0.126086 56.4272 0.0299405C57.4695 -0.0662309 58.5165 0.0703119 59.4911 0.424682C60.4648 0.778745 61.3328 1.33782 62.0417 2.04835L62.0837 2.09048L62.1244 2.13382C63.2435 3.32618 63.8866 4.84599 63.9863 6.41967C64.0849 7.97627 63.6493 9.53835 62.7217 10.8417Z"></path></clipPath></defs><circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"></circle><circle r=".65" cx="0" cy="0" class="inner"></circle></svg>`);
+var root_52 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" viewBox="-1 -1 2 2" class="icon-circle-progress complete" xmlns="http://www.w3.org/2000/svg"><circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"></circle><circle r=".65" cx="0" cy="0" class="inner" clip-path="url(#ap-goal-check-clip)"></circle></svg>`);
 var root_53 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" class="icon-snooze" viewBox="0 0 48 47"><path d="M22.5 14h-20c-1.5 0-2 1.5-2 2.5S1 19 2.5 19h14L.7 41l-.1.2A3 3 0 0 0 0 43v2.5c0 1 .7 1.6 2 1.5h20.5c1.5 0 2-1.5 2-2.5s-.5-2.5-2-2.5h-14s12.7-17.6 15.4-22l.1-.1c.4-.6.5-1.2.5-1.9v-2.5c0-1.1-.6-1.5-2-1.5M46 0H31c-1.1 0-1.5 1.1-1.5 1.9s.4 1.9 1.5 1.9h10.6l-12 16.7v.1c-.3.4-.5.9-.5 1.4v1.9c0 .7.6 1.2 1.5 1H46c1.2 0 1.6-1 1.6-1.8s-.4-1.9-1.6-1.9H35.4S45.1 7.9 47.1 4.5c.3-.5.5-1 .5-1.5V1.1C47.6.3 47 0 46 0"></path></svg>`);
-var root_54 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" viewBox="-1 -1 2 2" class="icon-circle-progress" xmlns="http://www.w3.org/2000/svg"><defs><clipPath><path></path></clipPath></defs><circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"></circle><circle r=".65" cx="0" cy="0" class="inner"></circle></svg>`);
+var root_55 = /* @__PURE__ */ from_svg(`<path class="inner" transform="scale(0.65)"></path>`);
+var root_54 = /* @__PURE__ */ from_svg(`<svg width="12" height="12" viewBox="-1 -1 2 2" class="icon-circle-progress" xmlns="http://www.w3.org/2000/svg"><circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"></circle><!></svg>`);
 var root_44 = /* @__PURE__ */ from_html(`<!>  <td><!> <!></td>   <td><!> <div class="flex w-full items-center justify-end pr-1 text-right"><button type="button"><!> <span> </span></button></div></td> <td style="padding: 0;"></td>`, 1);
 var root_43 = /* @__PURE__ */ from_html(`<tr class="group is-sub-category transition-colors duration-150"><td><div class="flex w-full min-w-0 items-center overflow-hidden"><div class="budget-table-cell-name w-full min-w-0"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><button type="button" class="cursor-pointer truncate text-left hover:underline"> </button></div></div></div></div></td><!></tr>`);
 var root_27 = /* @__PURE__ */ from_html(`<tr><td class="sticky-border-r-b sticky left-0 z-[30] cursor-pointer bg-ynab-sticky-group-cat px-4 py-1.5 align-middle text-sm font-bold text-[color:var(--labelHeading)] transition-colors duration-150 select-none group-hover:bg-ynab-sticky-group-cat-hover"><div class="flex w-full min-w-0 items-center space-x-2 overflow-hidden"><!> <div class="budget-table-cell-name flex w-full min-w-0 items-center justify-between"><div class="budget-table-cell-button budget-table-cell-edit-category user-data min-w-0 flex-1"><div class="budget-table-cell-edit-category-label"><button type="button" class="cursor-pointer truncate text-left hover:underline"> </button></div></div> <!></div></div></td><!></tr> <!>`, 1);
-var root_1$1 = /* @__PURE__ */ from_html(`<div style="display: grid; grid-template-rows: auto minmax(0, 1fr);" role="none"><div class="flex flex-col"><!> <!></div> <div class="relative h-full w-full overflow-hidden"><div style="overflow-anchor: none;" class="absolute inset-0 overflow-x-auto overflow-y-scroll"><div><table class="w-full table-fixed border-separate border-spacing-0 text-left"><colgroup><col/><!></colgroup><thead><tr class="bg-ynab-sticky-cat select-none"><th rowspan="2" class="sticky-border-r-b sticky top-0 left-0 z-40 bg-ynab-sticky-cat px-5 py-3.5 align-middle text-[12px] font-bold tracking-wider text-[color:var(--labelHeading)] uppercase select-none"><div class="flex w-full flex-col gap-2"><span class="text-left text-[12px] font-bold tracking-wider text-[color:var(--labelHeading)] uppercase">Categories</span> <div class="relative w-full font-normal text-[var(--ynab-color-text-primary)] normal-case select-text"><!> <input type="text" placeholder="Filter categories..." style="border-color: var(--ynab-color-accent);" class="w-full rounded-lg border bg-[color-mix(in_srgb,var(--ynab-color-surface)_65%,transparent)] py-1.5 pr-7 pl-8 text-[12px] text-[var(--ynab-color-text-primary)] transition placeholder:text-[var(--ynab-color-text-secondary)] focus:border-[var(--ynab-color-accent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"/> <!></div></div></th><!></tr><tr class="border-b border-[var(--ynab-border-default)] bg-ynab-bg-even-header text-[9px] font-bold text-[var(--ynab-color-text-secondary)] uppercase select-none"></tr></thead><tbody class="divide-y divide-[color-mix(in_srgb,var(--ynab-border-default)_45%,transparent)]"><!><!></tbody></table></div></div>  <div class="group/resize absolute top-0 bottom-0 z-40 flex w-2.5 cursor-col-resize items-center justify-center transition-all duration-150 select-none hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] active:bg-[color-mix(in_srgb,var(--ynab-color-accent)_30%,transparent)]" title="Double-click to reset to default (260px)"><div class="h-full w-[1px] bg-[color-mix(in_srgb,var(--ynab-border-default)_80%,transparent)] transition-colors group-hover/resize:bg-[var(--ynab-color-accent)] group-active/resize:bg-[var(--ynab-color-accent)]"></div></div></div> <!> <!> <!> <!> <!> <!> <!></div>`);
+var root_1$1 = /* @__PURE__ */ from_html(`<div style="display: grid; grid-template-rows: auto minmax(0, 1fr);" role="none"><svg width="0" height="0" aria-hidden="true" focusable="false" style="position: absolute; pointer-events: none; overflow: hidden;"><defs><clipPath id="ap-goal-check-clip"><path class="checkmark" transform="scale(.015) rotate(90) translate(-35, -28)" d="M62.7217 10.8417L30.1078 58.1502C29.4223 59.1438 28.4948 59.977 27.3909 60.5596C26.2858 61.1429 25.0439 61.454 23.773 61.454C22.5022 61.454 21.2603 61.1429 20.1551 60.5596C19.0513 59.977 18.1247 59.1451 17.4392 58.1515L1.27863 34.7095C0.350892 33.4061 -0.0848857 31.8439 0.0136661 30.2872C0.113302 28.7133 0.756408 27.1933 1.8757 26.0008L1.91649 25.9574L1.95863 25.9151C2.66751 25.2047 3.53559 24.6456 4.50937 24.2916C5.484 23.9373 6.53103 23.8009 7.57331 23.8971C8.61533 23.9933 9.61275 24.3184 10.4957 24.838C11.3768 25.3567 12.1179 26.0535 12.6786 26.8673L23.7732 42.9608L51.3201 3.00222C51.8809 2.18833 52.6235 1.48932 53.5048 0.970699C54.3877 0.451064 55.3851 0.126086 56.4272 0.0299405C57.4695 -0.0662309 58.5165 0.0703119 59.4911 0.424682C60.4648 0.778745 61.3328 1.33782 62.0417 2.04835L62.0837 2.09048L62.1244 2.13382C63.2435 3.32618 63.8866 4.84599 63.9863 6.41967C64.0849 7.97627 63.6493 9.53835 62.7217 10.8417Z"></path></clipPath></defs></svg> <div class="flex flex-col"><!> <!></div> <div class="relative h-full w-full overflow-hidden"><div style="overflow-anchor: none;" class="absolute inset-0 overflow-x-auto overflow-y-scroll"><div><table class="w-full table-fixed border-separate border-spacing-0 text-left"><colgroup><col/><!></colgroup><thead><tr class="bg-ynab-sticky-cat select-none"><th rowspan="2" class="sticky-border-r-b sticky top-0 left-0 z-40 bg-ynab-sticky-cat px-5 py-3.5 align-middle text-[12px] font-bold tracking-wider text-[color:var(--labelHeading)] uppercase select-none"><div class="flex w-full flex-col gap-2"><span class="text-left text-[12px] font-bold tracking-wider text-[color:var(--labelHeading)] uppercase">Categories</span> <div class="relative w-full font-normal text-[var(--ynab-color-text-primary)] normal-case select-text"><!> <input type="text" placeholder="Filter categories..." style="border-color: var(--ynab-color-accent);" class="w-full rounded-lg border bg-[color-mix(in_srgb,var(--ynab-color-surface)_65%,transparent)] py-1.5 pr-7 pl-8 text-[12px] text-[var(--ynab-color-text-primary)] transition placeholder:text-[var(--ynab-color-text-secondary)] focus:border-[var(--ynab-color-accent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"/> <!></div></div></th><!></tr><tr class="border-b border-[var(--ynab-border-default)] bg-ynab-bg-even-header text-[9px] font-bold text-[var(--ynab-color-text-secondary)] uppercase select-none"></tr></thead><tbody class="divide-y divide-[color-mix(in_srgb,var(--ynab-border-default)_45%,transparent)]"><!><!></tbody></table></div></div>  <div class="group/resize absolute top-0 bottom-0 z-40 flex w-2.5 cursor-col-resize items-center justify-center transition-all duration-150 select-none hover:bg-[color-mix(in_srgb,var(--ynab-color-accent)_10%,transparent)] active:bg-[color-mix(in_srgb,var(--ynab-color-accent)_30%,transparent)]" title="Double-click to reset to default (260px)"><div class="h-full w-[1px] bg-[color-mix(in_srgb,var(--ynab-border-default)_80%,transparent)] transition-colors group-hover/resize:bg-[var(--ynab-color-accent)] group-active/resize:bg-[var(--ynab-color-accent)]"></div></div></div> <!> <!> <!> <!> <!> <!> <!></div>`);
 function _page($$anchor, $$props) {
 	push($$props, true);
 	const log = createLogger("budgetPage");
+	const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 	function isAdvancedPlanActive() {
 		if (!budgetRepository.isEmberSyncMode) return true;
 		const container = document.getElementById("ynab-advanced-plan-container");
@@ -25678,14 +25910,44 @@ function _page($$anchor, $$props) {
 		}
 		return sums;
 	});
+	class OverlayBudgetMap extends Map {
+		#base;
+		#overrides;
+		constructor(base, overrides = null) {
+			super();
+			this.#base = base;
+			this.#overrides = overrides && overrides.size > 0 ? overrides : null;
+		}
+		get(key) {
+			if (this.#overrides) {
+				const hit = this.#overrides.get(key);
+				if (hit !== void 0) return hit;
+			}
+			return this.#base.get(key);
+		}
+		has(key) {
+			return (this.#overrides?.has(key) ?? false) || this.#base.has(key);
+		}
+		get size() {
+			if (!this.#overrides) return this.#base.size;
+			let extra = 0;
+			for (const k of this.#overrides.keys()) if (!this.#base.has(k)) extra++;
+			return this.#base.size + extra;
+		}
+	}
 	let rawMonthlyBudgetsMap = /* @__PURE__ */ user_derived(() => {
-		const map = /* @__PURE__ */ new Map();
-		for (const b of get(monthlyBudgets)) map.set(`${b.category_id}_${b.month}`, b);
-		return map;
+		budgetRepository.fullRefreshRev;
+		budgetRepository.categoryBudgetRevs;
+		get(monthlyBudgets);
+		return new OverlayBudgetMap(budgetRepository.monthlyBudgetsByKey);
 	});
-	let budgetLookupMap = /* @__PURE__ */ user_derived(() => {
-		if (!settingsService.enableScheduledInActivity || get(scheduledCategoryMonthSums).size === 0) return get(rawMonthlyBudgetsMap);
-		const map = new Map(get(rawMonthlyBudgetsMap));
+	let scheduledOverlayData = /* @__PURE__ */ user_derived(() => {
+		const emptyOverrides = /* @__PURE__ */ new Map();
+		const emptyPerCatSig = /* @__PURE__ */ new Map();
+		if (!settingsService.enableScheduledInActivity || get(scheduledCategoryMonthSums).size === 0) return {
+			overrides: emptyOverrides,
+			perCatSig: emptyPerCatSig
+		};
 		let earliestSchedMonth = "";
 		const scheduledCatIds = /* @__PURE__ */ new Set();
 		for (const key of get(scheduledCategoryMonthSums).keys()) {
@@ -25696,17 +25958,27 @@ function _page($$anchor, $$props) {
 			scheduledCatIds.add(catId);
 			if (!earliestSchedMonth || month < earliestSchedMonth) earliestSchedMonth = month;
 		}
-		if (!earliestSchedMonth || scheduledCatIds.size === 0) return map;
+		if (!earliestSchedMonth || scheduledCatIds.size === 0) return {
+			overrides: emptyOverrides,
+			perCatSig: emptyPerCatSig
+		};
 		const sortedMonths = get(allMonths).filter((m) => m >= earliestSchedMonth).sort((a, b) => a.localeCompare(b));
-		if (sortedMonths.length === 0) return map;
+		if (sortedMonths.length === 0) return {
+			overrides: emptyOverrides,
+			perCatSig: emptyPerCatSig
+		};
+		const overrides = /* @__PURE__ */ new Map();
+		const perCatSig = /* @__PURE__ */ new Map();
+		const baseMap = get(rawMonthlyBudgetsMap);
 		for (const c of get(categories)) {
 			if (!scheduledCatIds.has(c.category_id)) continue;
 			let prevRawBalance = 0;
 			let prevAdj = 0;
 			let isFirstMonth = true;
+			const sigParts = [];
 			for (const m of sortedMonths) {
 				const key = `${c.category_id}_${m}`;
-				const b = get(rawMonthlyBudgetsMap).get(key) || {
+				const b = baseMap.get(key) || {
 					category_id: c.category_id,
 					month: m,
 					budgeted: 0,
@@ -25719,19 +25991,30 @@ function _page($$anchor, $$props) {
 				else startDiff = Math.max(0, prevRawBalance) - Math.max(0, prevRawBalance - prevAdj);
 				const currentAdj = startDiff - schedSum;
 				if (currentAdj !== 0 || schedSum !== 0) {
+					const adjustedActivity = roundToCent(b.activity + schedSum);
 					const endingBalance = roundToCent(b.balance - currentAdj);
-					map.set(key, {
+					overrides.set(key, {
 						...b,
-						activity: roundToCent(b.activity + schedSum),
+						activity: adjustedActivity,
 						balance: endingBalance,
 						_scheduledAdjusted: true
 					});
+					sigParts.push(`${m}:${adjustedActivity},${endingBalance}`);
 				}
 				prevRawBalance = b.balance;
 				prevAdj = currentAdj;
 			}
+			if (sigParts.length > 0) perCatSig.set(c.category_id, sigParts.join("|"));
 		}
-		return map;
+		return {
+			overrides,
+			perCatSig
+		};
+	});
+	let budgetLookupMap = /* @__PURE__ */ user_derived(() => {
+		const base = get(rawMonthlyBudgetsMap);
+		if (get(scheduledOverlayData).overrides.size === 0) return base;
+		return new OverlayBudgetMap(budgetRepository.monthlyBudgetsByKey, get(scheduledOverlayData).overrides);
 	});
 	let syncQueueLookupMap = /* @__PURE__ */ user_derived(() => {
 		const map = /* @__PURE__ */ new Map();
@@ -26911,17 +27194,20 @@ function _page($$anchor, $$props) {
 		}
 		return stats;
 	});
+	function isEligibleScheduledInflow(tx, yearMonth) {
+		if (!tx.category_id || !tx.date || tx.deleted) return false;
+		if (!get(incomeCategoryIds).includes(tx.category_id)) return false;
+		if (!tx.date.startsWith(yearMonth)) return false;
+		if (yearMonth <= currentMonthStr.slice(0, 7) && tx.upcoming_instances && tx.upcoming_instances.length > 0) return tx.upcoming_instances.some((d) => d.startsWith(yearMonth));
+		return true;
+	}
 	let rtaBreakdowns = /* @__PURE__ */ user_derived(() => {
 		const breakdowns = {};
-		const currentYearMonth = currentMonthStr.slice(0, 7);
 		const scheduledInflowByMonth = /* @__PURE__ */ new Map();
 		if (settingsService.enableScheduledInActivity && get(incomeCategoryIds).length > 0) for (const tx of budgetRepository.scheduledTransactions) {
-			if (!tx.category_id || !tx.date || tx.deleted) continue;
-			if (!get(incomeCategoryIds).includes(tx.category_id)) continue;
+			if (!tx.date) continue;
 			const yearMonth = tx.date.slice(0, 7);
-			if (yearMonth <= currentYearMonth && tx.upcoming_instances && tx.upcoming_instances.length > 0) {
-				if (!tx.upcoming_instances.some((d) => d.startsWith(yearMonth))) continue;
-			}
+			if (!isEligibleScheduledInflow(tx, yearMonth)) continue;
 			const month = yearMonth + "-01";
 			scheduledInflowByMonth.set(month, (scheduledInflowByMonth.get(month) || 0) + (tx.amount || 0));
 		}
@@ -27025,7 +27311,7 @@ function _page($$anchor, $$props) {
 					}
 					if (budget_version.date_format) localStorage.setItem("ynab_date_format", typeof budget_version.date_format === "string" ? budget_version.date_format : JSON.stringify(budget_version.date_format));
 					const incomingBudgetId = budget_version.id || budget_version.budget_id;
-					if (incomingBudgetId && emberSync.activeBudgetId !== incomingBudgetId) {
+					if (incomingBudgetId && STRICT_UUID_RE.test(incomingBudgetId) && emberSync.activeBudgetId !== incomingBudgetId) {
 						log.debug("budget_switch_initial_user_data");
 						await emberSync.switchActiveBudget(incomingBudgetId, {
 							requestFreshData: false,
@@ -27035,7 +27321,7 @@ function _page($$anchor, $$props) {
 				}
 			} else if (type === "BUDGET_SWITCH_STARTING") {
 				const budgetId = payload?.budgetId;
-				if (budgetId && emberSync.activeBudgetId !== budgetId) {
+				if (budgetId && STRICT_UUID_RE.test(budgetId) && emberSync.activeBudgetId !== budgetId) {
 					log.debug("budget_switch_starting");
 					await emberSync.switchActiveBudget(budgetId);
 				}
@@ -27053,10 +27339,13 @@ function _page($$anchor, $$props) {
 				if (href) {
 					const match = href.match(/^\/([^/]+)\/budget/);
 					if (match) {
-						const targetHref = `/${match[1]}/budget/${get(anchorMonthStr).replace(/-/g, "").slice(0, 6)}`;
-						if (planLink.getAttribute("href") !== targetHref) planLink.setAttribute("href", targetHref);
-						const targetHrefWithHash = `${targetHref}#advanced`;
-						if (window.location.hash.includes("advanced") && window.location.pathname + window.location.hash !== targetHrefWithHash) window.history.replaceState(null, "", targetHrefWithHash);
+						const budgetId = match[1];
+						if (STRICT_UUID_RE.test(budgetId)) {
+							const targetHref = `/${budgetId}/budget/${get(anchorMonthStr).replace(/-/g, "").slice(0, 6)}`;
+							if (planLink.getAttribute("href") !== targetHref) planLink.setAttribute("href", targetHref);
+							const targetHrefWithHash = `${targetHref}#advanced`;
+							if (window.location.hash.includes("advanced") && window.location.pathname + window.location.hash !== targetHrefWithHash) window.history.replaceState(null, "", targetHrefWithHash);
+						}
 					}
 				}
 			}
@@ -27137,7 +27426,7 @@ function _page($$anchor, $$props) {
 				};
 			});
 			let mappedSchedTxs = [];
-			if (settingsService.enableScheduledInActivity) mappedSchedTxs = budgetRepository.scheduledTransactions.filter((tx) => !tx.deleted && get(incomeCategoryIds).includes(tx.category_id) && tx.date.startsWith(yearMonth)).map((t) => {
+			if (settingsService.enableScheduledInActivity) mappedSchedTxs = budgetRepository.scheduledTransactions.filter((tx) => isEligibleScheduledInflow(tx, yearMonth)).map((t) => {
 				const accountName = t.account_id ? emberSync.accounts[t.account_id] || "Unknown Account" : "Unknown Account";
 				return {
 					id: t.id,
@@ -27553,15 +27842,29 @@ function _page($$anchor, $$props) {
 		if (id === "uncategorized") {
 			try {
 				const curBudgetId = emberSync.activeBudgetId;
-				const subtxs = curBudgetId ? await db.subtransactions.where("budget_id").equals(curBudgetId).toArray() : await db.subtransactions.toArray();
-				if (requestSeq !== txModalRequestSeq) return;
-				const splitParentIds = new Set(subtxs.map((st) => st.transaction_id));
 				const txsInMonth = curBudgetId ? await db.transactions.where("[budget_id+date]").between([curBudgetId, `${yearMonth}-01`], [curBudgetId, `${yearMonth}-31T23:59:59.999Z`]).toArray() : await db.transactions.where("date").between(`${yearMonth}-01`, `${yearMonth}-31T23:59:59.999Z`).toArray();
 				if (requestSeq !== txModalRequestSeq) return;
 				const matchedIdsToFetch = txsInMonth.map((t) => t.matched_transaction_id).filter((id) => Boolean(id));
 				const fetchedMatched = matchedIdsToFetch.length > 0 ? await db.transactions.bulkGet(matchedIdsToFetch) : [];
 				if (requestSeq !== txModalRequestSeq) return;
 				const matchedTxsMap = new Map(fetchedMatched.filter((t) => t !== void 0).map((t) => [t.id, t]));
+				const parentTxIdSet = /* @__PURE__ */ new Set();
+				for (const t of txsInMonth) {
+					parentTxIdSet.add(t.id);
+					if (t.id.includes("_")) parentTxIdSet.add(t.id.split("_")[0]);
+					if (t.matched_transaction_id) {
+						parentTxIdSet.add(t.matched_transaction_id);
+						if (t.matched_transaction_id.includes("_")) parentTxIdSet.add(t.matched_transaction_id.split("_")[0]);
+					}
+				}
+				for (const mt of matchedTxsMap.values()) {
+					parentTxIdSet.add(mt.id);
+					if (mt.id.includes("_")) parentTxIdSet.add(mt.id.split("_")[0]);
+				}
+				const parentTxIds = [...parentTxIdSet];
+				const subtxs = parentTxIds.length > 0 ? await db.subtransactions.where("transaction_id").anyOf(parentTxIds).filter((st) => !curBudgetId || !st.budget_id || st.budget_id === curBudgetId).toArray() : [];
+				if (requestSeq !== txModalRequestSeq) return;
+				const splitParentIds = new Set(subtxs.map((st) => st.transaction_id));
 				const txs = txsInMonth.filter((t) => {
 					if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import" || t.category_id || t.transfer_account_id || splitParentIds.has(t.id) || t.id.includes("_") && splitParentIds.has(t.id.split("_")[0])) return false;
 					const meta = t.account_id ? emberSync.accountMeta[t.account_id] : null;
@@ -27573,11 +27876,20 @@ function _page($$anchor, $$props) {
 					return true;
 				});
 				const uncatSubtxs = subtxs.filter((st) => !st.deleted && !st.category_id);
-				const parentIds = [...new Set(uncatSubtxs.map((st) => st.transaction_id))];
-				const parentsRaw = await db.transactions.bulkGet(parentIds);
-				if (requestSeq !== txModalRequestSeq) return;
-				const parents = parentsRaw.filter((p) => p !== void 0);
-				const parentMap = new Map(parents.map((p) => [p.id, p]));
+				const parentMap = /* @__PURE__ */ new Map();
+				for (const t of txsInMonth) {
+					parentMap.set(t.id, t);
+					if (t.id.includes("_")) {
+						const baseId = t.id.split("_")[0];
+						if (!parentMap.has(baseId)) parentMap.set(baseId, t);
+					}
+				}
+				const missingParentIds = [...new Set(uncatSubtxs.map((st) => st.transaction_id).filter((pid) => !parentMap.has(pid)))];
+				if (missingParentIds.length > 0) {
+					const parentsRaw = await db.transactions.bulkGet(missingParentIds);
+					if (requestSeq !== txModalRequestSeq) return;
+					for (const p of parentsRaw) if (p) parentMap.set(p.id, p);
+				}
 				const matchedSubTxs = uncatSubtxs.map((st) => {
 					const parent = parentMap.get(st.transaction_id);
 					if (!parent || !parent.date.startsWith(yearMonth) || parent.deleted || parent.is_pending || parent.source === "matched_pending") return null;
@@ -27614,7 +27926,7 @@ function _page($$anchor, $$props) {
 				log.warn("uncat_tx_query_failed", { reason: err instanceof Error ? err.message : String(err) });
 			}
 			if (requestSeq !== txModalRequestSeq) return;
-			if (get(modalTransactions).length === 0 && !budgetRepository.isEmberSyncMode) generateSimulatedTransactions$1(id, name, monthStr, activityVal, false);
+			if (requestSeq !== txModalRequestSeq) return;
 			set(isLoadingTransactions, false);
 			return;
 		}
@@ -27723,7 +28035,7 @@ function _page($$anchor, $$props) {
 			log.warn("tx_query_failed", { reason: err instanceof Error ? err.message : String(err) });
 		}
 		if (requestSeq !== txModalRequestSeq) return;
-		if (get(modalTransactions).length === 0 && !budgetRepository.isEmberSyncMode) generateSimulatedTransactions$1(id, name, monthStr, activityVal, isGroup);
+		if (requestSeq !== txModalRequestSeq) return;
 		set(isLoadingTransactions, false);
 	}
 	function onTransactionClick(tx) {
@@ -27741,9 +28053,6 @@ function _page($$anchor, $$props) {
 		} catch (err) {
 			log.warn("post_nav_message_failed", { reason: err instanceof Error ? err.message : String(err) });
 		}
-	}
-	function generateSimulatedTransactions$1(id, name, monthStr, activityVal, isGroup = false) {
-		set(modalTransactions, generateSimulatedTransactions(id, name, monthStr, activityVal, isGroup, isGroup ? getGroupCategories(id) : []), true);
 	}
 	const groupParsedSettingsMap = /* @__PURE__ */ user_derived(() => {
 		const map = /* @__PURE__ */ new Map();
@@ -27793,8 +28102,8 @@ function _page($$anchor, $$props) {
 		return settingsMap;
 	});
 	const cellTargetStatusMemo = /* @__PURE__ */ new Map();
-	function buildCategoryTargetSignature(category, groupTargetType, monthsToScan) {
-		const parts = [
+	function buildCategoryGoalSignature(category, groupTargetType) {
+		return [
 			category.goal_type ?? "",
 			String(category.goal_target ?? ""),
 			category.goal_creation_month ?? "",
@@ -27806,37 +28115,40 @@ function _page($$anchor, $$props) {
 			String(category.goal_day ?? ""),
 			category.type ?? "",
 			groupTargetType
-		];
-		for (const m of monthsToScan) {
-			const b = get(budgetLookupMap).get(`${category.category_id}_${m}`);
-			if (!b) continue;
-			parts.push(`${m}:${b.budgeted},${b.activity},${b.balance},${b.goal_under_funded ?? ""},${b.goal_overall_left ?? ""},${b.goal_percentage_complete ?? ""},${b.goal_target ?? ""},${b.goal_overall_funded ?? ""},${b.goal_snoozed_at ?? ""},${b._scheduledAdjusted ? 1 : 0}`);
-		}
-		return parts.join("|");
+		].join("|");
 	}
 	let cellTargetStatusMap = /* @__PURE__ */ user_derived(() => {
 		const map = /* @__PURE__ */ new Map();
 		const visibleKey = get(visibleMonths).join(",");
+		const fullRev = budgetRepository.fullRefreshRev;
+		const catRevs = budgetRepository.categoryBudgetRevs;
+		const schedPerCatSig = get(scheduledOverlayData).perCatSig;
+		const lookup = get(budgetLookupMap);
 		for (const group of get(gridData)) {
 			if (isGroupCollapsed(group.group.group_id)) continue;
 			const groupTargetType = get(groupCompanionSettingsMap).get(group.group.group_id)?.groupTargetType ?? "";
 			for (const row of group.rows) {
 				const cat = row.category;
-				const catSig = buildCategoryTargetSignature(cat, groupTargetType, Boolean(cat.goal_type || cat.type === "creditCardPayment") ? get(allMonths) : get(visibleMonths));
+				const catRev = catRevs.get(cat.category_id) ?? 0;
+				const goalSig = buildCategoryGoalSignature(cat, groupTargetType);
+				const schedSig = schedPerCatSig.get(cat.category_id) ?? "";
 				const cached = cellTargetStatusMemo.get(cat.category_id);
-				if (cached && cached.catSig === catSig && cached.visibleKey === visibleKey) {
+				if (cached && cached.fullRev === fullRev && cached.catRev === catRev && cached.goalSig === goalSig && cached.schedSig === schedSig && cached.visibleKey === visibleKey) {
 					for (const [k, v] of cached.results) map.set(k, v);
 					continue;
 				}
 				const results = /* @__PURE__ */ new Map();
 				for (const mStr of get(visibleMonths)) {
 					const key = `${cat.category_id}_${mStr}`;
-					const status = computeCellTargetStatusEngine(cat, mStr, get(categories), get(budgetLookupMap), get(groupCompanionSettingsMap));
+					const status = computeCellTargetStatusEngine(cat, mStr, get(categories), lookup, get(groupCompanionSettingsMap));
 					results.set(key, status);
 					map.set(key, status);
 				}
 				cellTargetStatusMemo.set(cat.category_id, {
-					catSig,
+					fullRev,
+					catRev,
+					goalSig,
+					schedSig,
 					visibleKey,
 					results
 				});
@@ -27888,6 +28200,49 @@ function _page($$anchor, $$props) {
 			reset_assigned: calculateBulkAutoAssignTotal(activeCats, month, "reset_assigned")
 		};
 	});
+	function computeGroupTargetAutoAssign(groupCats, monthStr, groupSettings) {
+		if (!groupSettings.groupTargetType || groupSettings.groupTargetAmount === null) return {
+			currentlyAssigned: 0,
+			underfunded: 0,
+			reduce_overfunding: 0
+		};
+		let currentlyAssigned = 0;
+		let totalBalance = 0;
+		let totalPositiveAvailable = 0;
+		let totalRollover = 0;
+		for (const cat of groupCats) {
+			const b = get(budgetLookupMap).get(`${cat.category_id}_${monthStr}`);
+			if (!b) continue;
+			currentlyAssigned += b.budgeted;
+			totalBalance += b.balance;
+			if (b.balance > 0) totalPositiveAvailable += b.balance;
+			const rollover = roundToCent(b.balance - b.budgeted - b.activity);
+			if (rollover > 0) totalRollover += rollover;
+		}
+		currentlyAssigned = roundToCent(currentlyAssigned);
+		totalBalance = roundToCent(totalBalance);
+		totalPositiveAvailable = roundToCent(totalPositiveAvailable);
+		totalRollover = roundToCent(totalRollover);
+		const targetAmount = roundToCent(groupSettings.groupTargetAmount);
+		if (groupSettings.groupTargetType === "TB" || groupSettings.groupTargetType === "TBD") {
+			const underfunded = roundToCent(Math.max(0, targetAmount - totalBalance));
+			const rawOverfunding = roundToCent(Math.max(0, totalBalance - targetAmount));
+			const reduce_overfunding = roundToCent(Math.min(rawOverfunding, Math.max(0, currentlyAssigned), totalPositiveAvailable));
+			return {
+				currentlyAssigned,
+				underfunded,
+				reduce_overfunding
+			};
+		}
+		const required = groupSettings.groupTargetType === "NEED" && !groupSettings.groupTargetNeedsWholeAmount ? roundToCent(Math.max(0, targetAmount - totalRollover)) : targetAmount;
+		const underfunded = roundToCent(Math.max(0, required - currentlyAssigned));
+		const reduce_overfunding = roundToCent(Math.min(Math.max(0, roundToCent(currentlyAssigned - required)), totalPositiveAvailable));
+		return {
+			currentlyAssigned,
+			underfunded,
+			reduce_overfunding
+		};
+	}
 	let autoAssignOptionTotals = /* @__PURE__ */ user_derived(() => {
 		const month = get(selectedMonth);
 		const catIds = get(selectedCategoryIds).size > 0 ? Array.from(get(selectedCategoryIds)).filter((catId) => {
@@ -27917,18 +28272,9 @@ function _page($$anchor, $$props) {
 		let reduce_overfunding = calculateBulkAutoAssignTotal(catIds, month, "reduce_overfunding");
 		if (get(selectedGroupId) && get(selectedCategoryIds).size === 0) {
 			const groupCats = get(categories).filter((c) => c.group_id === get(selectedGroupId) && !c.hidden && !c.deleted);
-			const groupSettings = getGroupCompanionSettings(groupCats);
-			if (groupSettings.groupTargetType && groupSettings.groupTargetAmount !== null) {
-				const currentlyAssigned = groupCats.reduce((sum, cat) => {
-					const b = get(budgetLookupMap).get(`${cat.category_id}_${month}`);
-					return sum + (b ? b.budgeted : 0);
-				}, 0);
-				underfunded = roundToCent(Math.max(0, groupSettings.groupTargetAmount - currentlyAssigned));
-				reduce_overfunding = roundToCent(Math.max(0, currentlyAssigned - groupSettings.groupTargetAmount));
-			} else {
-				underfunded = 0;
-				reduce_overfunding = 0;
-			}
+			const groupTotals = computeGroupTargetAutoAssign(groupCats, month, getGroupCompanionSettings(groupCats));
+			underfunded = groupTotals.underfunded;
+			reduce_overfunding = groupTotals.reduce_overfunding;
 		}
 		return {
 			underfunded,
@@ -28116,41 +28462,19 @@ function _page($$anchor, $$props) {
 			const groupCats = get(categories).filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 			const groupSettings = getGroupCompanionSettings(groupCats);
 			if (option === "underfunded") {
-				if (groupSettings.groupTargetType && groupSettings.groupTargetAmount !== null) {
-					let currentlyAssigned = 0;
-					groupCats.forEach((cat) => {
-						const b = get(budgetLookupMap).get(`${cat.category_id}_${monthStr}`);
-						if (b) currentlyAssigned += b.budgeted;
-					});
-					const amountNeeded = Math.max(0, groupSettings.groupTargetAmount - currentlyAssigned);
-					if (amountNeeded > 0) await applyGroupBudgetAndDistribute(groupId, monthStr, currentlyAssigned + amountNeeded, get(groups).find((g) => g.group_id === groupId)?.name || "Group");
-				}
+				const { currentlyAssigned, underfunded: amountNeeded } = computeGroupTargetAutoAssign(groupCats, monthStr, groupSettings);
+				if (amountNeeded > 0) await applyGroupBudgetAndDistribute(groupId, monthStr, roundToCent(currentlyAssigned + amountNeeded), get(groups).find((g) => g.group_id === groupId)?.name || "Group");
 				return;
 			}
 			if (option === "reduce_overfunding") {
-				if (groupSettings.groupTargetType && groupSettings.groupTargetAmount !== null) {
-					let currentlyAssigned = 0;
-					groupCats.forEach((cat) => {
-						const b = get(budgetLookupMap).get(`${cat.category_id}_${monthStr}`);
-						if (b) currentlyAssigned += b.budgeted;
-					});
-					const overfunding = Math.max(0, currentlyAssigned - groupSettings.groupTargetAmount);
-					if (overfunding > 0) await applyGroupBudgetAndDistribute(groupId, monthStr, currentlyAssigned - overfunding, get(groups).find((g) => g.group_id === groupId)?.name || "Group");
-				}
+				const { currentlyAssigned, reduce_overfunding: overfunding } = computeGroupTargetAutoAssign(groupCats, monthStr, groupSettings);
+				if (overfunding > 0) await applyGroupBudgetAndDistribute(groupId, monthStr, roundToCent(currentlyAssigned - overfunding), get(groups).find((g) => g.group_id === groupId)?.name || "Group");
 				return;
 			}
 			const updatesToApply = [];
 			for (const cat of groupCats) {
 				const catId = cat.category_id;
-				const assignedValue = calculateAutoAssign(catId, monthStr, option);
-				let finalValue = assignedValue;
-				if (option === "underfunded") {
-					const currBudget = get(budgetLookupMap).get(`${catId}_${monthStr}`);
-					finalValue = roundToCent((currBudget ? currBudget.budgeted : 0) + assignedValue);
-				} else if (option === "reduce_overfunding") {
-					const currBudget = get(budgetLookupMap).get(`${catId}_${monthStr}`);
-					finalValue = roundToCent((currBudget ? currBudget.budgeted : 0) - assignedValue);
-				}
+				const finalValue = calculateAutoAssign(catId, monthStr, option);
 				const currBudget = get(budgetLookupMap).get(`${catId}_${monthStr}`);
 				const oldValue = currBudget ? currBudget.budgeted : 0;
 				if (Math.abs(finalValue - oldValue) > .001) updatesToApply.push({
@@ -28376,7 +28700,7 @@ function _page($$anchor, $$props) {
 			}
 		}
 	});
-	var div_1 = child(div);
+	var div_1 = sibling(child(div), 2);
 	var node_1 = child(div_1);
 	var consequent_1 = ($$anchor) => {
 		var div_2 = root_4();
@@ -28899,7 +29223,6 @@ function _page($$anchor, $$props) {
 					get isAssigningInProgress() {
 						return get(isAssigningInProgress);
 					},
-					isCalculatingTotals: false,
 					get autoAssignOptionTotals() {
 						return get(autoAssignOptionTotals);
 					},
@@ -28990,7 +29313,6 @@ function _page($$anchor, $$props) {
 					get isAssigningInProgress() {
 						return get(isAssigningInProgress);
 					},
-					isCalculatingTotals: false,
 					get autoAssignOptionTotals() {
 						return get(autoAssignOptionTotals);
 					},
@@ -29129,7 +29451,6 @@ function _page($$anchor, $$props) {
 					get isAssigningInProgress() {
 						return get(isAssigningInProgress);
 					},
-					isCalculatingTotals: false,
 					get autoAssignOptionTotals() {
 						return get(autoAssignOptionTotals);
 					},
@@ -29493,7 +29814,7 @@ function _page($$anchor, $$props) {
 		});
 		reset(tr_3);
 		var node_39 = sibling(tr_3, 2);
-		var consequent_33 = ($$anchor) => {
+		var consequent_34 = ($$anchor) => {
 			var fragment_15 = comment();
 			var node_40 = first_child(fragment_15);
 			var consequent_25 = ($$anchor) => {
@@ -29689,42 +30010,30 @@ function _page($$anchor, $$props) {
 						var div_67 = sibling(node_47, 2);
 						var button_25 = child(div_67);
 						var node_48 = child(button_25);
-						var consequent_32 = ($$anchor) => {
+						var consequent_33 = ($$anchor) => {
 							const progressPercent = /* @__PURE__ */ user_derived(() => get(tStatus).percent ?? 0);
 							const isSnoozed = /* @__PURE__ */ user_derived(() => !!get(budget)?.goal_snoozed_at);
 							const isCompleted = /* @__PURE__ */ user_derived(() => !get(isSnoozed) && (get(tStatus).isMet || get(progressPercent) >= 100));
 							var fragment_20 = comment();
 							var node_49 = first_child(fragment_20);
 							var consequent_30 = ($$anchor) => {
-								var svg_2 = root_52();
-								var defs = child(svg_2);
-								var clipPath = child(defs);
-								reset(defs);
-								var circle = sibling(defs, 2);
-								reset(svg_2);
-								template_effect(() => {
-									set_attribute(clipPath, "id", `clip-${get(row).category.category_id ?? ""}-${mStr ?? ""}`);
-									set_attribute(circle, "clip-path", `url(#clip-${get(row).category.category_id ?? ""}-${mStr ?? ""})`);
-								});
-								append($$anchor, svg_2);
+								append($$anchor, root_52());
 							};
 							var consequent_31 = ($$anchor) => {
 								append($$anchor, root_53());
 							};
 							var alternate_7 = ($$anchor) => {
 								var svg_4 = root_54();
-								var defs_1 = child(svg_4);
-								var clipPath_1 = child(defs_1);
-								var path = child(clipPath_1);
-								reset(clipPath_1);
-								reset(defs_1);
-								var circle_1 = sibling(defs_1, 2);
+								var node_50 = sibling(child(svg_4));
+								var consequent_32 = ($$anchor) => {
+									var path = root_55();
+									template_effect(($0) => set_attribute(path, "d", $0), [() => getProgressPiePath(get(progressPercent))]);
+									append($$anchor, path);
+								};
+								if_block(node_50, ($$render) => {
+									if (get(progressPercent) > 0) $$render(consequent_32);
+								});
 								reset(svg_4);
-								template_effect(($0) => {
-									set_attribute(clipPath_1, "id", `clip-${get(row).category.category_id ?? ""}-${mStr ?? ""}`);
-									set_attribute(path, "d", $0);
-									set_attribute(circle_1, "clip-path", `url(#clip-${get(row).category.category_id ?? ""}-${mStr ?? ""})`);
-								}, [() => getProgressPiePath(get(progressPercent))]);
 								append($$anchor, svg_4);
 							};
 							if_block(node_49, ($$render) => {
@@ -29735,7 +30044,7 @@ function _page($$anchor, $$props) {
 							append($$anchor, fragment_20);
 						};
 						if_block(node_48, ($$render) => {
-							if (get(tStatus) !== null && get(tStatus).hasTarget && get(tStatus).goal_type !== "NONE") $$render(consequent_32);
+							if (get(tStatus) !== null && get(tStatus).hasTarget && get(tStatus).goal_type !== "NONE") $$render(consequent_33);
 						});
 						var span_26 = sibling(node_48, 2);
 						var text_22 = child(span_26, true);
@@ -29792,7 +30101,7 @@ function _page($$anchor, $$props) {
 		};
 		var d_3 = /* @__PURE__ */ user_derived(() => !isGroupCollapsed(get(group).group.group_id));
 		if_block(node_39, ($$render) => {
-			if (get(d_3)) $$render(consequent_33);
+			if (get(d_3)) $$render(consequent_34);
 		});
 		template_effect(() => {
 			set_class(tr_3, 1, `group is-master-category transition-colors duration-150 ${get(group).group.group_id === "hidden_group_virtual" && get(isHiddenGroupLoading) ? "animate-pulse" : ""}`);
@@ -29816,10 +30125,10 @@ function _page($$anchor, $$props) {
 	bind_this(div_6, ($$value) => set(tableScrollContainer, $$value), () => get(tableScrollContainer));
 	var div_68 = sibling(div_6, 2);
 	reset(div_5);
-	var node_50 = sibling(div_5, 2);
+	var node_51 = sibling(div_5, 2);
 	{
 		let $0 = /* @__PURE__ */ user_derived(() => get(emberSyncError) || emberSync.errorMessage);
-		BudgetStatusOverlays(node_50, {
+		BudgetStatusOverlays(node_51, {
 			get isInitialLoading() {
 				return get(isInitialLoading);
 			},
@@ -29841,8 +30150,8 @@ function _page($$anchor, $$props) {
 			}
 		});
 	}
-	var node_51 = sibling(node_50, 2);
-	var consequent_34 = ($$anchor) => {
+	var node_52 = sibling(node_51, 2);
+	var consequent_35 = ($$anchor) => {
 		ActivityModal($$anchor, {
 			get selectedCategoryName() {
 				return get(selectedCategoryName);
@@ -29869,18 +30178,18 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_51, ($$render) => {
-		if (get(showTxModal)) $$render(consequent_34);
-	});
-	var node_52 = sibling(node_51, 2);
-	var consequent_35 = ($$anchor) => {
-		SettingsModal($$anchor, { onClose: () => set(showSettingsModal, false) });
-	};
 	if_block(node_52, ($$render) => {
-		if (get(showSettingsModal)) $$render(consequent_35);
+		if (get(showTxModal)) $$render(consequent_35);
 	});
 	var node_53 = sibling(node_52, 2);
 	var consequent_36 = ($$anchor) => {
+		SettingsModal($$anchor, { onClose: () => set(showSettingsModal, false) });
+	};
+	if_block(node_53, ($$render) => {
+		if (get(showSettingsModal)) $$render(consequent_36);
+	});
+	var node_54 = sibling(node_53, 2);
+	var consequent_37 = ($$anchor) => {
 		RecentMovesModal($$anchor, {
 			get sessionStartTime() {
 				return sessionStartTime;
@@ -29919,11 +30228,11 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_53, ($$render) => {
-		if (get(showRecentMovesModal)) $$render(consequent_36);
+	if_block(node_54, ($$render) => {
+		if (get(showRecentMovesModal)) $$render(consequent_37);
 	});
-	var node_54 = sibling(node_53, 2);
-	var consequent_37 = ($$anchor) => {
+	var node_55 = sibling(node_54, 2);
+	var consequent_38 = ($$anchor) => {
 		{
 			let $0 = /* @__PURE__ */ user_derived(() => get(rtaBreakdowns)[get(moveMoneyMonth)]?.total ?? 0);
 			MoveMoneyModal($$anchor, {
@@ -29958,11 +30267,11 @@ function _page($$anchor, $$props) {
 			});
 		}
 	};
-	if_block(node_54, ($$render) => {
-		if (get(showMoveMoneyModal)) $$render(consequent_37);
+	if_block(node_55, ($$render) => {
+		if (get(showMoveMoneyModal)) $$render(consequent_38);
 	});
-	var node_55 = sibling(node_54, 2);
-	var consequent_38 = ($$anchor) => {
+	var node_56 = sibling(node_55, 2);
+	var consequent_39 = ($$anchor) => {
 		EditCategoryModal($$anchor, {
 			get categoryId() {
 				return get(editCategoryId);
@@ -29992,11 +30301,11 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_55, ($$render) => {
-		if (get(showEditCategoryModal)) $$render(consequent_38);
+	if_block(node_56, ($$render) => {
+		if (get(showEditCategoryModal)) $$render(consequent_39);
 	});
-	var node_56 = sibling(node_55, 2);
-	var consequent_39 = ($$anchor) => {
+	var node_57 = sibling(node_56, 2);
+	var consequent_40 = ($$anchor) => {
 		AddCategoryModal($$anchor, {
 			get groupId() {
 				return get(addCategoryGroupId);
@@ -30013,8 +30322,8 @@ function _page($$anchor, $$props) {
 			}
 		});
 	};
-	if_block(node_56, ($$render) => {
-		if (get(showAddCategoryModal)) $$render(consequent_39);
+	if_block(node_57, ($$render) => {
+		if (get(showAddCategoryModal)) $$render(consequent_40);
 	});
 	reset(div);
 	template_effect(() => {
@@ -30164,7 +30473,7 @@ function ensureNativeReconcileStyles() {
 			width: 8px;
 			height: 8px;
 			border-radius: 9999px;
-			box-shadow: 0 0 0 1px color-mix(in srgb, var(--sidebarBackground, #1c1f58) 65%, transparent);
+			box-shadow: 0 0 0 1px color-mix(in srgb, var(--sidebarBackground) 65%, transparent);
 			pointer-events: none;
 			transition: opacity 0.15s ease, background-color 0.15s ease;
 		}
@@ -30174,11 +30483,11 @@ function ensureNativeReconcileStyles() {
 		}
 
 		.ap-reconcile-dot[data-status="matched"] {
-			background-color: var(--statusPositive, #77ba21);
+			background-color: var(--statusPositive, var(--ynab-color-positive));
 		}
 
 		.ap-reconcile-dot[data-status="attention"] {
-			background-color: var(--statusWarning, #f6c91d);
+			background-color: var(--statusWarning, var(--ynab-color-warning));
 		}
 
 		.sidebar .navlink-accounts a .ap-all-accounts-reconcile-badge {
@@ -30194,9 +30503,12 @@ function ensureNativeReconcileStyles() {
 			padding: 0 7px;
 			box-sizing: border-box;
 			border-radius: 9999px;
-			border: 1px solid rgba(255, 255, 255, 0.16);
-			background: var(--sidebarButtonSecondaryBackground, rgba(255, 255, 255, 0.12));
-			color: var(--sidebarLabelPrimary, #ffffff);
+			border: 1px solid color-mix(in srgb, var(--sidebarLabelPrimary, currentColor) 16%, transparent);
+			background: var(
+				--sidebarButtonSecondaryBackground,
+				color-mix(in srgb, var(--sidebarLabelPrimary, currentColor) 12%, transparent)
+			);
+			color: var(--sidebarLabelPrimary, var(--buttonPrimaryLabel, currentColor));
 			font-family: Figtree, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
 			font-size: 11px;
 			font-weight: 700;
@@ -30208,12 +30520,15 @@ function ensureNativeReconcileStyles() {
 		}
 
 		.sidebar .navlink-accounts a .ap-all-accounts-reconcile-badge:hover {
-			background: var(--sidebarButtonTertiaryBackground, rgba(255, 255, 255, 0.24));
-			border-color: rgba(255, 255, 255, 0.3);
+			background: var(
+				--sidebarButtonTertiaryBackground,
+				color-mix(in srgb, var(--sidebarLabelPrimary, currentColor) 24%, transparent)
+			);
+			border-color: color-mix(in srgb, var(--sidebarLabelPrimary, currentColor) 30%, transparent);
 		}
 
 		.sidebar .navlink-accounts a .ap-all-accounts-reconcile-badge:focus-visible {
-			outline: 2px solid var(--sidebarLabelPrimary, #ffffff);
+			outline: 2px solid var(--sidebarLabelPrimary, var(--buttonPrimaryLabel, currentColor));
 			outline-offset: 1px;
 		}
 
@@ -30225,11 +30540,11 @@ function ensureNativeReconcileStyles() {
 		}
 
 		.ap-all-accounts-badge-dot[data-status="matched"] {
-			background-color: var(--statusPositive, #77ba21);
+			background-color: var(--statusPositive, var(--ynab-color-positive));
 		}
 
 		.ap-all-accounts-badge-dot[data-status="attention"] {
-			background-color: var(--statusWarning, #f6c91d);
+			background-color: var(--statusWarning, var(--ynab-color-warning));
 		}
 
 		.ap-bulk-reconcile-btn {
@@ -30248,7 +30563,11 @@ function ensureNativeReconcileStyles() {
 			height: 18px;
 			padding: 0 5px;
 			border-radius: 9999px;
-			background: rgba(255, 255, 255, 0.22);
+			background: color-mix(
+				in srgb,
+				var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, currentColor)) 22%,
+				transparent
+			);
 			font-size: 11px;
 			font-weight: 700;
 			line-height: 1;
@@ -30289,33 +30608,51 @@ function syncSidebarAccountDots() {
 	const showIndicator = settingsService.showReconcileIndicator;
 	const includeTracking = settingsService.reconcileIncludeTracking;
 	const accountsById = reconcileStore.accountsById;
+	const plans = [];
 	for (const row of Array.from(rows)) {
 		const existingDot = row.querySelector("[data-ap-reconcile-dot=\"true\"]");
 		const leftSlot = row.querySelector(".nav-account-icons-left");
 		if (!leftSlot) {
-			if (existingDot) existingDot.remove();
+			if (existingDot) plans.push({
+				kind: "remove",
+				dot: existingDot
+			});
 			continue;
 		}
 		const match = (row.getAttribute("href") || row.querySelector("a")?.getAttribute("href") || row.closest("a")?.getAttribute("href") || "").match(ACCOUNT_HREF_RE);
 		const accountId = (match ? match[1] : "") || row.getAttribute("data-account-id") || "";
 		const acc = accountId ? accountsById[accountId] : void 0;
 		if (!(showIndicator && Boolean(acc) && acc !== void 0 && isAccountEligibleForReconcile(acc, includeTracking) && !hasVisibleNativeLeftIcon(leftSlot)) || !acc) {
-			if (existingDot) existingDot.remove();
+			if (existingDot) plans.push({
+				kind: "remove",
+				dot: existingDot
+			});
 			continue;
 		}
-		const status = acc.bankBalanceMatchesCleared ? "matched" : "attention";
-		const tooltip = formatAccountTooltip(acc);
-		const dot = existingDot ?? document.createElement("span");
-		if (!existingDot) {
+		plans.push({
+			kind: "upsert",
+			leftSlot,
+			existingDot,
+			status: acc.bankBalanceMatchesCleared ? "matched" : "attention",
+			tooltip: formatAccountTooltip(acc)
+		});
+	}
+	for (const plan of plans) {
+		if (plan.kind === "remove") {
+			plan.dot.remove();
+			continue;
+		}
+		const dot = plan.existingDot ?? document.createElement("span");
+		if (!plan.existingDot) {
 			dot.className = "ap-reconcile-dot";
 			dot.setAttribute("data-ap-reconcile-dot", "true");
 			dot.setAttribute("role", "img");
 		}
-		if (dot.parentElement !== leftSlot) leftSlot.appendChild(dot);
-		if (dot.getAttribute("data-status") !== status) dot.setAttribute("data-status", status);
-		if (dot.getAttribute("title") !== tooltip) {
-			dot.setAttribute("title", tooltip);
-			dot.setAttribute("aria-label", tooltip);
+		if (dot.parentElement !== plan.leftSlot) plan.leftSlot.appendChild(dot);
+		if (dot.getAttribute("data-status") !== plan.status) dot.setAttribute("data-status", plan.status);
+		if (dot.getAttribute("title") !== plan.tooltip) {
+			dot.setAttribute("title", plan.tooltip);
+			dot.setAttribute("aria-label", plan.tooltip);
 		}
 	}
 }
@@ -30405,9 +30742,27 @@ function syncReconcileDom() {
 	const isWalkthroughActive = reconcileStore.walkthroughStatus === "navigating" || reconcileStore.walkthroughStatus === "awaiting_reconcile" || reconcileStore.walkthroughStatus === "paused";
 	document.documentElement.classList.toggle("ap-bulk-reconcile-active", isWalkthroughActive);
 	ensureNativeReconcileStyles();
+	attachDomObservers();
 	syncSidebarAccountDots();
 	syncAllAccountsSidebarBadge();
 	syncAllAccountsHeaderButton();
+}
+var EXTENSION_RECONCILE_SELECTOR = "[data-ap-reconcile-dot], [data-ap-reconcile-badge], [data-ap-bulk-reconcile-btn]";
+function isExtensionManagedReconcileNode(node) {
+	const el = node instanceof Element ? node : node?.parentElement ?? null;
+	if (!el) return false;
+	return el.matches(EXTENSION_RECONCILE_SELECTOR) || el.closest(EXTENSION_RECONCILE_SELECTOR) !== null;
+}
+function hasNonExtensionMutation(mutations) {
+	for (const mutation of mutations) {
+		if (isExtensionManagedReconcileNode(mutation.target)) continue;
+		if (mutation.type === "childList") {
+			const changedNodes = [...Array.from(mutation.addedNodes), ...Array.from(mutation.removedNodes)];
+			if (changedNodes.length > 0 && changedNodes.every((n) => isExtensionManagedReconcileNode(n))) continue;
+		}
+		return true;
+	}
+	return false;
 }
 var started = false;
 var syncTimer = null;
@@ -30423,23 +30778,33 @@ function scheduleDomSync() {
 		syncReconcileDom();
 	}, 60);
 }
+function hasReconcileDomTargetsChanged() {
+	if (typeof document === "undefined") return false;
+	return document.querySelector(".sidebar") !== observedSidebar || document.querySelector(".accounts-header") !== observedHeader;
+}
 function attachDomObservers() {
 	const sidebar = document.querySelector(".sidebar");
-	if (sidebar && sidebar !== observedSidebar) {
+	if (sidebar !== observedSidebar) {
 		sidebarObserver?.disconnect();
 		observedSidebar = sidebar;
-		sidebarObserver = new MutationObserver(() => scheduleDomSync());
-		sidebarObserver.observe(sidebar, {
-			childList: true,
-			subtree: true
-		});
+		if (sidebar) {
+			sidebarObserver = new MutationObserver((mutations) => {
+				if (hasNonExtensionMutation(mutations)) scheduleDomSync();
+			});
+			sidebarObserver.observe(sidebar, {
+				childList: true,
+				subtree: true
+			});
+		}
 	}
 	const header = document.querySelector(".accounts-header");
 	if (header !== observedHeader) {
 		headerObserver?.disconnect();
 		observedHeader = header;
 		if (header) {
-			headerObserver = new MutationObserver(() => scheduleDomSync());
+			headerObserver = new MutationObserver((mutations) => {
+				if (hasNonExtensionMutation(mutations)) scheduleDomSync();
+			});
 			headerObserver.observe(header, {
 				childList: true,
 				subtree: true
@@ -30790,11 +31155,16 @@ function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningT
 	}, window.location.origin);
 	hasEditsInSession = false;
 }
+var lastSyncedReconcileRoute = "";
 function invoke() {
 	checkExtensionContextInvalidated();
 	injectNavLink();
 	injectContentContainer();
-	syncReconcileDom();
+	const currentRouteKey = `${window.location.pathname}${window.location.hash}`;
+	if (currentRouteKey !== lastSyncedReconcileRoute || hasReconcileDomTargetsChanged()) {
+		lastSyncedReconcileRoute = currentRouteKey;
+		syncReconcileDom();
+	}
 	try {
 		const pathMatch = window.location.pathname.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i);
 		if (pathMatch) {
