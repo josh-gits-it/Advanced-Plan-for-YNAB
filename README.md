@@ -1,6 +1,6 @@
 # Advanced Plan for YNAB
 
-**Advanced Plan for YNAB** is a Manifest V3 Chrome extension that injects a multi-month budgeting companion interface directly into the official YNAB web application (`https://app.ynab.com/*`). It allows you to view, compare, and edit multiple budget months side by side with real-time rollover calculations, native YNAB target accuracy, and scheduled transaction projections.
+**Advanced Plan for YNAB** is an unofficial, community-built Manifest V3 Chrome extension that injects a multi-month budgeting companion interface directly into the official YNAB web application (`https://app.ynab.com/*`). It allows you to view, compare, and edit multiple budget months side by side with real-time rollover calculations, native YNAB target accuracy, and scheduled transaction projections. It is not affiliated with, endorsed by, or supported by YNAB.
 
 > *Created by an old YNAB4 curmudgeon who wanted to bring back the multi-month view, true month-ahead budgeting, and including scheduled transactions right inside the budget plan.*
 
@@ -25,6 +25,7 @@
 - [Architecture Overview](#architecture-overview)
 - [Key Directory Structure](#key-directory-structure)
 - [Development & Build Commands](#development--build-commands)
+- [Disclaimer & Trademarks](#disclaimer--trademarks)
 
 ---
 
@@ -154,7 +155,8 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
 ### Privacy & Security
 
 - **100% Local Execution:** Advanced Plan for YNAB runs entirely inside your browser on `https://app.ynab.com/*`.
-- **Zero External Servers or Cloud Telemetry:** Your budget data never leaves your device. Local state is cached in your browser's own `IndexedDB` (`Dexie.js`) and synchronized directly with YNAB's in-page Ember data store. Optional **Developer Diagnostics (Local Only)** are disabled by default and only flush sanitized runtime metrics/errors to your local loopback collector (`127.0.0.1`) or export to a local JSON file.
+- **Zero External Servers or Cloud Telemetry:** Your budget data never leaves your device and is never sold or knowingly or unknowingly passed to any third party. Local state is cached in your browser's own `IndexedDB` (`Dexie.js`) and synchronized directly with YNAB's in-page Ember data store. Optional **Developer Diagnostics (Local Only)** are disabled by default and only flush sanitized runtime metrics/errors to your local loopback collector (`127.0.0.1`) or export to a local JSON file.
+- **Full Privacy Policy & Deletion Controls:** See [`PRIVACY.md`](PRIVACY.md) for complete details on data handling, retention, and how to delete local data at any time.
 
 ---
 
@@ -241,3 +243,13 @@ Run commands from the repository root:
 | `npm run bump:patch` | Bump `PATCH` version across all three manifests |
 | `npm run bump:minor` | Bump `MINOR` version across all three manifests |
 | `npm run bump:major` | Bump `MAJOR` version across all three manifests |
+
+---
+
+## Disclaimer & Trademarks
+
+> We are not affiliated, associated, or in any way officially connected with YNAB or any of its subsidiaries or affiliates. The official YNAB website can be found at [https://www.ynab.com](https://www.ynab.com).
+>
+> The names YNAB and You Need A Budget, as well as related names, tradenames, marks, trademarks, emblems, and images are registered trademarks of YNAB.
+
+YNAB does not provide support for this extension. If you encounter bugs or need help, please open an issue in [this repository](https://github.com/josh-gits-it/Advanced-Plan-for-YNAB/issues).

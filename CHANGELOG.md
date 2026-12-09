@@ -6,6 +6,18 @@ The format follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), k
 
 ---
 
+## [1.1.1] - 2026-12-08
+
+### Added
+- **Privacy Policy (`PRIVACY.md`)**: Added standalone privacy policy documenting local-only data handling, retention, deletion controls, and an explicit third-party non-sharing guarantee.
+- **YNAB Disclaimers & Policy Links**: Added YNAB non-affiliation and trademark disclaimers across `README.md`, `extension/manifest.json`, `extension/popup.html`, and `SettingsModal.svelte`, along with direct links to `PRIVACY.md` in Settings and the extension popup.
+
+### Changed & Removed
+- **Least-Privilege Permissions**: Removed unused `https://api.ynab.com/*` host permission from `extension/manifest.json`.
+- **Branding Cleanup**: Removed unused top-level `branding/` mockup directory.
+
+---
+
 ## [1.1.0] - 2026-12-07
 
 ### Added

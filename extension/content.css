@@ -1037,6 +1037,10 @@
     }
   }
 
+  #ynab-advanced-plan-container .m-0 {
+    margin: calc(var(--spacing) * 0);
+  }
+
   #ynab-advanced-plan-container .mx-auto {
     margin-inline: auto;
   }

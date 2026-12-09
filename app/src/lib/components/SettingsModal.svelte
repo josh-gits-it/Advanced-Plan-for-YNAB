@@ -2,7 +2,16 @@
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { telemetryService, type TelemetryStatus } from '$lib/services/telemetry';
-	import { Settings, X, HelpCircle, Activity, Download, Trash2, RefreshCw } from '@lucide/svelte';
+	import {
+		Settings,
+		X,
+		HelpCircle,
+		ShieldCheck,
+		Activity,
+		Download,
+		Trash2,
+		RefreshCw
+	} from '@lucide/svelte';
 
 	interface Props {
 		onClose: () => void;
@@ -491,20 +500,44 @@
 			</div>
 		</div>
 
-		<!-- Help Section -->
-		<div class="flex items-center justify-between pt-2 select-none">
-			<a
-				href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB#user-guide--documentation"
-				target="_blank"
-				rel="noreferrer"
-				class="flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--ynab-color-accent)] transition hover:opacity-80"
-			>
-				<HelpCircle class="h-3.5 w-3.5" />
-				<span>Help & Documentation</span>
-			</a>
-			<span class="text-[11px] font-medium text-[var(--ynab-color-text-secondary)] tabular-nums">
-				v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0'}
-			</span>
+		<!-- Help & Legal Section -->
+		<div
+			class="flex flex-col gap-2.5 border-t border-[var(--ynab-border-default)] pt-3 select-none"
+		>
+			<div class="flex items-center justify-between">
+				<div class="flex items-center gap-3">
+					<a
+						href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB#user-guide--documentation"
+						target="_blank"
+						rel="noopener noreferrer"
+						class="flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--ynab-color-accent)] transition hover:opacity-80"
+					>
+						<HelpCircle class="h-3.5 w-3.5" />
+						<span>Help & Documentation</span>
+					</a>
+					<a
+						href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB/blob/main/PRIVACY.md"
+						target="_blank"
+						rel="noopener noreferrer"
+						class="flex cursor-pointer items-center gap-1 text-xs font-semibold text-[var(--ynab-color-accent)] transition hover:opacity-80"
+					>
+						<ShieldCheck class="h-3.5 w-3.5" />
+						<span>Privacy Policy</span>
+					</a>
+				</div>
+				<span class="text-[11px] font-medium text-[var(--ynab-color-text-secondary)] tabular-nums">
+					v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0'}
+				</span>
+			</div>
+			<p class="m-0 text-[10px] leading-relaxed text-[var(--ynab-color-text-secondary)]">
+				Unofficial companion extension. We are not affiliated, associated, or in any way officially
+				connected with YNAB (<a
+					href="https://www.ynab.com"
+					target="_blank"
+					rel="noopener noreferrer"
+					class="underline hover:text-[var(--ynab-color-text-primary)]">ynab.com</a
+				>). YNAB and You Need A Budget are registered trademarks of YNAB.
+			</p>
 		</div>
 	</div>
 </div>

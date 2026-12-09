@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Advanced Plan for YNAB",
-  "version": "1.1.0",
-  "description": "Injects the Advanced Plan budgeting companion dashboard directly into YNAB.",
+  "version": "1.1.1",
+  "description": "Unofficial multi-month budgeting companion extension for YNAB (not affiliated with or endorsed by YNAB).",
   "background": {
     "service_worker": "background.js"
   },
@@ -36,8 +36,7 @@
     }
   ],
   "host_permissions": [
-    "https://app.ynab.com/*",
-    "https://api.ynab.com/*"
+    "https://app.ynab.com/*"
   ],
   "web_accessible_resources": [
     {

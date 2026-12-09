@@ -134,6 +134,36 @@
       line-height: 1.4;
       padding: 0 4px;
     }
+    .legal-links {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 10px;
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+    }
+    .legal-links a {
+      color: var(--primary);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .legal-links a:hover {
+      text-decoration: underline;
+    }
+    .disclaimer {
+      font-size: 10px;
+      color: var(--text-sub);
+      text-align: center;
+      line-height: 1.4;
+      margin-top: 6px;
+      padding: 0 2px;
+    }
+    .disclaimer a {
+      color: var(--text-sub);
+      text-decoration: underline;
+    }
     .refresh-msg {
       display: none;
       align-items: center;
@@ -301,7 +331,17 @@
   </div>
 
   <div class="footer">
-    Toggle to enable or disable the Advanced Plan companion dashboard injection on YNAB.
+    Toggle to enable or disable the unofficial Advanced Plan companion dashboard on YNAB.
+  </div>
+
+  <div class="legal-links">
+    <a href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
+    <span style="color: var(--border);">|</span>
+    <a href="https://github.com/josh-gits-it/Advanced-Plan-for-YNAB#user-guide--documentation" target="_blank" rel="noopener noreferrer">Docs</a>
+  </div>
+
+  <div class="disclaimer">
+    Unofficial extension &mdash; not affiliated with or endorsed by YNAB (<a href="https://www.ynab.com" target="_blank" rel="noopener noreferrer">ynab.com</a>). YNAB and You Need A Budget are registered trademarks of YNAB.
   </div>
 
   <script src="popup.js"></script>
