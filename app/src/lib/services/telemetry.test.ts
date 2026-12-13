@@ -224,4 +224,39 @@ describe('telemetryService & logger', () => {
 		expect(events.filter((e) => e.name === 'perf.repeated_ms')).toHaveLength(2);
 		expect(events.filter((e) => e.name === 'warn.repeated')).toHaveLength(1);
 	});
+
+	it('bounds recentDedupeMap to 256 entries via FIFO eviction and rate-limits bridge warn/error floods', () => {
+		for (let i = 0; i < 320; i++) {
+			telemetryService.record({
+				world: 'content',
+				kind: 'warn',
+				scope: 'dedupeTest',
+				name: `warn.unique_${i}`
+			});
+		}
+		const dedupeMap = (telemetryService as unknown as { recentDedupeMap: Map<string, number> })
+			.recentDedupeMap;
+		expect(dedupeMap.size).toBeLessThanOrEqual(256);
+
+		telemetryService.resetForTests();
+		let acceptedBridgeUrgent = 0;
+		for (let i = 0; i < 40; i++) {
+			const res = telemetryService.recordFromBridge({
+				kind: 'error',
+				scope: 'pageFlood',
+				name: `bridge.err_${i}`
+			});
+			if (res) acceptedBridgeUrgent++;
+		}
+		expect(acceptedBridgeUrgent).toBe(25);
+
+		// Content-world urgent warning still has dedicated headroom above the bridge cap
+		const contentUrgent = telemetryService.record({
+			world: 'content',
+			kind: 'warn',
+			scope: 'invariant',
+			name: 'invariant.still_allowed'
+		});
+		expect(contentUrgent).not.toBeNull();
+	});
 });

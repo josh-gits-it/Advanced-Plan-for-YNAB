@@ -93,10 +93,11 @@
 						type="button"
 						onclick={() => onRunAutoAssign('underfunded')}
 						disabled={isAssigningInProgress}
-						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] bg-[var(--ynab-color-accent)] px-3.5 py-2.5 text-[11px] font-black tracking-wider text-white uppercase shadow-sm transition duration-150 hover:scale-[1.01] hover:opacity-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
+						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] bg-[var(--ynab-color-accent)] px-3.5 py-2.5 text-[11px] font-black tracking-wider text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] uppercase shadow-sm transition duration-150 hover:scale-[1.01] hover:opacity-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
 					>
 						<span>Underfunded</span>
-						<span class="rounded-md bg-white/15 px-2 py-0.5 font-mono text-white tabular-nums"
+						<span
+							class="rounded-md bg-[color-mix(in_srgb,currentColor_15%,transparent)] px-2 py-0.5 font-mono text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] tabular-nums"
 							>{formatCurrencyWithSymbol(autoAssignOptionTotals.underfunded)}</span
 						>
 					</button>

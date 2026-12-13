@@ -781,20 +781,27 @@ class BudgetRepository {
 					return;
 				}
 				if (detail?.scopes) {
-					const s = detail.scopes;
-					if (!this._pendingRefreshScopes.full) {
-						this._pendingRefreshScopes.categories ||= Boolean(s.categories);
-						this._pendingRefreshScopes.groups ||= Boolean(s.groups);
-						this._pendingRefreshScopes.budgets ||= Boolean(s.budgets);
-						this._pendingRefreshScopes.metadata ||= Boolean(s.metadata);
-						this._pendingRefreshScopes.transactions ||= Boolean(s.transactions);
-						this._pendingRefreshScopes.scheduled ||= Boolean(s.scheduled);
-					}
+					this.mergeRefreshScopes(detail.scopes);
 				} else {
 					this._pendingRefreshScopes.full = true;
 				}
 				this.scheduleRefresh(detail?.immediate ? 10 : 60);
 			});
+		}
+	}
+
+	private mergeRefreshScopes(s: DbMutationScopes) {
+		if (s.full) {
+			this._pendingRefreshScopes.full = true;
+			return;
+		}
+		if (!this._pendingRefreshScopes.full) {
+			this._pendingRefreshScopes.categories ||= Boolean(s.categories);
+			this._pendingRefreshScopes.groups ||= Boolean(s.groups);
+			this._pendingRefreshScopes.budgets ||= Boolean(s.budgets);
+			this._pendingRefreshScopes.metadata ||= Boolean(s.metadata);
+			this._pendingRefreshScopes.transactions ||= Boolean(s.transactions);
+			this._pendingRefreshScopes.scheduled ||= Boolean(s.scheduled);
 		}
 	}
 
@@ -1072,7 +1079,7 @@ class BudgetRepository {
 		}
 		this._refreshTimeout = setTimeout(() => {
 			this._refreshTimeout = null;
-			this.refreshAllFromDB();
+			void this.refreshAllFromDB(this._pendingRefreshScopes);
 		}, delayMs);
 	}
 
@@ -1084,11 +1091,18 @@ class BudgetRepository {
 	}
 
 	/**
-	 * Manually re-query all IndexedDB tables and update reactive state.
-	 * Called when we receive a 'ynab-db-mutated' event or directly after
-	 * ingestCatalogData commits its Dexie transaction.
+	 * Manually re-query IndexedDB tables (or a requested subset of `scopes`) and update reactive state.
+	 * Called when we receive a 'ynab-db-mutated' event, when a setting like projection horizon changes,
+	 * or directly after ingestCatalogData commits its Dexie transaction.
 	 */
-	async refreshAllFromDB() {
+	async refreshAllFromDB(scopes?: DbMutationScopes) {
+		if (scopes) {
+			if (scopes !== this._pendingRefreshScopes) {
+				this.mergeRefreshScopes(scopes);
+			}
+		} else if (this._isRefreshing) {
+			this._pendingRefreshScopes.full = true;
+		}
 		if (this._refreshTimeout) {
 			clearTimeout(this._refreshTimeout);
 			this._refreshTimeout = null;
@@ -1100,7 +1114,7 @@ class BudgetRepository {
 		this._isRefreshing = true;
 		const refreshStart = performance.now();
 		const isInitialLoad = this._loading;
-		const scopes = this._pendingRefreshScopes;
+		const activeScopes = this._pendingRefreshScopes;
 		this._pendingRefreshScopes = {};
 		try {
 			const today = new Date();
@@ -1110,32 +1124,32 @@ class BudgetRepository {
 			const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
 
 			if (!activeBudgetId) {
-				this._pendingRefreshScopes = scopes;
+				this._pendingRefreshScopes = activeScopes;
 				log.debug('repository.refresh_skipped_no_budget_id');
 				return;
 			}
 
 			const hasExplicitScope = Boolean(
-				scopes.full ||
-				scopes.categories ||
-				scopes.groups ||
-				scopes.budgets ||
-				scopes.metadata ||
-				scopes.transactions ||
-				scopes.scheduled
+				activeScopes.full ||
+				activeScopes.categories ||
+				activeScopes.groups ||
+				activeScopes.budgets ||
+				activeScopes.metadata ||
+				activeScopes.transactions ||
+				activeScopes.scheduled
 			);
 			const isFullRefresh =
 				!hasExplicitScope ||
-				Boolean(scopes.full) ||
+				Boolean(activeScopes.full) ||
 				isInitialLoad ||
 				this._loadedBudgetId !== activeBudgetId ||
 				this._loadedActiveCutoff !== activeCutoff;
-			const needCats = isFullRefresh || Boolean(scopes.categories);
-			const needGroups = isFullRefresh || Boolean(scopes.groups);
-			const needBudgets = isFullRefresh || Boolean(scopes.budgets);
-			const needMetadata = isFullRefresh || Boolean(scopes.metadata);
-			const needTxRefresh = isFullRefresh || Boolean(scopes.transactions);
-			const needSchedRefresh = isFullRefresh || Boolean(scopes.scheduled);
+			const needCats = isFullRefresh || Boolean(activeScopes.categories);
+			const needGroups = isFullRefresh || Boolean(activeScopes.groups);
+			const needBudgets = isFullRefresh || Boolean(activeScopes.budgets);
+			const needMetadata = isFullRefresh || Boolean(activeScopes.metadata);
+			const needTxRefresh = isFullRefresh || Boolean(activeScopes.transactions);
+			const needSchedRefresh = isFullRefresh || Boolean(activeScopes.scheduled);
 
 			if (this._loadedBudgetId !== activeBudgetId) {
 				this._historicalBudgetsCache = [];
@@ -1187,7 +1201,8 @@ class BudgetRepository {
 					rQueueRows,
 					rSchedTxs,
 					rSchedSubtxs,
-					rActiveWindowTxs
+					rActiveWindowTxs,
+					rSubtxs
 				] = await Promise.all([
 					needCats
 						? db.categories.where('budget_id').equals(activeBudgetId).toArray()
@@ -1225,7 +1240,10 @@ class BudgetRepository {
 								.where('[budget_id+date]')
 								.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
 								.toArray()
-						: Promise.resolve([] as Transaction[])
+						: Promise.resolve([] as Transaction[]),
+					needTxRefresh
+						? db.subtransactions.where('budget_id').equals(activeBudgetId).toArray()
+						: Promise.resolve([] as Subtransaction[])
 				]);
 
 				if (needTxRefresh) {
@@ -1250,14 +1268,6 @@ class BudgetRepository {
 						}
 					}
 				}
-
-				const rSubtxs =
-					needTxRefresh && activeParentIdSet.size > 0
-						? await db.subtransactions
-								.where('transaction_id')
-								.anyOf(Array.from(activeParentIdSet))
-								.toArray()
-						: ([] as Subtransaction[]);
 
 				return [
 					rCats,
@@ -2242,6 +2252,15 @@ class BudgetRepository {
 					typeof emberSync.hasExcludedSystemCategoryIds === 'function'
 						? !emberSync.hasExcludedSystemCategoryIds(activeBudgetId)
 						: false;
+				const excludedIds = emberSync.getExcludedSystemCategoryIds(activeBudgetId);
+				const tombstonedIds =
+					typeof emberSync.getTombstonedCategoryIds === 'function'
+						? emberSync.getTombstonedCategoryIds(activeBudgetId)
+						: undefined;
+				const ignoredCategoryIds =
+					tombstonedIds && tombstonedIds.size > 0
+						? new Set<string>([...excludedIds, ...tombstonedIds])
+						: excludedIds;
 				checkBudgetInvariants({
 					budgetId: activeBudgetId,
 					currentMonthStr,
@@ -2250,7 +2269,7 @@ class BudgetRepository {
 					budgets: allBudgets,
 					metadataList,
 					budgetedTotals,
-					ignoredCategoryIds: emberSync.getExcludedSystemCategoryIds(activeBudgetId),
+					ignoredCategoryIds,
 					skipOrphanCheck
 				});
 			}

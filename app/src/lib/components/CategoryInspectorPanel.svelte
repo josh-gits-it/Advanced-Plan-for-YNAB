@@ -515,10 +515,9 @@
 							class="loan-account-inspector-record-payment-message inspector-message positive mt-2"
 						>
 							<div class="inspector-message-row">
-								<a
-									href="#record-payment"
+								<button
+									type="button"
 									onclick={(e) => {
-										e.preventDefault();
 										onOpenTransactionModal(
 											status.category.category_id,
 											status.category.name,
@@ -529,11 +528,12 @@
 											true
 										);
 									}}
-									class="inspector-message-label future-transactions-link"
+									class="inspector-message-label future-transactions-link cursor-pointer border-0 bg-transparent p-0 text-left"
+									style="font: inherit; color: inherit;"
 									title="Click here to show the full list of upcoming transactions for the month."
 								>
 									{upcomingCount} Upcoming Transaction{upcomingCount > 1 ? 's' : ''}
-								</a>
+								</button>
 								<div
 									class="inspector-message-currency"
 									title={formatCurrencyWithSymbol(upcomingTotal)}
@@ -598,7 +598,8 @@
 										height="16"
 										viewBox="-1 -1 2 2"
 										class="icon-circle-progress complete mr-1.5 inline-block fill-current align-middle {status.isMet ||
-										status.isOnTrack
+										status.isOnTrack ||
+										status.goal_snoozed_at
 											? 'positive'
 											: 'warning'}"
 										xmlns="http://www.w3.org/2000/svg"
@@ -1188,8 +1189,8 @@
 														style="transform: rotate(180deg);"
 													></div>
 												</div>
-											{:else if status.isOnTrack}
-												<!-- Partial green ring: on track (monthly met, full goal not yet reached) -->
+											{:else if status.isOnTrack || status.goal_snoozed_at}
+												<!-- Partial green ring: on track or snoozed for the month -->
 												<span class="label tabular-nums">
 													<span class="percent">{status.percent}</span><span>%</span>
 												</span>
@@ -1424,18 +1425,14 @@
 												Snooze target for this month
 											</button>
 											<span
-												class="info-icon-tooltip"
+												class="info-icon-tooltip inline-flex items-center"
+												role="img"
+												aria-label="Snoozing a target ignores its funding requirement in the budget cell alerts for this month."
 												title="Snoozing a target ignores its funding requirement in the budget cell alerts for this month."
 											>
-												<a
-													href="#snooze-help"
-													aria-label="About snoozing a target"
-													onclick={(e) => e.preventDefault()}
-												>
-													<svg class="ynab-new-icon" width="16" height="16">
-														<use href="#icon_sprite_question_mark_circle"></use>
-													</svg>
-												</a>
+												<svg class="ynab-new-icon" width="16" height="16" aria-hidden="true">
+													<use href="#icon_sprite_question_mark_circle"></use>
+												</svg>
 											</span>
 										</div>
 									{/if}

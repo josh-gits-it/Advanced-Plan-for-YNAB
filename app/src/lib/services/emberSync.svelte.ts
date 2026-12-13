@@ -121,6 +121,8 @@ export class EmberSyncManager {
 	private internalSystemCatIdsByBudget = new Map<string, Set<string>>();
 	private excludedSystemCatIdsVersion = 0;
 	private tombstonedCatIdsByBudget = new Map<string, Set<string>>();
+	private tombstonedCatIdsVersion = 0;
+	private collisionRehydrateInFlight = new Set<string>();
 	private untrackedBudgetedByBudget = new Map<string, Map<string, number>>();
 	private untrackedBudgetedVersion = 0;
 	private bridgeReady = false;
@@ -179,6 +181,11 @@ export class EmberSyncManager {
 	public getInternalSystemCategoryIds(budgetId?: string): ReadonlySet<string> {
 		const bId = budgetId || this._activeBudgetId || '';
 		return (bId && this.internalSystemCatIdsByBudget.get(bId)) || EMPTY_READONLY_SET;
+	}
+
+	public getTombstonedCategoryIds(budgetId?: string): ReadonlySet<string> {
+		const bId = budgetId || this._activeBudgetId || '';
+		return (bId && this.tombstonedCatIdsByBudget.get(bId)) || EMPTY_READONLY_SET;
 	}
 
 	public getExcludedBudgetedEntries(budgetId?: string): ReadonlyMap<string, number> {
@@ -510,7 +517,7 @@ export class EmberSyncManager {
 		const bId = isValidBudgetUuid(rawId) ? rawId.trim() : '';
 		if (!bId) return;
 
-		const sig = `${bId}|${this.accountsVersion}|${this.payeesVersion}|${this.excludedSystemCatIdsVersion}|${this.untrackedBudgetedVersion}|${this.backfillWatermarkVersion}|${this.hasIngestedRealData ? 1 : 0}|${this.isInitialBackfillComplete ? 1 : 0}`;
+		const sig = `${bId}|${this.accountsVersion}|${this.payeesVersion}|${this.excludedSystemCatIdsVersion}|${this.tombstonedCatIdsVersion}|${this.untrackedBudgetedVersion}|${this.backfillWatermarkVersion}|${this.hasIngestedRealData ? 1 : 0}|${this.isInitialBackfillComplete ? 1 : 0}`;
 		if (this.lastSavedSessionSig === sig) return;
 		this.lastSavedSessionSig = sig;
 
@@ -520,11 +527,16 @@ export class EmberSyncManager {
 		const backfillKey = `ynab_initial_backfill_complete_${bId}`;
 		const ingestedKey = `ynab_has_ingested_real_data_${bId}`;
 		const excludedCatsKey = `ynab_excluded_system_cats_${bId}`;
+		const tombstonedCatsKey = `ynab_tombstoned_cats_${bId}`;
 		const untrackedBudgetedKey = `ynab_untracked_budgeted_${bId}`;
 		const watermarkKey = `ynab_backfill_watermark_${bId}`;
 		const hasExcludedCats = this.excludedSystemCatIdsByBudget.has(bId);
 		const excludedCatsArr = hasExcludedCats
 			? Array.from(this.excludedSystemCatIdsByBudget.get(bId)!)
+			: null;
+		const hasTombstonedCats = this.tombstonedCatIdsByBudget.has(bId);
+		const tombstonedCatsArr = hasTombstonedCats
+			? Array.from(this.tombstonedCatIdsByBudget.get(bId)!)
 			: null;
 		const hasUntrackedBudgeted = this.untrackedBudgetedByBudget.has(bId);
 		const untrackedBudgetedObj = hasUntrackedBudgeted
@@ -548,6 +560,9 @@ export class EmberSyncManager {
 					};
 					if (excludedCatsArr !== null) {
 						storagePayload[excludedCatsKey] = excludedCatsArr;
+					}
+					if (tombstonedCatsArr !== null) {
+						storagePayload[tombstonedCatsKey] = tombstonedCatsArr;
 					}
 					if (untrackedBudgetedObj !== null) {
 						storagePayload[untrackedBudgetedKey] = untrackedBudgetedObj;
@@ -584,6 +599,9 @@ export class EmberSyncManager {
 				localStorage.setItem(ingestedKey, String(this.hasIngestedRealData));
 				if (excludedCatsArr !== null) {
 					localStorage.setItem(excludedCatsKey, JSON.stringify(excludedCatsArr));
+				}
+				if (tombstonedCatsArr !== null) {
+					localStorage.setItem(tombstonedCatsKey, JSON.stringify(tombstonedCatsArr));
 				}
 				if (untrackedBudgetedObj !== null) {
 					localStorage.setItem(untrackedBudgetedKey, JSON.stringify(untrackedBudgetedObj));
@@ -663,6 +681,7 @@ export class EmberSyncManager {
 				? `ynab_has_ingested_real_data_${currentId}`
 				: 'ynab_has_ingested_real_data';
 			const excludedCatsKey = currentId ? `ynab_excluded_system_cats_${currentId}` : '';
+			const tombstonedCatsKey = currentId ? `ynab_tombstoned_cats_${currentId}` : '';
 			const untrackedBudgetedKey = currentId ? `ynab_untracked_budgeted_${currentId}` : '';
 			const watermarkKey = currentId ? `ynab_backfill_watermark_${currentId}` : '';
 
@@ -688,6 +707,7 @@ export class EmberSyncManager {
 						'ynab_last_visited_budget_id'
 					];
 					if (excludedCatsKey) keysToGet.push(excludedCatsKey);
+					if (tombstonedCatsKey) keysToGet.push(tombstonedCatsKey);
 					if (untrackedBudgetedKey) keysToGet.push(untrackedBudgetedKey);
 					if (watermarkKey) keysToGet.push(watermarkKey);
 					const data: RawBridgeEntity = await chrome.storage.local.get(keysToGet);
@@ -726,6 +746,17 @@ export class EmberSyncManager {
 							)
 						);
 						this.excludedSystemCatIdsVersion++;
+					}
+					if (currentId && tombstonedCatsKey && Array.isArray(data[tombstonedCatsKey])) {
+						this.tombstonedCatIdsByBudget.set(
+							currentId,
+							new Set(
+								(data[tombstonedCatsKey] as unknown[]).filter(
+									(id): id is string => typeof id === 'string' && id.length > 0
+								)
+							)
+						);
+						this.tombstonedCatIdsVersion++;
 					}
 					if (
 						currentId &&
@@ -826,6 +857,23 @@ export class EmberSyncManager {
 									)
 								);
 								this.excludedSystemCatIdsVersion++;
+							}
+						}
+					} catch {}
+				}
+				if (currentId && tombstonedCatsKey) {
+					try {
+						const rawTombstoned = localStorage.getItem(tombstonedCatsKey);
+						if (rawTombstoned) {
+							const parsed = JSON.parse(rawTombstoned);
+							if (Array.isArray(parsed)) {
+								this.tombstonedCatIdsByBudget.set(
+									currentId,
+									new Set(
+										parsed.filter((id): id is string => typeof id === 'string' && id.length > 0)
+									)
+								);
+								this.tombstonedCatIdsVersion++;
 							}
 						}
 					} catch {}
@@ -959,11 +1007,20 @@ export class EmberSyncManager {
 						.between([targetBudgetId, ''], [targetBudgetId, '~'], true, true)
 						.count()
 				]);
-				if (
-					localMcbCount > 0 &&
-					localTxCount === wm.localTxCount &&
-					localMcbCount >= wm.localMcbCount
-				) {
+				const minExpectedTxCount =
+					wm.localTxCount <= 0
+						? 0
+						: wm.localTxCount < 50
+							? 1
+							: Math.max(1, Math.min(wm.localTxCount - 50, Math.floor(wm.localTxCount * 0.8)));
+				const minExpectedMcbCount = Math.max(
+					1,
+					Math.min(
+						wm.localMcbCount,
+						Math.max(wm.localMcbCount - 48, Math.floor(wm.localMcbCount * 0.8))
+					)
+				);
+				if (localMcbCount >= minExpectedMcbCount && localTxCount >= minExpectedTxCount) {
 					verifiedWatermark = wm;
 				} else {
 					this.backfillWatermarkByBudget.delete(targetBudgetId);
@@ -1455,6 +1512,7 @@ export class EmberSyncManager {
 		ignoredCatIds?: ReadonlySet<string>;
 		internalCatIds?: ReadonlySet<string>;
 		untrackedBudgetedUpdates?: Map<string, number | null>;
+		collidingSiblingKeys?: ReadonlySet<string>;
 	}): {
 		budgetsToPut: MonthlyBudget[];
 		unresolvedBudgetDiffByMonth: Map<string, number>;
@@ -1474,7 +1532,8 @@ export class EmberSyncManager {
 			mutateRecentEdits,
 			ignoredCatIds,
 			internalCatIds,
-			untrackedBudgetedUpdates
+			untrackedBudgetedUpdates,
+			collidingSiblingKeys
 		} = params;
 
 		const unresolvedBudgetDiffByMonth = new Map<string, number>();
@@ -1566,6 +1625,19 @@ export class EmberSyncManager {
 			const pendingQueueItem = pendingQueueMap.get(`${catId}_${month}`);
 			const pendingTargetItem = pendingTargetMap.get(catId);
 			let recentEdit = !isUndoRedo ? this.getRecentEdit(catId, month, incomingId) : null;
+
+			// Fresh Start / sibling-budget collision guard (Dexie v8 non-breaking 1.x safeguard):
+			// Never overwrite a colliding sibling budget's [category_id+month] row with a synthetic
+			// budgeted=0 from an mcbc-only calculation delta lacking an explicit mcb.budgeted.
+			if (
+				!existing &&
+				budgeted === undefined &&
+				!pendingQueueItem &&
+				recentEdit === null &&
+				collidingSiblingKeys?.has(`${catId}_${month}`)
+			) {
+				continue;
+			}
 
 			if (
 				source !== 'native_write_ack' &&
@@ -1802,6 +1874,16 @@ export class EmberSyncManager {
 			return;
 		}
 
+		const isBackfillChunk = Boolean(payload?.isBackfillChunk);
+		if (
+			isBackfillChunk &&
+			(budgetRepository.syncQueue ?? []).some(
+				(item) => item.status === 'pending' || item.status === 'syncing'
+			)
+		) {
+			await new Promise((resolve) => setTimeout(resolve, 40));
+		}
+
 		const incomingCheckId = payload?.budgetVersionId || payload?.budgetId;
 		const isSameBudget = !incomingCheckId || incomingCheckId === this.activeBudgetId;
 		if (
@@ -1905,7 +1987,7 @@ export class EmberSyncManager {
 
 		const hasRealCatalogData =
 			mcbs.length > 0 || mcbcs.length > 0 || masterCategories.length > 0 || serverKnowledge > 0;
-		if (syncType === 'backfill' && hasRealCatalogData) {
+		if (syncType === 'backfill' && !isBackfillChunk && hasRealCatalogData) {
 			this.isInitialBackfillComplete = true;
 			this.saveSessionState(idToStore || incomingId);
 		}
@@ -2156,6 +2238,8 @@ export class EmberSyncManager {
 		const existingSchedSubTxsMap = new Map<string, Subtransaction>();
 		let preReadSyncQueue: SyncQueueItem[] = [];
 		const preReadExistingBudgetsMap = new Map<string, MonthlyBudget>();
+		const collidingSiblingBudgetKeys = new Set<string>();
+		const siblingBudgetIdsDetected = new Set<string>();
 
 		if (preReadTables.length > 0) {
 			await db.transaction('r', preReadTables, async () => {
@@ -2365,8 +2449,12 @@ export class EmberSyncManager {
 								for (let i = 0; i < keyArr.length; i += 1000) {
 									const rows = await db.monthly_budgets.bulkGet(keyArr.slice(i, i + 1000));
 									for (const eb of rows) {
-										if (eb && (!eb.budget_id || eb.budget_id === incomingId)) {
+										if (!eb) continue;
+										if (!eb.budget_id || eb.budget_id === incomingId) {
 											preReadExistingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
+										} else {
+											collidingSiblingBudgetKeys.add(`${eb.category_id}_${eb.month}`);
+											siblingBudgetIdsDetected.add(eb.budget_id);
 										}
 									}
 								}
@@ -2978,7 +3066,8 @@ export class EmberSyncManager {
 				mutateRecentEdits: false,
 				ignoredCatIds: previewIgnoredCatIds,
 				internalCatIds: previewInternalSet,
-				untrackedBudgetedUpdates: preUntrackedUpdates
+				untrackedBudgetedUpdates: preUntrackedUpdates,
+				collidingSiblingKeys: collidingSiblingBudgetKeys
 			});
 			if (preBudgetDiffResult.budgetsToPut.length === 0) {
 				skipUnchangedBudgetsRw = true;
@@ -3056,6 +3145,40 @@ export class EmberSyncManager {
 			addTable(db.scheduled_subtransactions);
 		}
 
+		const handleSiblingCollision = () => {
+			if (!isDelta || isFullSnapshot) {
+				this.collisionRehydrateInFlight.delete(incomingId);
+			}
+			if (siblingBudgetIdsDetected.size === 0) return;
+			let deletedAnyWm = false;
+			for (const sibId of siblingBudgetIdsDetected) {
+				if (this.backfillWatermarkByBudget.delete(sibId)) {
+					deletedAnyWm = true;
+				}
+			}
+			if (isDelta && !isFullSnapshot) {
+				if (this.backfillWatermarkByBudget.delete(incomingId)) {
+					deletedAnyWm = true;
+				}
+			}
+			if (deletedAnyWm) {
+				this.backfillWatermarkVersion++;
+			}
+			if (
+				isDelta &&
+				!isFullSnapshot &&
+				!this.collisionRehydrateInFlight.has(incomingId) &&
+				typeof window !== 'undefined'
+			) {
+				this.collisionRehydrateInFlight.add(incomingId);
+				log.info('ingest.fresh_start_collision_rehydrate', {
+					incomingId,
+					collidingKeys: collidingSiblingBudgetKeys.size
+				});
+				this.requestBudget(incomingId, { skipWatermark: true });
+			}
+		};
+
 		// If no tables need to be updated, skip opening any 'rw' write transaction entirely.
 		if (transactionTables.length === 0) {
 			if (preUntrackedUpdates.size > 0) {
@@ -3080,6 +3203,7 @@ export class EmberSyncManager {
 			} else if (preTxMs >= 50 || queueWaitMs >= 50) {
 				log.metric('perf.delta_sync_ms', preTxMs, scaleMeta);
 			}
+			handleSiblingCollision();
 			this.hasIngestedRealData = true;
 			await this.persistBackfillWatermarkIfReady(
 				incomingId,
@@ -3191,7 +3315,11 @@ export class EmberSyncManager {
 						for (let idx = 0; idx < undoCatIds.length; idx++) {
 							undoCategoryBudgetRows.set(undoCatIds[idx], perCatRows[idx]);
 						}
-					} else if (syncType === 'backfill' && transactionTables.includes(db.monthly_budgets)) {
+					} else if (
+						syncType === 'backfill' &&
+						!isBackfillChunk &&
+						transactionTables.includes(db.monthly_budgets)
+					) {
 						const existingBudgets = await db.monthly_budgets
 							.where('[budget_id+month]')
 							.between([incomingId, ''], [incomingId, '~'], true, true)
@@ -3213,6 +3341,9 @@ export class EmberSyncManager {
 						for (const eb of existingBudgets) {
 							if (!eb.budget_id || eb.budget_id === incomingId) {
 								existingBudgetsMap.set(`${eb.category_id}_${eb.month}`, eb);
+							} else {
+								collidingSiblingBudgetKeys.add(`${eb.category_id}_${eb.month}`);
+								siblingBudgetIdsDetected.add(eb.budget_id);
 							}
 						}
 					}
@@ -3269,8 +3400,11 @@ export class EmberSyncManager {
 					? incomingCatIdsForRead.length > 0
 						? db.categories.bulkGet(incomingCatIdsForRead).then((rows) => {
 								for (const c of rows) {
-									if (c && (!c.budget_id || c.budget_id === incomingId)) {
+									if (!c) continue;
+									if (!c.budget_id || c.budget_id === incomingId) {
 										existingCategoriesMap.set(c.category_id, c);
+									} else {
+										siblingBudgetIdsDetected.add(c.budget_id);
 									}
 								}
 							})
@@ -3543,7 +3677,15 @@ export class EmberSyncManager {
 					this.excludedSystemCatIdsVersion++;
 				}
 				this.internalSystemCatIdsByBudget.set(incomingId, internalSet);
-				this.tombstonedCatIdsByBudget.set(incomingId, tombstonedSet);
+				const prevTombstoned = this.tombstonedCatIdsByBudget.get(incomingId);
+				const tombstonedChanged =
+					!prevTombstoned ||
+					prevTombstoned.size !== tombstonedSet.size ||
+					Array.from(tombstonedSet).some((id) => !prevTombstoned.has(id));
+				if (tombstonedChanged) {
+					this.tombstonedCatIdsByBudget.set(incomingId, tombstonedSet);
+					this.tombstonedCatIdsVersion++;
+				}
 			}
 
 			const txUntrackedUpdates = new Map<string, number | null>();
@@ -3803,7 +3945,8 @@ export class EmberSyncManager {
 						mutateRecentEdits: true,
 						ignoredCatIds: ignoredCatIdsForDiff,
 						internalCatIds: internalSet,
-						untrackedBudgetedUpdates: txUntrackedUpdates
+						untrackedBudgetedUpdates: txUntrackedUpdates,
+						collidingSiblingKeys: collidingSiblingBudgetKeys
 					});
 					unresolvedBudgetDiffByMonth = diffResult.unresolvedBudgetDiffByMonth;
 					confirmedMcbKeys = diffResult.confirmedMcbKeys;
@@ -4263,6 +4406,8 @@ export class EmberSyncManager {
 		} else if (isBudgetSwitch) {
 			this.onBudgetSwitched?.();
 		}
+
+		handleSiblingCollision();
 
 		// Mark that we have ingested real data successfully
 		this.hasIngestedRealData = true;

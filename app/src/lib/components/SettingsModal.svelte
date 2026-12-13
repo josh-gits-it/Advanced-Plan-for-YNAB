@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onMount, tick } from 'svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { telemetryService, type TelemetryStatus } from '$lib/services/telemetry';
@@ -22,6 +23,25 @@
 	let telemetryStatus = $state<TelemetryStatus | null>(null);
 	let busyAction = $state<'flush' | 'export' | 'clear' | null>(null);
 	let actionNote = $state<string>('');
+	let dialogRef = $state<HTMLDivElement | null>(null);
+
+	onMount(() => {
+		const previousFocus =
+			document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		void tick().then(() => {
+			dialogRef?.focus();
+		});
+		return () => {
+			const activeEl = document.activeElement;
+			if (
+				previousFocus &&
+				previousFocus.isConnected &&
+				(!activeEl || activeEl === document.body || dialogRef?.contains(activeEl))
+			) {
+				previousFocus.focus();
+			}
+		};
+	});
 
 	async function refreshTelemetryStatus() {
 		telemetryStatus = await telemetryService.getStatus();
@@ -121,6 +141,7 @@
 
 <div class="settings-modal-overlay" role="presentation" onclick={onClose}>
 	<div
+		bind:this={dialogRef}
 		class="settings-modal-card flex max-h-[85vh] w-full max-w-[420px] flex-col gap-5 overflow-y-auto rounded-2xl p-6"
 		role="dialog"
 		aria-modal="true"
@@ -279,7 +300,7 @@
 							'scheduledProjectionMonths',
 							Number(e.currentTarget.value)
 						);
-						budgetRepository.refreshAllFromDB();
+						budgetRepository.refreshAllFromDB({ scheduled: true });
 					}}
 					class="rounded border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-2 py-1 text-xs text-[var(--ynab-color-text-primary)] focus:border-[var(--ynab-color-accent)] focus:outline-none"
 				>

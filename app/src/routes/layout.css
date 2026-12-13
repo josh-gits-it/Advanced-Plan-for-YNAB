@@ -233,6 +233,32 @@
 		inset 0 2px 0 0 var(--ynab-color-accent) !important;
 }
 
+/* Mirror canonical theme tokens onto the Reconcile overlay host (mounted as a sibling of #ynab-advanced-plan-container) */
+#ynab-ap-reconcile-overlay {
+	--ynab-color-background: var(--backgroundPrimary, #0b0f19);
+	--ynab-color-surface: var(--backgroundSecondary, #0f172a);
+	--ynab-color-text-primary: var(--labelPrimary, #f1f5f9);
+	--ynab-color-text-secondary: var(--labelSecondary, #94a3b8);
+	--ynab-color-accent: var(--actionPrimary, #6366f1);
+	--ynab-border-default: var(--separatorStandard, #1e293b);
+	--ynab-color-positive: var(--statusPositive, var(--currencyPositive, #34d399));
+	--ynab-color-negative: var(--statusNegative, var(--currencyNegative, #fb7185));
+	--ynab-color-warning: var(--statusWarning, var(--currencyCaution, #fbbf24));
+}
+
+body.theme-light #ynab-ap-reconcile-overlay,
+body.theme-classic #ynab-ap-reconcile-overlay {
+	--ynab-color-background: var(--backgroundPrimary, #f4f5f7);
+	--ynab-color-surface: var(--backgroundSecondary, #ffffff);
+	--ynab-color-text-primary: var(--labelPrimary, #0e1e38);
+	--ynab-color-text-secondary: var(--labelSecondary, #475569);
+	--ynab-color-accent: var(--actionPrimary, #4f46e5);
+	--ynab-border-default: var(--separatorStandard, #e2e8f0);
+	--ynab-color-positive: var(--statusPositive, var(--currencyPositive, #137333));
+	--ynab-color-negative: var(--statusNegative, var(--currencyNegative, #c5221f));
+	--ynab-color-warning: var(--statusWarning, var(--currencyCaution, #b06000));
+}
+
 .ynab-advanced-plan-root.light,
 #ynab-advanced-plan-container.light .ynab-advanced-plan-root,
 body.theme-light .ynab-advanced-plan-root:not(.dark) {
@@ -1230,7 +1256,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	.modal-actions
 	.ynab-button.primary:not([disabled]) {
 	background-color: var(--ynab-color-accent);
-	color: white;
+	color: var(--buttonPrimaryLabel, var(--ynab-color-surface));
 	border: 0;
 }
 
@@ -1393,7 +1419,7 @@ body.theme-light
 
 .ynab-advanced-plan-root .ynab-multimonth-note-popover .ynab-button.primary {
 	background-color: var(--ynab-color-accent) !important;
-	color: white !important;
+	color: var(--buttonPrimaryLabel, var(--ynab-color-surface)) !important;
 	border: none !important;
 }
 
@@ -1580,7 +1606,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .settings-modal-card {
 	width: 14px !important;
 	left: 3px !important;
 	bottom: 3px !important;
-	background-color: white !important;
+	background-color: var(--buttonPrimaryLabel, var(--ynab-color-surface)) !important;
 	transition: 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
 	border-radius: 50% !important;
 	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15) !important;
@@ -2053,7 +2079,7 @@ body.theme-light
 	cx: 1.625rem;
 	cy: 0.625rem;
 	r: 0.5rem;
-	fill: var(--labelDarkBackgroundPrimary, white);
+	fill: var(--labelDarkBackgroundPrimary, var(--buttonPrimaryLabel, var(--ynab-color-surface)));
 	transition: cx 0.15s ease;
 }
 
@@ -2126,7 +2152,7 @@ body.theme-light
 
 .ynab-advanced-plan-root .target-inspector-card .ynab-button.primary {
 	background-color: var(--ynab-color-accent);
-	color: white;
+	color: var(--buttonPrimaryLabel, var(--ynab-color-surface));
 	font-size: 0.8125rem;
 	font-weight: 600;
 	padding: 0.375rem 0.875rem;

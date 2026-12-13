@@ -530,7 +530,11 @@
 					aria-hidden="true"
 				>
 					<!-- Sparkles -->
-					<g stroke="var(--statusPositive, #77ba21)" stroke-width="2" stroke-linecap="round">
+					<g
+						stroke="var(--statusPositive, var(--ynab-color-positive))"
+						stroke-width="2"
+						stroke-linecap="round"
+					>
 						<line x1="20" y1="14" x2="20" y2="22" />
 						<line x1="16" y1="18" x2="24" y2="18" />
 						<line x1="17" y1="15" x2="23" y2="21" />
@@ -543,24 +547,31 @@
 					<!-- Padlock shackle -->
 					<path
 						d="M35 37V25a13 13 0 0 1 26 0v12"
-						stroke="var(--actionPrimary, #545bfe)"
+						stroke="var(--actionPrimary, var(--ynab-color-accent))"
 						stroke-width="4.5"
 						stroke-linecap="round"
 					/>
 					<!-- Padlock body -->
-					<rect x="27" y="36" width="42" height="38" rx="7" fill="var(--actionPrimary, #545bfe)" />
+					<rect
+						x="27"
+						y="36"
+						width="42"
+						height="38"
+						rx="7"
+						fill="var(--actionPrimary, var(--ynab-color-accent))"
+					/>
 					<!-- Checkmark badge -->
 					<circle
 						cx="48"
 						cy="55"
 						r="12"
-						fill="var(--statusPositive, #77ba21)"
-						stroke="var(--backgroundPrimary, #ffffff)"
+						fill="var(--statusPositive, var(--ynab-color-positive))"
+						stroke="var(--backgroundPrimary, var(--ynab-color-background))"
 						stroke-width="2"
 					/>
 					<path
 						d="M42.5 55.2l3.7 3.8 7.3-7.5"
-						stroke="var(--backgroundPrimary, #ffffff)"
+						stroke="var(--backgroundPrimary, var(--ynab-color-background))"
 						stroke-width="2.6"
 						stroke-linecap="round"
 						stroke-linejoin="round"
@@ -629,12 +640,12 @@
 		display: flex;
 		flex-direction: column;
 		border-radius: 10px;
-		background-color: var(--backgroundPrimary, #ffffff);
-		color: var(--labelPrimary, #191818);
-		border: 1px solid var(--separatorStrong, var(--separatorStandard, #d4d4d8));
+		background-color: var(--backgroundPrimary, var(--ynab-color-background));
+		color: var(--labelPrimary, var(--ynab-color-text-primary));
+		border: 1px solid var(--separatorStrong, var(--ynab-border-default));
 		box-shadow:
-			0 14px 36px rgba(0, 0, 0, 0.22),
-			0 2px 8px rgba(0, 0, 0, 0.1);
+			0 14px 36px color-mix(in srgb, var(--ynab-color-text-primary) 22%, transparent),
+			0 2px 8px color-mix(in srgb, var(--ynab-color-text-primary) 10%, transparent);
 		overflow: hidden;
 	}
 
@@ -644,8 +655,8 @@
 		justify-content: space-between;
 		gap: 10px;
 		padding: 12px 14px 10px;
-		border-bottom: 1px solid var(--separatorStandard, #e4e4e7);
-		background-color: var(--backgroundSecondary, var(--backgroundPrimary, #ffffff));
+		border-bottom: 1px solid var(--separatorStandard, var(--ynab-border-default));
+		background-color: var(--backgroundSecondary, var(--ynab-color-surface));
 	}
 
 	.ap-rec-header-text {
@@ -657,14 +668,14 @@
 		font-size: 14px;
 		font-weight: 700;
 		line-height: 1.25;
-		color: var(--labelPrimary, #191818);
+		color: var(--labelPrimary, var(--ynab-color-text-primary));
 	}
 
 	.ap-rec-subtitle {
 		margin: 2px 0 0;
 		font-size: 11px;
 		font-weight: 500;
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 		font-variant-numeric: tabular-nums;
 	}
 
@@ -676,16 +687,19 @@
 		height: 26px;
 		padding: 0;
 		border-radius: 6px;
-		border: 1px solid var(--separatorStandard, #e4e4e7);
+		border: 1px solid var(--separatorStandard, var(--ynab-border-default));
 		background: transparent;
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 		cursor: pointer;
 		flex-shrink: 0;
 	}
 
 	.ap-rec-icon-btn:hover {
-		color: var(--labelPrimary, #191818);
-		background-color: var(--backgroundGroupedPrimary, rgba(0, 0, 0, 0.05));
+		color: var(--labelPrimary, var(--ynab-color-text-primary));
+		background-color: var(
+			--backgroundGroupedPrimary,
+			color-mix(in srgb, var(--ynab-color-text-primary) 6%, transparent)
+		);
 	}
 
 	.ap-rec-toolbar {
@@ -694,7 +708,7 @@
 		justify-content: space-between;
 		gap: 8px;
 		padding: 8px 14px;
-		border-bottom: 1px solid var(--separatorStandard, #e4e4e7);
+		border-bottom: 1px solid var(--separatorStandard, var(--ynab-border-default));
 		font-size: 11px;
 		font-variant-numeric: tabular-nums;
 	}
@@ -711,7 +725,7 @@
 		padding: 0;
 		font-size: 11px;
 		font-weight: 600;
-		color: var(--actionPrimary, #545bfe);
+		color: var(--actionPrimary, var(--ynab-color-accent));
 		cursor: pointer;
 		font-variant-numeric: tabular-nums;
 	}
@@ -721,7 +735,7 @@
 	}
 
 	.ap-rec-sep {
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 	}
 
 	.ap-rec-tracking-toggle {
@@ -730,14 +744,14 @@
 		gap: 5px;
 		font-size: 11px;
 		font-weight: 600;
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 		cursor: pointer;
 		user-select: none;
 	}
 
 	.ap-rec-tracking-toggle input {
 		margin: 0;
-		accent-color: var(--actionPrimary, #545bfe);
+		accent-color: var(--actionPrimary, var(--ynab-color-accent));
 		cursor: pointer;
 	}
 
@@ -754,7 +768,7 @@
 		padding: 20px 10px;
 		text-align: center;
 		font-size: 12px;
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 	}
 
 	.ap-rec-group-label {
@@ -763,7 +777,7 @@
 		font-weight: 700;
 		letter-spacing: 0.06em;
 		text-transform: uppercase;
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 	}
 
 	.ap-rec-row {
@@ -777,7 +791,10 @@
 	}
 
 	.ap-rec-row:hover {
-		background-color: var(--backgroundGroupedPrimary, rgba(84, 91, 254, 0.06));
+		background-color: var(
+			--backgroundGroupedPrimary,
+			color-mix(in srgb, var(--ynab-color-accent) 8%, transparent)
+		);
 	}
 
 	.ap-rec-checkbox-wrap {
@@ -803,19 +820,19 @@
 		width: 15px;
 		height: 15px;
 		border-radius: 4px;
-		border: 1.5px solid var(--separatorStrong, #a1a1aa);
+		border: 1.5px solid var(--separatorStrong, var(--ynab-border-default));
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		color: var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, #ffffff));
+		color: var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, var(--ynab-color-surface)));
 		transition:
 			background-color 0.12s ease,
 			border-color 0.12s ease;
 	}
 
 	.ap-rec-checkbox-wrap input:checked + .ap-rec-checkbox-box {
-		background-color: var(--actionPrimary, #545bfe);
-		border-color: var(--actionPrimary, #545bfe);
+		background-color: var(--actionPrimary, var(--ynab-color-accent));
+		border-color: var(--actionPrimary, var(--ynab-color-accent));
 	}
 
 	.ap-rec-dot {
@@ -826,11 +843,11 @@
 	}
 
 	.ap-rec-dot[data-status='matched'] {
-		background-color: var(--statusPositive, #77ba21);
+		background-color: var(--statusPositive, var(--ynab-color-positive));
 	}
 
 	.ap-rec-dot[data-status='attention'] {
-		background-color: var(--statusWarning, #f6c91d);
+		background-color: var(--statusWarning, var(--ynab-color-warning));
 	}
 
 	.ap-rec-row-info {
@@ -843,7 +860,7 @@
 	.ap-rec-row-name {
 		font-size: 12.5px;
 		font-weight: 600;
-		color: var(--labelPrimary, #191818);
+		color: var(--labelPrimary, var(--ynab-color-text-primary));
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -851,7 +868,7 @@
 
 	.ap-rec-row-meta {
 		font-size: 11px;
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 		font-variant-numeric: tabular-nums;
 		white-space: nowrap;
 		overflow: hidden;
@@ -863,8 +880,8 @@
 		flex-direction: column;
 		gap: 8px;
 		padding: 10px 14px 12px;
-		border-top: 1px solid var(--separatorStandard, #e4e4e7);
-		background-color: var(--backgroundSecondary, var(--backgroundPrimary, #ffffff));
+		border-top: 1px solid var(--separatorStandard, var(--ynab-border-default));
+		background-color: var(--backgroundSecondary, var(--ynab-color-surface));
 	}
 
 	.ap-rec-legend {
@@ -872,7 +889,7 @@
 		align-items: center;
 		gap: 12px;
 		font-size: 10.5px;
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 	}
 
 	.ap-rec-legend-item {
@@ -890,8 +907,8 @@
 		height: 34px;
 		border: none;
 		border-radius: 6px;
-		background-color: var(--actionPrimary, #545bfe);
-		color: var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, #ffffff));
+		background-color: var(--actionPrimary, var(--ynab-color-accent));
+		color: var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, var(--ynab-color-surface)));
 		font-family: inherit;
 		font-size: 13px;
 		font-weight: 700;
@@ -901,7 +918,10 @@
 	}
 
 	.ap-rec-primary-btn:hover:not(:disabled) {
-		background-color: var(--actionPrimaryActive, #464cd1);
+		background-color: var(
+			--actionPrimaryActive,
+			color-mix(in srgb, var(--ynab-color-accent) 88%, var(--ynab-color-text-primary))
+		);
 	}
 
 	.ap-rec-primary-btn:disabled {
@@ -919,12 +939,17 @@
 		pointer-events: auto;
 		max-width: calc(100vw - 24px);
 		border-radius: 12px;
-		background-color: var(--sidebarBackground, #1c1f58);
-		color: var(--sidebarLabelPrimary, #ffffff);
-		border: 1px solid color-mix(in srgb, var(--sidebarLabelPrimary, #ffffff) 12%, transparent);
+		background-color: var(--sidebarBackground, var(--ynab-color-surface));
+		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
+		border: 1px solid
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 12%,
+				transparent
+			);
 		box-shadow:
-			0 10px 28px rgba(0, 0, 0, 0.32),
-			0 2px 8px rgba(0, 0, 0, 0.18);
+			0 10px 28px color-mix(in srgb, var(--ynab-color-background) 45%, transparent),
+			0 2px 8px color-mix(in srgb, var(--ynab-color-background) 25%, transparent);
 		font-family: Figtree, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif;
 		overflow: hidden;
 	}
@@ -947,7 +972,14 @@
 		border: none;
 		border-radius: 6px;
 		background: transparent;
-		color: var(--sidebarLabelSecondary, rgba(255, 255, 255, 0.8));
+		color: var(
+			--sidebarLabelSecondary,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 80%,
+				transparent
+			)
+		);
 		cursor: pointer;
 		flex-shrink: 0;
 		transition:
@@ -956,8 +988,15 @@
 	}
 
 	.ap-rec-hud-close:hover {
-		background-color: var(--sidebarButtonSecondaryBackground, rgba(255, 255, 255, 0.14));
-		color: var(--sidebarLabelPrimary, #ffffff);
+		background-color: var(
+			--sidebarButtonSecondaryBackground,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 14%,
+				transparent
+			)
+		);
+		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 	}
 
 	.ap-rec-hud-left {
@@ -970,7 +1009,7 @@
 	.ap-rec-hud-step {
 		font-size: 13px;
 		font-weight: 700;
-		color: var(--sidebarLabelPrimary, #ffffff);
+		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		font-variant-numeric: tabular-nums;
 		white-space: nowrap;
 		flex-shrink: 0;
@@ -979,7 +1018,7 @@
 	.ap-rec-hud-name {
 		font-size: 13px;
 		font-weight: 600;
-		color: var(--sidebarLabelPrimary, #ffffff);
+		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		max-width: 200px;
 		white-space: nowrap;
 		overflow: hidden;
@@ -989,8 +1028,22 @@
 	.ap-rec-hud-pill {
 		padding: 2px 7px;
 		border-radius: 9999px;
-		background-color: var(--sidebarButtonSecondaryBackground, rgba(255, 255, 255, 0.14));
-		color: var(--sidebarLabelSecondary, rgba(255, 255, 255, 0.85));
+		background-color: var(
+			--sidebarButtonSecondaryBackground,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 14%,
+				transparent
+			)
+		);
+		color: var(
+			--sidebarLabelSecondary,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 85%,
+				transparent
+			)
+		);
 		font-size: 11px;
 		font-weight: 600;
 		white-space: nowrap;
@@ -998,14 +1051,22 @@
 	}
 
 	.ap-rec-hud-pill-paused {
-		background-color: color-mix(in srgb, var(--statusWarning, #f6c91d) 18%, transparent);
-		color: var(--statusWarning, #f6c91d);
+		background-color: color-mix(
+			in srgb,
+			var(--statusWarning, var(--ynab-color-warning)) 18%,
+			transparent
+		);
+		color: var(--statusWarning, var(--ynab-color-warning));
 	}
 
 	.ap-rec-hud-divider {
 		width: 1px;
 		height: 18px;
-		background-color: color-mix(in srgb, var(--sidebarLabelPrimary, #ffffff) 20%, transparent);
+		background-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 20%,
+			transparent
+		);
 		flex-shrink: 0;
 	}
 
@@ -1025,7 +1086,7 @@
 		border-radius: 6px;
 		border: none;
 		background: transparent;
-		color: var(--sidebarLabelPrimary, #ffffff);
+		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		font-family: inherit;
 		font-size: 13px;
 		font-weight: 600;
@@ -1035,7 +1096,14 @@
 	}
 
 	.ap-rec-hud-btn:hover:not(:disabled) {
-		background-color: var(--sidebarButtonSecondaryBackground, rgba(255, 255, 255, 0.14));
+		background-color: var(
+			--sidebarButtonSecondaryBackground,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 14%,
+				transparent
+			)
+		);
 	}
 
 	.ap-rec-hud-btn:disabled {
@@ -1044,29 +1112,40 @@
 	}
 
 	.ap-rec-hud-btn-primary {
-		background-color: var(--actionPrimary, #545bfe);
-		color: var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, #ffffff));
+		background-color: var(--actionPrimary, var(--ynab-color-accent));
+		color: var(--buttonPrimaryLabel, var(--sidebarLabelPrimary, var(--ynab-color-surface)));
 	}
 
 	.ap-rec-hud-btn-primary:hover:not(:disabled) {
-		background-color: var(--sidebarButtonTertiaryBackground, rgba(255, 255, 255, 0.22));
+		background-color: var(
+			--sidebarButtonTertiaryBackground,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 22%,
+				transparent
+			)
+		);
 	}
 
 	.ap-rec-hud-progress-track {
 		width: 100%;
 		height: 2px;
-		background-color: color-mix(in srgb, var(--sidebarLabelPrimary, #ffffff) 8%, transparent);
+		background-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 8%,
+			transparent
+		);
 	}
 
 	.ap-rec-hud-progress-fill {
 		height: 100%;
-		background-color: var(--actionPrimary, #545bfe);
+		background-color: var(--actionPrimary, var(--ynab-color-accent));
 		transition: width 0.25s ease;
 	}
 
 	.ap-rec-complete-icon {
 		display: inline-flex;
-		color: var(--statusPositive, #77ba21);
+		color: var(--statusPositive, var(--ynab-color-positive));
 		flex-shrink: 0;
 	}
 
@@ -1079,12 +1158,12 @@
 		width: 276px;
 		padding: 20px 18px 18px;
 		border-radius: 10px;
-		background-color: var(--backgroundPrimary, #ffffff);
-		color: var(--labelPrimary, #191818);
-		border: 1px solid var(--separatorStrong, var(--separatorStandard, #d4d4d8));
+		background-color: var(--backgroundPrimary, var(--ynab-color-background));
+		color: var(--labelPrimary, var(--ynab-color-text-primary));
+		border: 1px solid var(--separatorStrong, var(--ynab-border-default));
 		box-shadow:
-			0 14px 36px rgba(0, 0, 0, 0.22),
-			0 2px 8px rgba(0, 0, 0, 0.1);
+			0 14px 36px color-mix(in srgb, var(--ynab-color-text-primary) 22%, transparent),
+			0 2px 8px color-mix(in srgb, var(--ynab-color-text-primary) 10%, transparent);
 		font-family: Figtree, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif;
 		display: flex;
 		flex-direction: column;
@@ -1106,13 +1185,16 @@
 		border-radius: 6px;
 		border: 1px solid transparent;
 		background: transparent;
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 		cursor: pointer;
 	}
 
 	.ap-rec-celebrate-close:hover {
-		color: var(--labelPrimary, #191818);
-		background-color: var(--backgroundGroupedPrimary, rgba(0, 0, 0, 0.05));
+		color: var(--labelPrimary, var(--ynab-color-text-primary));
+		background-color: var(
+			--backgroundGroupedPrimary,
+			color-mix(in srgb, var(--ynab-color-text-primary) 6%, transparent)
+		);
 	}
 
 	.ap-rec-celebrate-art {
@@ -1123,7 +1205,7 @@
 		font-size: 16px;
 		font-weight: 700;
 		line-height: 1.25;
-		color: var(--labelPrimary, #191818);
+		color: var(--labelPrimary, var(--ynab-color-text-primary));
 	}
 
 	.ap-rec-celebrate-sub {
@@ -1131,6 +1213,6 @@
 		font-size: 13px;
 		font-weight: 500;
 		line-height: 1.35;
-		color: var(--labelSecondary, #696763);
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 	}
 </style>

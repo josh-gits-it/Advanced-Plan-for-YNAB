@@ -318,7 +318,6 @@ class SyncManager {
 		let txWaitMs = 0;
 		let dirtyBudgetsCount = 0;
 		let dirtyMetasCount = 0;
-		let remainingQueueItems: SyncQueueItem[] = [];
 
 		await db.transaction(
 			'rw',
@@ -463,15 +462,9 @@ class SyncManager {
 				if (writeOps.length > 0) {
 					await Promise.all(writeOps);
 				}
-
-				const allQueue = await db.sync_queue.toArray();
-				remainingQueueItems = currentBudgetId
-					? allQueue.filter((i) => !i.budget_id || i.budget_id === currentBudgetId)
-					: allQueue;
 			}
 		);
-		this._queueLength = remainingQueueItems.length;
-		budgetRepository.setSyncQueue(remainingQueueItems);
+		await this.updateQueueLength();
 
 		const persistMs = performance.now() - persistStart;
 		if (updates.length > 1 || persistMs >= 30) {

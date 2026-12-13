@@ -56,7 +56,10 @@ const EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
 const ALLOWED_KINDS = new Set<TelemetryKind>(['error', 'warn', 'metric', 'event']);
 const RATE_WINDOW_MS = 10_000;
 const MAX_EVENTS_PER_WINDOW = 40;
+const MAX_URGENT_EVENTS_PER_WINDOW = 60;
+const MAX_BRIDGE_URGENT_EVENTS_PER_WINDOW = 25;
 const DEDUPE_WINDOW_MS = 5_000;
+const MAX_DEDUPE_ENTRIES = 256;
 const MAX_META_KEYS = 12;
 const MAX_RING_BUFFER = 200;
 const BATCH_FLUSH_SIZE = 10;
@@ -186,6 +189,8 @@ export class TelemetryService {
 	private pendingQueue: TelemetryEvent[] = [];
 	private flushTimer: ReturnType<typeof setTimeout> | null = null;
 	private recentWindowTs: number[] = [];
+	private recentUrgentWindowTs: number[] = [];
+	private recentBridgeUrgentWindowTs: number[] = [];
 	private recentDedupeMap = new Map<string, number>();
 	private longTaskObserver: PerformanceObserver | null = null;
 	private longTaskCount = 0;
@@ -219,34 +224,78 @@ export class TelemetryService {
 		this.ringBuffer = [];
 		this.pendingQueue = [];
 		this.recentWindowTs = [];
+		this.recentUrgentWindowTs = [];
+		this.recentBridgeUrgentWindowTs = [];
 		this.recentDedupeMap.clear();
 		this.longTaskCount = 0;
 		this.longTaskWindowTs = [];
 		this.enabled = true;
 	}
 
-	private allowEvent(kind: TelemetryKind, scope: string, name: string, errorMsg?: string): boolean {
+	private allowEvent(
+		kind: TelemetryKind,
+		scope: string,
+		name: string,
+		errorMsg?: string,
+		fromBridge = false
+	): boolean {
 		const now = Date.now();
 
-		// 1. Dedupe identical non-metric events within 5 seconds
+		// 1. Dedupe identical non-metric events within 5 seconds (bounded to MAX_DEDUPE_ENTRIES via FIFO)
 		if (kind !== 'metric') {
 			const dedupeKey = `${scope}:${name}:${errorMsg ?? ''}`;
 			const prevTs = this.recentDedupeMap.get(dedupeKey);
 			if (prevTs !== undefined && now - prevTs < DEDUPE_WINDOW_MS) {
 				return false;
 			}
+			if (prevTs !== undefined) {
+				this.recentDedupeMap.delete(dedupeKey);
+			}
 			this.recentDedupeMap.set(dedupeKey, now);
-			if (this.recentDedupeMap.size > 100) {
+			if (this.recentDedupeMap.size > MAX_DEDUPE_ENTRIES) {
 				for (const [k, t] of this.recentDedupeMap.entries()) {
 					if (now - t >= DEDUPE_WINDOW_MS) {
 						this.recentDedupeMap.delete(k);
 					}
 				}
+				while (this.recentDedupeMap.size > MAX_DEDUPE_ENTRIES) {
+					const oldestKey = this.recentDedupeMap.keys().next().value;
+					if (oldestKey !== undefined) {
+						this.recentDedupeMap.delete(oldestKey);
+					} else {
+						break;
+					}
+				}
 			}
 		}
 
-		// 2. Burst rate-limiter (sliding 10s window). Exempt warn/error so contract & invariant signals aren't starved.
-		if (kind !== 'warn' && kind !== 'error') {
+		// 2. Burst rate-limiter (sliding 10s window).
+		// Urgent warn/error signals use a separate bucket so high-volume metrics/events never starve
+		// contract/invariant signals, while still bounding main-world bridge error floods.
+		if (kind === 'warn' || kind === 'error') {
+			while (
+				this.recentUrgentWindowTs.length > 0 &&
+				now - this.recentUrgentWindowTs[0] > RATE_WINDOW_MS
+			) {
+				this.recentUrgentWindowTs.shift();
+			}
+			if (this.recentUrgentWindowTs.length >= MAX_URGENT_EVENTS_PER_WINDOW) {
+				return false;
+			}
+			if (fromBridge) {
+				while (
+					this.recentBridgeUrgentWindowTs.length > 0 &&
+					now - this.recentBridgeUrgentWindowTs[0] > RATE_WINDOW_MS
+				) {
+					this.recentBridgeUrgentWindowTs.shift();
+				}
+				if (this.recentBridgeUrgentWindowTs.length >= MAX_BRIDGE_URGENT_EVENTS_PER_WINDOW) {
+					return false;
+				}
+				this.recentBridgeUrgentWindowTs.push(now);
+			}
+			this.recentUrgentWindowTs.push(now);
+		} else {
 			while (this.recentWindowTs.length > 0 && now - this.recentWindowTs[0] > RATE_WINDOW_MS) {
 				this.recentWindowTs.shift();
 			}
@@ -259,6 +308,10 @@ export class TelemetryService {
 	}
 
 	record(input: RecordTelemetryInput): TelemetryEvent | null {
+		return this.recordInternal(input, false);
+	}
+
+	private recordInternal(input: RecordTelemetryInput, fromBridge: boolean): TelemetryEvent | null {
 		if (!this.enabled) return null;
 		if (!ALLOWED_KINDS.has(input.kind)) return null;
 
@@ -267,7 +320,7 @@ export class TelemetryService {
 		if (!scope || !name) return null;
 
 		const cleanError = input.error ? sanitizeTelemetryError(input.error) : undefined;
-		if (!this.allowEvent(input.kind, scope, name, cleanError?.message)) {
+		if (!this.allowEvent(input.kind, scope, name, cleanError?.message, fromBridge)) {
 			return null;
 		}
 
@@ -353,17 +406,20 @@ export class TelemetryService {
 			meta = p.meta as Record<string, unknown>;
 		}
 
-		return this.record({
-			id: typeof p.id === 'string' ? p.id : undefined,
-			ts: typeof p.ts === 'number' && Number.isFinite(p.ts) ? p.ts : undefined,
-			world: 'page',
-			kind: p.kind as TelemetryKind,
-			scope: p.scope,
-			name: p.name,
-			value,
-			error,
-			meta
-		});
+		return this.recordInternal(
+			{
+				id: typeof p.id === 'string' ? p.id : undefined,
+				ts: typeof p.ts === 'number' && Number.isFinite(p.ts) ? p.ts : undefined,
+				world: 'page',
+				kind: p.kind as TelemetryKind,
+				scope: p.scope,
+				name: p.name,
+				value,
+				error,
+				meta
+			},
+			true
+		);
 	}
 
 	private ensureVisibilityFlushListener(): void {

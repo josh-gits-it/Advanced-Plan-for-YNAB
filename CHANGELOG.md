@@ -6,11 +6,19 @@ The format follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), k
 
 ---
 
-## [1.1.1] - 2026-12-08
+## [1.1.1] - 2026-12-13
 
 ### Added
+- **Capped Monthly & Weekly Custom Targets**: Added note-backed `CAPPED_MF` custom targets (monthly or weekly cadence with an overall target balance cap), saved and deleted atomically in a single YNAB ChangeSet with proportional progress bar segments (`GoalProgressBar.svelte`, `goalProgressBar.ts`, `CategoryInspectorPanel.svelte`, `targetAndAutoAssignEngine.ts`).
 - **Privacy Policy (`PRIVACY.md`)**: Added standalone privacy policy documenting local-only data handling, retention, deletion controls, and an explicit third-party non-sharing guarantee.
 - **YNAB Disclaimers & Policy Links**: Added YNAB non-affiliation and trademark disclaimers across `README.md`, `extension/manifest.json`, `extension/popup.html`, and `SettingsModal.svelte`, along with direct links to `PRIVACY.md` in Settings and the extension popup.
+
+### Fixed
+- **IndexedDB Subtransactions Stall & Scoped Settings Refresh**: Switched `budgetRepository.refreshAllFromDB()` to read `db.subtransactions` concurrently via `where('budget_id').equals(activeBudgetId)` inside the primary `Promise.all` (eliminating the dependent `anyOf` stall) and added scoped `refreshAllFromDB({ scheduled: true })` so `SettingsModal.svelte` horizon changes skip full budget/transaction reloads.
+- **SOC Backfill Watermark, Chunk Sequencing, Undo/Redo & Reconcile Streaming**: Relaxed SOC backfill watermark verification to tolerate delta growth (`>= serverKnowledge`), sequenced yielded cold-start transaction scrapes via `hasTrailingBackfillBatch`/`onDrained` so historical MCB chunks keep `syncType: 'backfill'` and never race `backfillWatermarkMeta` persistence, scoped XHR delta `monthlyBudgets` reads, trimmed `syncQueue` write lock duration (`updateQueueLength()` outside `'rw'` tx), added scoped Undo/Redo transaction/subtransaction/scheduled diffs (`buildScopedEmberAckPayload`), and streamed `reconcileSummary` candidates without allocating a 20k-entry `Map`.
+- **Fresh Start Collision Guard, Tombstone Persistence & Telemetry Target**: Added a non-breaking `1.x` Fresh Start sibling-budget collision guard with full `skipWatermark` rehydration on `mcbc`-only deltas (`emberSync.svelte.ts`), persisted `tombstonedCatIdsByBudget` across reloads for clean `checkBudgetInvariants` reconciliation, and scoped the weekly telemetry report's `bridge.xhr_catalog_ms` budget target to delta syncs (`scripts/weekly-telemetry-report.mjs`).
+- **Security & Bridge Hardening**: Added dedicated `warn`/`error` telemetry rate-limit buckets (`25` bridge / `60` content per 10s) with a 256-entry FIFO dedupe cap (`telemetry.ts`), escaped hyphen runs (`---`) and anchored `END_MARKER` to whole lines in `Group Note` parsing (`utils.ts`), and enabled continuous auth-header token rotation plus `x-csrf*` header capture across XHR/fetch (`page_script.ts`).
+- **UI/UX, Theme Tokens & Accessibility**: Added initial dialog focus, guarded focus restore, and immediate `Escape` handling (`ActivityModal.svelte`, `SettingsModal.svelte`, `ReadyToAssignBanner.svelte`), fixed non-modal `BudgetHeaderToolbar.svelte` popover ARIA, mirrored canonical `--ynab-*` tokens onto `#ynab-ap-reconcile-overlay` while removing remaining hardcoded `white`/HEX fallbacks (`layout.css`, `ReconcileOverlayHost.svelte`, inspector/overlay components), matched snoozed target ring `positive` parity and replaced dead `#` anchor links with semantic `<button>` / accessible tooltip markup (`CategoryInspectorPanel.svelte`), removed the incomplete Group Target `TBD` option while normalizing legacy `TBD` to `TB` (`GroupInspectorPanel.svelte`), and initialized `pickerYear` dynamically (`+page.svelte`).
 
 ### Changed & Removed
 - **Least-Privilege Permissions**: Removed unused `https://api.ynab.com/*` host permission from `extension/manifest.json`.

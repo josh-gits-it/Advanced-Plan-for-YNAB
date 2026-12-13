@@ -13,7 +13,11 @@ const mockMonthlyBudgetsWhere = vi.fn(() => ({
 }));
 
 const mockMetadataBetweenToArray = vi.fn<() => Promise<MonthlyMetadata[]>>(async () => []);
-const mockSubtxEquals = vi.fn(() => ({ toArray: vi.fn(async () => []) }));
+const mockSubtxEquals = vi.fn((budgetId: string) => ({
+	toArray: vi.fn(async () =>
+		mockRepoTables.subtxRows.filter((st) => !st.budget_id || st.budget_id === budgetId)
+	)
+}));
 const mockSubtxAnyOf = vi.fn((ids: string[]) => ({
 	toArray: vi.fn(async () =>
 		mockRepoTables.subtxRows.filter((st) => ids.includes(st.transaction_id))
@@ -1242,9 +1246,15 @@ describe('budgetRepository.applyCommittedDelta and refreshAllFromDB invariants',
 
 		await budgetRepository.refreshAllFromDB();
 
-		// F8: subtransactions queried via transaction_id anyOf(activeParentIds), never equals(budget_id)
-		expect(mockSubtxEquals).not.toHaveBeenCalled();
-		expect(mockSubtxAnyOf).toHaveBeenCalledWith(['tx-active-1']);
+		// Subtransactions queried concurrently in single Promise.all via budget_id index (no dependent anyOf stall),
+		// while still filtering out historical sub-old-ignored against activeParentIdSet in memory.
+		expect(mockSubtxWhere).toHaveBeenCalledWith('budget_id');
+		expect(mockSubtxEquals).toHaveBeenCalledWith('budget-A');
+		expect(mockSubtxAnyOf).not.toHaveBeenCalled();
+		expect(budgetRepository.activityHasTransactions.has(`c-roll_${currMonth}`)).toBe(true);
+		expect(budgetRepository.uncategorizedTransactions.some((t) => t.id === 'sub-old-ignored')).toBe(
+			false
+		);
 
 		// F11: split scheduled subtransactions inherit upcoming_instances from parent
 		const splitSched = budgetRepository.scheduledTransactions.find((s) => s.id === 'sched-sub-1');
@@ -1292,5 +1302,12 @@ describe('budgetRepository.applyCommittedDelta and refreshAllFromDB invariants',
 		await budgetRepository.refreshAllFromDB();
 		expect(budgetRepository.monthlyBudgetsByKey.get(`c-roll_${histMonth}`)?.budgeted).toBe(125);
 		mockRepoTables.recentEdits = [];
+
+		// Scoped refreshAllFromDB({ scheduled: true }) skips budgets, metadata, and transactions queries
+		mockMonthlyBudgetsWhere.mockClear();
+		mockSubtxWhere.mockClear();
+		await budgetRepository.refreshAllFromDB({ scheduled: true });
+		expect(mockMonthlyBudgetsWhere).not.toHaveBeenCalled();
+		expect(mockSubtxWhere).not.toHaveBeenCalled();
 	});
 });

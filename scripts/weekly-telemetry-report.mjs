@@ -178,7 +178,7 @@ const METRIC_TARGETS = {
 	'perf.refresh_from_db_ms': { target: '< 150ms', limit: 150 },
 	'perf.persist_budget_ms': { target: '< 100ms', limit: 100 },
 	'bridge.fetch_budget_ms': { target: '< 200ms', limit: 200 },
-	'bridge.xhr_catalog_ms': { target: '< 500ms', limit: 500 },
+	'bridge.xhr_catalog_ms': { target: '< 500ms (delta)', limit: 500, deltaOnly: true },
 	'bridge.xhr_parse_ms': { target: '< 50ms', limit: 50 },
 	'bridge.soc_scrape_ms': { target: '< 100ms', limit: 100 },
 	'bridge.ember_scrape_ms': { target: '< 100ms', limit: 100 },
@@ -422,12 +422,23 @@ function main() {
 
 	// Performance Metrics
 	const metricGroups = new Map();
+	const metricTargetGroups = new Map();
 	const scaleBreakdowns = new Map();
 	for (const ev of currEvents) {
 		if (ev.kind !== 'metric' || typeof ev.value !== 'number') continue;
 		if (ev.name === 'sync.batch_result') continue;
 		if (!metricGroups.has(ev.name)) metricGroups.set(ev.name, []);
 		metricGroups.get(ev.name).push(ev.value);
+
+		const spec = METRIC_TARGETS[ev.name];
+		if (spec) {
+			const includeInTarget =
+				!spec.deltaOnly || !ev.meta?.syncType || ev.meta.syncType === 'delta';
+			if (includeInTarget) {
+				if (!metricTargetGroups.has(ev.name)) metricTargetGroups.set(ev.name, []);
+				metricTargetGroups.get(ev.name).push(ev.value);
+			}
+		}
 
 		if (ev.meta && typeof ev.meta.cats === 'string') {
 			const sk = `${ev.name} (${ev.meta.cats} cats)`;
@@ -450,7 +461,15 @@ function main() {
 			const p95 = percentile(sorted, 95);
 			const max = sorted[sorted.length - 1];
 			const spec = METRIC_TARGETS[name];
-			const status = spec ? (p95 > spec.limit ? 'REGRESSION' : 'OK') : '-';
+			let status = '-';
+			if (spec) {
+				const targetVals = metricTargetGroups.get(name) || [];
+				if (targetVals.length > 0) {
+					const sortedTargetVals = [...targetVals].sort((a, b) => a - b);
+					const targetP95 = percentile(sortedTargetVals, 95);
+					status = targetP95 > spec.limit ? 'REGRESSION' : 'OK';
+				}
+			}
 			console.log(
 				`| \`${name}\` | ${sorted.length} | ${formatMs(p50)} | ${formatMs(p95)} | ${formatMs(max)} | ${spec ? spec.target : '-'} | ${status} |`
 			);

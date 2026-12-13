@@ -1567,21 +1567,81 @@ function computeAccountReconcileSummaryFromEntities(input) {
 	});
 	return items;
 }
-function mergeCollectionModels(coll, fallbackArray) {
+function mergeCollectionModels(coll, getFallbackArray) {
 	const merged = /* @__PURE__ */ new Map();
 	const socDict = coll?.serverObjectCollection?.collectionById?.dictionaryObj;
-	if (socDict && typeof socDict === "object") {
-		for (const [k, v] of Object.entries(socDict)) if (v) merged.set(k, v);
+	if (socDict && typeof socDict === "object") for (const k in socDict) {
+		if (!Object.prototype.hasOwnProperty.call(socDict, k)) continue;
+		const v = socDict[k];
+		if (v) merged.set(k, v);
 	}
 	const liveDict = coll?.collectionByEntityId?.dictionaryObj;
-	if (liveDict && typeof liveDict === "object") {
-		for (const [k, v] of Object.entries(liveDict)) if (v) {
+	if (liveDict && typeof liveDict === "object") for (const k in liveDict) {
+		if (!Object.prototype.hasOwnProperty.call(liveDict, k)) continue;
+		const v = liveDict[k];
+		if (v) {
 			const id = safeGet(v, "entityId") || safeGet(v, "id") || k;
 			merged.set(id, v);
 		}
 	}
-	if (merged.size === 0 && Array.isArray(fallbackArray)) return fallbackArray;
+	if (merged.size === 0 && getFallbackArray) {
+		const fallbackArray = getFallbackArray();
+		if (Array.isArray(fallbackArray)) return fallbackArray;
+	}
 	return Array.from(merged.values());
+}
+function isActionableReconcileTx(tx) {
+	if (!tx || typeof tx !== "object") return false;
+	if (Boolean(safeGet(tx, "isTombstone") ?? safeGet(tx, "is_tombstone"))) return false;
+	if (!(safeGet(tx, "cleared") === "Reconciled" || readBooleanOrMethod(tx, "isReconciled"))) return true;
+	return safeGet(tx, "accepted") === false;
+}
+/**
+* Streams unreconciled / unapproved transactions across live models and SOC without
+* allocating a 20k+ merged Map or eagerly invoking `em.getAllTransactions()`.
+* Live models take precedence over stale SOC entries with the same entity ID.
+*/
+function collectCandidateTransactionsForReconcile(coll, getFallbackArray) {
+	const candidates = [];
+	const socDict = coll?.serverObjectCollection?.collectionById?.dictionaryObj;
+	const liveDict = coll?.collectionByEntityId?.dictionaryObj;
+	const hasSoc = Boolean(socDict && typeof socDict === "object");
+	const hasLive = Boolean(liveDict && typeof liveDict === "object");
+	let extraLiveIds = null;
+	let sawAnyRecord = false;
+	if (hasLive) for (const k in liveDict) {
+		if (!Object.prototype.hasOwnProperty.call(liveDict, k)) continue;
+		const v = liveDict[k];
+		if (!v) continue;
+		sawAnyRecord = true;
+		const id = safeGet(v, "entityId") || safeGet(v, "id") || k;
+		if (id !== k) {
+			if (!extraLiveIds) extraLiveIds = /* @__PURE__ */ new Set();
+			extraLiveIds.add(id);
+		}
+		if (isActionableReconcileTx(v)) candidates.push(v);
+	}
+	if (hasSoc) for (const k in socDict) {
+		if (!Object.prototype.hasOwnProperty.call(socDict, k)) continue;
+		const v = socDict[k];
+		if (!v) continue;
+		sawAnyRecord = true;
+		if (hasLive && Object.prototype.hasOwnProperty.call(liveDict, k)) continue;
+		const id = v.entityId || v.id || v.entity_id || k;
+		if (id !== k && hasLive && Object.prototype.hasOwnProperty.call(liveDict, id)) continue;
+		if (extraLiveIds && (extraLiveIds.has(k) || extraLiveIds.has(id))) continue;
+		const raw = v;
+		if (raw.is_tombstone === true || raw.isTombstone === true) continue;
+		if (raw.cleared === "Reconciled" && raw.accepted !== false) continue;
+		if (isActionableReconcileTx(v)) candidates.push(v);
+	}
+	if (!sawAnyRecord && getFallbackArray) {
+		const fallbackArray = getFallbackArray();
+		if (Array.isArray(fallbackArray)) {
+			for (const v of fallbackArray) if (isActionableReconcileTx(v)) candidates.push(v);
+		}
+	}
+	return candidates;
 }
 function collectReconcileSummaryFromEmber() {
 	try {
@@ -1593,10 +1653,10 @@ function collectReconcileSummaryFromEmber() {
 		const accColl = getCollectionByName(em, "accountsCollection");
 		const calcColl = getCollectionByName(em, "accountCalculationsCollection");
 		const txColl = getCollectionByName(em, "transactionsCollection");
-		const accounts = mergeCollectionModels(accColl, em.getAllAccounts?.());
-		const accountCalculations = mergeCollectionModels(calcColl);
-		const transactions = mergeCollectionModels(txColl, em.getAllTransactions?.());
+		const accounts = mergeCollectionModels(accColl, () => em.getAllAccounts?.());
 		if (accounts.length === 0) return null;
+		const accountCalculations = mergeCollectionModels(calcColl);
+		const transactions = collectCandidateTransactionsForReconcile(txColl, () => em.getAllTransactions?.());
 		return {
 			budgetId: typeof bvm?.budgetVersionId === "string" && bvm.budgetVersionId || extractBudgetVersionFromPage(),
 			accounts: computeAccountReconcileSummaryFromEntities({
@@ -1816,9 +1876,10 @@ var hasCapturedAuthHeaders = false;
 var pendingFetchBudget = false;
 var inFlightOrSeenNativeBootstrap = false;
 function captureAuthHeaders(headers, isCatalog) {
-	if (!headers["x-session-token"]) return false;
+	if (!headers["x-session-token"] && !headers["authorization"]) return false;
 	const wasCaptured = hasCapturedAuthHeaders;
-	if (!hasCapturedAuthHeaders || isCatalog) {
+	const sessionRotated = Boolean(headers["x-session-token"]) && headers["x-session-token"] !== capturedHeaders["x-session-token"] || Boolean(headers["authorization"]) && headers["authorization"] !== capturedHeaders["authorization"];
+	if (!hasCapturedAuthHeaders || isCatalog || sessionRotated) {
 		capturedHeaders = {
 			...capturedHeaders,
 			...headers,
@@ -1862,7 +1923,7 @@ window.XMLHttpRequest = function() {
 	const originalSetRequestHeader = xhr.setRequestHeader.bind(xhr);
 	xhr.setRequestHeader = function(name, value) {
 		const lower = name.toLowerCase();
-		if (lower.includes("x-session") || lower.includes("x-castle") || lower.includes("x-ynab") || lower.includes("x-requested") || lower === "authorization") pendingHeaders[lower] = value;
+		if (lower.includes("x-session") || lower.includes("x-castle") || lower.includes("x-ynab") || lower.includes("x-requested") || lower.startsWith("x-csrf") || lower === "authorization") pendingHeaders[lower] = value;
 		return originalSetRequestHeader(name, value);
 	};
 	const originalSend = xhr.send.bind(xhr);
@@ -2026,7 +2087,7 @@ window.fetch = async function(input, init) {
 	if (!isExtensionRequest) {
 		const processHeader = (name, value) => {
 			const lower = name.toLowerCase();
-			if (lower.includes("x-session") || lower.includes("x-castle") || lower.includes("x-ynab") || lower.includes("x-requested") || lower === "authorization") headersToCapture[lower] = value;
+			if (lower.includes("x-session") || lower.includes("x-castle") || lower.includes("x-ynab") || lower.includes("x-requested") || lower.startsWith("x-csrf") || lower === "authorization") headersToCapture[lower] = value;
 		};
 		if (input instanceof Request && input.headers) input.headers.forEach((value, name) => processHeader(name, value));
 		if (init && init.headers) {
@@ -2610,7 +2671,24 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 		return;
 	}
 	let monthlyBudgets = entities.be_monthly_budgets || [];
-	if (!monthlyBudgets || monthlyBudgets.length === 0) monthlyBudgets = getMonthlyBudgetsFromEmber();
+	if (!monthlyBudgets || monthlyBudgets.length === 0) if (syncType === "delta") if (!(mcbs.length > 0 || mcbcs.length > 0 || mbcals.length > 0 || transactions.length > 0 || subtransactions.length > 0)) monthlyBudgets = [];
+	else {
+		const now = /* @__PURE__ */ new Date();
+		const prevCurrentDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+		let minDeltaMonth = `${prevCurrentDate.getFullYear()}-${String(prevCurrentDate.getMonth() + 1).padStart(2, "0")}-01`;
+		const considerMonthPrefix = (prefix) => {
+			if (!prefix || prefix.length < 7) return;
+			const normalized = `${prefix.slice(0, 7)}-01`;
+			if (/^\d{4}-\d{2}-01$/.test(normalized) && normalized < minDeltaMonth) minDeltaMonth = normalized;
+		};
+		for (const item of mcbs) considerMonthPrefix(extractMcbMonthPrefixFromId(item?.id || item?.entity_id || item?.entityId));
+		for (const item of mcbcs) considerMonthPrefix(extractMcbMonthPrefixFromId(item?.id || item?.entity_id || item?.entityId));
+		for (const item of mbcals) considerMonthPrefix(extractMcbMonthPrefixFromId(item?.id || item?.entity_id || item?.entityId));
+		for (const tx of transactions) if (typeof tx?.date === "string" && tx.date.length >= 7) considerMonthPrefix(tx.date.slice(0, 7));
+		if (subtransactions.length > 0 && transactions.length === 0) considerMonthPrefix(getActive24mCutoffMonthPrefix(now));
+		monthlyBudgets = getMonthlyBudgetsFromEmber().filter((m) => !m?.month || m.month >= minDeltaMonth);
+	}
+	else monthlyBudgets = getMonthlyBudgetsFromEmber();
 	else {
 		const emberMbs = getMonthlyBudgetsFromEmber();
 		if (emberMbs && emberMbs.length > 0) {
@@ -2668,7 +2746,7 @@ function forwardCatalogResponse(data, requestBodyStr, source = "xhr_intercept") 
 	if (!hasSvelteListenerConnected) cachedPayloads.push(payload);
 	else if (source === "extension_fetch" || syncType === "backfill") dispatchSocPayload(payload, syncType === "backfill");
 	else postBudgetDataResponse(payload);
-	scheduleReconcileSummaryBroadcast(`catalog_${syncType}`);
+	if (syncType !== "delta" || transactions.length > 0 || accounts.length > 0 || Array.isArray(entities.be_account_calculations) && entities.be_account_calculations.length > 0 || Array.isArray(entities.be_reconciliations) && entities.be_reconciliations.length > 0) scheduleReconcileSummaryBroadcast(`catalog_${syncType}`);
 }
 function getScheduledEntitiesFromEmber(emOverride) {
 	try {
@@ -2815,6 +2893,22 @@ function getActiveCutoffMonthPrefix(now = /* @__PURE__ */ new Date()) {
 	const minActiveDate = new Date(now.getFullYear(), now.getMonth() - 12, 1);
 	return `${minActiveDate.getFullYear()}-${String(minActiveDate.getMonth() + 1).padStart(2, "0")}`;
 }
+function getActive24mCutoffMonthPrefix(now = /* @__PURE__ */ new Date()) {
+	const minActiveDate = new Date(now.getFullYear(), now.getMonth() - 24, 1);
+	return `${minActiveDate.getFullYear()}-${String(minActiveDate.getMonth() + 1).padStart(2, "0")}`;
+}
+function hasNewerNumericKnowledge(item, minKnowledge) {
+	if (!minKnowledge || minKnowledge <= 0 || !item || typeof item !== "object") return false;
+	const candidates = [
+		item.server_knowledge,
+		item.serverKnowledge,
+		item.knowledge,
+		item.entity_version,
+		item.entityVersion
+	];
+	for (const c of candidates) if (typeof c === "number" && Number.isFinite(c) && c > minKnowledge) return true;
+	return false;
+}
 function extractMcbMonthPrefixFromId(rawId) {
 	if (typeof rawId !== "string" || !rawId) return "";
 	const firstSlash = rawId.indexOf("/");
@@ -2825,8 +2919,11 @@ function extractMcbMonthPrefixFromId(rawId) {
 function scrapeServerObjectCollections(em, optionsOrIncludeTxs = true) {
 	try {
 		const opts = typeof optionsOrIncludeTxs === "boolean" ? { includeTransactions: optionsOrIncludeTxs } : optionsOrIncludeTxs;
-		const includeTransactions = opts.includeTransactions ?? true;
+		const onlyTransactions = Boolean(opts.onlyTransactions);
+		const includeTransactions = onlyTransactions || (opts.includeTransactions ?? true);
 		const mcbCutoffMonth = Boolean(opts.skipHistoricalMcbs) ? opts.activeCutoffMonth || getActiveCutoffMonthPrefix() : "";
+		const txCutoffDate = opts.txCutoffDate || "";
+		const minEntityKnowledge = opts.minEntityKnowledge ?? 0;
 		const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
 		const mcbcColl = em.budgetCalcCollections?.map?.["monthlySubCategoryBudgetCalculationsCollection"];
 		const mbColl = em.budgetSourceCollections?.map?.["monthlyBudgetsCollection"];
@@ -2850,45 +2947,65 @@ function scrapeServerObjectCollections(em, optionsOrIncludeTxs = true) {
 			const prefix = extractMcbMonthPrefixFromId(rawId);
 			return prefix.length === 7 && prefix < minCutoff;
 		};
-		const mergeSocAndLiveCollection = (coll, convertSnake = true, minCutoff = "") => {
+		const mergeSocAndLiveCollection = (coll, convertSnake = true, minCutoff = "", shouldIncludeSocItem) => {
 			const socSource = coll?.serverObjectCollection?.collectionById?.dictionaryObj || {};
 			let mergedDict;
-			if (!minCutoff) mergedDict = { ...socSource };
+			if (!minCutoff && !shouldIncludeSocItem) mergedDict = { ...socSource };
 			else {
 				mergedDict = {};
 				for (const [dictKey, val] of Object.entries(socSource)) {
-					if (isHistoricalMcbId(dictKey || val?.id || val?.entity_id || val?.entityId, minCutoff)) continue;
+					if (shouldIncludeSocItem) {
+						if (!shouldIncludeSocItem(dictKey, val)) continue;
+					} else if (isHistoricalMcbId(dictKey || val?.id || val?.entity_id || val?.entityId, minCutoff) && !hasNewerNumericKnowledge(val, minEntityKnowledge)) continue;
 					mergedDict[dictKey] = val;
 				}
 			}
 			let rawLive = Object.values(coll?.collectionByEntityId?.dictionaryObj || {});
-			if (minCutoff && rawLive.length > 0) rawLive = rawLive.filter((item) => {
-				return !isHistoricalMcbId(item?.entityId || item?.id || item?.entity_id, minCutoff);
+			if (minCutoff && !shouldIncludeSocItem && rawLive.length > 0) rawLive = rawLive.filter((item) => {
+				return !isHistoricalMcbId(item?.entityId || item?.id || item?.entity_id, minCutoff) || hasNewerNumericKnowledge(item, minEntityKnowledge);
 			});
 			const liveItems = convertSnake ? convertObjectKeysToSnakeCase(serializeEntities(rawLive)) : rawLive.map((item) => item?.toServerObject ? item.toServerObject() : item);
 			for (const item of liveItems) {
 				const key = item?.id || item?.entity_id || item?.entityId;
 				if (key && typeof item === "object") {
-					if (minCutoff && isHistoricalMcbId(key, minCutoff)) continue;
+					if (minCutoff && !shouldIncludeSocItem && isHistoricalMcbId(key, minCutoff) && !hasNewerNumericKnowledge(item, minEntityKnowledge)) continue;
 					mergedDict[key] = mergeDefinedFields(mergedDict[key], item);
 				}
 			}
 			return Object.values(mergedDict);
 		};
-		const mcbs = mergeSocAndLiveCollection(mcbColl, true, mcbCutoffMonth);
-		const mcbcs = mergeSocAndLiveCollection(mcbcColl, true, mcbCutoffMonth);
-		cacheBudgetedValues(mcbs);
-		const monthlyBudgets = mergeSocAndLiveCollection(mbColl, true);
-		const monthlyBudgetCalculations = mergeSocAndLiveCollection(mbcColl, true);
-		const masterCategories = mergeSocAndLiveCollection(groupColl, true);
-		const subcategories = mergeSocAndLiveCollection(catColl, true);
-		const transactions = includeTransactions ? mergeSocAndLiveCollection(txColl, false) : [];
-		const subtransactions = includeTransactions ? mergeSocAndLiveCollection(subTxColl, false) : [];
-		const payees = mergeSocAndLiveCollection(payeeColl, false);
-		const accounts = mergeSocAndLiveCollection(accColl, false);
-		const liveSched = getScheduledEntitiesFromEmber(em);
-		const scheduledTransactions = liveSched?.scheduledTransactions || convertObjectKeysToSnakeCase(serializeEntities(Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {})));
-		const scheduledSubtransactions = liveSched?.scheduledSubtransactions || convertObjectKeysToSnakeCase(serializeEntities(Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {})));
+		const mcbs = onlyTransactions ? [] : mergeSocAndLiveCollection(mcbColl, true, mcbCutoffMonth);
+		const mcbcs = onlyTransactions ? [] : mergeSocAndLiveCollection(mcbcColl, true, mcbCutoffMonth);
+		if (mcbs.length > 0) cacheBudgetedValues(mcbs);
+		const monthlyBudgets = onlyTransactions ? [] : mergeSocAndLiveCollection(mbColl, true);
+		const monthlyBudgetCalculations = onlyTransactions ? [] : mergeSocAndLiveCollection(mbcColl, true);
+		const masterCategories = onlyTransactions ? [] : mergeSocAndLiveCollection(groupColl, true);
+		const subcategories = onlyTransactions ? [] : mergeSocAndLiveCollection(catColl, true);
+		const includedTxIds = txCutoffDate ? /* @__PURE__ */ new Set() : null;
+		const transactions = includeTransactions ? mergeSocAndLiveCollection(txColl, false, "", txCutoffDate ? (dictKey, val) => {
+			if (!val || typeof val !== "object") return false;
+			const txDate = typeof val.date === "string" ? val.date : "";
+			const keep = !txDate || txDate >= txCutoffDate || val.is_tombstone === true || val.isTombstone === true || hasNewerNumericKnowledge(val, minEntityKnowledge);
+			if (keep && includedTxIds) {
+				const id = val.id || val.entity_id || val.entityId || dictKey;
+				if (typeof id === "string" && id) includedTxIds.add(id);
+			}
+			return keep;
+		} : void 0) : [];
+		if (includedTxIds) for (const t of transactions) {
+			const id = t?.id || t?.entity_id || t?.entityId;
+			if (typeof id === "string" && id) includedTxIds.add(id);
+		}
+		const subtransactions = includeTransactions ? mergeSocAndLiveCollection(subTxColl, false, "", includedTxIds ? (_dictKey, val) => {
+			if (!val || typeof val !== "object") return false;
+			const parentId = val.entities_transaction_id || val.entitiesTransactionId || val.transaction_id || val.transactionId || "";
+			return typeof parentId === "string" && includedTxIds.has(parentId) || val.is_tombstone === true || val.isTombstone === true || hasNewerNumericKnowledge(val, minEntityKnowledge);
+		} : void 0) : [];
+		const payees = onlyTransactions ? [] : mergeSocAndLiveCollection(payeeColl, false);
+		const accounts = onlyTransactions ? [] : mergeSocAndLiveCollection(accColl, false);
+		const liveSched = onlyTransactions ? null : getScheduledEntitiesFromEmber(em);
+		const scheduledTransactions = onlyTransactions ? [] : liveSched?.scheduledTransactions || convertObjectKeysToSnakeCase(serializeEntities(Object.values(schedTxColl?.collectionByEntityId?.dictionaryObj || {})));
+		const scheduledSubtransactions = onlyTransactions ? [] : liveSched?.scheduledSubtransactions || convertObjectKeysToSnakeCase(serializeEntities(Object.values(schedSubTxColl?.collectionByEntityId?.dictionaryObj || {})));
 		const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
 		const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
 		const budgetVersionId = capturedBudgetVersionId || extractBudgetVersionFromPage();
@@ -2921,8 +3038,10 @@ function scrapeServerObjectCollections(em, optionsOrIncludeTxs = true) {
 		return null;
 	}
 }
-function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = false) {
+function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = false, options = {}) {
 	const postStart = performance.now();
+	const hasTrailingBackfillBatch = Boolean(options.hasTrailingBackfillBatch);
+	const onDrained = options.onDrained;
 	const mcbs = Array.isArray(payload.mcbs) ? payload.mcbs : [];
 	const mcbcs = Array.isArray(payload.mcbcs) ? payload.mcbcs : [];
 	const transactions = Array.isArray(payload.transactions) ? payload.transactions : [];
@@ -2930,10 +3049,14 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 	const CHUNK_THRESHOLD = 2500;
 	const CHUNK_SIZE = 3e3;
 	if (!(skipHistoricalMcbs || mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD)) {
+		const singlePayload = { ...payload };
+		if (hasTrailingBackfillBatch) delete singlePayload.backfillWatermarkMeta;
 		postBudgetDataResponse({
-			...payload,
-			syncType: isBackfillSnapshot ? "backfill" : payload.syncType || "delta"
+			...singlePayload,
+			syncType: isBackfillSnapshot ? "backfill" : payload.syncType || "delta",
+			...isBackfillSnapshot && hasTrailingBackfillBatch ? { isBackfillChunk: true } : {}
 		});
+		onDrained?.();
 		return Math.round((performance.now() - postStart) * 10) / 10;
 	}
 	const now = /* @__PURE__ */ new Date();
@@ -2982,54 +3105,64 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 		deviceKnowledge: payload.deviceKnowledge,
 		source: payload.source
 	};
+	const chunkSyncType = isBackfillSnapshot ? "backfill" : "delta";
 	const chunks = [];
 	const histMcbTotal = Math.max(histMcbs.length, histMcbcs.length);
 	for (let i = 0; i < histMcbTotal; i += CHUNK_SIZE) chunks.push({
 		...baseMeta,
 		mcbs: histMcbs.slice(i, i + CHUNK_SIZE),
 		mcbcs: histMcbcs.slice(i, i + CHUNK_SIZE),
-		syncType: "delta"
+		syncType: chunkSyncType,
+		...isBackfillSnapshot ? { isBackfillChunk: true } : {}
 	});
 	for (let i = 0; i < sortedTransactions.length; i += CHUNK_SIZE) chunks.push({
 		...baseMeta,
 		transactions: sortedTransactions.slice(i, i + CHUNK_SIZE),
 		subtransactions: [],
-		syncType: "delta"
+		syncType: chunkSyncType,
+		...isBackfillSnapshot ? { isBackfillChunk: true } : {}
 	});
 	for (let i = 0; i < subtransactions.length; i += CHUNK_SIZE) chunks.push({
 		...baseMeta,
 		transactions: [],
 		subtransactions: subtransactions.slice(i, i + CHUNK_SIZE),
-		syncType: "delta"
+		syncType: chunkSyncType,
+		...isBackfillSnapshot ? { isBackfillChunk: true } : {}
 	});
 	const hasCategorySnapshot = Array.isArray(payload.masterCategories) && payload.masterCategories.length > 0 && Array.isArray(payload.subcategories) && payload.subcategories.length > 0;
 	if (chunks.length === 0) {
+		const singlePayload = { ...payload };
+		if (hasTrailingBackfillBatch) delete singlePayload.backfillWatermarkMeta;
 		postBudgetDataResponse({
-			...payload,
+			...singlePayload,
 			mcbs: activeMcbs,
 			mcbcs: activeMcbcs,
 			transactions: [],
 			subtransactions: [],
 			...hasCategorySnapshot ? { isCategorySnapshot: true } : {},
-			syncType: isBackfillSnapshot ? "backfill" : "delta"
+			syncType: isBackfillSnapshot ? "backfill" : "delta",
+			...isBackfillSnapshot && hasTrailingBackfillBatch ? { isBackfillChunk: true } : {}
 		});
+		onDrained?.();
 		return Math.round((performance.now() - postStart) * 10) / 10;
 	}
 	const watermarkMeta = payload.backfillWatermarkMeta;
 	const phase1Payload = { ...payload };
 	delete phase1Payload.backfillWatermarkMeta;
-	if (isBackfillSnapshot) {
+	if (isBackfillSnapshot && !hasTrailingBackfillBatch) {
 		chunks[chunks.length - 1].syncType = "backfill";
+		delete chunks[chunks.length - 1].isBackfillChunk;
 		if (watermarkMeta) chunks[chunks.length - 1].backfillWatermarkMeta = watermarkMeta;
 	}
-	postBudgetDataResponse({
+	if (activeMcbs.length > 0 || activeMcbcs.length > 0 || hasCategorySnapshot || Array.isArray(phase1Payload.monthlyBudgets) && phase1Payload.monthlyBudgets.length > 0 || Array.isArray(phase1Payload.accounts) && phase1Payload.accounts.length > 0 || Array.isArray(phase1Payload.payees) && phase1Payload.payees.length > 0) postBudgetDataResponse({
 		...phase1Payload,
 		mcbs: activeMcbs,
 		mcbcs: activeMcbcs,
 		transactions: [],
 		subtransactions: [],
 		...hasCategorySnapshot ? { isCategorySnapshot: true } : {},
-		syncType: "delta"
+		syncType: isBackfillSnapshot ? "backfill" : "delta",
+		...isBackfillSnapshot ? { isBackfillChunk: true } : {}
 	});
 	const phase1PostMs = Math.round((performance.now() - postStart) * 10) / 10;
 	const CHUNK_PACE_MS = 120;
@@ -3043,7 +3176,7 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 		if (idx < chunks.length) {
 			const t = setTimeout(pumpNextChunk, CHUNK_PACE_MS);
 			chunkDispatchTimers.push(t);
-		}
+		} else onDrained?.();
 	};
 	const firstTimer = setTimeout(pumpNextChunk, CHUNK_PACE_MS);
 	chunkDispatchTimers.push(firstTimer);
@@ -3100,25 +3233,33 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		const socFingerprint = reason === "periodic_watchdog" ? `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}` : `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}:${deviceKnowledge}`;
 		socRetryCount = 0;
 		if (lastSocReconciledBudget === currentBudget && lastSocReconciledFingerprint === socFingerprint && (reason === "periodic_watchdog" || Date.now() - lastSocReconciledTimestamp < 5e3)) return;
-		const wmSkipTxs = Boolean(clientBackfillWatermark && currentBudget && clientBackfillWatermark.budgetId === currentBudget && serverKnowledge > 0 && clientBackfillWatermark.serverKnowledge === serverKnowledge) && clientBackfillWatermark.txCount === txSocCount && clientBackfillWatermark.subTxCount === subTxSocCount;
-		const wmSkipHistMcbs = wmSkipTxs && clientBackfillWatermark.mcbCount === socCount;
-		const includeTransactions = !wmSkipTxs && (socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100);
-		const activeCutoffMonth = getActiveCutoffMonthPrefix();
+		const wmMatchesBudget = Boolean(clientBackfillWatermark && currentBudget && clientBackfillWatermark.budgetId === currentBudget && serverKnowledge > 0 && serverKnowledge >= clientBackfillWatermark.serverKnowledge);
+		const wmExactKnowledge = wmMatchesBudget && clientBackfillWatermark.serverKnowledge === serverKnowledge;
+		const wmSkipTxs = wmExactKnowledge;
+		const wmSkipHistMcbs = wmMatchesBudget;
+		const includeTransactions = !wmSkipTxs && (wmMatchesBudget || socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100);
+		const activeCutoffMonth = wmExactKnowledge ? getActiveCutoffMonthPrefix() : getActive24mCutoffMonthPrefix();
+		const txCutoffDate = wmMatchesBudget && !wmExactKnowledge ? `${activeCutoffMonth}-01` : "";
+		const minEntityKnowledge = wmMatchesBudget ? clientBackfillWatermark.serverKnowledge : 0;
+		const isBackfillSnapshot = reason === "backfill_xhr_completion" || reason === "backfill_fetch_completion" || socCount > liveMcbCount && socCount > 0 || Boolean(currentBudget) && nativeBackfillCompletedBudget === currentBudget;
+		const shouldYieldColdTxScrape = includeTransactions && !wmMatchesBudget && txSocCount > 3e3;
 		const scrapeStart = performance.now();
 		const payload = scrapeServerObjectCollections(em, {
-			includeTransactions,
+			includeTransactions: shouldYieldColdTxScrape ? false : includeTransactions,
 			skipHistoricalMcbs: wmSkipHistMcbs,
-			activeCutoffMonth
+			activeCutoffMonth,
+			txCutoffDate,
+			minEntityKnowledge
 		});
 		if (!payload) return;
 		const scrapeMs = performance.now() - scrapeStart;
-		const isBackfillSnapshot = reason === "backfill_xhr_completion" || reason === "backfill_fetch_completion" || socCount > liveMcbCount && socCount > 0 || Boolean(currentBudget) && nativeBackfillCompletedBudget === currentBudget;
-		if (isBackfillSnapshot && serverKnowledge > 0) payload.backfillWatermarkMeta = {
+		const watermarkMeta = isBackfillSnapshot && serverKnowledge > 0 ? {
 			serverKnowledge,
 			txCount: txSocCount,
 			subTxCount: subTxSocCount,
 			mcbCount: socCount
-		};
+		} : void 0;
+		if (watermarkMeta && !shouldYieldColdTxScrape) payload.backfillWatermarkMeta = watermarkMeta;
 		lastSocReconciledBudget = currentBudget;
 		lastSocReconciledFingerprint = socFingerprint;
 		lastSocReconciledTimestamp = Date.now();
@@ -3138,12 +3279,44 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			txs: payload.transactions.length,
 			wmSkipTxs,
 			wmSkipHistMcbs,
+			yieldedTxs: shouldYieldColdTxScrape,
 			reason
 		});
-		const postMs = dispatchSocPayload(payload, isBackfillSnapshot, wmSkipHistMcbs);
+		const expectedBudget = currentBudget;
+		const scheduleYieldedTxScrape = () => {
+			const deferredTimer = setTimeout(() => {
+				const activeNow = capturedBudgetVersionId || capturedBudgetId || extractBudgetVersionFromPage();
+				if (expectedBudget && activeNow && activeNow !== expectedBudget) return;
+				const txScrapeStart = performance.now();
+				const txPayload = scrapeServerObjectCollections(em, {
+					onlyTransactions: true,
+					includeTransactions: true
+				});
+				if (!txPayload) return;
+				const txScrapeMs = performance.now() - txScrapeStart;
+				if (watermarkMeta) txPayload.backfillWatermarkMeta = watermarkMeta;
+				const txPostMs = dispatchSocPayload(txPayload, isBackfillSnapshot, true);
+				bridgeLog.metric("bridge.soc_scrape_ms", txScrapeMs, {
+					reason: `${reason}_tx_yielded`,
+					includeTxs: true,
+					wmSkipTxs: false,
+					wmSkipHistMcbs: true,
+					postMs: txPostMs,
+					mcbs: 0,
+					txs: txPayload.transactions.length,
+					cats: 0
+				});
+				scheduleReconcileSummaryBroadcast(`soc_${reason}`);
+			}, 50);
+			chunkDispatchTimers.push(deferredTimer);
+		};
+		const postMs = dispatchSocPayload(payload, isBackfillSnapshot, wmSkipHistMcbs, shouldYieldColdTxScrape ? {
+			hasTrailingBackfillBatch: isBackfillSnapshot,
+			onDrained: scheduleYieldedTxScrape
+		} : void 0);
 		bridgeLog.metric("bridge.soc_scrape_ms", scrapeMs, {
 			reason,
-			includeTxs: includeTransactions,
+			includeTxs: includeTransactions && !shouldYieldColdTxScrape,
 			wmSkipTxs,
 			wmSkipHistMcbs,
 			postMs,
@@ -3151,7 +3324,7 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			txs: payload.transactions.length,
 			cats: payload.subcategories.length
 		});
-		scheduleReconcileSummaryBroadcast(`soc_${reason}`);
+		if (!shouldYieldColdTxScrape && (includeTransactions || isBackfillSnapshot)) scheduleReconcileSummaryBroadcast(`soc_${reason}`);
 	} catch (e) {
 		bridgeLog.warn("soc_reconcile_error", { reason: getErrorMessage(e) });
 	}
@@ -3375,22 +3548,57 @@ function extractChangesetScope(changes) {
 	let hasBudgetOrMonthChange = false;
 	let hasTargetOrCategoryChange = false;
 	let hadTxChange = false;
+	let hasScheduledChange = false;
 	let hasUnknownEntity = false;
+	const touchedTransactionIds = /* @__PURE__ */ new Set();
+	const touchedSubtransactionIds = /* @__PURE__ */ new Set();
 	const recordMonth = (prefix) => {
 		if (!prefix || prefix.length < 7) return;
 		const norm = prefix.slice(0, 7);
 		if (!earliestTouchedMonth || norm < earliestTouchedMonth) earliestTouchedMonth = norm;
 	};
+	const recordEntityCatAndDate = (ent) => {
+		if (!ent || typeof ent !== "object") return;
+		const catId = getPropertyValue(ent, "entitiesSubcategoryId") || getPropertyValue(ent, "subCategoryId") || getPropertyValue(ent, "entities_subcategory_id");
+		if (typeof catId === "string" && catId) {
+			touchedCategoryIds.add(catId);
+			hasBudgetOrMonthChange = true;
+		}
+		const txDate = extractDateStr(getPropertyValue(ent, "date"));
+		if (txDate && txDate.length >= 7) {
+			recordMonth(txDate.slice(0, 7));
+			hasBudgetOrMonthChange = true;
+		}
+	};
 	if (Array.isArray(changes) && changes.length > 0) for (const ch of changes) {
 		const entity = ch?.entity || ch?.newEntity || ch?.oldEntity || ch;
 		const eId = String(getPropertyValue(entity, "entityId") || getPropertyValue(entity, "id") || (typeof ch?.entityId === "string" ? ch.entityId : ""));
 		const eType = String(ch?.entityType || ch?.type || entity?.entityType || entity?.constructor?.name || "").toLowerCase();
-		if (eType.includes("transaction")) hadTxChange = true;
-		else if (eType.includes("moneymovement") || eType.includes("money_movement")) {
+		if (eType.includes("scheduledsubtransaction") || eType.includes("scheduled_subtransaction") || eType.includes("scheduledtransaction") || eType.includes("scheduled_transaction")) hasScheduledChange = true;
+		else if (eType.includes("subtransaction") || eType.includes("sub_transaction")) {
+			hadTxChange = true;
+			if (eId) touchedSubtransactionIds.add(eId);
+			for (const candidate of [
+				entity,
+				ch?.oldEntity,
+				ch?.newEntity
+			]) {
+				if (!candidate || typeof candidate !== "object") continue;
+				const parentTxId = getPropertyValue(candidate, "entitiesTransactionId") || getPropertyValue(candidate, "transactionId") || getPropertyValue(candidate, "entities_transaction_id");
+				if (typeof parentTxId === "string" && parentTxId) touchedTransactionIds.add(parentTxId);
+				recordEntityCatAndDate(candidate);
+			}
+		} else if (eType.includes("transaction")) {
+			hadTxChange = true;
+			if (eId) touchedTransactionIds.add(eId);
+			recordEntityCatAndDate(entity);
+			if (ch?.oldEntity) recordEntityCatAndDate(ch.oldEntity);
+			if (ch?.newEntity) recordEntityCatAndDate(ch.newEntity);
+		} else if (eType.includes("moneymovement") || eType.includes("money_movement")) {
 			hasBudgetOrMonthChange = true;
 			const mmMonth = extractDateStr(getPropertyValue(entity, "month"));
 			if (mmMonth) recordMonth(mmMonth.slice(0, 7));
-		} else if (eId.startsWith("mcb/") || eType.includes("monthlysubcategorybudget")) {
+		} else if (eId.startsWith("mcb/") || eId.startsWith("mcbc/") || eType.includes("monthlysubcategorybudget")) {
 			const parts = eId.split("/");
 			if (parts.length >= 3) {
 				recordMonth(parts[1]);
@@ -3402,7 +3610,7 @@ function extractChangesetScope(changes) {
 				if (mStr) recordMonth(mStr.slice(0, 7));
 			}
 			hasBudgetOrMonthChange = true;
-		} else if (eId.startsWith("mb/") || eType.includes("monthlybudget")) {
+		} else if (eId.startsWith("mb/") || eId.startsWith("mbc/") || eType.includes("monthlybudget")) {
 			hasBudgetOrMonthChange = true;
 			const parts = eId.split("/");
 			if (parts.length >= 2) recordMonth(parts[1]);
@@ -3412,21 +3620,24 @@ function extractChangesetScope(changes) {
 		} else if (eType.includes("mastercategory")) {
 			if (eId) touchedGroupIds.add(eId);
 			hasTargetOrCategoryChange = true;
-		} else hasUnknownEntity = true;
+		} else if (eType.includes("calculation") || eType.includes("payee") || eType.includes("account") || eType.includes("reconcil")) {} else hasUnknownEntity = true;
 	}
 	else hasUnknownEntity = true;
 	return {
 		touchedCategoryIds,
 		touchedGroupIds,
+		touchedTransactionIds,
+		touchedSubtransactionIds,
 		earliestTouchedMonth,
 		hasBudgetOrMonthChange,
 		hasTargetOrCategoryChange,
 		hadTxChange,
+		hasScheduledChange,
 		hasUnknownEntity
 	};
 }
 function buildScopedEmberAckPayload(em, opts) {
-	const { touchedCategoryIds, touchedGroupIds, earliestTouchedMonth, hasBudgetOrMonthChange, hasTargetOrCategoryChange, hasNoteChange = false, source, activeBudgetVersionId = "" } = opts;
+	const { touchedCategoryIds, touchedGroupIds, touchedTransactionIds, touchedSubtransactionIds, earliestTouchedMonth, hasBudgetOrMonthChange, hasTargetOrCategoryChange, hasScheduledChange = false, hasNoteChange = false, source, activeBudgetVersionId = "" } = opts;
 	const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
 	const mcbcColl = em.budgetCalcCollections?.map?.["monthlySubCategoryBudgetCalculationsCollection"];
 	const mbColl = em.budgetSourceCollections?.map?.["monthlyBudgetsCollection"];
@@ -3498,7 +3709,61 @@ function buildScopedEmberAckPayload(em, opts) {
 			return !mp || mp >= filterMonthPrefix;
 		}) : rawMbcs;
 	}
-	if (ackMasterCategories.length === 0 && ackSubcategories.length === 0 && ackMcbs.length === 0 && ackMcbcs.length === 0 && ackMonthlyBudgets.length === 0 && ackMonthlyBudgetCalculations.length === 0) return {
+	let ackTransactions = [];
+	let ackSubtransactions = [];
+	if (touchedTransactionIds && touchedTransactionIds.size > 0 || touchedSubtransactionIds && touchedSubtransactionIds.size > 0) {
+		const txColl = em.budgetSourceCollections?.map?.["transactionsCollection"];
+		const subTxColl = em.budgetSourceCollections?.map?.["subTransactionsCollection"];
+		const txLiveDict = txColl?.collectionByEntityId?.dictionaryObj || {};
+		const txSocDict = txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+		const subLiveDict = subTxColl?.collectionByEntityId?.dictionaryObj || {};
+		const subSocDict = subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+		if (touchedTransactionIds && touchedTransactionIds.size > 0) {
+			const rawTxs = [];
+			for (const tid of touchedTransactionIds) {
+				const liveTx = em.getTransactionById?.(tid) || txLiveDict[tid];
+				if (liveTx) rawTxs.push(liveTx);
+				else if (txSocDict[tid]) rawTxs.push(txSocDict[tid]);
+				else rawTxs.push({
+					id: tid,
+					is_tombstone: true
+				});
+			}
+			ackTransactions = convertObjectKeysToSnakeCase(serializeEntities(rawTxs));
+		}
+		const subIdsToEmit = new Set(touchedSubtransactionIds ?? []);
+		if (touchedTransactionIds && touchedTransactionIds.size > 0) {
+			for (const k in subLiveDict) {
+				if (!Object.prototype.hasOwnProperty.call(subLiveDict, k)) continue;
+				const st = subLiveDict[k];
+				const pId = getPropertyValue(st, "entitiesTransactionId") || getPropertyValue(st, "transactionId") || getPropertyValue(st, "entities_transaction_id");
+				if (typeof pId === "string" && touchedTransactionIds.has(pId)) subIdsToEmit.add(k);
+			}
+			for (const k in subSocDict) {
+				if (!Object.prototype.hasOwnProperty.call(subSocDict, k)) continue;
+				const st = subSocDict[k];
+				const pId = st?.entities_transaction_id || st?.entitiesTransactionId || st?.transaction_id;
+				if (typeof pId === "string" && touchedTransactionIds.has(pId)) subIdsToEmit.add(k);
+			}
+		}
+		if (subIdsToEmit.size > 0) {
+			const rawSubs = [];
+			for (const stid of subIdsToEmit) {
+				const liveSub = em.getSubTransactionById?.(stid) || subLiveDict[stid];
+				if (liveSub) rawSubs.push(liveSub);
+				else if (subSocDict[stid]) rawSubs.push(subSocDict[stid]);
+				else rawSubs.push({
+					id: stid,
+					is_tombstone: true
+				});
+			}
+			ackSubtransactions = convertObjectKeysToSnakeCase(serializeEntities(rawSubs));
+		}
+	}
+	const liveSched = hasScheduledChange ? getScheduledEntitiesFromEmber(em) : null;
+	const ackScheduledTransactions = liveSched?.scheduledTransactions ?? [];
+	const ackScheduledSubtransactions = liveSched?.scheduledSubtransactions ?? [];
+	if (ackMasterCategories.length === 0 && ackSubcategories.length === 0 && ackMcbs.length === 0 && ackMcbcs.length === 0 && ackMonthlyBudgets.length === 0 && ackMonthlyBudgetCalculations.length === 0 && ackTransactions.length === 0 && ackSubtransactions.length === 0 && !liveSched) return {
 		payload: null,
 		mcbsCount: 0
 	};
@@ -3535,8 +3800,13 @@ function buildScopedEmberAckPayload(em, opts) {
 			mcbcs: ackMcbcs,
 			monthlyBudgets: ackMonthlyBudgets,
 			monthlyBudgetCalculations: ackMonthlyBudgetCalculations,
-			transactions: [],
-			subtransactions: [],
+			transactions: ackTransactions,
+			subtransactions: ackSubtransactions,
+			...liveSched ? {
+				scheduledTransactions: ackScheduledTransactions,
+				scheduledSubtransactions: ackScheduledSubtransactions,
+				isFullScheduledSnapshot: true
+			} : {},
 			payees: [],
 			accounts: [],
 			budgetVersionId,
@@ -3623,7 +3893,7 @@ function hookUndoRedoManager(urm) {
 				try {
 					const em = (getEmberOwner()?.lookup("service:budget"))?.budgetViewModel?.getEntityManager();
 					if (em) {
-						if (capturedScope && !capturedScope.hadTxChange && !capturedScope.hasUnknownEntity && (capturedScope.touchedCategoryIds.size > 0 || capturedScope.touchedGroupIds.size > 0 || capturedScope.hasBudgetOrMonthChange)) {
+						if (capturedScope && !capturedScope.hasUnknownEntity && (!capturedScope.hadTxChange || capturedScope.touchedTransactionIds.size > 0 || capturedScope.touchedSubtransactionIds.size > 0) && (capturedScope.touchedCategoryIds.size > 0 || capturedScope.touchedGroupIds.size > 0 || capturedScope.hasBudgetOrMonthChange || capturedScope.touchedTransactionIds.size > 0 || capturedScope.touchedSubtransactionIds.size > 0 || capturedScope.hasScheduledChange)) {
 							const { payload: scopedPayload } = buildScopedEmberAckPayload(em, {
 								...capturedScope,
 								source

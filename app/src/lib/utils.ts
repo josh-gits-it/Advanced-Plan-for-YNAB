@@ -415,12 +415,24 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 		startIdx = fullNote.indexOf(oldMarker);
 		markerLength = oldMarker.length;
 	}
-	const endIdx = startIdx !== -1 ? fullNote.indexOf(END_MARKER, startIdx + markerLength) : -1;
+	let endIdx = -1;
+	let endMarkerSpan = END_MARKER.length;
+	if (startIdx !== -1) {
+		const afterStart = startIdx + markerLength;
+		const tail = fullNote.slice(afterStart);
+		const lineAnchoredEnd =
+			/\r?\n([ \t]*-----------------------------------[ \t]*)(?=\r?\n|$)/.exec(tail);
+		if (lineAnchoredEnd) {
+			const newlineLen = lineAnchoredEnd[0].length - lineAnchoredEnd[1].length;
+			endIdx = afterStart + lineAnchoredEnd.index + newlineLen;
+			endMarkerSpan = lineAnchoredEnd[1].length;
+		} else {
+			endIdx = fullNote.indexOf(END_MARKER, afterStart);
+		}
+	}
 
 	if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-		const userNote = (
-			fullNote.slice(0, startIdx) + fullNote.slice(endIdx + END_MARKER.length)
-		).trim();
+		const userNote = (fullNote.slice(0, startIdx) + fullNote.slice(endIdx + endMarkerSpan)).trim();
 		const settingsBlock = fullNote.slice(startIdx + markerLength, endIdx);
 
 		let customType: string | null = null;
@@ -452,8 +464,8 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 
 			const groupNoteMatch = line.match(/^\s*Group Note\s*:\s*(.*)$/i);
 			if (groupNoteMatch) {
-				settings.groupNote = groupNoteMatch[1].replace(/\\([\\n])/g, (_, ch) =>
-					ch === 'n' ? '\n' : '\\'
+				settings.groupNote = groupNoteMatch[1].replace(/\\([\\n-])/g, (_, ch) =>
+					ch === 'n' ? '\n' : ch
 				);
 				return;
 			}
@@ -626,7 +638,10 @@ export function formatCategoryNote(userNote: string, settings: CompanionSettings
 	});
 
 	if (settings.groupNote !== undefined && settings.groupNote !== null) {
-		const escapedGroupNote = settings.groupNote.replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n');
+		const escapedGroupNote = settings.groupNote
+			.replace(/\\/g, '\\\\')
+			.replace(/\r?\n/g, '\\n')
+			.replace(/-(?=--)/g, '\\-');
 		settingsLines.push(`Group Note: ${escapedGroupNote}`);
 	}
 	if (settings.groupTargetType) {

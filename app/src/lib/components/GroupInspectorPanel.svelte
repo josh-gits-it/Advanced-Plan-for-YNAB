@@ -82,11 +82,17 @@
 		if (isSavingTarget) return;
 		const targetGroupId = inspectorGroupId;
 		isSavingTarget = true;
+		const resolvedTargetType =
+			groupTargetTypeInput === 'none'
+				? null
+				: groupTargetTypeInput === 'TBD'
+					? 'TB'
+					: groupTargetTypeInput;
 		try {
 			await onSaveGroupSettings(targetGroupId, {
-				targetType: groupTargetTypeInput === 'none' ? null : groupTargetTypeInput,
+				targetType: resolvedTargetType,
 				targetAmount:
-					groupTargetTypeInput === 'none'
+					resolvedTargetType === null
 						? null
 						: evaluateMathExpression(String(groupTargetAmountInput ?? '')) || 0
 			});
@@ -235,7 +241,6 @@
 							<option value="none">No Target</option>
 							<option value="NEED">Needed for Spending</option>
 							<option value="TB">Target Category Balance</option>
-							<option value="TBD">Target Category Balance by Date</option>
 							<option value="MF">Monthly Savings Builder</option>
 						</select>
 					</div>
@@ -269,11 +274,11 @@
 							type="button"
 							onclick={() => void handleSaveGroupTarget()}
 							disabled={isSavingTarget}
-							class="flex cursor-pointer items-center space-x-1.5 rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-[11px] font-bold tracking-wide text-white shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+							class="flex cursor-pointer items-center space-x-1.5 rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-[11px] font-bold tracking-wide text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
 						>
 							{#if isSavingTarget}
 								<div
-									class="h-3 w-3 animate-spin rounded-full border border-white border-t-transparent"
+									class="h-3 w-3 animate-spin rounded-full border border-current border-t-transparent"
 								></div>
 							{/if}
 							<span>Save</span>
@@ -304,7 +309,10 @@
 					<button
 						type="button"
 						onclick={() => {
-							groupTargetTypeInput = groupSettings.groupTargetType || 'none';
+							groupTargetTypeInput =
+								groupSettings.groupTargetType === 'TBD'
+									? 'TB'
+									: groupSettings.groupTargetType || 'none';
 							groupTargetAmountInput = groupSettings.groupTargetAmount
 								? groupSettings.groupTargetAmount.toString()
 								: '';
@@ -356,10 +364,11 @@
 						type="button"
 						onclick={() => onRunGroupAutoAssign('underfunded')}
 						disabled={isAssigningInProgress}
-						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] bg-[var(--ynab-color-accent)] px-3.5 py-2.5 text-[11px] font-black tracking-wider text-white uppercase shadow-sm transition duration-150 hover:scale-[1.01] hover:opacity-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
+						class="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[color-mix(in_srgb,var(--ynab-color-accent)_40%,transparent)] bg-[var(--ynab-color-accent)] px-3.5 py-2.5 text-[11px] font-black tracking-wider text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] uppercase shadow-sm transition duration-150 hover:scale-[1.01] hover:opacity-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
 					>
 						<span>Underfunded</span>
-						<span class="rounded-md bg-white/15 px-2 py-0.5 font-mono text-white tabular-nums"
+						<span
+							class="rounded-md bg-[color-mix(in_srgb,currentColor_15%,transparent)] px-2 py-0.5 font-mono text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] tabular-nums"
 							>{formatCurrencyWithSymbol(autoAssignOptionTotals.underfunded)}</span
 						>
 					</button>

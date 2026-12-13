@@ -87,7 +87,7 @@
 				<button
 					type="button"
 					onclick={onRetry}
-					class="ap-overlay-retry-btn cursor-pointer rounded-xl bg-[var(--ynab-color-accent)] px-5 py-2.5 text-sm font-bold text-white transition hover:opacity-90"
+					class="ap-overlay-retry-btn cursor-pointer rounded-xl bg-[var(--ynab-color-accent)] px-5 py-2.5 text-sm font-bold text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] transition hover:opacity-90"
 				>
 					Try Again
 				</button>
@@ -183,7 +183,7 @@
 		font-size: 0.875rem;
 		font-weight: 700;
 		background-color: var(--buttonPrimaryBg, var(--ynab-color-accent));
-		color: var(--buttonPrimaryLabel, #ffffff);
+		color: var(--buttonPrimaryLabel, var(--ynab-color-surface));
 		border: none;
 		cursor: pointer;
 		transition:
