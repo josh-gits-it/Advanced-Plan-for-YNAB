@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Specific tag to publish (e.g. v1.1.0). Leave blank to backfill all unreleased v*.*.* tags.'
+        required: false
+        type: string
+        default: ''
+      overwrite:
+        description: 'Update release notes and re-upload assets for tags that already have a GitHub Release.'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Package & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Publish GitHub Release(s)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_OVERWRITE: ${{ inputs.overwrite }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          WORK_DIR=""
+          cleanup() {
+            if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+              rm -rf "$WORK_DIR"
+            fi
+          }
+          trap cleanup EXIT
+
+          LATEST_STABLE_TAG=$(
+            git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | head -n 1 \
+              || true
+          )
+
+          declare -a TAGS=()
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAGS=("$REF_NAME")
+          elif [ -n "$INPUT_TAG" ]; then
+            if ! git rev-parse --verify "refs/tags/${INPUT_TAG}" >/dev/null 2>&1; then
+              echo "Error: Tag '${INPUT_TAG}' does not exist in this repository." >&2
+              exit 1
+            fi
+            TAGS=("$INPUT_TAG")
+          else
+            mapfile -t TAGS < <(
+              git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=v:refname \
+                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+                || true
+            )
+          fi
+
+          if [ ${#TAGS[@]} -eq 0 ]; then
+            echo "No matching release tags found."
+            exit 0
+          fi
+
+          REQUIRED_FILES=(
+            "manifest.json"
+            "background.js"
+            "content.js"
+            "content.css"
+            "page_script.js"
+            "popup.html"
+            "popup.js"
+          )
+
+          for TAG in "${TAGS[@]}"; do
+            echo "=== Processing ${TAG} ==="
+
+            if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Error: Tag '${TAG}' does not match SemVer tag format vMAJOR.MINOR.PATCH[-prerelease]." >&2
+              exit 1
+            fi
+
+            RELEASE_EXISTS="false"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              RELEASE_EXISTS="true"
+            fi
+
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$RELEASE_EXISTS" = "true" ] && [ "$INPUT_OVERWRITE" != "true" ]; then
+              echo "Skipping ${TAG}: release already exists (set overwrite=true to update)."
+              continue
+            fi
+
+            VERSION="${TAG#v}"
+            BASE_VERSION="${VERSION%%-*}"
+
+            MANIFEST_JSON=$(git show "${TAG}:extension/manifest.json")
+            MANIFEST_VERSION=$(
+              MANIFEST_JSON="$MANIFEST_JSON" BASE_VERSION="$BASE_VERSION" node -e '
+                const manifest = JSON.parse(process.env.MANIFEST_JSON);
+                if (!manifest.version || manifest.version !== process.env.BASE_VERSION) {
+                  console.error(
+                    `Manifest version mismatch: expected ${process.env.BASE_VERSION}, got ${manifest.version}`
+                  );
+                  process.exit(1);
+                }
+                process.stdout.write(manifest.version);
+              '
+            )
+
+            for PKG_PATH in "package.json" "app/package.json"; do
+              if git cat-file -e "${TAG}:${PKG_PATH}" 2>/dev/null; then
+                PKG_JSON=$(git show "${TAG}:${PKG_PATH}")
+                PKG_JSON="$PKG_JSON" MANIFEST_VERSION="$MANIFEST_VERSION" PKG_PATH="$PKG_PATH" node -e '
+                  const pkg = JSON.parse(process.env.PKG_JSON);
+                  if (pkg.version !== process.env.MANIFEST_VERSION) {
+                    console.error(
+                      `${process.env.PKG_PATH} version mismatch: expected ${process.env.MANIFEST_VERSION}, got ${pkg.version}`
+                    );
+                    process.exit(1);
+                  }
+                '
+              fi
+            done
+
+            TREE_FILES=$(git ls-tree -r --name-only "${TAG}:extension")
+            for REQ in "${REQUIRED_FILES[@]}"; do
+              if ! printf '%s\n' "$TREE_FILES" | grep -qx "$REQ"; then
+                echo "Error: Required extension file '${REQ}' missing in ${TAG}:extension." >&2
+                exit 1
+              fi
+            done
+
+            WORK_DIR=$(mktemp -d)
+            ZIP_NAME="advanced-plan-for-ynab-${TAG}.zip"
+            ZIP_PATH="${WORK_DIR}/${ZIP_NAME}"
+            SHA_PATH="${ZIP_PATH}.sha256"
+            NOTES_FILE="${WORK_DIR}/notes.md"
+
+            git archive --format=zip --output="$ZIP_PATH" "${TAG}:extension"
+            unzip -t "$ZIP_PATH" >/dev/null
+            if ! unzip -Z1 "$ZIP_PATH" | grep -qx 'manifest.json'; then
+              echo "Error: manifest.json is not at the root of ${ZIP_NAME}." >&2
+              exit 1
+            fi
+
+            (
+              cd "$WORK_DIR"
+              sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+            )
+            SHA256_HASH=$(awk '{print $1}' "$SHA_PATH")
+
+            HAS_NOTES="false"
+            if git cat-file -e "${TAG}:CHANGELOG.md" 2>/dev/null; then
+              git show "${TAG}:CHANGELOG.md" > "${WORK_DIR}/CHANGELOG.md"
+              if node scripts/extract-release-notes.mjs "$TAG" "${WORK_DIR}/CHANGELOG.md" > "$NOTES_FILE"; then
+                HAS_NOTES="true"
+              fi
+            fi
+
+            if [ "$HAS_NOTES" != "true" ] && [ -f "CHANGELOG.md" ]; then
+              if node scripts/extract-release-notes.mjs "$TAG" "CHANGELOG.md" > "$NOTES_FILE"; then
+                HAS_NOTES="true"
+              fi
+            fi
+
+            if [ "$HAS_NOTES" = "true" ]; then
+              cat >> "$NOTES_FILE" <<EOF
+
+---
+
+### Chrome / Chromium Installation
+1. Download \`${ZIP_NAME}\` above and extract it to a permanent folder.
+2. Open \`chrome://extensions/\` and enable **Developer mode** (top-right).
+3. Click **Load unpacked** and select the extracted folder (containing \`manifest.json\`).
+4. Open or refresh [app.ynab.com](https://app.ynab.com).
+
+**SHA-256:** \`${SHA256_HASH}\`
+EOF
+            fi
+
+            LATEST_FLAG="--latest=false"
+            if [ "$TAG" = "$LATEST_STABLE_TAG" ]; then
+              LATEST_FLAG="--latest=true"
+            fi
+
+            declare -a PRERELEASE_ARGS=()
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE_ARGS=(--prerelease)
+            fi
+
+            if [ "$RELEASE_EXISTS" = "false" ]; then
+              if [ "$HAS_NOTES" = "true" ]; then
+                gh release create "$TAG" "$ZIP_PATH" "$SHA_PATH" \
+                  --verify-tag \
+                  --title "$TAG" \
+                  --notes-file "$NOTES_FILE" \
+                  "$LATEST_FLAG" \
+                  "${PRERELEASE_ARGS[@]}"
+              else
+                gh release create "$TAG" "$ZIP_PATH" "$SHA_PATH" \
+                  --verify-tag \
+                  --title "$TAG" \
+                  --generate-notes \
+                  "$LATEST_FLAG" \
+                  "${PRERELEASE_ARGS[@]}"
+              fi
+              echo "Created GitHub Release for ${TAG} (${LATEST_FLAG})."
+            else
+              if [ "$HAS_NOTES" = "true" ]; then
+                gh release edit "$TAG" \
+                  --title "$TAG" \
+                  --notes-file "$NOTES_FILE" \
+                  "$LATEST_FLAG" \
+                  "${PRERELEASE_ARGS[@]}"
+              fi
+              gh release upload "$TAG" "$ZIP_PATH" "$SHA_PATH" --clobber
+              echo "Updated GitHub Release for ${TAG} (${LATEST_FLAG})."
+            fi
+
+            rm -rf "$WORK_DIR"
+            WORK_DIR=""
+          done
