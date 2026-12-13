@@ -684,7 +684,7 @@
 
 	// Month Picker dropdown popup state
 	let showMonthPicker = $state(false);
-	let pickerYear = $state(2026);
+	let pickerYear = $state(new Date().getFullYear());
 
 	let minPickerYear = $derived(
 		allMonths.length > 0 ? parseInt(allMonths[0].split('-')[0]) : new Date().getFullYear()
@@ -5799,7 +5799,7 @@
 
 															<div class="modal-actions flex justify-end">
 																<button
-																	class="ynab-button primary rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90"
+																	class="ynab-button primary rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-xs font-semibold text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] transition-opacity hover:opacity-90"
 																	type="button"
 																	onclick={() => saveMonthNote(mDate)}
 																>
@@ -7079,7 +7079,7 @@
 		font-weight: 700;
 		white-space: nowrap;
 		background-color: var(--buttonPrimaryBg, var(--ynab-color-accent));
-		color: var(--buttonPrimaryLabel, #ffffff);
+		color: var(--buttonPrimaryLabel, var(--ynab-color-surface));
 		border: none;
 		cursor: pointer;
 		transition:

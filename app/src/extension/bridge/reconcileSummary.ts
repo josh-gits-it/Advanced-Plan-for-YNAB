@@ -267,27 +267,121 @@ export function computeAccountReconcileSummaryFromEntities(
 	return items;
 }
 
-function mergeCollectionModels(coll: any, fallbackArray?: unknown[]): unknown[] {
+function mergeCollectionModels(
+	coll: any,
+	getFallbackArray?: () => unknown[] | undefined
+): unknown[] {
 	const merged = new Map<string, unknown>();
 	const socDict = coll?.serverObjectCollection?.collectionById?.dictionaryObj;
 	if (socDict && typeof socDict === 'object') {
-		for (const [k, v] of Object.entries(socDict)) {
+		for (const k in socDict) {
+			if (!Object.prototype.hasOwnProperty.call(socDict, k)) continue;
+			const v = socDict[k];
 			if (v) merged.set(k, v);
 		}
 	}
 	const liveDict = coll?.collectionByEntityId?.dictionaryObj;
 	if (liveDict && typeof liveDict === 'object') {
-		for (const [k, v] of Object.entries(liveDict)) {
+		for (const k in liveDict) {
+			if (!Object.prototype.hasOwnProperty.call(liveDict, k)) continue;
+			const v = liveDict[k];
 			if (v) {
 				const id = (safeGet(v, 'entityId') || safeGet(v, 'id') || k) as string;
 				merged.set(id, v);
 			}
 		}
 	}
-	if (merged.size === 0 && Array.isArray(fallbackArray)) {
-		return fallbackArray;
+	if (merged.size === 0 && getFallbackArray) {
+		const fallbackArray = getFallbackArray();
+		if (Array.isArray(fallbackArray)) {
+			return fallbackArray;
+		}
 	}
 	return Array.from(merged.values());
+}
+
+function isActionableReconcileTx(tx: unknown): boolean {
+	if (!tx || typeof tx !== 'object') return false;
+	const isTombstone = Boolean(safeGet(tx, 'isTombstone') ?? safeGet(tx, 'is_tombstone'));
+	if (isTombstone) return false;
+	const clearedVal = safeGet(tx, 'cleared');
+	const isReconciled = clearedVal === 'Reconciled' || readBooleanOrMethod(tx, 'isReconciled');
+	if (!isReconciled) return true;
+	return safeGet(tx, 'accepted') === false;
+}
+
+/**
+ * Streams unreconciled / unapproved transactions across live models and SOC without
+ * allocating a 20k+ merged Map or eagerly invoking `em.getAllTransactions()`.
+ * Live models take precedence over stale SOC entries with the same entity ID.
+ */
+export function collectCandidateTransactionsForReconcile(
+	coll: any,
+	getFallbackArray?: () => unknown[] | undefined
+): unknown[] {
+	const candidates: unknown[] = [];
+	const socDict = coll?.serverObjectCollection?.collectionById?.dictionaryObj;
+	const liveDict = coll?.collectionByEntityId?.dictionaryObj;
+	const hasSoc = Boolean(socDict && typeof socDict === 'object');
+	const hasLive = Boolean(liveDict && typeof liveDict === 'object');
+
+	let extraLiveIds: Set<string> | null = null;
+	let sawAnyRecord = false;
+
+	if (hasLive) {
+		for (const k in liveDict) {
+			if (!Object.prototype.hasOwnProperty.call(liveDict, k)) continue;
+			const v = liveDict[k];
+			if (!v) continue;
+			sawAnyRecord = true;
+			const id = (safeGet(v, 'entityId') || safeGet(v, 'id') || k) as string;
+			if (id !== k) {
+				if (!extraLiveIds) extraLiveIds = new Set<string>();
+				extraLiveIds.add(id);
+			}
+			if (isActionableReconcileTx(v)) {
+				candidates.push(v);
+			}
+		}
+	}
+
+	if (hasSoc) {
+		for (const k in socDict) {
+			if (!Object.prototype.hasOwnProperty.call(socDict, k)) continue;
+			const v = socDict[k];
+			if (!v) continue;
+			sawAnyRecord = true;
+			if (hasLive && Object.prototype.hasOwnProperty.call(liveDict, k)) continue;
+			const id = ((v as Record<string, unknown>).entityId ||
+				(v as Record<string, unknown>).id ||
+				(v as Record<string, unknown>).entity_id ||
+				k) as string;
+			if (id !== k && hasLive && Object.prototype.hasOwnProperty.call(liveDict, id)) continue;
+			if (extraLiveIds && (extraLiveIds.has(k) || extraLiveIds.has(id))) continue;
+
+			// Fast-path plain SOC server objects: skip tombstoned or reconciled+accepted rows in O(1)
+			const raw = v as Record<string, unknown>;
+			if (raw.is_tombstone === true || raw.isTombstone === true) continue;
+			if (raw.cleared === 'Reconciled' && raw.accepted !== false) continue;
+
+			if (isActionableReconcileTx(v)) {
+				candidates.push(v);
+			}
+		}
+	}
+
+	if (!sawAnyRecord && getFallbackArray) {
+		const fallbackArray = getFallbackArray();
+		if (Array.isArray(fallbackArray)) {
+			for (const v of fallbackArray) {
+				if (isActionableReconcileTx(v)) {
+					candidates.push(v);
+				}
+			}
+		}
+	}
+
+	return candidates;
 }
 
 export function collectReconcileSummaryFromEmber(): BridgeReconcileSummaryPayload | null {
@@ -303,13 +397,14 @@ export function collectReconcileSummaryFromEmber(): BridgeReconcileSummaryPayloa
 		const calcColl = getCollectionByName(em, 'accountCalculationsCollection');
 		const txColl = getCollectionByName(em, 'transactionsCollection');
 
-		const accounts = mergeCollectionModels(accColl, em.getAllAccounts?.());
-		const accountCalculations = mergeCollectionModels(calcColl);
-		const transactions = mergeCollectionModels(txColl, em.getAllTransactions?.());
-
+		const accounts = mergeCollectionModels(accColl, () => em.getAllAccounts?.());
 		if (accounts.length === 0) {
 			return null;
 		}
+		const accountCalculations = mergeCollectionModels(calcColl);
+		const transactions = collectCandidateTransactionsForReconcile(txColl, () =>
+			em.getAllTransactions?.()
+		);
 
 		const budgetId =
 			(typeof bvm?.budgetVersionId === 'string' && bvm.budgetVersionId) ||

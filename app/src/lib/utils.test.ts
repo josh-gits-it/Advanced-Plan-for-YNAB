@@ -461,4 +461,56 @@ describe('custom target note parsing and formatting', () => {
 		});
 		expect(getCustomTargetSignature(valid)).toBe('CAPPED_MF:monthly:100.00:500.00:2026-12::');
 	});
+
+	it('escapes END_MARKER and hyphen runs in Group Note and anchors END_MARKER to whole lines', () => {
+		const dangerousGroupNote = [
+			'Header section',
+			'-----------------------------------',
+			'--- YNAB Advanced Plan Settings ---',
+			'Literal backslash-dash: \\- and double \\\\-- end'
+		].join('\n');
+
+		const formatted = formatCategoryNote('User top note', {
+			events: [{ type: 'active', month: '2026-12', amount: 250 }],
+			groupNote: dangerousGroupNote,
+			groupTargetType: 'MF',
+			groupTargetAmount: 400,
+			customTarget: {
+				type: 'CAPPED_MF',
+				cadence: 'monthly',
+				amount: 100,
+				cap: 500
+			}
+		});
+
+		const roundTripped = parseCategoryNote(formatted);
+		expect(roundTripped.userNote).toBe('User top note');
+		expect(roundTripped.settings.groupNote).toBe(dangerousGroupNote);
+		expect(roundTripped.settings.groupTargetType).toBe('MF');
+		expect(roundTripped.settings.groupTargetAmount).toBe(400);
+		expect(roundTripped.settings.customTarget).toEqual({
+			type: 'CAPPED_MF',
+			cadence: 'monthly',
+			amount: 100,
+			cap: 500
+		});
+
+		// Legacy unescaped mid-line END_MARKER inside Group Note must still parse trailing settings intact
+		const legacyUnescaped = [
+			'User note',
+			'',
+			'--- YNAB Advanced Plan Settings ---',
+			'Group Note: -----------------------------------',
+			'Custom Target Type: CAPPED_MF',
+			'Custom Target Cadence: monthly',
+			'Custom Target Amount: 80.00',
+			'Custom Target Cap: 240.00',
+			'-----------------------------------'
+		].join('\n');
+		const legacyParsed = parseCategoryNote(legacyUnescaped);
+		expect(legacyParsed.userNote).toBe('User note');
+		expect(legacyParsed.settings.groupNote).toBe('-----------------------------------');
+		expect(legacyParsed.settings.customTarget?.amount).toBe(80);
+		expect(legacyParsed.settings.customTarget?.cap).toBe(240);
+	});
 });

@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+	collectCandidateTransactionsForReconcile,
 	computeAccountReconcileSummaryFromEntities,
 	isLoanAccountType
 } from '../../extension/bridge/reconcileSummary';
@@ -342,5 +343,75 @@ describe('reconcileStore walkthrough Prev navigation and zero-count baseline gua
 		expect(storeInternal.checkCurrentStepCompletion(7)).toBe(true);
 
 		reconcileStore.stopWalkthrough();
+	});
+});
+
+describe('collectCandidateTransactionsForReconcile', () => {
+	it('streams candidate unreconciled/unapproved rows across liveDict + socDict without scanning fallback getters or stale reconciled rows', () => {
+		const liveDict: Record<string, unknown> = {
+			// Live reconciled overrides stale SOC cleared row -> excluded
+			'tx-newly-reconciled': {
+				id: 'tx-newly-reconciled',
+				accountId: 'acc-1',
+				cleared: 'Reconciled',
+				accepted: true
+			},
+			// Live tombstoned overrides stale SOC cleared row -> excluded
+			'tx-deleted': {
+				id: 'tx-deleted',
+				accountId: 'acc-1',
+				isTombstone: true,
+				cleared: 'Cleared'
+			},
+			// Live cleared unreconciled -> included
+			'tx-live-cleared': {
+				id: 'tx-live-cleared',
+				accountId: 'acc-1',
+				cleared: 'Cleared',
+				accepted: true
+			}
+		};
+		const socDict: Record<string, unknown> = {
+			'tx-newly-reconciled': {
+				id: 'tx-newly-reconciled',
+				account_id: 'acc-1',
+				cleared: 'Cleared',
+				accepted: true
+			},
+			'tx-deleted': {
+				id: 'tx-deleted',
+				account_id: 'acc-1',
+				cleared: 'Cleared',
+				accepted: true
+			},
+			'tx-soc-reconciled-archive': {
+				id: 'tx-soc-reconciled-archive',
+				account_id: 'acc-1',
+				cleared: 'Reconciled',
+				accepted: true
+			},
+			'tx-soc-unapproved': {
+				id: 'tx-soc-unapproved',
+				account_id: 'acc-1',
+				cleared: 'Reconciled',
+				accepted: false
+			}
+		};
+		const fallbackSpy = vi.fn(() => [
+			{ id: 'tx-fallback', accountId: 'acc-1', cleared: 'Cleared', accepted: true }
+		]);
+
+		const candidates = collectCandidateTransactionsForReconcile(
+			{
+				collectionByEntityId: { dictionaryObj: liveDict },
+				serverObjectCollection: { collectionById: { dictionaryObj: socDict } }
+			},
+			fallbackSpy
+		);
+		expect(fallbackSpy).not.toHaveBeenCalled();
+		expect(candidates.map((c) => (c as { id: string }).id).sort()).toEqual([
+			'tx-live-cleared',
+			'tx-soc-unapproved'
+		]);
 	});
 });

@@ -122,8 +122,15 @@
 					<div
 						class="modal absolute top-full left-1/2 z-50 mt-3 -translate-x-1/2 select-none"
 						role="dialog"
-						aria-modal="true"
 						aria-label="Select budget month"
+						tabindex="-1"
+						onkeydown={(e) => {
+							if (e.key === 'Escape') {
+								e.preventDefault();
+								e.stopPropagation();
+								onToggleMonthPicker();
+							}
+						}}
 						style="display: block; width: 224px; position: absolute !important; opacity: 1 !important; transform: scale(1) !important; pointer-events: auto !important; z-index: 50 !important;"
 					>
 						<div class="ynab-calendar">

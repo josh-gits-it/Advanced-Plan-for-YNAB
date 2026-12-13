@@ -1774,4 +1774,163 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			}
 		}
 	});
+
+	it('guards Fresh Start sibling-budget collisions on mcbc-only deltas, persists tombstonedCatIds, and tolerates delta tx growth in backfill watermarks', async () => {
+		const budgetA = '11111111-1111-4111-8111-111111111111';
+		const budgetB = '22222222-2222-4222-8222-222222222222';
+		const posted: Array<{ type?: string; payload?: Record<string, unknown> }> = [];
+		const storageMap = new Map<string, string>();
+		const origWindow = (globalThis as { window?: unknown }).window;
+		const origLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+
+		(globalThis as { window?: unknown }).window = {
+			location: { origin: 'https://app.ynab.com', pathname: `/${budgetB}/budget` },
+			postMessage: (msg: { type?: string; payload?: Record<string, unknown> }) => posted.push(msg),
+			dispatchEvent: () => true
+		};
+		(globalThis as { localStorage?: unknown }).localStorage = {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => {
+				storageMap.set(k, v);
+			},
+			removeItem: (k: string) => {
+				storageMap.delete(k);
+			}
+		};
+
+		try {
+			// Seed Budget A with a $500 budgeted row for shared category UUID 'cat-shared'
+			mockState.monthlyBudgets.set('cat-shared_2026-12-01', {
+				category_id: 'cat-shared',
+				month: '2026-12-01',
+				budget_id: budgetA,
+				budgeted: 500,
+				activity: 0,
+				balance: 500
+			});
+
+			const mgr = new EmberSyncManager();
+			const ingest = (
+				mgr as unknown as { ingestCatalogDataImpl: (p: unknown) => Promise<void> }
+			).ingestCatalogDataImpl.bind(mgr);
+
+			// 1. Partial mcbc-only calculation delta arrives for Fresh Start Budget B:
+			// must NOT overwrite Budget A's row with budgeted=0, and must request full skipWatermark hydration.
+			await ingest({
+				budgetVersionId: budgetB,
+				syncType: 'delta',
+				source: 'xhr_intercept',
+				mcbs: [],
+				mcbcs: [
+					{
+						id: 'mcbc/2026-12/cat-shared',
+						cash_outflows: -25000,
+						balance: 475000
+					}
+				]
+			});
+
+			expect(mockState.monthlyBudgets.get('cat-shared_2026-12-01')?.budgeted).toBe(500);
+			expect(mockState.monthlyBudgets.get('cat-shared_2026-12-01')?.budget_id).toBe(budgetA);
+			expect(
+				posted.some((m) => m.type === 'FETCH_BUDGET' && m.payload?.backfillWatermark === null)
+			).toBe(true);
+
+			// 2. Intermediate isBackfillChunk does NOT prematurely mark isInitialBackfillComplete,
+			// while final backfill chunk completes hydration and persists tombstoned category IDs.
+			await ingest({
+				budgetVersionId: budgetB,
+				syncType: 'backfill',
+				isBackfillChunk: true,
+				source: 'ember_soc_reconcile',
+				masterCategories: [{ id: 'grp-1', name: 'Bills' }],
+				subcategories: [
+					{ id: 'cat-shared', entities_master_category_id: 'grp-1', name: 'Rent' },
+					{
+						id: 'cat-tomb-1',
+						entities_master_category_id: 'grp-1',
+						name: 'Old Deleted',
+						is_tombstone: true
+					}
+				],
+				mcbs: [{ id: 'mcb/2026-12/cat-shared', budgeted: 350000 }]
+			});
+			expect(mgr.isInitialBackfillComplete).toBe(false);
+			expect(mockState.monthlyBudgets.get('cat-shared_2026-12-01')?.budgeted).toBe(350);
+			expect(mockState.monthlyBudgets.get('cat-shared_2026-12-01')?.budget_id).toBe(budgetB);
+			expect(mgr.getTombstonedCategoryIds(budgetB).has('cat-tomb-1')).toBe(true);
+
+			mockState.transactions.set('tx-b1', {
+				id: 'tx-b1',
+				budget_id: budgetB,
+				date: '2026-12-01',
+				amount: -25,
+				payee: 'Cafe',
+				category_id: 'cat-shared',
+				memo: '',
+				deleted: false
+			});
+
+			await ingest({
+				budgetVersionId: budgetB,
+				syncType: 'backfill',
+				isBackfillChunk: false,
+				source: 'ember_soc_reconcile',
+				serverKnowledge: 1200,
+				backfillWatermarkMeta: {
+					serverKnowledge: 1200,
+					txCount: 1,
+					subTxCount: 0,
+					mcbCount: 1
+				},
+				transactions: [
+					{
+						id: 'tx-b1',
+						date: '2026-12-01',
+						amount: -25000,
+						entities_subcategory_id: 'cat-shared'
+					}
+				]
+			});
+			expect(mgr.isInitialBackfillComplete).toBe(true);
+
+			// 3. Reloading a fresh EmberSyncManager restores persisted tombstonedCatIds AND
+			// preserves verified backfillWatermark even after a new XHR transaction increases localTxCount!
+			mockState.transactions.set('tx-b2-new-delta', {
+				id: 'tx-b2-new-delta',
+				budget_id: budgetB,
+				date: '2026-12-05',
+				amount: -10,
+				payee: 'Bakery',
+				category_id: 'cat-shared',
+				memo: '',
+				deleted: false
+			});
+
+			const reloadedMgr = new EmberSyncManager();
+			await reloadedMgr.loadSessionState(budgetB);
+			expect(reloadedMgr.getTombstonedCategoryIds(budgetB).has('cat-tomb-1')).toBe(true);
+
+			posted.length = 0;
+			reloadedMgr.requestBudget(budgetB);
+			await new Promise((r) => setTimeout(r, 20));
+			const fetchMsg = posted.find((m) => m.type === 'FETCH_BUDGET');
+			expect(fetchMsg).toBeDefined();
+			expect(
+				(fetchMsg?.payload?.backfillWatermark as { serverKnowledge?: number } | null)
+					?.serverKnowledge
+			).toBe(1200);
+		} finally {
+			if (origWindow === undefined) {
+				delete (globalThis as { window?: unknown }).window;
+			} else {
+				(globalThis as { window?: unknown }).window = origWindow;
+			}
+			if (origLocalStorage === undefined) {
+				delete (globalThis as { localStorage?: unknown }).localStorage;
+			} else {
+				(globalThis as { localStorage?: unknown }).localStorage = origLocalStorage;
+			}
+		}
+	});
 });
