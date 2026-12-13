@@ -15,6 +15,7 @@
 		formatMonthHeader,
 		parseCategoryNote,
 		formatCategoryNote,
+		getCustomTargetSignature,
 		getGroupBudgetStatus,
 		getGroupCompanionSettings,
 		type CompanionSettings,
@@ -940,7 +941,10 @@
 	let targetFormDayOfWeek = $state(6); // 0 = Sunday, 6 = Saturday (default Saturday)
 	let targetFormDayOfMonth = $state<number | null>(null); // null = Last day
 	let targetFormDate = $state(''); // YYYY-MM-DD format
-	let targetFormBehavior = $state<'refill' | 'set_aside' | 'balance'>('refill');
+	let targetFormBehavior = $state<'refill' | 'set_aside' | 'capped_set_aside' | 'balance'>(
+		'refill'
+	);
+	let targetFormCapAmount = $state('');
 	let targetFormRepeat = $state(true);
 	let targetFormCadenceFreq = $state(1); // 1..11
 	let targetFormCadenceUnit = $state<1 | 2>(1); // 1 = Month, 2 = Year
@@ -1042,6 +1046,7 @@
 		if (!hasTarget) {
 			targetFrequency = 'monthly';
 			targetFormAmount = '';
+			targetFormCapAmount = '';
 			targetFormDayOfWeek = 6;
 			targetFormDayOfMonth = null;
 			targetFormDate = '';
@@ -1051,7 +1056,33 @@
 			targetFormCadenceUnit = 1;
 			targetFormCreationMonth = null;
 			targetOriginalCreationMonth = null;
+		} else if (targetStatus?.isCappedTarget || targetStatus?.goal_type === 'CAPPED_MF') {
+			const rawCreatedOn =
+				targetStatus?.goal_created_on ||
+				targetStatus?.goal_creation_month ||
+				category?.goal_created_on ||
+				category?.goal_creation_month;
+			targetOriginalCreationMonth = rawCreatedOn ? String(rawCreatedOn).slice(0, 7) : null;
+			targetFormCreationMonth = targetOriginalCreationMonth;
+
+			const periodVal = targetStatus?.perPeriodTarget ?? 0;
+			const capVal = targetStatus?.goal_balance_cap ?? targetStatus?.goal_target ?? 0;
+			targetFormAmount = periodVal > 0 && !isNaN(periodVal) ? formatCurrency(periodVal) : '';
+			targetFormCapAmount = capVal > 0 && !isNaN(capVal) ? formatCurrency(capVal) : '';
+
+			const cadence = targetStatus?.goal_cadence ?? 1;
+			const goalDay = targetStatus?.goal_day ?? null;
+			if (cadence === 2) {
+				targetFrequency = 'weekly';
+				targetFormDayOfWeek =
+					typeof goalDay === 'number' && goalDay >= 0 && goalDay <= 6 ? goalDay : 6;
+			} else {
+				targetFrequency = 'monthly';
+				targetFormDayOfMonth = typeof goalDay === 'number' ? goalDay : null;
+			}
+			targetFormBehavior = 'capped_set_aside';
 		} else {
+			targetFormCapAmount = '';
 			const rawCreatedOn =
 				targetStatus?.goal_created_on ||
 				targetStatus?.goal_creation_month ||
@@ -1170,6 +1201,9 @@
 
 	function setTargetFrequency(freq: 'weekly' | 'monthly' | 'yearly' | 'custom') {
 		targetFrequency = freq;
+		if ((freq === 'yearly' || freq === 'custom') && targetFormBehavior === 'capped_set_aside') {
+			targetFormBehavior = 'set_aside';
+		}
 		if (freq === 'yearly') {
 			if (!targetFormDate) {
 				const existingDate = normalizeDateToYMD(
@@ -1218,16 +1252,24 @@
 		}
 	}
 
+	function sanitizeTargetAmountInput(raw: string): string {
+		return raw.replace(/[^0-9.,+\-*/() ]/g, '');
+	}
+
+	function formatTargetAmountOnBlur(raw: string): string | null {
+		if (!raw.trim()) return null;
+		const num = parseTargetAmount(raw);
+		return !isNaN(num) && num >= 0 ? formatCurrency(num) : null;
+	}
+
 	function handleTargetAmountInput(e: Event & { currentTarget: HTMLInputElement }) {
-		const val = e.currentTarget.value.replace(/[^0-9.,+\-*/() ]/g, '');
-		targetFormAmount = val;
+		targetFormAmount = sanitizeTargetAmountInput(e.currentTarget.value);
 	}
 
 	function handleTargetAmountBlur() {
-		if (!targetFormAmount.trim()) return;
-		const num = parseTargetAmount(targetFormAmount);
-		if (!isNaN(num) && num >= 0) {
-			targetFormAmount = formatCurrency(num);
+		const formatted = formatTargetAmountOnBlur(targetFormAmount);
+		if (formatted !== null) {
+			targetFormAmount = formatted;
 		}
 	}
 
@@ -1235,6 +1277,25 @@
 		if (e.key === 'Enter') {
 			e.preventDefault();
 			handleTargetAmountBlur();
+			(e.currentTarget as HTMLInputElement)?.blur();
+		}
+	}
+
+	function handleTargetCapAmountInput(e: Event & { currentTarget: HTMLInputElement }) {
+		targetFormCapAmount = sanitizeTargetAmountInput(e.currentTarget.value);
+	}
+
+	function handleTargetCapAmountBlur() {
+		const formatted = formatTargetAmountOnBlur(targetFormCapAmount);
+		if (formatted !== null) {
+			targetFormCapAmount = formatted;
+		}
+	}
+
+	function handleTargetCapAmountKeyDown(e: KeyboardEvent) {
+		if (e.key === 'Enter') {
+			e.preventDefault();
+			handleTargetCapAmountBlur();
 			(e.currentTarget as HTMLInputElement)?.blur();
 		}
 	}
@@ -1247,6 +1308,81 @@
 
 		const amount = roundToCent(parseTargetAmount(targetFormAmount));
 		if (isNaN(amount) || amount < 0) return;
+
+		const normalizedCurrentMonth =
+			currentMonthStr.length === 7 ? `${currentMonthStr}-01` : `${currentMonthStr.slice(0, 7)}-01`;
+		const effectiveMonth = inspectorMonth
+			? `${inspectorMonth.slice(0, 7)}-01`
+			: normalizedCurrentMonth;
+
+		const parsedNote = parseCategoryNote(category.note);
+		const existingCustomTarget = parsedNote.settings.customTarget ?? null;
+		const existingCreatedOn =
+			category.goal_created_on ||
+			category.goal_creation_month ||
+			(existingCustomTarget?.startMonth ? `${existingCustomTarget.startMonth}-01` : null);
+		const normalizedFormCreationMonth = targetFormCreationMonth
+			? `${targetFormCreationMonth.slice(0, 7)}-01`
+			: null;
+		const normalizedOriginalCreationMonth = targetOriginalCreationMonth
+			? `${targetOriginalCreationMonth.slice(0, 7)}-01`
+			: null;
+
+		if (
+			(targetFrequency === 'monthly' || targetFrequency === 'weekly') &&
+			targetFormBehavior === 'capped_set_aside'
+		) {
+			const capAmount = roundToCent(parseTargetAmount(targetFormCapAmount));
+			if (amount <= 0 || isNaN(capAmount) || capAmount <= 0) return;
+
+			const createdOn =
+				normalizedFormCreationMonth &&
+				normalizedFormCreationMonth !== normalizedOriginalCreationMonth
+					? normalizedFormCreationMonth
+					: existingCreatedOn
+						? `${existingCreatedOn.slice(0, 7)}-01`
+						: effectiveMonth;
+
+			const existingSnoozed = existingCustomTarget?.snoozedMonths ?? [];
+			parsedNote.settings.customTarget = {
+				type: 'CAPPED_MF',
+				cadence: targetFrequency,
+				amount,
+				cap: capAmount,
+				startMonth: createdOn.slice(0, 7),
+				day: targetFrequency === 'weekly' ? targetFormDayOfWeek : targetFormDayOfMonth,
+				...(existingSnoozed.length > 0 ? { snoozedMonths: existingSnoozed } : {})
+			};
+
+			const nextNote = formatCategoryNote(parsedNote.userNote, parsedNote.settings).trim() || null;
+			const noteChanged = nextNote !== (category.note ?? null);
+			const shouldClearNativeTarget = Boolean(category.goal_type);
+
+			if (noteChanged || shouldClearNativeTarget) {
+				await syncManager.updateTargetAndNote({
+					categoryId,
+					categoryName: category.name,
+					...(noteChanged ? { note: { value: nextNote } } : {}),
+					...(shouldClearNativeTarget
+						? {
+								target: {
+									goalType: null,
+									goalTarget: null,
+									goalTargetMonth: null,
+									goalNeedsWholeAmount: null,
+									goalCadence: null,
+									goalCadenceFrequency: null,
+									goalDay: null,
+									goalCreatedOn: null
+								}
+							}
+						: {})
+				});
+			}
+
+			isTargetEditMode = false;
+			return;
+		}
 
 		let goalType: 'TB' | 'TBD' | 'MF' | 'NEED' | null = null;
 		let goalTargetMonth: string | null = null;
@@ -1317,20 +1453,6 @@
 			}
 		}
 
-		const normalizedCurrentMonth =
-			currentMonthStr.length === 7 ? `${currentMonthStr}-01` : `${currentMonthStr.slice(0, 7)}-01`;
-		const effectiveMonth = inspectorMonth
-			? `${inspectorMonth.slice(0, 7)}-01`
-			: normalizedCurrentMonth;
-
-		const existingCreatedOn = category.goal_created_on || category.goal_creation_month || null;
-		const normalizedFormCreationMonth = targetFormCreationMonth
-			? `${targetFormCreationMonth.slice(0, 7)}-01`
-			: null;
-		const normalizedOriginalCreationMonth = targetOriginalCreationMonth
-			? `${targetOriginalCreationMonth.slice(0, 7)}-01`
-			: null;
-
 		let createdOn: string;
 		const existingTargetMonth = normalizeDateToYMD(category.goal_target_month);
 		if (
@@ -1352,18 +1474,31 @@
 			createdOn = normalizedFormCreationMonth || `${existingCreatedOn.slice(0, 7)}-01`;
 		}
 
-		await syncManager.updateTarget(
+		let cleanedNoteUpdate: { value: string | null } | undefined;
+		if (existingCustomTarget) {
+			delete parsedNote.settings.customTarget;
+			const cleanedNote =
+				formatCategoryNote(parsedNote.userNote, parsedNote.settings).trim() || null;
+			if (cleanedNote !== (category.note ?? null)) {
+				cleanedNoteUpdate = { value: cleanedNote };
+			}
+		}
+
+		await syncManager.updateTargetAndNote({
 			categoryId,
-			goalType,
-			amount,
-			goalTargetMonth,
-			goalNeedsWholeAmount,
-			goalCadence,
-			goalCadenceFrequency,
-			goalDay,
-			category.name,
-			createdOn
-		);
+			categoryName: category.name,
+			target: {
+				goalType,
+				goalTarget: amount,
+				goalTargetMonth,
+				goalNeedsWholeAmount,
+				goalCadence,
+				goalCadenceFrequency,
+				goalDay,
+				goalCreatedOn: createdOn
+			},
+			...(cleanedNoteUpdate ? { note: cleanedNoteUpdate } : {})
+		});
 
 		isTargetEditMode = false;
 	}
@@ -1374,18 +1509,39 @@
 		const category = categories.find((c) => c.category_id === categoryId);
 		if (!category) return;
 
-		await syncManager.updateTarget(
-			categoryId,
-			null,
-			null,
-			null,
-			null,
-			null,
-			null,
-			null,
-			category.name,
-			null
-		);
+		const parsedNote = parseCategoryNote(category.note);
+		let cleanedNoteUpdate: { value: string | null } | undefined;
+		if (parsedNote.settings.customTarget) {
+			delete parsedNote.settings.customTarget;
+			const cleanedNote =
+				formatCategoryNote(parsedNote.userNote, parsedNote.settings).trim() || null;
+			if (cleanedNote !== (category.note ?? null)) {
+				cleanedNoteUpdate = { value: cleanedNote };
+			}
+		}
+
+		const shouldClearNativeTarget = Boolean(category.goal_type);
+		if (cleanedNoteUpdate || shouldClearNativeTarget) {
+			await syncManager.updateTargetAndNote({
+				categoryId,
+				categoryName: category.name,
+				...(cleanedNoteUpdate ? { note: cleanedNoteUpdate } : {}),
+				...(shouldClearNativeTarget
+					? {
+							target: {
+								goalType: null,
+								goalTarget: null,
+								goalTargetMonth: null,
+								goalNeedsWholeAmount: null,
+								goalCadence: null,
+								goalCadenceFrequency: null,
+								goalDay: null,
+								goalCreatedOn: null
+							}
+						}
+					: {})
+			});
+		}
 
 		isTargetEditMode = false;
 	}
@@ -1400,6 +1556,23 @@
 		const categoryId = Array.from(inspectorCategoryIds)[0];
 		const category = categories.find((c) => c.category_id === categoryId);
 		if (!category) return;
+
+		if (selectedTargetStatus?.isCustomTarget) {
+			const parsedNote = parseCategoryNote(category.note);
+			if (!parsedNote.settings.customTarget) return;
+			const monthYm = inspectorMonth.slice(0, 7);
+			const existing = parsedNote.settings.customTarget.snoozedMonths ?? [];
+			const nextSnoozed = existing.includes(monthYm)
+				? existing.filter((m) => m !== monthYm)
+				: [...existing, monthYm].sort((a, b) => a.localeCompare(b));
+			parsedNote.settings.customTarget = {
+				...parsedNote.settings.customTarget,
+				snoozedMonths: nextSnoozed
+			};
+			const nextNote = formatCategoryNote(parsedNote.userNote, parsedNote.settings).trim() || null;
+			await syncManager.updateNote(categoryId, nextNote, category.name);
+			return;
+		}
 
 		const budgetForMonth = rawMonthlyBudgetsMap.get(`${categoryId}_${inspectorMonth}`);
 		const currentlySnoozed = !!budgetForMonth?.goal_snoozed_at;
@@ -4043,7 +4216,24 @@
 		}
 	>();
 
-	function buildCategoryGoalSignature(category: Category, groupTargetType: string): string {
+	const customTargetSignatureByCatId = $derived.by(() => {
+		const map = new Map<string, string>();
+		for (const cat of categories) {
+			if (cat.note) {
+				const sig = getCustomTargetSignature(cat.note);
+				if (sig) {
+					map.set(cat.category_id, sig);
+				}
+			}
+		}
+		return map;
+	});
+
+	function buildCategoryGoalSignature(
+		category: Category,
+		groupTargetType: string,
+		customTargetSig: string
+	): string {
 		return [
 			category.goal_type ?? '',
 			String(category.goal_target ?? ''),
@@ -4055,7 +4245,8 @@
 			String(category.goal_cadence_frequency ?? ''),
 			String(category.goal_day ?? ''),
 			category.type ?? '',
-			groupTargetType
+			groupTargetType,
+			customTargetSig
 		].join('|');
 	}
 
@@ -4075,7 +4266,8 @@
 			for (const row of group.rows) {
 				const cat = row.category;
 				const catRev = catRevs.get(cat.category_id) ?? 0;
-				const goalSig = buildCategoryGoalSignature(cat, groupTargetType);
+				const customTargetSig = customTargetSignatureByCatId.get(cat.category_id) ?? '';
+				const goalSig = buildCategoryGoalSignature(cat, groupTargetType, customTargetSig);
 				const schedSig = schedPerCatSig.get(cat.category_id) ?? '';
 				const cached = cellTargetStatusMemo.get(cat.category_id);
 
@@ -5828,6 +6020,7 @@
 													bind:targetFormDayOfMonth
 													bind:targetFormDate
 													bind:targetFormBehavior
+													bind:targetFormCapAmount
 													bind:targetFormRepeat
 													bind:targetFormCadenceFreq
 													bind:targetFormCadenceUnit
@@ -5847,6 +6040,9 @@
 													onTargetAmountInput={handleTargetAmountInput}
 													onTargetAmountBlur={handleTargetAmountBlur}
 													onTargetAmountKeyDown={handleTargetAmountKeyDown}
+													onTargetCapAmountInput={handleTargetCapAmountInput}
+													onTargetCapAmountBlur={handleTargetCapAmountBlur}
+													onTargetCapAmountKeyDown={handleTargetCapAmountKeyDown}
 													onSaveTarget={saveTarget}
 													onDeleteTarget={deleteTarget}
 													onOpenEditTargetMode={openEditTargetMode}
@@ -6503,7 +6699,7 @@
 														<GoalProgressBar
 															{tStatus}
 															{budget}
-															isSnoozed={!!budget?.goal_snoozed_at}
+															isSnoozed={!!(tStatus.goal_snoozed_at || budget?.goal_snoozed_at)}
 															category={row.category}
 														/>
 													{/if}
@@ -6603,7 +6799,7 @@
 															class="ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none {getAvailablePillClass(
 																budget.balance,
 																tStatus,
-																!!budget?.goal_snoozed_at
+																!!(tStatus?.goal_snoozed_at || budget?.goal_snoozed_at)
 															)} flex cursor-pointer items-center gap-1 font-semibold"
 															title={getAvailableTooltipText(row.category, budget, tStatus, mStr)}
 															onclick={(e) => {
@@ -6619,7 +6815,9 @@
 														>
 															{#if tStatus !== null && tStatus.hasTarget && tStatus.goal_type !== 'NONE'}
 																{@const progressPercent = tStatus.percent ?? 0}
-																{@const isSnoozed = !!budget?.goal_snoozed_at}
+																{@const isSnoozed = !!(
+																	tStatus.goal_snoozed_at || budget?.goal_snoozed_at
+																)}
 																{@const isCompleted =
 																	!isSnoozed && (tStatus.isMet || progressPercent >= 100)}
 																{#if isCompleted}

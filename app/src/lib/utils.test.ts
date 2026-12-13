@@ -7,6 +7,7 @@ import {
 	formatCurrency,
 	formatCurrencyWithSymbol,
 	generateContinuousMonths,
+	getCustomTargetSignature,
 	getGroupBudgetStatus,
 	getGroupCompanionSettings,
 	getPreviousMonthStr,
@@ -348,5 +349,116 @@ describe('cleanPayeeName', () => {
 
 	it('returns malformed JSON-like strings unchanged', () => {
 		expect(cleanPayeeName('{not valid json}')).toBe('{not valid json}');
+	});
+});
+
+describe('custom target note parsing and formatting', () => {
+	it('round-trips monthly and weekly CAPPED_MF targets while preserving user notes', () => {
+		const monthlyNote = formatCategoryNote('Emergency auto repair fund', {
+			events: [],
+			customTarget: {
+				type: 'CAPPED_MF',
+				cadence: 'monthly',
+				amount: 100,
+				cap: 500,
+				startMonth: '2026-12',
+				day: 15,
+				snoozedMonths: ['2027-02', '2026-12', '2026-12']
+			}
+		});
+
+		const parsedMonthly = parseCategoryNote(monthlyNote);
+		expect(parsedMonthly.userNote).toBe('Emergency auto repair fund');
+		expect(parsedMonthly.settings.customTarget).toEqual({
+			type: 'CAPPED_MF',
+			cadence: 'monthly',
+			amount: 100,
+			cap: 500,
+			startMonth: '2026-12',
+			day: 15,
+			snoozedMonths: ['2026-12', '2027-02']
+		});
+
+		const weeklyNote = formatCategoryNote('', {
+			events: [],
+			customTarget: {
+				type: 'CAPPED_MF',
+				cadence: 'weekly',
+				amount: 50,
+				cap: 400,
+				day: 5
+			}
+		});
+
+		const parsedWeekly = parseCategoryNote(weeklyNote);
+		expect(parsedWeekly.userNote).toBe('');
+		expect(parsedWeekly.settings.customTarget).toEqual({
+			type: 'CAPPED_MF',
+			cadence: 'weekly',
+			amount: 50,
+			cap: 400,
+			day: 5
+		});
+	});
+
+	it('coexists with group settings and strips block cleanly when customTarget is removed', () => {
+		const combined = formatCategoryNote('My note', {
+			events: [{ type: 'active', month: '2026-05', amount: 300 }],
+			groupTargetType: 'MF',
+			groupTargetAmount: 300,
+			customTarget: {
+				type: 'CAPPED_MF',
+				cadence: 'monthly',
+				amount: 75,
+				cap: 300
+			}
+		});
+
+		const parsed = parseCategoryNote(combined);
+		expect(parsed.settings.events).toEqual([{ type: 'active', month: '2026-05', amount: 300 }]);
+		expect(parsed.settings.groupTargetType).toBe('MF');
+		expect(parsed.settings.customTarget).toEqual({
+			type: 'CAPPED_MF',
+			cadence: 'monthly',
+			amount: 75,
+			cap: 300
+		});
+
+		delete parsed.settings.customTarget;
+		const withOnlyGroup = formatCategoryNote(parsed.userNote, parsed.settings);
+		expect(parseCategoryNote(withOnlyGroup).settings.customTarget).toBeUndefined();
+		expect(parseCategoryNote(withOnlyGroup).settings.events).toHaveLength(1);
+
+		const plain = formatCategoryNote('Only user note', { events: [] });
+		expect(plain).toBe('Only user note');
+	});
+
+	it('ignores malformed, zero, or negative custom target values safely and computes deterministic signatures', () => {
+		const malformed = [
+			'Keep this note',
+			'',
+			'--- YNAB Advanced Plan Settings ---',
+			'Custom Target Type: CAPPED_MF',
+			'Custom Target Amount: -50',
+			'Custom Target Cap: 0',
+			'-----------------------------------'
+		].join('\n');
+
+		const parsedMalformed = parseCategoryNote(malformed);
+		expect(parsedMalformed.userNote).toBe('Keep this note');
+		expect(parsedMalformed.settings.customTarget).toBeUndefined();
+		expect(getCustomTargetSignature(malformed)).toBe('');
+
+		const valid = formatCategoryNote('Keep', {
+			events: [],
+			customTarget: {
+				type: 'CAPPED_MF',
+				cadence: 'monthly',
+				amount: 100,
+				cap: 500,
+				startMonth: '2026-12'
+			}
+		});
+		expect(getCustomTargetSignature(valid)).toBe('CAPPED_MF:monthly:100.00:500.00:2026-12::');
 	});
 });

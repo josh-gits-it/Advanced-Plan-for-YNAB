@@ -565,135 +565,235 @@ class SyncManager {
 		categoryName?: string,
 		goalCreatedOn?: string | null
 	): Promise<void> {
-		this.addLog(
-			`Local write: Queueing target update for "${categoryName || categoryId}" to YNAB`,
-			'info'
-		);
+		await this.updateTargetAndNote({
+			categoryId,
+			categoryName,
+			target: {
+				goalType,
+				goalTarget,
+				goalTargetMonth,
+				goalNeedsWholeAmount,
+				goalCadence,
+				goalCadenceFrequency,
+				goalDay,
+				goalCreatedOn
+			}
+		});
+	}
+
+	/**
+	 * Atomically updates a category's native target and/or note within a single Dexie transaction
+	 * and sync worker batch so switching between native and note-backed targets commits as a single
+	 * YNAB EntityManager ChangeSet (and single Undo step).
+	 */
+	async updateTargetAndNote(params: {
+		categoryId: string;
+		categoryName?: string;
+		target?: {
+			goalType: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+			goalTarget: number | null;
+			goalTargetMonth?: string | null;
+			goalNeedsWholeAmount?: boolean | null;
+			goalCadence?: number | null;
+			goalCadenceFrequency?: number | null;
+			goalDay?: number | null;
+			goalCreatedOn?: string | null;
+		};
+		note?: {
+			value: string | null;
+		};
+	}): Promise<void> {
+		const { categoryId, categoryName, target, note } = params;
+		if (!target && !note) return;
+
+		const label = categoryName || categoryId;
+		if (target && note) {
+			this.addLog(
+				`Local write: Queueing atomic target + note update for "${label}" to YNAB`,
+				'info'
+			);
+		} else if (target) {
+			this.addLog(`Local write: Queueing target update for "${label}" to YNAB`, 'info');
+		} else {
+			this.addLog(`Local write: Queueing category note update for "${label}" to YNAB`, 'info');
+		}
 
 		const currentBudgetId = emberSync.activeBudgetId || undefined;
 		const roundedGoalTarget =
-			goalTarget !== null && !isNaN(goalTarget) ? roundToCent(goalTarget) : null;
+			target && target.goalTarget !== null && !isNaN(target.goalTarget)
+				? roundToCent(target.goalTarget)
+				: null;
 
-		// 1. Instant 0ms optimistic update in memory
-		budgetRepository.optimisticUpdateTarget(
-			categoryId,
-			goalType,
-			roundedGoalTarget,
-			goalTargetMonth,
-			goalNeedsWholeAmount,
-			goalCadence,
-			goalCadenceFrequency,
-			goalDay,
-			categoryName,
-			goalCreatedOn
-		);
+		// 1. Instant 0ms optimistic updates in memory
+		if (target) {
+			budgetRepository.optimisticUpdateTarget(
+				categoryId,
+				target.goalType,
+				roundedGoalTarget,
+				target.goalTargetMonth ?? null,
+				target.goalNeedsWholeAmount ?? null,
+				target.goalCadence ?? null,
+				target.goalCadenceFrequency ?? null,
+				target.goalDay ?? null,
+				categoryName,
+				target.goalCreatedOn
+			);
+		}
+		if (note) {
+			budgetRepository.optimisticUpdateCategoryNote(categoryId, note.value);
+		}
 
-		await db.transaction('rw', [db.sync_queue, db.categories, db.monthly_budgets], async () => {
+		const txTables = target
+			? [db.sync_queue, db.categories, db.monthly_budgets]
+			: [db.sync_queue, db.categories];
+
+		await db.transaction('rw', txTables, async () => {
 			// 2. Update local category model in Dexie (scoped to active budget)
 			const category = await db.categories.get(categoryId);
 			if (
 				category &&
 				(!currentBudgetId || !category.budget_id || category.budget_id === currentBudgetId)
 			) {
-				category.goal_type = goalType;
-				category.goal_target = roundedGoalTarget;
-				category.goal_target_month = goalTargetMonth;
-				category.goal_needs_whole_amount = goalNeedsWholeAmount;
-				category.goal_cadence = goalCadence;
-				category.goal_cadence_frequency = goalCadenceFrequency;
-				category.goal_day = goalDay;
-				if (goalCreatedOn !== undefined) {
-					category.goal_created_on = goalCreatedOn;
-					category.goal_creation_month = goalCreatedOn;
+				if (target) {
+					category.goal_type = target.goalType;
+					category.goal_target = roundedGoalTarget;
+					category.goal_target_month = target.goalTargetMonth ?? null;
+					category.goal_needs_whole_amount = target.goalNeedsWholeAmount ?? null;
+					category.goal_cadence = target.goalCadence ?? null;
+					category.goal_cadence_frequency = target.goalCadenceFrequency ?? null;
+					category.goal_day = target.goalDay ?? null;
+					if (target.goalCreatedOn !== undefined) {
+						category.goal_created_on = target.goalCreatedOn;
+						category.goal_creation_month = target.goalCreatedOn;
+					}
+					if (categoryName) category.name = categoryName;
 				}
-				if (categoryName) category.name = categoryName;
+				if (note) {
+					category.note = note.value;
+				}
 				await db.categories.put(category);
 			}
 
 			// 2b. Clear cached native goal calculation fields on monthly_budgets of this category
 			// strictly scoped to the active budget so Fresh Start / shared category IDs cannot cross-mutate
-			const existingBudgets = await db.monthly_budgets
-				.where('[category_id+month]')
-				.between([categoryId, ''], [categoryId, '~'])
-				.toArray();
-			const budgetsToUpdate: MonthlyBudget[] = [];
-			for (const mb of existingBudgets) {
-				if (currentBudgetId && mb.budget_id && mb.budget_id !== currentBudgetId) {
-					continue;
-				}
-				if (
-					mb.goal_target !== null ||
-					mb.goal_under_funded !== null ||
-					mb.goal_percentage_complete !== null ||
-					mb.goal_overall_left !== null ||
-					mb.goal_overall_funded !== null
-				) {
-					mb.goal_target = null;
-					mb.goal_under_funded = null;
-					mb.goal_percentage_complete = null;
-					mb.goal_overall_left = null;
-					mb.goal_overall_funded = null;
-					budgetsToUpdate.push(mb);
-				}
-			}
-			if (budgetsToUpdate.length > 0) {
-				await db.monthly_budgets.bulkPut(budgetsToUpdate);
-			}
-
-			// 3. Check for existing pending target config item for this category to collapse/overwrite
-			const { collapsed, hasActiveSync } = await this.upsertPendingQueueItem(
-				categoryId,
-				'target',
-				currentBudgetId,
-				(existingItem) => {
-					existingItem.goal_type = goalType;
-					existingItem.goal_target = roundedGoalTarget;
-					existingItem.goal_target_month = goalTargetMonth;
-					existingItem.goal_needs_whole_amount = goalNeedsWholeAmount;
-					existingItem.goal_cadence = goalCadence;
-					existingItem.goal_cadence_frequency = goalCadenceFrequency;
-					existingItem.goal_day = goalDay;
-					if (goalCreatedOn !== undefined) {
-						existingItem.goal_created_on = goalCreatedOn;
+			if (target) {
+				const existingBudgets = await db.monthly_budgets
+					.where('[category_id+month]')
+					.between([categoryId, ''], [categoryId, '~'])
+					.toArray();
+				const budgetsToUpdate: MonthlyBudget[] = [];
+				for (const mb of existingBudgets) {
+					if (currentBudgetId && mb.budget_id && mb.budget_id !== currentBudgetId) {
+						continue;
 					}
-					existingItem.operation_type = 'target';
-				},
-				() => ({
-					budget_id: currentBudgetId,
-					category_id: categoryId,
-					month: 'target',
-					operation_type: 'target',
-					goal_type: goalType,
-					goal_target: roundedGoalTarget,
-					goal_created_on: goalCreatedOn,
-					goal_target_month: goalTargetMonth,
-					goal_needs_whole_amount: goalNeedsWholeAmount,
-					goal_cadence: goalCadence,
-					goal_cadence_frequency: goalCadenceFrequency,
-					goal_day: goalDay,
-					status: 'pending',
-					timestamp: Date.now()
-				})
-			);
+					if (
+						mb.goal_target !== null ||
+						mb.goal_under_funded !== null ||
+						mb.goal_percentage_complete !== null ||
+						mb.goal_overall_left !== null ||
+						mb.goal_overall_funded !== null
+					) {
+						mb.goal_target = null;
+						mb.goal_under_funded = null;
+						mb.goal_percentage_complete = null;
+						mb.goal_overall_left = null;
+						mb.goal_overall_funded = null;
+						budgetsToUpdate.push(mb);
+					}
+				}
+				if (budgetsToUpdate.length > 0) {
+					await db.monthly_budgets.bulkPut(budgetsToUpdate);
+				}
+			}
 
-			if (collapsed) {
-				this.addLog(
-					`Collapsed target mutation in queue for "${categoryName || categoryId}"`,
-					'info'
+			const nowTs = Date.now();
+
+			// 3. Enqueue/collapse target and/or note items inside the SAME transaction so
+			// startSyncWorker picks both up in one APPLY_NATIVE_BATCH_WRITE ChangeSet.
+			if (target) {
+				const { collapsed, hasActiveSync } = await this.upsertPendingQueueItem(
+					categoryId,
+					'target',
+					currentBudgetId,
+					(existingItem) => {
+						existingItem.goal_type = target.goalType;
+						existingItem.goal_target = roundedGoalTarget;
+						existingItem.goal_target_month = target.goalTargetMonth ?? null;
+						existingItem.goal_needs_whole_amount = target.goalNeedsWholeAmount ?? null;
+						existingItem.goal_cadence = target.goalCadence ?? null;
+						existingItem.goal_cadence_frequency = target.goalCadenceFrequency ?? null;
+						existingItem.goal_day = target.goalDay ?? null;
+						if (target.goalCreatedOn !== undefined) {
+							existingItem.goal_created_on = target.goalCreatedOn;
+						}
+						existingItem.operation_type = 'target';
+					},
+					() => ({
+						budget_id: currentBudgetId,
+						category_id: categoryId,
+						month: 'target',
+						operation_type: 'target',
+						goal_type: target.goalType,
+						goal_target: roundedGoalTarget,
+						goal_created_on: target.goalCreatedOn,
+						goal_target_month: target.goalTargetMonth ?? null,
+						goal_needs_whole_amount: target.goalNeedsWholeAmount ?? null,
+						goal_cadence: target.goalCadence ?? null,
+						goal_cadence_frequency: target.goalCadenceFrequency ?? null,
+						goal_day: target.goalDay ?? null,
+						status: 'pending',
+						timestamp: nowTs
+					})
 				);
-			} else {
-				this.addLog(
-					hasActiveSync
-						? `Queued target mutation for "${categoryName || categoryId}" (Target was active in sync)`
-						: `Queued target mutation for "${categoryName || categoryId}"`,
-					'info'
+
+				if (collapsed) {
+					this.addLog(`Collapsed target mutation in queue for "${label}"`, 'info');
+				} else {
+					this.addLog(
+						hasActiveSync
+							? `Queued target mutation for "${label}" (Target was active in sync)`
+							: `Queued target mutation for "${label}"`,
+						'info'
+					);
+				}
+			}
+
+			if (note) {
+				const { collapsed, hasActiveSync } = await this.upsertPendingQueueItem(
+					categoryId,
+					'note',
+					currentBudgetId,
+					(existingItem) => {
+						existingItem.note = note.value;
+						existingItem.operation_type = 'note';
+					},
+					() => ({
+						budget_id: currentBudgetId,
+						category_id: categoryId,
+						month: 'note',
+						operation_type: 'note',
+						note: note.value,
+						status: 'pending',
+						timestamp: nowTs
+					})
 				);
+
+				if (collapsed) {
+					this.addLog(`Collapsed note mutation in queue for "${label}"`, 'info');
+				} else {
+					this.addLog(
+						hasActiveSync
+							? `Queued note mutation for "${label}" (Note was active in sync)`
+							: `Queued note mutation for "${label}"`,
+						'info'
+					);
+				}
 			}
 		});
 
 		await this.updateQueueLength();
 
-		// Trigger background sync
+		// Trigger background sync once for the combined atomic batch
 		if (this._isOnline) {
 			this.startSyncWorker();
 		}

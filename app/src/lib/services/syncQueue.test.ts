@@ -784,4 +784,64 @@ describe('syncManager Fresh Start scoping, snooze rollover seeding, and startup 
 
 		syncManager.isOnline = false;
 	});
+
+	it('atomically batches target + note updates into a single Dexie tx and single native batch write', async () => {
+		const { emberSync } = await import('./emberSync.svelte');
+		vi.mocked(emberSync.applyNativeBatchWrite).mockClear();
+
+		mockState.activeBudgetId = 'budget-a';
+		mockState.isBridgeReady = true;
+		mockState.waitForBridgeReadyResult = true;
+		mockState.categories.set('cat-capped', {
+			category_id: 'cat-capped',
+			budget_id: 'budget-a',
+			group_id: 'grp-1',
+			name: 'Auto Maintenance',
+			note: null,
+			goal_type: 'MF',
+			goal_target: 100,
+			hidden: false,
+			deleted: false
+		});
+
+		const dispatchedPayloads: Array<{ batchId: string; items: Array<{ type: string }> }> = [];
+		vi.mocked(emberSync.applyNativeBatchWrite).mockImplementationOnce(async (payload) => {
+			const typed = payload as { batchId: string; items: Array<{ type: string }> };
+			dispatchedPayloads.push(typed);
+			syncManager.acknowledgeBatch(typed.batchId, true);
+		});
+
+		syncManager._isOnline = true;
+		await syncManager.updateTargetAndNote({
+			categoryId: 'cat-capped',
+			categoryName: 'Auto Maintenance',
+			note: {
+				value:
+					'--- YNAB Advanced Plan Settings ---\nCustom Target Type: CAPPED_MF\nCustom Target Cadence: monthly\nCustom Target Amount: 100.00\nCustom Target Cap: 500.00\n-----------------------------------'
+			},
+			target: {
+				goalType: null,
+				goalTarget: null,
+				goalTargetMonth: null,
+				goalNeedsWholeAmount: null,
+				goalCadence: null,
+				goalCadenceFrequency: null,
+				goalDay: null,
+				goalCreatedOn: null
+			}
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		syncManager.isOnline = false;
+
+		// Both category note and cleared target persisted locally in Dexie
+		const updatedCat = mockState.categories.get('cat-capped')!;
+		expect(updatedCat.goal_type).toBeNull();
+		expect(updatedCat.goal_target).toBeNull();
+		expect(updatedCat.note).toContain('Custom Target Type: CAPPED_MF');
+
+		// Dispatched in ONE single applyNativeBatchWrite batch (one EntityManager ChangeSet / Undo step)
+		expect(dispatchedPayloads).toHaveLength(1);
+		const itemTypes = dispatchedPayloads[0].items.map((i) => i.type).sort();
+		expect(itemTypes).toEqual(['note', 'target']);
+	});
 });
