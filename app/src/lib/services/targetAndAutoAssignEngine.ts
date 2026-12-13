@@ -6,6 +6,7 @@ import {
 	getGroupCompanionSettings,
 	getPreviousMonthStr,
 	getTrailing12Months,
+	parseCategoryNote,
 	type GroupCompanionSettings
 } from '$lib/utils';
 
@@ -370,9 +371,13 @@ export interface TargetStatusLike {
 	appliesThisMonth?: boolean;
 	isGroupTarget?: boolean;
 	goal_type?: string | null;
-	raw_goal_type?: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+	raw_goal_type?: 'TB' | 'TBD' | 'MF' | 'NEED' | 'CAPPED_MF' | null;
+	isCustomTarget?: boolean;
+	isCappedTarget?: boolean;
+	goal_balance_cap?: number | null;
 	goal_target?: number;
 	perPeriodTarget?: number;
+	periodicBudgetLimit?: number;
 	goal_creation_month?: string | null;
 	goal_created_on?: string | null;
 	goal_target_month?: string | null;
@@ -428,6 +433,39 @@ export function getTargetInspectorTexts(status: TargetStatusLike, categories: Ca
 		} else {
 			behavior = `Pay ${formatted} Each Month`;
 			byDate = 'Credit Card Payoff Goal';
+		}
+		return { behavior, byDate };
+	}
+
+	if (goalType === 'CAPPED_MF' || status.isCappedTarget) {
+		const capFormatted = formatCurrencyWithSymbol(
+			status.goal_balance_cap ?? status.goal_target ?? 0
+		);
+		if (goalCadence === 2) {
+			const weekdays = [
+				'Sunday',
+				'Monday',
+				'Tuesday',
+				'Wednesday',
+				'Thursday',
+				'Friday',
+				'Saturday'
+			];
+			const dayName =
+				goalDay !== null && goalDay !== undefined && goalDay >= 0 && goalDay <= 6
+					? weekdays[goalDay]
+					: '';
+			behavior = `Set Aside ${formatted} Each Week`;
+			byDate = dayName
+				? `Up to ${capFormatted} Balance • Every ${dayName}`
+				: `Up to ${capFormatted} Balance`;
+		} else {
+			behavior = `Set Aside ${formatted} Each Month`;
+			const dayPart =
+				goalDay !== null && goalDay !== undefined && goalDay > 0
+					? `By the ${getOrdinal(goalDay)} of the Month`
+					: 'By the Last Day of the Month';
+			byDate = `Up to ${capFormatted} Balance • ${dayPart}`;
 		}
 		return { behavior, byDate };
 	}
@@ -543,12 +581,17 @@ export function getAvailableTooltipText(
 
 	const totalGoal = tStatus.goal_target ?? category.goal_target ?? 0;
 	const monthlyShortfall = tStatus.monthlyNeedsMore ?? tStatus.needsMore ?? 0;
-	const isCompleted = !!(tStatus.isMet || tStatus.isFullyFunded || (tStatus.percent ?? 0) >= 100);
-	const isSnoozed = !!budget?.goal_snoozed_at;
+	const isCapped = tStatus.goal_type === 'CAPPED_MF' || !!tStatus.isCappedTarget;
+	const isCompleted = isCapped
+		? !!(tStatus.isMet || tStatus.isFullyFunded)
+		: !!(tStatus.isMet || tStatus.isFullyFunded || (tStatus.percent ?? 0) >= 100);
+	const isSnoozed = !!(tStatus.goal_snoozed_at || budget?.goal_snoozed_at);
 
 	let desc = '';
 	if (isCompleted) {
-		if (tStatus.goal_type === 'MF') {
+		if (isCapped) {
+			desc = `You've reached your ${formatCurrencyWithSymbol(totalGoal)} balance cap!`;
+		} else if (tStatus.goal_type === 'MF') {
 			desc = `You've funded your ${formatCurrencyWithSymbol(totalGoal)} target for the month!`;
 		} else if (tStatus.goal_type === 'NEED') {
 			desc = tStatus.isDateBased
@@ -560,7 +603,9 @@ export function getAvailableTooltipText(
 	} else if (isSnoozed) {
 		desc = `Target snoozed for the month.`;
 	} else if (monthlyShortfall > 0.005) {
-		if (tStatus.goal_type === 'MF') {
+		if (isCapped) {
+			desc = `Assign another ${formatCurrencyWithSymbol(monthlyShortfall)} to stay on track for your ${formatCurrencyWithSymbol(totalGoal)} balance cap.`;
+		} else if (tStatus.goal_type === 'MF') {
 			desc = `Assign another ${formatCurrencyWithSymbol(monthlyShortfall)} to fund your ${formatCurrencyWithSymbol(totalGoal)} target for the month.`;
 		} else if (tStatus.goal_type === 'NEED') {
 			desc = tStatus.isDateBased
@@ -572,10 +617,14 @@ export function getAvailableTooltipText(
 			desc = `Assign another ${formatCurrencyWithSymbol(monthlyShortfall)} to stay on track for your ${formatCurrencyWithSymbol(totalGoal)} target balance.`;
 		}
 	} else {
-		desc =
-			tStatus.isDateBased && tStatus.goal_target_month
-				? `You're on track to fund your ${formatCurrencyWithSymbol(totalGoal)} target by ${formatMonthHeader(tStatus.goal_target_month)}.`
-				: `You're on track to fund your ${formatCurrencyWithSymbol(totalGoal)} target.`;
+		if (isCapped) {
+			desc = `You're on track toward your ${formatCurrencyWithSymbol(totalGoal)} balance cap.`;
+		} else {
+			desc =
+				tStatus.isDateBased && tStatus.goal_target_month
+					? `You're on track to fund your ${formatCurrencyWithSymbol(totalGoal)} target by ${formatMonthHeader(tStatus.goal_target_month)}.`
+					: `You're on track to fund your ${formatCurrencyWithSymbol(totalGoal)} target.`;
+		}
 	}
 
 	return desc ? `${formattedBalance} ${desc}` : formattedBalance;
@@ -655,6 +704,41 @@ function normalizeMonthStart(dateOrMonth?: string | null): string | null {
 }
 
 /**
+ * Returns true if the category has an active native YNAB target (`goal_type` + positive target or CC payoff).
+ */
+export function hasNativeCategoryTarget(
+	category: Category,
+	budgetForMonth?: MonthlyBudget
+): boolean {
+	const rawCategoryTarget =
+		category.goal_target !== null && category.goal_target !== undefined
+			? typeof category.goal_target === 'number' && !isNaN(category.goal_target)
+				? category.goal_target
+				: typeof category.goal_target === 'string'
+					? parseFloat(category.goal_target) || 0
+					: null
+			: null;
+
+	const mcbcTarget =
+		budgetForMonth &&
+		budgetForMonth.goal_target !== null &&
+		budgetForMonth.goal_target !== undefined
+			? safeNum(budgetForMonth.goal_target)
+			: null;
+
+	const isCreditCardPayment = category.type === 'creditCardPayment';
+	return !!(
+		category.goal_type &&
+		((rawCategoryTarget !== null && rawCategoryTarget > 0) ||
+			(mcbcTarget !== null && mcbcTarget > 0) ||
+			(isCreditCardPayment &&
+				(rawCategoryTarget !== null ||
+					(budgetForMonth?.goal_under_funded !== null &&
+						budgetForMonth?.goal_under_funded !== undefined))))
+	);
+}
+
+/**
  * Unified, single-source-of-truth target calculation engine shared across:
  *   1. Budget grid cells & progress bars (`computeCellTargetStatusEngine`)
  *   2. Category Inspector panel (`computeInspectorTargetStatusEngine`)
@@ -709,15 +793,129 @@ export function computeUnifiedTargetStatus(
 			: null;
 
 	const isCreditCardPayment = category.type === 'creditCardPayment';
-	const hasTarget = !!(
-		goal_type &&
-		((rawCategoryTarget !== null && rawCategoryTarget > 0) ||
-			(mcbcTarget !== null && mcbcTarget > 0) ||
-			(isCreditCardPayment &&
-				(rawCategoryTarget !== null ||
-					(budgetForMonth?.goal_under_funded !== null &&
-						budgetForMonth?.goal_under_funded !== undefined))))
-	);
+	const hasTarget = hasNativeCategoryTarget(category, budgetForMonth);
+
+	// Cash rolled over into the viewed month (negative overspending never rolls forward in YNAB)
+	const currentRollover = Math.max(0, roundToCent(balance - assigned - activity));
+
+	// Note-backed custom target (only active when no native YNAB target is present)
+	if (!hasTarget) {
+		const customTarget = parseCategoryNote(category.note).settings.customTarget ?? null;
+		if (
+			customTarget &&
+			customTarget.type === 'CAPPED_MF' &&
+			customTarget.amount > 0 &&
+			customTarget.cap > 0
+		) {
+			const normalizedCustomStart = normalizeMonthStart(customTarget.startMonth ?? null);
+			const appliesThisMonth =
+				!normalizedCustomStart || viewYm.localeCompare(normalizedCustomStart.slice(0, 7)) >= 0;
+
+			const perPeriodTarget = roundToCent(customTarget.amount);
+			const capAmount = roundToCent(customTarget.cap);
+			const resolvedCadence = customTarget.cadence === 'weekly' ? 2 : 1;
+			const resolvedDay =
+				customTarget.cadence === 'weekly'
+					? typeof customTarget.day === 'number' && customTarget.day >= 0 && customTarget.day <= 6
+						? customTarget.day
+						: 6
+					: typeof customTarget.day === 'number' && customTarget.day >= 1 && customTarget.day <= 31
+						? customTarget.day
+						: null;
+
+			const periodicBudgetLimit =
+				resolvedCadence === 2
+					? roundToCent(
+							perPeriodTarget *
+								countWeekdayOccurrencesInMonth(
+									normalizedViewMonth,
+									resolvedDay,
+									1,
+									normalizedCustomStart
+								)
+						)
+					: perPeriodTarget;
+
+			let manualRequired = 0;
+			let overallFunded = 0;
+			let overallLeft = 0;
+			let monthlyNeedsMore = 0;
+			let isOnTrack = false;
+			let isMet = false;
+			let percent = 0;
+
+			if (appliesThisMonth) {
+				const capShortfallAtStart = Math.max(0, roundToCent(capAmount - currentRollover));
+				manualRequired = Math.min(periodicBudgetLimit, capShortfallAtStart);
+				overallFunded = Math.max(0, roundToCent(currentRollover + assigned));
+				overallLeft = Math.max(0, roundToCent(capAmount - overallFunded));
+				monthlyNeedsMore = Math.min(
+					Math.max(0, roundToCent(manualRequired - assigned)),
+					overallLeft
+				);
+				isOnTrack = monthlyNeedsMore <= 0.005;
+				isMet = overallLeft <= 0.005;
+				percent =
+					capAmount > 0
+						? Math.max(0, Math.min(100, Math.floor((overallFunded / capAmount) * 100 + 1e-6)))
+						: isMet
+							? 100
+							: 0;
+				if (isMet && percent < 100) {
+					percent = 100;
+				}
+			}
+
+			const isCustomSnoozed = !!customTarget.snoozedMonths?.includes(viewYm);
+			const goalSnoozedAt = isCustomSnoozed ? `${viewYm}-01T00:00:00.000Z` : null;
+
+			return {
+				category,
+				category_id,
+				hasTarget: true,
+				appliesThisMonth,
+				isGroupTarget: false,
+				isCustomTarget: true,
+				isCappedTarget: true,
+				goal_type: 'CAPPED_MF' as const,
+				raw_goal_type: 'CAPPED_MF' as const,
+				goal_target: capAmount,
+				goal_balance_cap: capAmount,
+				perPeriodTarget,
+				periodicBudgetLimit,
+				goal_creation_month: normalizedCustomStart,
+				goal_created_on: normalizedCustomStart,
+				goal_target_month: null,
+				raw_goal_target_month: null,
+				goal_needs_whole_amount: true,
+				goal_cadence: resolvedCadence,
+				goal_cadence_frequency: 1,
+				goal_day: resolvedDay,
+				creationBalance: 0,
+				assigned,
+				activity,
+				balance,
+				prevBalance,
+				overallFunded,
+				overallLeft,
+				required: manualRequired,
+				isMet,
+				isOnTrack,
+				isTrueBalanceGoal: false,
+				isDateBasedNeed: false,
+				isRefillGoal: false,
+				isBalanceGoal: true,
+				needsMore: overallLeft,
+				monthlyNeedsMore,
+				overallNeedsMore: overallLeft,
+				percent,
+				isFullyFunded: isMet,
+				isDateBased: false,
+				isFutureGoal: false,
+				goal_snoozed_at: goalSnoozedAt
+			};
+		}
+	}
 
 	const rawCreationStr = goal_creation_month || goal_created_on || null;
 	const normalizedCreationMonth = normalizeMonthStart(rawCreationStr);
@@ -770,8 +968,7 @@ export function computeUnifiedTargetStatus(
 		}
 	}
 
-	// Cash rolled over into the viewed month (negative overspending never rolls forward in YNAB)
-	const currentRollover = Math.max(0, roundToCent(balance - assigned - activity));
+	// Cash rolled over into the viewed month (already computed above)
 
 	let manualRequired = 0;
 	let overallFunded = 0;
@@ -1033,10 +1230,14 @@ export function computeUnifiedTargetStatus(
 		hasTarget,
 		appliesThisMonth,
 		isGroupTarget: false,
-		goal_type: hasTarget ? goal_type : 'NONE',
+		isCustomTarget: false,
+		isCappedTarget: false,
+		goal_type: hasTarget && goal_type ? goal_type : 'NONE',
 		raw_goal_type: goal_type ?? null,
 		goal_target: effectiveTarget,
+		goal_balance_cap: null as number | null,
 		perPeriodTarget,
+		periodicBudgetLimit: effectiveTarget,
 		goal_creation_month: goal_creation_month ?? null,
 		goal_created_on: goal_created_on || goal_creation_month || null,
 		goal_target_month: activeTargetMonthStr,
@@ -1094,8 +1295,11 @@ export function computeCellTargetStatusEngine(
 		return {
 			hasTarget: false,
 			isGroupTarget: false,
+			isCustomTarget: false,
+			isCappedTarget: false,
 			goal_type: 'NONE',
 			goal_target: 0,
+			goal_balance_cap: null as number | null,
 			perPeriodTarget: 0,
 			isMet: true,
 			isOnTrack: true,
@@ -1107,7 +1311,8 @@ export function computeCellTargetStatusEngine(
 			required: 0,
 			needsMore: 0,
 			monthlyNeedsMore: 0,
-			goal_needs_whole_amount: false
+			goal_needs_whole_amount: false,
+			goal_snoozed_at: null as string | null
 		};
 	}
 

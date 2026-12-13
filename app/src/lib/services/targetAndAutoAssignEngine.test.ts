@@ -8,8 +8,11 @@ import {
 	computeUnifiedTargetStatus,
 	countWeekdayOccurrencesInMonth,
 	getAvailablePillClass,
+	getAvailableTooltipText,
 	getCadenceMonths,
 	getCycleStartMonth,
+	getTargetInspectorTexts,
+	hasNativeCategoryTarget,
 	roundToCent
 } from './targetAndAutoAssignEngine';
 
@@ -702,6 +705,327 @@ describe('computeCellTargetStatusEngine and calculateAutoAssignEngine', () => {
 		).toBe(120);
 		expect(calculateAutoAssignEngine('cat-avg', '2026-05-01', 'avg_spent', [cat], map, map)).toBe(
 			90
+		);
+	});
+});
+
+describe('capped monthly and weekly custom targets (CAPPED_MF)', () => {
+	function makeCappedCategory(
+		customTarget: {
+			cadence: 'monthly' | 'weekly';
+			amount: number;
+			cap: number;
+			startMonth?: string | null;
+			day?: number | null;
+			snoozedMonths?: string[];
+		},
+		overrides: Partial<Category> = {}
+	): Category {
+		const note = formatCategoryNote(overrides.note ?? '', {
+			events: [],
+			customTarget: {
+				type: 'CAPPED_MF',
+				...customTarget
+			}
+		});
+		return makeCategory({
+			category_id: 'cat-capped',
+			name: 'Auto Maintenance',
+			...overrides,
+			note
+		});
+	}
+
+	it('handles monthly ramp-up, partial top-off, at-cap, and excess sweep-out scenarios', () => {
+		const cat = makeCappedCategory({
+			cadence: 'monthly',
+			amount: 100,
+			cap: 500,
+			startMonth: '2026-01'
+		});
+
+		// 1. Ramp-up with $0 rollover, $0 assigned
+		const sEmpty = computeUnifiedTargetStatus(
+			cat,
+			'2026-03-01',
+			makeBudgetMap([makeBudget('cat-capped', '2026-03-01', { budgeted: 0, balance: 0 })])
+		);
+		expect(sEmpty.hasTarget).toBe(true);
+		expect(sEmpty.isCappedTarget).toBe(true);
+		expect(sEmpty.required).toBe(100);
+		expect(sEmpty.monthlyNeedsMore).toBe(100);
+		expect(sEmpty.overallFunded).toBe(0);
+		expect(sEmpty.overallLeft).toBe(500);
+		expect(sEmpty.isOnTrack).toBe(false);
+		expect(sEmpty.isMet).toBe(false);
+		expect(sEmpty.percent).toBe(0);
+
+		// 2. Partial assignment ($50 of $100)
+		const sHalf = computeUnifiedTargetStatus(
+			cat,
+			'2026-03-01',
+			makeBudgetMap([makeBudget('cat-capped', '2026-03-01', { budgeted: 50, balance: 50 })])
+		);
+		expect(sHalf.monthlyNeedsMore).toBe(50);
+		expect(sHalf.isOnTrack).toBe(false);
+		expect(sHalf.percent).toBe(10);
+
+		// 3. Full monthly contribution ($100) -> On Track at 20%
+		const sFundedMonth = computeUnifiedTargetStatus(
+			cat,
+			'2026-03-01',
+			makeBudgetMap([makeBudget('cat-capped', '2026-03-01', { budgeted: 100, balance: 100 })])
+		);
+		expect(sFundedMonth.monthlyNeedsMore).toBe(0);
+		expect(sFundedMonth.isOnTrack).toBe(true);
+		expect(sFundedMonth.isMet).toBe(false);
+		expect(sFundedMonth.percent).toBe(20);
+		expect(getAvailablePillClass(100, sFundedMonth, false)).toBe('positive goal');
+
+		// 4. Partial top-off month ($450 rollover -> requires $50)
+		const sTopOffBefore = computeUnifiedTargetStatus(
+			cat,
+			'2026-03-01',
+			makeBudgetMap([makeBudget('cat-capped', '2026-03-01', { budgeted: 0, balance: 450 })])
+		);
+		expect(sTopOffBefore.required).toBe(50);
+		expect(sTopOffBefore.monthlyNeedsMore).toBe(50);
+		expect(sTopOffBefore.isOnTrack).toBe(false);
+		expect(sTopOffBefore.percent).toBe(90);
+
+		const sTopOffAfter = computeUnifiedTargetStatus(
+			cat,
+			'2026-03-01',
+			makeBudgetMap([makeBudget('cat-capped', '2026-03-01', { budgeted: 50, balance: 500 })])
+		);
+		expect(sTopOffAfter.required).toBe(50);
+		expect(sTopOffAfter.monthlyNeedsMore).toBe(0);
+		expect(sTopOffAfter.isOnTrack).toBe(true);
+		expect(sTopOffAfter.isMet).toBe(true);
+		expect(sTopOffAfter.percent).toBe(100);
+
+		// 5. At cap ($500 rollover, $0 assigned) -> $0 required, Met
+		const sAtCap = computeUnifiedTargetStatus(
+			cat,
+			'2026-03-01',
+			makeBudgetMap([makeBudget('cat-capped', '2026-03-01', { budgeted: 0, balance: 500 })])
+		);
+		expect(sAtCap.required).toBe(0);
+		expect(sAtCap.monthlyNeedsMore).toBe(0);
+		expect(sAtCap.isOnTrack).toBe(true);
+		expect(sAtCap.isMet).toBe(true);
+		expect(sAtCap.percent).toBe(100);
+
+		// 6. Over cap + sweeping excess out ($600 rollover, -$100 assigned -> still at $500 cap, stays Met)
+		const sSweepExact = computeUnifiedTargetStatus(
+			cat,
+			'2026-03-01',
+			makeBudgetMap([makeBudget('cat-capped', '2026-03-01', { budgeted: -100, balance: 500 })])
+		);
+		expect(sSweepExact.required).toBe(0);
+		expect(sSweepExact.monthlyNeedsMore).toBe(0);
+		expect(sSweepExact.isOnTrack).toBe(true);
+		expect(sSweepExact.isMet).toBe(true);
+
+		// Sweeping below cap ($600 rollover, -$150 assigned -> drops to $450, needs $50)
+		const sSweepBelow = computeUnifiedTargetStatus(
+			cat,
+			'2026-03-01',
+			makeBudgetMap([makeBudget('cat-capped', '2026-03-01', { budgeted: -150, balance: 450 })])
+		);
+		expect(sSweepBelow.monthlyNeedsMore).toBe(50);
+		expect(sSweepBelow.isOnTrack).toBe(false);
+		expect(sSweepBelow.isMet).toBe(false);
+	});
+
+	it('keeps current month green on mid-month spending and resumes next month', () => {
+		const cat = makeCappedCategory({
+			cadence: 'monthly',
+			amount: 100,
+			cap: 500,
+			startMonth: '2026-01'
+		});
+		const map = makeBudgetMap([
+			// March: rolled over $500, spent $200 -> balance $300
+			makeBudget('cat-capped', '2026-03-01', { budgeted: 0, activity: -200, balance: 300 }),
+			// April: rolled over $300, $0 assigned -> asks for $100
+			makeBudget('cat-capped', '2026-04-01', { budgeted: 0, activity: 0, balance: 300 })
+		]);
+
+		const march = computeUnifiedTargetStatus(cat, '2026-03-01', map);
+		expect(march.required).toBe(0);
+		expect(march.monthlyNeedsMore).toBe(0);
+		expect(march.isOnTrack).toBe(true);
+		expect(march.isMet).toBe(true);
+
+		const april = computeUnifiedTargetStatus(cat, '2026-04-01', map);
+		expect(april.required).toBe(100);
+		expect(april.monthlyNeedsMore).toBe(100);
+		expect(april.overallFunded).toBe(300);
+		expect(april.overallLeft).toBe(200);
+		expect(april.isOnTrack).toBe(false);
+		expect(april.isMet).toBe(false);
+		expect(april.percent).toBe(60);
+	});
+
+	it('handles startMonth, snooze, overspending, Auto-Assign, and multi-month projection', () => {
+		const cat = makeCappedCategory({
+			cadence: 'monthly',
+			amount: 100,
+			cap: 250,
+			startMonth: '2026-04',
+			snoozedMonths: ['2026-05']
+		});
+		const map = makeBudgetMap([
+			makeBudget('cat-capped', '2026-03-01', { budgeted: 0, balance: 0 }),
+			makeBudget('cat-capped', '2026-04-01', { budgeted: 100, balance: 100 }),
+			makeBudget('cat-capped', '2026-05-01', { budgeted: 0, balance: 100 }),
+			makeBudget('cat-capped', '2026-06-01', { budgeted: 100, balance: 200 }),
+			makeBudget('cat-capped', '2026-07-01', { budgeted: 100, balance: 300 }),
+			makeBudget('cat-capped', '2026-08-01', { budgeted: 0, activity: -350, balance: -50 })
+		]);
+
+		// Before startMonth
+		const beforeStart = computeUnifiedTargetStatus(cat, '2026-03-01', map);
+		expect(beforeStart.appliesThisMonth).toBe(false);
+		expect(computeCellTargetStatusEngine(cat, '2026-03-01', [cat], map)).toBeNull();
+		expect(
+			calculateAutoAssignEngine('cat-capped', '2026-03-01', 'underfunded', [cat], map, map)
+		).toBe(0);
+
+		// Snoozed month: Underfunded & Reduce Overfunding return 0
+		const snoozed = computeUnifiedTargetStatus(cat, '2026-05-01', map);
+		expect(snoozed.goal_snoozed_at).toBeTruthy();
+		expect(
+			calculateAutoAssignEngine('cat-capped', '2026-05-01', 'underfunded', [cat], map, map)
+		).toBe(0);
+		expect(
+			calculateAutoAssignEngine('cat-capped', '2026-05-01', 'reduce_overfunding', [cat], map, map)
+		).toBe(0);
+
+		// Multi-month projection in July: rollover $200, cap $250 -> required $50, assigned $100 -> Reduce Overfunding $50
+		const july = computeUnifiedTargetStatus(cat, '2026-07-01', map);
+		expect(july.required).toBe(50);
+		expect(
+			calculateAutoAssignEngine('cat-capped', '2026-07-01', 'reduce_overfunding', [cat], map, map)
+		).toBe(50);
+
+		// Overspending in August ($300 rollover - $350 activity = -$50 balance) -> Underfunded covers overspending
+		expect(
+			calculateAutoAssignEngine('cat-capped', '2026-08-01', 'underfunded', [cat], map, map)
+		).toBe(50);
+	});
+
+	it('supports weekly capped targets across 4-week and 5-week months', () => {
+		// Day 0 = Sunday. Feb 2026 has 4 Sundays ($200), Mar 2026 has 5 Sundays ($250).
+		const cat = makeCappedCategory({
+			cadence: 'weekly',
+			amount: 50,
+			cap: 500,
+			day: 0,
+			startMonth: '2026-01'
+		});
+		const map = makeBudgetMap([
+			makeBudget('cat-capped', '2026-02-01', { budgeted: 0, balance: 0 }),
+			makeBudget('cat-capped', '2026-03-01', { budgeted: 0, balance: 200 }),
+			makeBudget('cat-capped', '2026-04-01', { budgeted: 0, balance: 420 })
+		]);
+
+		const feb = computeUnifiedTargetStatus(cat, '2026-02-01', map);
+		expect(feb.required).toBe(200);
+		expect(feb.perPeriodTarget).toBe(50);
+
+		const mar = computeUnifiedTargetStatus(cat, '2026-03-01', map);
+		expect(mar.required).toBe(250);
+
+		// Near cap: rollover $420, cap $500 -> capped at $80
+		const apr = computeUnifiedTargetStatus(cat, '2026-04-01', map);
+		expect(apr.required).toBe(80);
+		expect(apr.monthlyNeedsMore).toBe(80);
+	});
+
+	it('gives native targets precedence over custom target notes', () => {
+		const cat = makeCappedCategory(
+			{ cadence: 'monthly', amount: 100, cap: 500 },
+			{
+				goal_type: 'TB',
+				goal_target: 1000
+			}
+		);
+		const map = makeBudgetMap([
+			makeBudget('cat-capped', '2026-03-01', { budgeted: 0, balance: 200 })
+		]);
+
+		expect(hasNativeCategoryTarget(cat)).toBe(true);
+		const status = computeUnifiedTargetStatus(cat, '2026-03-01', map);
+		expect(status.isCustomTarget).toBe(false);
+		expect(status.goal_type).toBe('TB');
+		expect(status.goal_target).toBe(1000);
+		expect(status.required).toBe(800);
+		expect(
+			calculateAutoAssignEngine('cat-capped', '2026-03-01', 'underfunded', [cat], map, map)
+		).toBe(800);
+
+		// Native target snooze also governs over a stale customTarget note without needing background cleanup
+		const snoozedMap = makeBudgetMap([
+			makeBudget('cat-capped', '2026-03-01', {
+				budgeted: 0,
+				balance: 200,
+				goal_snoozed_at: '2026-03-02T00:00:00Z'
+			})
+		]);
+		const snoozedStatus = computeUnifiedTargetStatus(cat, '2026-03-01', snoozedMap);
+		expect(snoozedStatus.isCustomTarget).toBe(false);
+		expect(snoozedStatus.goal_snoozed_at).toBe('2026-03-02T00:00:00Z');
+		expect(
+			calculateAutoAssignEngine(
+				'cat-capped',
+				'2026-03-01',
+				'underfunded',
+				[cat],
+				snoozedMap,
+				snoozedMap
+			)
+		).toBe(0);
+	});
+
+	it('formats inspector and tooltip texts for monthly and weekly capped targets', () => {
+		const monthlyCat = makeCappedCategory({
+			cadence: 'monthly',
+			amount: 100,
+			cap: 500,
+			day: 15
+		});
+		const mMap = makeBudgetMap([
+			makeBudget('cat-capped', '2026-03-01', { budgeted: 100, balance: 100 })
+		]);
+		const mStatus = computeUnifiedTargetStatus(monthlyCat, '2026-03-01', mMap);
+
+		expect(getTargetInspectorTexts(mStatus, [monthlyCat])).toEqual({
+			behavior: 'Set Aside $100.00 Each Month',
+			byDate: 'Up to $500.00 Balance • By the 15th of the Month'
+		});
+		expect(getAvailableTooltipText(monthlyCat, { balance: 100 }, mStatus, '2026-03-01')).toBe(
+			"$100.00 You're on track toward your $500.00 balance cap."
+		);
+
+		const weeklyCat = makeCappedCategory({
+			cadence: 'weekly',
+			amount: 50,
+			cap: 400,
+			day: 5
+		});
+		const wMap = makeBudgetMap([
+			makeBudget('cat-capped', '2026-03-01', { budgeted: 0, balance: 400 })
+		]);
+		const wStatus = computeUnifiedTargetStatus(weeklyCat, '2026-03-01', wMap);
+
+		expect(getTargetInspectorTexts(wStatus, [weeklyCat])).toEqual({
+			behavior: 'Set Aside $50.00 Each Week',
+			byDate: 'Up to $400.00 Balance • Every Friday'
+		});
+		expect(getAvailableTooltipText(weeklyCat, { balance: 400 }, wStatus, '2026-03-01')).toBe(
+			"$400.00 You've reached your $400.00 balance cap!"
 		);
 	});
 });

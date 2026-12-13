@@ -376,6 +376,16 @@ export interface GroupBudgetEvent {
 	amount?: number; // Only for 'active'
 }
 
+export interface CustomTargetSettings {
+	type: 'CAPPED_MF';
+	cadence: 'monthly' | 'weekly';
+	amount: number;
+	cap: number;
+	startMonth?: string | null; // YYYY-MM
+	day?: number | null; // Monthly: 1..31 or null; Weekly: 0..6
+	snoozedMonths?: string[]; // sorted unique YYYY-MM
+}
+
 export interface CompanionSettings {
 	events: GroupBudgetEvent[];
 	groupNote?: string;
@@ -383,6 +393,7 @@ export interface CompanionSettings {
 	groupTargetAmount?: number | null;
 	groupTargetMonth?: string | null;
 	groupTargetNeedsWholeAmount?: boolean | null;
+	customTarget?: CustomTargetSettings | null;
 }
 
 export const START_MARKER = '--- YNAB Advanced Plan Settings ---';
@@ -411,6 +422,14 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 			fullNote.slice(0, startIdx) + fullNote.slice(endIdx + END_MARKER.length)
 		).trim();
 		const settingsBlock = fullNote.slice(startIdx + markerLength, endIdx);
+
+		let customType: string | null = null;
+		let customCadence: string | null = null;
+		let customAmount: number | null = null;
+		let customCap: number | null = null;
+		let customStartMonth: string | null = null;
+		let customDay: number | null | undefined = undefined;
+		const customSnoozedMonths: string[] = [];
 
 		const lines = settingsBlock.split(/\r?\n/);
 		lines.forEach((line) => {
@@ -470,7 +489,100 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 					groupTargetNeedsWholeAmountMatch[1].toLowerCase() === 'true';
 				return;
 			}
+
+			const customTargetTypeMatch = line.match(/^\s*Custom Target Type\s*:\s*(.*)\s*$/i);
+			if (customTargetTypeMatch) {
+				customType = customTargetTypeMatch[1].trim().toUpperCase();
+				return;
+			}
+
+			const customTargetCadenceMatch = line.match(/^\s*Custom Target Cadence\s*:\s*(.*)\s*$/i);
+			if (customTargetCadenceMatch) {
+				customCadence = customTargetCadenceMatch[1].trim().toLowerCase();
+				return;
+			}
+
+			const customTargetAmountMatch = line.match(
+				/^\s*Custom Target Amount\s*:\s*([+-]?\d+(?:\.\d+)?)\s*$/i
+			);
+			if (customTargetAmountMatch) {
+				const parsedAmount = parseFloat(customTargetAmountMatch[1]);
+				if (Number.isFinite(parsedAmount) && parsedAmount > 0) {
+					customAmount = parsedAmount;
+				}
+				return;
+			}
+
+			const customTargetCapMatch = line.match(
+				/^\s*Custom Target Cap\s*:\s*([+-]?\d+(?:\.\d+)?)\s*$/i
+			);
+			if (customTargetCapMatch) {
+				const parsedCap = parseFloat(customTargetCapMatch[1]);
+				if (Number.isFinite(parsedCap) && parsedCap > 0) {
+					customCap = parsedCap;
+				}
+				return;
+			}
+
+			const customTargetStartMatch = line.match(
+				/^\s*Custom Target Start\s*:\s*(\d{4}-\d{2})(?:-\d{2})?\s*$/i
+			);
+			if (customTargetStartMatch) {
+				customStartMonth = customTargetStartMatch[1];
+				return;
+			}
+
+			const customTargetDayMatch = line.match(/^\s*Custom Target Day\s*:\s*(-?\d+)\s*$/i);
+			if (customTargetDayMatch) {
+				const parsedDay = parseInt(customTargetDayMatch[1], 10);
+				if (Number.isInteger(parsedDay)) {
+					customDay = parsedDay;
+				}
+				return;
+			}
+
+			const customTargetSnoozedMatch = line.match(/^\s*Custom Target Snoozed\s*:\s*(.*)\s*$/i);
+			if (customTargetSnoozedMatch) {
+				const parts = customTargetSnoozedMatch[1].split(',');
+				for (const part of parts) {
+					const ym = part.trim().slice(0, 7);
+					if (/^\d{4}-\d{2}$/.test(ym)) {
+						customSnoozedMonths.push(ym);
+					}
+				}
+				return;
+			}
 		});
+
+		if (
+			customType === 'CAPPED_MF' &&
+			customAmount !== null &&
+			Number.isFinite(customAmount) &&
+			customAmount > 0 &&
+			customCap !== null &&
+			Number.isFinite(customCap) &&
+			customCap > 0
+		) {
+			const cadence: 'monthly' | 'weekly' = customCadence === 'weekly' ? 'weekly' : 'monthly';
+			let day: number | null = null;
+			if (cadence === 'weekly') {
+				day = typeof customDay === 'number' && customDay >= 0 && customDay <= 6 ? customDay : 6;
+			} else if (typeof customDay === 'number' && customDay >= 1 && customDay <= 31) {
+				day = customDay;
+			}
+			const uniqueSnoozed = Array.from(new Set(customSnoozedMonths)).sort((a, b) =>
+				a.localeCompare(b)
+			);
+			settings.customTarget = {
+				type: 'CAPPED_MF',
+				cadence,
+				amount: customAmount,
+				cap: customCap,
+				...(customStartMonth ? { startMonth: customStartMonth } : {}),
+				...(day !== null ? { day } : {}),
+				...(uniqueSnoozed.length > 0 ? { snoozedMonths: uniqueSnoozed } : {})
+			};
+		}
 
 		settings.events.sort((a, b) => a.month.localeCompare(b.month));
 		return { userNote, settings };
@@ -481,13 +593,24 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 
 export function formatCategoryNote(userNote: string, settings: CompanionSettings): string {
 	const trimmedUser = userNote.trim();
+	const ct = settings.customTarget;
+	const hasValidCustomTarget = !!(
+		ct &&
+		ct.type === 'CAPPED_MF' &&
+		Number.isFinite(ct.amount) &&
+		ct.amount > 0 &&
+		Number.isFinite(ct.cap) &&
+		ct.cap > 0
+	);
+
 	if (
 		settings.events.length === 0 &&
 		!settings.groupNote &&
 		!settings.groupTargetType &&
 		settings.groupTargetAmount == null &&
 		!settings.groupTargetMonth &&
-		settings.groupTargetNeedsWholeAmount == null
+		settings.groupTargetNeedsWholeAmount == null &&
+		!hasValidCustomTarget
 	) {
 		return trimmedUser;
 	}
@@ -518,6 +641,33 @@ export function formatCategoryNote(userNote: string, settings: CompanionSettings
 	if (settings.groupTargetNeedsWholeAmount != null) {
 		settingsLines.push(`Group Target Needs Whole Amount: ${settings.groupTargetNeedsWholeAmount}`);
 	}
+	if (hasValidCustomTarget && ct) {
+		const cadence: 'monthly' | 'weekly' = ct.cadence === 'weekly' ? 'weekly' : 'monthly';
+		settingsLines.push(`Custom Target Type: ${ct.type}`);
+		settingsLines.push(`Custom Target Cadence: ${cadence}`);
+		settingsLines.push(`Custom Target Amount: ${ct.amount.toFixed(2)}`);
+		settingsLines.push(`Custom Target Cap: ${ct.cap.toFixed(2)}`);
+		if (ct.startMonth && /^\d{4}-\d{2}/.test(ct.startMonth.trim())) {
+			settingsLines.push(`Custom Target Start: ${ct.startMonth.trim().slice(0, 7)}`);
+		}
+		if (ct.day !== null && ct.day !== undefined && Number.isInteger(ct.day)) {
+			if (cadence === 'weekly' && ct.day >= 0 && ct.day <= 6) {
+				settingsLines.push(`Custom Target Day: ${ct.day}`);
+			} else if (cadence === 'monthly' && ct.day >= 1 && ct.day <= 31) {
+				settingsLines.push(`Custom Target Day: ${ct.day}`);
+			}
+		}
+		if (ct.snoozedMonths && ct.snoozedMonths.length > 0) {
+			const uniqueSnoozed = Array.from(
+				new Set(
+					ct.snoozedMonths.map((m) => m.trim().slice(0, 7)).filter((m) => /^\d{4}-\d{2}$/.test(m))
+				)
+			).sort((a, b) => a.localeCompare(b));
+			if (uniqueSnoozed.length > 0) {
+				settingsLines.push(`Custom Target Snoozed: ${uniqueSnoozed.join(', ')}`);
+			}
+		}
+	}
 
 	if (settingsLines.length === 0) {
 		return trimmedUser;
@@ -525,6 +675,21 @@ export function formatCategoryNote(userNote: string, settings: CompanionSettings
 
 	const settingsBlock = `\n\n${START_MARKER}\n${settingsLines.join('\n')}\n${END_MARKER}`;
 	return trimmedUser ? `${trimmedUser}${settingsBlock}` : settingsBlock;
+}
+
+export function getCustomTargetSignature(note: string | null | undefined): string {
+	const ct = parseCategoryNote(note).settings.customTarget;
+	if (!ct) return '';
+	const snoozed = ct.snoozedMonths?.length ? ct.snoozedMonths.join(',') : '';
+	return [
+		ct.type,
+		ct.cadence,
+		ct.amount.toFixed(2),
+		ct.cap.toFixed(2),
+		ct.startMonth ?? '',
+		ct.day !== null && ct.day !== undefined ? String(ct.day) : '',
+		snoozed
+	].join(':');
 }
 
 export function getGroupBudgetStatus(

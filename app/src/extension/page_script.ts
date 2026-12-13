@@ -2653,6 +2653,7 @@ function buildScopedEmberAckPayload(
 		earliestTouchedMonth: string | null;
 		hasBudgetOrMonthChange: boolean;
 		hasTargetOrCategoryChange: boolean;
+		hasNoteChange?: boolean;
 		source: string;
 		activeBudgetVersionId?: string;
 	}
@@ -2663,6 +2664,7 @@ function buildScopedEmberAckPayload(
 		earliestTouchedMonth,
 		hasBudgetOrMonthChange,
 		hasTargetOrCategoryChange,
+		hasNoteChange = false,
 		source,
 		activeBudgetVersionId = ''
 	} = opts;
@@ -2684,7 +2686,7 @@ function buildScopedEmberAckPayload(
 				)
 			: [];
 	const ackSubcategories =
-		hasTargetOrCategoryChange && touchedCategoryIds.size > 0
+		(hasTargetOrCategoryChange || hasNoteChange) && touchedCategoryIds.size > 0
 			? convertObjectKeysToSnakeCase(
 					serializeEntities(
 						Array.from(touchedCategoryIds)
@@ -2725,14 +2727,20 @@ function buildScopedEmberAckPayload(
 	const isUndoRedoSource = source === 'undo' || source === 'redo';
 	const omitUnrecalculatedCalcs = isImmediateLocalAck || isUndoRedoSource;
 
-	const ackMcbs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl));
+	const includeMonthEntities = hasTargetOrCategoryChange || hasBudgetOrMonthChange;
+	const ackMcbs = includeMonthEntities
+		? filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl))
+		: [];
 	// Ember mutates source collections synchronously inside performAsSingleChangeSet / urm.undo(),
 	// but does NOT synchronously recompute calc collections (mcbc, mbcal) at 0ms.
 	// Omit stale calc collections so we never clobber optimistic balances/RTA or bounce Rollover RTA.
-	const ackMcbcs = omitUnrecalculatedCalcs
-		? []
-		: filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
-	cacheBudgetedValues(ackMcbs, source);
+	const ackMcbcs =
+		omitUnrecalculatedCalcs || !includeMonthEntities
+			? []
+			: filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
+	if (ackMcbs.length > 0) {
+		cacheBudgetedValues(ackMcbs, source);
+	}
 
 	let ackMonthlyBudgets: any[] = [];
 	let ackMonthlyBudgetCalculations: any[] = [];
@@ -3613,6 +3621,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 		const touchedCategoryIds = new Set<string>();
 		const touchedGroupIds = new Set<string>();
 		let hasTargetOrCategoryChange = false;
+		let hasNoteChange = false;
 		let hasBudgetOrMonthChange = false;
 		let earliestTouchedMonth: string | null = null;
 		const recordTouchedMonth = (monthPrefix: string) => {
@@ -3858,6 +3867,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							}
 						}
 						touchedCategoryIds.add(categoryId);
+						hasNoteChange = true;
 						appliedCount++;
 					} else if (type === 'month_note') {
 						if (!isIsoMonthStr(month)) {
@@ -4056,7 +4066,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 						}
 
 						touchedCategoryIds.add(categoryId);
-						hasTargetOrCategoryChange = true;
+						hasNoteChange = true;
 						appliedCount++;
 					} else if (type === 'snooze') {
 						if (!isIsoMonthStr(month)) {
@@ -4399,7 +4409,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 		// an unnecessary Dexie rw transaction + delta patch; server XHR reconciles authoritatively.
 		let ackBuildMs = 0;
 		let ackMcbsCount = 0;
-		if (hasTargetOrCategoryChange) {
+		if (hasTargetOrCategoryChange || hasNoteChange) {
 			const ackBuildStart = performance.now();
 			try {
 				const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
@@ -4408,6 +4418,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 					earliestTouchedMonth,
 					hasBudgetOrMonthChange,
 					hasTargetOrCategoryChange,
+					hasNoteChange,
 					source: 'native_write_ack',
 					activeBudgetVersionId
 				});

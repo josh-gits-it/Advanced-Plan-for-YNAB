@@ -3426,13 +3426,13 @@ function extractChangesetScope(changes) {
 	};
 }
 function buildScopedEmberAckPayload(em, opts) {
-	const { touchedCategoryIds, touchedGroupIds, earliestTouchedMonth, hasBudgetOrMonthChange, hasTargetOrCategoryChange, source, activeBudgetVersionId = "" } = opts;
+	const { touchedCategoryIds, touchedGroupIds, earliestTouchedMonth, hasBudgetOrMonthChange, hasTargetOrCategoryChange, hasNoteChange = false, source, activeBudgetVersionId = "" } = opts;
 	const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
 	const mcbcColl = em.budgetCalcCollections?.map?.["monthlySubCategoryBudgetCalculationsCollection"];
 	const mbColl = em.budgetSourceCollections?.map?.["monthlyBudgetsCollection"];
 	const mbcColl = em.budgetCalcCollections?.map?.["monthlyBudgetCalculationsCollection"];
 	const ackMasterCategories = hasTargetOrCategoryChange && touchedGroupIds.size > 0 ? convertObjectKeysToSnakeCase(serializeEntities(Array.from(touchedGroupIds).map((gid) => em.getMasterCategoryById?.(gid) || em.getCategoryGroupById?.(gid)).filter(Boolean))) : [];
-	const ackSubcategories = hasTargetOrCategoryChange && touchedCategoryIds.size > 0 ? convertObjectKeysToSnakeCase(serializeEntities(Array.from(touchedCategoryIds).map((cid) => em.getSubCategoryById?.(cid)).filter(Boolean))) : [];
+	const ackSubcategories = (hasTargetOrCategoryChange || hasNoteChange) && touchedCategoryIds.size > 0 ? convertObjectKeysToSnakeCase(serializeEntities(Array.from(touchedCategoryIds).map((cid) => em.getSubCategoryById?.(cid)).filter(Boolean))) : [];
 	const filterRelevantMonthEntities = (rawList) => {
 		if (touchedCategoryIds.size === 0) return [];
 		const matched = [];
@@ -3451,9 +3451,10 @@ function buildScopedEmberAckPayload(em, opts) {
 	const isImmediateLocalAck = source === "native_write_ack";
 	const isUndoRedoSource = source === "undo" || source === "redo";
 	const omitUnrecalculatedCalcs = isImmediateLocalAck || isUndoRedoSource;
-	const ackMcbs = filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl));
-	const ackMcbcs = omitUnrecalculatedCalcs ? [] : filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
-	cacheBudgetedValues(ackMcbs, source);
+	const includeMonthEntities = hasTargetOrCategoryChange || hasBudgetOrMonthChange;
+	const ackMcbs = includeMonthEntities ? filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl)) : [];
+	const ackMcbcs = omitUnrecalculatedCalcs || !includeMonthEntities ? [] : filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
+	if (ackMcbs.length > 0) cacheBudgetedValues(ackMcbs, source);
 	let ackMonthlyBudgets = [];
 	let ackMonthlyBudgetCalculations = [];
 	if (isUndoRedoSource && (hasBudgetOrMonthChange || hasTargetOrCategoryChange)) {
@@ -4094,6 +4095,7 @@ function handleApplyNativeBatchWrite(payload) {
 		const touchedCategoryIds = /* @__PURE__ */ new Set();
 		const touchedGroupIds = /* @__PURE__ */ new Set();
 		let hasTargetOrCategoryChange = false;
+		let hasNoteChange = false;
 		let hasBudgetOrMonthChange = false;
 		let earliestTouchedMonth = null;
 		const recordTouchedMonth = (monthPrefix) => {
@@ -4220,6 +4222,7 @@ function handleApplyNativeBatchWrite(payload) {
 						if (currentNote !== targetNote) if (typeof cat.setNote === "function") cat.setNote(targetNote);
 						else cat.note = targetNote;
 						touchedCategoryIds.add(categoryId);
+						hasNoteChange = true;
 						appliedCount++;
 					} else if (type === "month_note") {
 						if (!isIsoMonthStr(month)) throw new Error(`Invalid month format for month_note: ${String(month)}`);
@@ -4327,7 +4330,7 @@ function handleApplyNativeBatchWrite(payload) {
 							cat.goalDay = gDay;
 						}
 						touchedCategoryIds.add(categoryId);
-						hasTargetOrCategoryChange = true;
+						hasNoteChange = true;
 						appliedCount++;
 					} else if (type === "snooze") {
 						if (!isIsoMonthStr(month)) throw new Error(`Invalid month format for snooze: ${String(month)}`);
@@ -4564,7 +4567,7 @@ function handleApplyNativeBatchWrite(payload) {
 		});
 		let ackBuildMs = 0;
 		let ackMcbsCount = 0;
-		if (hasTargetOrCategoryChange) {
+		if (hasTargetOrCategoryChange || hasNoteChange) {
 			const ackBuildStart = performance.now();
 			try {
 				const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
@@ -4573,6 +4576,7 @@ function handleApplyNativeBatchWrite(payload) {
 					earliestTouchedMonth,
 					hasBudgetOrMonthChange,
 					hasTargetOrCategoryChange,
+					hasNoteChange,
 					source: "native_write_ack",
 					activeBudgetVersionId
 				});

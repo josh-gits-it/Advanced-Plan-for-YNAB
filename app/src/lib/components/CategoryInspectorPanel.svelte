@@ -25,10 +25,14 @@
 		hasTarget: boolean;
 		appliesThisMonth: boolean;
 		isGroupTarget: boolean;
-		goal_type: 'TB' | 'TBD' | 'MF' | 'NEED' | string | null;
-		raw_goal_type: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+		goal_type: 'TB' | 'TBD' | 'MF' | 'NEED' | 'CAPPED_MF' | string | null;
+		raw_goal_type: 'TB' | 'TBD' | 'MF' | 'NEED' | 'CAPPED_MF' | null;
+		isCustomTarget?: boolean;
+		isCappedTarget?: boolean;
+		goal_balance_cap?: number | null;
 		goal_target: number;
 		perPeriodTarget: number;
+		periodicBudgetLimit?: number;
 		goal_creation_month: string | null;
 		goal_created_on: string | null;
 		goal_target_month: string | null;
@@ -80,7 +84,8 @@
 		targetFormDayOfWeek?: number;
 		targetFormDayOfMonth?: number | null;
 		targetFormDate?: string;
-		targetFormBehavior?: 'refill' | 'set_aside' | 'balance';
+		targetFormBehavior?: 'refill' | 'set_aside' | 'capped_set_aside' | 'balance';
+		targetFormCapAmount?: string;
 		targetFormRepeat?: boolean;
 		targetFormCadenceFreq?: number;
 		targetFormCadenceUnit?: 1 | 2;
@@ -120,6 +125,9 @@
 		onTargetAmountInput: (e: Event & { currentTarget: HTMLInputElement }) => void;
 		onTargetAmountBlur: () => void;
 		onTargetAmountKeyDown: (e: KeyboardEvent) => void;
+		onTargetCapAmountInput: (e: Event & { currentTarget: HTMLInputElement }) => void;
+		onTargetCapAmountBlur: () => void;
+		onTargetCapAmountKeyDown: (e: KeyboardEvent) => void;
 		onSaveTarget: () => void;
 		onDeleteTarget: () => void;
 		onOpenEditTargetMode: (status?: InspectorTargetStatus | null) => void;
@@ -159,6 +167,7 @@
 		targetFormDayOfMonth = $bindable(null),
 		targetFormDate = $bindable(''),
 		targetFormBehavior = $bindable('refill'),
+		targetFormCapAmount = $bindable(''),
 		targetFormRepeat = $bindable(true),
 		targetFormCadenceFreq = $bindable(1),
 		targetFormCadenceUnit = $bindable(1),
@@ -178,6 +187,9 @@
 		onTargetAmountInput,
 		onTargetAmountBlur,
 		onTargetAmountKeyDown,
+		onTargetCapAmountInput,
+		onTargetCapAmountBlur,
+		onTargetCapAmountKeyDown,
 		onSaveTarget,
 		onDeleteTarget,
 		onOpenEditTargetMode,
@@ -194,11 +206,72 @@
 	function getTargetFundedValue(s: InspectorTargetStatus) {
 		return s.isTrueBalanceGoal
 			? s.balance
-			: s.isDateBasedNeed
+			: s.isDateBasedNeed || s.isCappedTarget
 				? (s.overallFunded ?? s.balance)
 				: s.assigned;
 	}
+
+	const isCappedBehavior = $derived(
+		(targetFrequency === 'monthly' || targetFrequency === 'weekly') &&
+			targetFormBehavior === 'capped_set_aside'
+	);
+	$effect(() => {
+		if (
+			(targetFrequency === 'yearly' || targetFrequency === 'custom') &&
+			targetFormBehavior === 'capped_set_aside'
+		) {
+			targetFormBehavior = 'set_aside';
+		}
+	});
+	const parsedFormAmount = $derived(parseTargetAmount(targetFormAmount));
+	const parsedFormCapAmount = $derived(parseTargetAmount(targetFormCapAmount));
+	const isCappedFormInvalid = $derived(
+		isCappedBehavior && (parsedFormAmount <= 0 || parsedFormCapAmount <= 0)
+	);
+	const cappedFormHint = $derived.by(() => {
+		if (!isCappedBehavior || parsedFormAmount <= 0 || parsedFormCapAmount <= 0) return '';
+		if (targetFrequency === 'monthly' && parsedFormCapAmount <= parsedFormAmount) {
+			return 'Cap is at or below monthly amount; behaves like Refill up to cap.';
+		}
+		if (targetFrequency === 'weekly' && parsedFormCapAmount < parsedFormAmount) {
+			return 'Cap is below weekly amount; monthly contribution is capped at the balance limit.';
+		}
+		return '';
+	});
 </script>
+
+{#snippet cappedBalanceInput()}
+	<dl>
+		<dt>Up to a balance of</dt>
+		<dd class="user-data">
+			<div class="ynab-new-currency-input mod-left-aligned text-input">
+				<div class="input-wrapper">
+					<span
+						class="currency-symbol mr-1 font-medium text-[var(--ynab-color-text-secondary)] select-none"
+						>{getCurrencyFormat().currency_symbol}</span
+					>
+					<input
+						class="ember-text-field ember-view tabular-nums"
+						title="Balance Cap Amount"
+						aria-label="Up to a balance of"
+						type="text"
+						inputmode="decimal"
+						placeholder="0.00"
+						bind:value={targetFormCapAmount}
+						oninput={onTargetCapAmountInput}
+						onblur={onTargetCapAmountBlur}
+						onkeydown={onTargetCapAmountKeyDown}
+					/>
+				</div>
+			</div>
+			{#if cappedFormHint}
+				<p class="mt-1 text-[10.5px] leading-snug text-[var(--ynab-color-text-secondary)]">
+					{cappedFormHint}
+				</p>
+			{/if}
+		</dd>
+	</dl>
+{/snippet}
 
 <!-- State A: Single Selection -->
 {#if status}
@@ -690,19 +763,26 @@
 																		>
 																			<option value="refill"
 																				>Refill up to {formatCurrencyWithSymbol(
-																					parseTargetAmount(targetFormAmount)
+																					parsedFormAmount
 																				)}/week</option
 																			>
 																			<option value="set_aside"
 																				>Set aside another {formatCurrencyWithSymbol(
-																					parseTargetAmount(targetFormAmount)
+																					parsedFormAmount
 																				)}/week</option
+																			>
+																			<option value="capped_set_aside"
+																				>Set aside {formatCurrencyWithSymbol(parsedFormAmount)}/week
+																				up to a balance</option
 																			>
 																		</select>
 																	</div>
 																</div>
 															</dd>
 														</dl>
+														{#if targetFormBehavior === 'capped_set_aside'}
+															{@render cappedBalanceInput()}
+														{/if}
 													{:else if targetFrequency === 'monthly'}
 														<!-- MONTHLY: DAY OF MONTH -->
 														<dl>
@@ -737,17 +817,21 @@
 																		>
 																			<option value="refill"
 																				>Refill up to {formatCurrencyWithSymbol(
-																					parseTargetAmount(targetFormAmount)
+																					parsedFormAmount
 																				)}</option
 																			>
 																			<option value="set_aside"
 																				>Set aside another {formatCurrencyWithSymbol(
-																					parseTargetAmount(targetFormAmount)
+																					parsedFormAmount
 																				)}</option
+																			>
+																			<option value="capped_set_aside"
+																				>Set aside {formatCurrencyWithSymbol(parsedFormAmount)} up to
+																				a balance</option
 																			>
 																			<option value="balance"
 																				>Have a balance of {formatCurrencyWithSymbol(
-																					parseTargetAmount(targetFormAmount)
+																					parsedFormAmount
 																				)}</option
 																			>
 																		</select>
@@ -755,6 +839,9 @@
 																</div>
 															</dd>
 														</dl>
+														{#if targetFormBehavior === 'capped_set_aside'}
+															{@render cappedBalanceInput()}
+														{/if}
 													{:else if targetFrequency === 'yearly'}
 														<!-- YEARLY: DATE PICKER -->
 														<dl>
@@ -788,17 +875,17 @@
 																		>
 																			<option value="refill"
 																				>Refill up to {formatCurrencyWithSymbol(
-																					parseTargetAmount(targetFormAmount)
+																					parsedFormAmount
 																				)}</option
 																			>
 																			<option value="set_aside"
 																				>Set aside another {formatCurrencyWithSymbol(
-																					parseTargetAmount(targetFormAmount)
+																					parsedFormAmount
 																				)}</option
 																			>
 																			<option value="balance"
 																				>Have a balance of {formatCurrencyWithSymbol(
-																					parseTargetAmount(targetFormAmount)
+																					parsedFormAmount
 																				)}</option
 																			>
 																		</select>
@@ -976,8 +1063,9 @@
 														Cancel
 													</button>
 													<button
-														class="ynab-button primary cursor-pointer"
+														class="ynab-button primary cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
 														type="button"
+														disabled={isCappedFormInvalid}
 														onclick={onSaveTarget}
 													>
 														Save Target
@@ -1154,11 +1242,41 @@
 									>
 										<div class="impact-message-content">
 											{#if status.isMet}
-												You've met your target!
+												{#if status.isCappedTarget}
+													You've reached your <span class="tabular-nums"
+														>{formatCurrencyWithSymbol(
+															status.goal_balance_cap ?? status.goal_target
+														)}</span
+													> balance cap!
+												{:else}
+													You've met your target!
+												{/if}
 											{:else if status.goal_snoozed_at}
 												You've snoozed this target for the month.
 											{:else if status.isOnTrack}
-												You're on track to meet your target!
+												{#if status.isCappedTarget}
+													You're on track! <span class="tabular-nums"
+														>{formatCurrencyWithSymbol(status.overallFunded ?? 0)}</span
+													>
+													of
+													<span class="tabular-nums"
+														>{formatCurrencyWithSymbol(
+															status.goal_balance_cap ?? status.goal_target
+														)}</span
+													> cap.
+												{:else}
+													You're on track to meet your target!
+												{/if}
+											{:else if status.isCappedTarget && status.monthlyNeedsMore > 0.005 && (status.overallNeedsMore ?? 0) <= status.monthlyNeedsMore + 0.005}
+												Assign <span class="tabular-nums"
+													>{formatCurrencyWithSymbol(status.monthlyNeedsMore)}</span
+												>
+												to reach your
+												<span class="tabular-nums"
+													>{formatCurrencyWithSymbol(
+														status.goal_balance_cap ?? status.goal_target
+													)}</span
+												> cap.
 											{:else}
 												You need <span class="tabular-nums"
 													>{formatCurrencyWithSymbol(status.monthlyNeedsMore)}</span
@@ -1168,67 +1286,119 @@
 									</div>
 
 									<div class="target-breakdown">
-										<div class="target-breakdown-item">
-											<div class="target-breakdown-item-label">
-												{#if status.isTrueBalanceGoal}
-													Balance Needed{status.goal_target_month
-														? ` by ${formatMonthHeader(status.goal_target_month)}`
-														: ''}
-												{:else if status.isDateBasedNeed}
-													Amount Needed{status.goal_target_month
-														? ` by ${formatMonthHeader(status.goal_target_month)}`
-														: ''}
-												{:else}
-													Amount to Assign This Month
-												{/if}
+										{#if status.isCappedTarget}
+											<div class="target-breakdown-item">
+												<div class="target-breakdown-item-label">Balance Cap</div>
+												<div class="target-breakdown-item-value">
+													<span class="user-data currency tabular-nums"
+														>{formatCurrencyWithSymbol(
+															status.goal_balance_cap ?? status.goal_target
+														)}</span
+													>
+												</div>
 											</div>
-											<div class="target-breakdown-item-value">
-												<span
-													class="user-data currency tabular-nums {status.isMet ||
-													status.isOnTrack ||
-													status.goal_snoozed_at
-														? 'positive'
-														: 'warning'}"
-													>{formatCurrencyWithSymbol(
-														status.isBalanceGoal ? (status.goal_target ?? 0) : status.required
-													)}</span
-												>
+											<div class="target-breakdown-item">
+												<div class="target-breakdown-item-label">This Month's Target</div>
+												<div class="target-breakdown-item-value">
+													<span
+														class="user-data currency tabular-nums {status.isMet ||
+														status.isOnTrack ||
+														status.goal_snoozed_at
+															? 'positive'
+															: 'warning'}">{formatCurrencyWithSymbol(status.required)}</span
+													>
+												</div>
 											</div>
-										</div>
-										<div class="target-breakdown-item">
-											<div class="target-breakdown-item-label">
-												{#if status.isTrueBalanceGoal}
-													Current Balance
-												{:else if status.isDateBasedNeed}
-													Funded So Far
-												{:else}
-													Assigned So Far
-												{/if}
+											<div class="target-breakdown-item">
+												<div class="target-breakdown-item-label">Funded Toward Cap</div>
+												<div class="target-breakdown-item-value">
+													<span
+														class="user-data currency tabular-nums {getTargetFundedValue(status) > 0
+															? 'positive'
+															: getTargetFundedValue(status) < 0
+																? 'negative'
+																: 'zero'}"
+														>{formatCurrencyWithSymbol(getTargetFundedValue(status))}</span
+													>
+												</div>
 											</div>
-											<div class="target-breakdown-item-value">
-												<span
-													class="user-data currency tabular-nums {getTargetFundedValue(status) > 0
-														? 'positive'
-														: getTargetFundedValue(status) < 0
-															? 'negative'
-															: 'zero'}"
-													>{formatCurrencyWithSymbol(getTargetFundedValue(status))}</span
-												>
+											<hr />
+											<div class="target-breakdown-item font-bold">
+												<div class="target-breakdown-item-label">To Go</div>
+												<div class="target-breakdown-item-value">
+													<span
+														class="user-data currency tabular-nums {status.isMet
+															? 'zero'
+															: status.isOnTrack || status.goal_snoozed_at
+																? ''
+																: 'warning'}"
+														>{formatCurrencyWithSymbol(status.overallNeedsMore ?? 0)}</span
+													>
+												</div>
 											</div>
-										</div>
-										<hr />
-										<div class="target-breakdown-item font-bold">
-											<div class="target-breakdown-item-label">To Go</div>
-											<div class="target-breakdown-item-value">
-												<span
-													class="user-data currency tabular-nums {status.isMet
-														? 'zero'
-														: status.isOnTrack || status.goal_snoozed_at
-															? ''
-															: 'warning'}">{formatCurrencyWithSymbol(status.needsMore)}</span
-												>
+										{:else}
+											<div class="target-breakdown-item">
+												<div class="target-breakdown-item-label">
+													{#if status.isTrueBalanceGoal}
+														Balance Needed{status.goal_target_month
+															? ` by ${formatMonthHeader(status.goal_target_month)}`
+															: ''}
+													{:else if status.isDateBasedNeed}
+														Amount Needed{status.goal_target_month
+															? ` by ${formatMonthHeader(status.goal_target_month)}`
+															: ''}
+													{:else}
+														Amount to Assign This Month
+													{/if}
+												</div>
+												<div class="target-breakdown-item-value">
+													<span
+														class="user-data currency tabular-nums {status.isMet ||
+														status.isOnTrack ||
+														status.goal_snoozed_at
+															? 'positive'
+															: 'warning'}"
+														>{formatCurrencyWithSymbol(
+															status.isBalanceGoal ? (status.goal_target ?? 0) : status.required
+														)}</span
+													>
+												</div>
 											</div>
-										</div>
+											<div class="target-breakdown-item">
+												<div class="target-breakdown-item-label">
+													{#if status.isTrueBalanceGoal}
+														Current Balance
+													{:else if status.isDateBasedNeed}
+														Funded So Far
+													{:else}
+														Assigned So Far
+													{/if}
+												</div>
+												<div class="target-breakdown-item-value">
+													<span
+														class="user-data currency tabular-nums {getTargetFundedValue(status) > 0
+															? 'positive'
+															: getTargetFundedValue(status) < 0
+																? 'negative'
+																: 'zero'}"
+														>{formatCurrencyWithSymbol(getTargetFundedValue(status))}</span
+													>
+												</div>
+											</div>
+											<hr />
+											<div class="target-breakdown-item font-bold">
+												<div class="target-breakdown-item-label">To Go</div>
+												<div class="target-breakdown-item-value">
+													<span
+														class="user-data currency tabular-nums {status.isMet
+															? 'zero'
+															: status.isOnTrack || status.goal_snoozed_at
+																? ''
+																: 'warning'}">{formatCurrencyWithSymbol(status.needsMore)}</span
+													>
+												</div>
+											</div>
+										{/if}
 									</div>
 
 									<button
