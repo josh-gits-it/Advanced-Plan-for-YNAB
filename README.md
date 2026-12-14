@@ -34,6 +34,7 @@
 - **Side-by-Side Multi-Month Planning:** View and edit multiple budget months simultaneously in a unified, high-density spreadsheet layout without constantly switching pages.
 - **Instant `0ms` Rollovers:** Editing an assigned amount in any month immediately recalculates future category balances, overspending clamping, Underfunded totals, and Ready to Assign across all visible months.
 - **Exact Native YNAB Target Math:** Full parity with YNAB's target types (`Set Aside Another`, `Refill Up To`, `Have a Balance of`, Weekly, Monthly, Yearly, and Custom cadences), including ceiling-cent division, snoozed targets, and 1-click Auto-Assign.
+- **Capped Monthly & Weekly Custom Targets (`$X/mo` or `$X/week` up to `$Y`):** Set aside a fixed monthly or weekly amount until a category reaches your chosen balance cap, stored seamlessly in YNAB category notes with full Auto-Assign, snooze, and multi-month rollover support.
 - **Scheduled Transaction Projections:** Optionally include upcoming and recurring scheduled transactions in category Activity columns and future-month target calculations across a configurable projection horizon (1 to 12+ months).
 - **Native YNAB Sync & Undo/Redo:** All edits write directly through YNAB's in-page `EntityManager` change sets, supporting native Undo/Redo and multi-budget switching.
 - **Account Reconciliation & Bulk Reconcile Walkthrough:** Spot accounts with cleared, unreconciled transactions right from YNAB's left sidebar via green/amber status dots, click the **All Accounts** count badge or **Reconcile All** button to pick accounts, and step through YNAB's native Reconcile dialogs sequentially with a guided HUD.
@@ -88,6 +89,10 @@ Each month header can display two RTA perspectives (configurable in Settings):
   - **Spent Last Month**
   - **Average Assigned** / **Average Spent**
   - **Reset Assigned Amounts** / **Reset Available Amounts**
+- **Capped Monthly & Weekly Targets (`$X/mo` or `$X/week` up to `$Y`):**
+  - **Setup:** Open a category in the right-hand Inspector, click **+ Set a Target** (or **Edit Target**), choose **Monthly** or **Weekly**, select **Set aside $X up to a balance** (or **Set aside $X/week up to a balance**), and enter the **Up to a balance of** cap amount (`$Y`).
+  - **Behavior:** Requires `$X` each month (or `$X × weekday occurrences` for weekly) until the category reaches `$Y`, automatically computes partial top-off months and `$0` once capped, and previews the ramp-up and cap across future months in the multi-month grid. Mid-month spending keeps the current month green and resumes `$X` contributions the next month. Integrates with **Auto-Assign** (**Underfunded** & **Reduce Overfunding**) and per-month target **Snooze**.
+  - **YNAB Sync & Mobile Coexistence:** Saved inside YNAB's native category note (`--- YNAB Advanced Plan Settings ---` block, hidden from the Notes editor) while clearing the native YNAB target so mobile does not show false underfunded alerts once capped. If you later create a native YNAB target on desktop or mobile, the native target automatically takes precedence and clears the custom target metadata from the note.
 
 ### Scheduled Transaction Projections
 
@@ -193,6 +198,7 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
    - Single source of truth (`computeUnifiedTargetStatus`) shared across grid cells (`computeCellTargetStatusEngine`), the category inspector (`computeInspectorTargetStatusEngine`), and 1-click Auto-Assign (`calculateAutoAssignEngine`).
    - Implements YNAB's exact **ceiling-cent division** (`Math.ceil(Math.round(amount * 100) / divisor) / 100`) for multi-month (`TBD`, date-based `NEED`, custom `3..14` cadences) and weekly (`cadence === 2`, UTC weekday counting) targets, eliminating penny-rounding underfunding discrepancies.
    - Supports all YNAB goal types (`TB`, `TBD`, `MF`, `NEED`), `goal_needs_whole_amount` ("Set aside another" vs "Refill up to"), `cadence === 0` one-time targets, cycle-start clamping to `goal_creation_month`, snoozed-month exclusions, and simulated scheduled transaction projections.
+   - Supports note-backed `CAPPED_MF` capped monthly and weekly custom targets (`$X/mo` or `$X/week` up to `$Y`), persisted atomically via `syncQueue.updateTargetAndNote` in a single `EntityManager` ChangeSet with automatic native-target-wins note cleanup.
 
 4. **`0ms` Optimistic Budget Sync Pipeline**
    - Single-cell edits, Move Money transfers, and bulk Auto-Assign updates propagate YNAB rollover-clamped (`Math.max(0, prevBalance)`) category balances, overspending totals, optimistic `goal_under_funded` adjustments, and `Ready to Assign` (`available_to_budget` / `to_be_budgeted`) across all months `m >= editedMonth` in `0ms` both in memory (`budgetRepository`) and atomically in IndexedDB (`syncQueue`).
