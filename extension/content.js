@@ -6882,7 +6882,7 @@ var TelemetryService = class {
 	visibilityListenerInstalled = false;
 	constructor() {
 		this.sessionId = generateUUID();
-		this.extVersion = "1.1.1";
+		this.extVersion = "1.2.0";
 	}
 	setEnabled(enabled) {
 		this.enabled = Boolean(enabled);
@@ -22873,7 +22873,7 @@ function SettingsModal($$anchor, $$props) {
 			const events = await telemetryService.exportEvents();
 			const payload = JSON.stringify({
 				exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
-				extVersion: "1.1.1",
+				extVersion: "1.2.0",
 				count: events.length,
 				events
 			}, null, 2);
@@ -23081,7 +23081,7 @@ function SettingsModal($$anchor, $$props) {
 	reset(a_2);
 	reset(div_21);
 	var span_5 = sibling(div_21, 2);
-	span_5.textContent = `v1.1.1`;
+	span_5.textContent = `v1.2.0`;
 	reset(div_20);
 	next(2);
 	reset(div_19);

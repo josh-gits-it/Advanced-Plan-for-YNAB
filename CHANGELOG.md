@@ -6,7 +6,7 @@ The format follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), k
 
 ---
 
-## [1.1.1] - 2026-12-13
+## [1.2.0] - 2026-12-14
 
 ### Added
 - **Capped Monthly & Weekly Custom Targets**: Added note-backed `CAPPED_MF` custom targets (`$X/month` or `$X/week` up to a `$Y` balance cap) with native YNAB target clearing to avoid false mobile underfunded alerts, start-of-month rollover capping (mid-month spending keeps the current month green and resumes the following month), custom-month snoozing, Auto-Assign (`Underfunded` / `Reduce Overfunding`), atomic single-ChangeSet saves/deletes (`syncQueue.updateTargetAndNote`), automatic native-target-wins note cleanup, and proportional progress bar segments (`GoalProgressBar.svelte`, `goalProgressBar.ts`, `CategoryInspectorPanel.svelte`, `targetAndAutoAssignEngine.ts`, `utils.ts`).
