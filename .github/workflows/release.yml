@@ -30,13 +30,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -190,18 +190,15 @@ jobs:
             fi
 
             if [ "$HAS_NOTES" = "true" ]; then
-              cat >> "$NOTES_FILE" <<EOF
-
----
-
-### Chrome / Chromium Installation
-1. Download \`${ZIP_NAME}\` above and extract it to a permanent folder.
-2. Open \`chrome://extensions/\` and enable **Developer mode** (top-right).
-3. Click **Load unpacked** and select the extracted folder (containing \`manifest.json\`).
-4. Open or refresh [app.ynab.com](https://app.ynab.com).
-
-**SHA-256:** \`${SHA256_HASH}\`
-EOF
+              {
+                printf '\n---\n\n'
+                printf '### Chrome / Chromium Installation\n'
+                printf '1. Download `%s` above and extract it to a permanent folder.\n' "$ZIP_NAME"
+                printf '2. Open `chrome://extensions/` and enable **Developer mode** (top-right).\n'
+                printf '3. Click **Load unpacked** and select the extracted folder (containing `manifest.json`).\n'
+                printf '4. Open or refresh [app.ynab.com](https://app.ynab.com).\n\n'
+                printf '**SHA-256:** `%s`\n' "$SHA256_HASH"
+              } >> "$NOTES_FILE"
             fi
 
             LATEST_FLAG="--latest=false"
