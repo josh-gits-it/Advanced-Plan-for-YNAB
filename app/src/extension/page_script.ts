@@ -202,12 +202,26 @@ let capturedBudgetId = extractBudgetVersionFromPage();
 let capturedBudgetVersionId = '';
 let capturedSchemaVersion = 42;
 let capturedActiveUserId = extractActiveUserIdFromDOM();
-let hasCapturedAuthHeaders = false; // true once capturedHeaders['x-session-token'] is populated
+let hasCapturedAuthHeaders = false; // true once valid YNAB API auth headers are populated
 let pendingFetchBudget = false; // FETCH_BUDGET arrived before headers captured
 let inFlightOrSeenNativeBootstrap = false; // true once a native bootstrap request starts
 
+function isSameOriginApiUrl(rawUrl: string): boolean {
+	if (!rawUrl || typeof rawUrl !== 'string') return false;
+	try {
+		const resolved = new URL(rawUrl, window.location.origin);
+		return resolved.origin === window.location.origin && resolved.pathname.startsWith('/api/');
+	} catch {
+		return false;
+	}
+}
+
+function hasValidAuthHeaders(headers: Record<string, string>): boolean {
+	return Boolean(headers['x-session-token'] || headers['authorization']);
+}
+
 function captureAuthHeaders(headers: Record<string, string>, isCatalog: boolean): boolean {
-	if (!headers['x-session-token'] && !headers['authorization']) return false;
+	if (!hasValidAuthHeaders(headers)) return false;
 	const wasCaptured = hasCapturedAuthHeaders;
 	const sessionRotated =
 		(Boolean(headers['x-session-token']) &&
@@ -222,9 +236,12 @@ function captureAuthHeaders(headers: Record<string, string>, isCatalog: boolean)
 			'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
 			accept: 'application/json, text/javascript, */*; q=0.01'
 		};
-		// Castle tokens are often one-time-use per request body signature. Remove it so we don't trigger 401s
-		delete capturedHeaders['x-castle-client-id'];
-		delete capturedHeaders['x-castle-signature'];
+		// Castle tokens are one-time-use per request body signature; strip every x-castle-* header so we don't trigger 401s
+		for (const key of Object.keys(capturedHeaders)) {
+			if (key.startsWith('x-castle-')) {
+				delete capturedHeaders[key];
+			}
+		}
 		delete capturedHeaders['content-length'];
 		hasCapturedAuthHeaders = true;
 
@@ -258,6 +275,7 @@ const OriginalXHR = window.XMLHttpRequest;
 	const xhr = new OriginalXHR();
 	let requestUrl = '';
 	const pendingHeaders: Record<string, string> = {};
+	let isSameOriginApiRequest = false;
 	let isCatalogRequest = false;
 	let requestBody = '';
 	let isBackfillRequest = false;
@@ -268,25 +286,26 @@ const OriginalXHR = window.XMLHttpRequest;
 	const originalOpen = xhr.open.bind(xhr);
 	xhr.open = function (method: string, url: string, ...rest: any[]) {
 		requestUrl = url;
-		isCatalogRequest = url.includes('/api/v1/catalog');
+		isSameOriginApiRequest = isSameOriginApiUrl(url);
+		isCatalogRequest = isSameOriginApiRequest && url.includes('/api/v1/catalog');
 		return (originalOpen as any)(method, url, ...rest);
 	};
 
 	const originalSetRequestHeader = xhr.setRequestHeader.bind(xhr);
 	xhr.setRequestHeader = function (name: string, value: string) {
-		// Capture headers from ANY authenticated YNAB API call
-		// (they all share the same session token, Castle token, etc.)
-		const lower = name.toLowerCase();
-		const isAuthHeader =
-			lower.includes('x-session') ||
-			lower.includes('x-castle') ||
-			lower.includes('x-ynab') ||
-			lower.includes('x-requested') ||
-			lower.startsWith('x-csrf') ||
-			lower === 'authorization';
+		// Capture headers ONLY from same-origin YNAB /api/ calls
+		if (isSameOriginApiRequest) {
+			const lower = name.toLowerCase();
+			const isAuthHeader =
+				lower.includes('x-session') ||
+				lower.includes('x-ynab') ||
+				lower.includes('x-requested') ||
+				lower.startsWith('x-csrf') ||
+				lower === 'authorization';
 
-		if (isAuthHeader) {
-			pendingHeaders[lower] = value;
+			if (isAuthHeader && !lower.startsWith('x-castle-')) {
+				pendingHeaders[lower] = value;
+			}
 		}
 		return originalSetRequestHeader(name, value);
 	};
@@ -389,13 +408,17 @@ const OriginalXHR = window.XMLHttpRequest;
 		}
 
 		// Capture auth headers directly in xhr.send (after setRequestHeader and bootstrap detection)
-		if (pendingHeaders['x-session-token']) {
+		if (isSameOriginApiRequest && hasValidAuthHeaders(pendingHeaders)) {
 			captureAuthHeaders(pendingHeaders, isCatalogRequest);
 		}
 
 		xhr.addEventListener('load', function () {
 			// Defensive header refresh on load if not yet captured
-			if (!hasCapturedAuthHeaders && pendingHeaders['x-session-token']) {
+			if (
+				isSameOriginApiRequest &&
+				!hasCapturedAuthHeaders &&
+				hasValidAuthHeaders(pendingHeaders)
+			) {
 				captureAuthHeaders(pendingHeaders, isCatalogRequest);
 			}
 
@@ -508,7 +531,8 @@ const OriginalFetch = window.fetch;
 		url = input.url;
 	}
 
-	const isCatalog = url.includes('/api/v1/catalog');
+	const isSameOriginApi = isSameOriginApiUrl(url);
+	const isCatalog = isSameOriginApi && url.includes('/api/v1/catalog');
 	let isBudgetData = isCatalog;
 	if (isCatalog) {
 		const bodyStr = init && init.body && typeof init.body === 'string' ? init.body : '';
@@ -541,20 +565,19 @@ const OriginalFetch = window.fetch;
 
 	const isExtensionRequest = getHeader('x-mm-client-request') === 'true';
 
-	// Collect auth headers from fetch requests; capture after parsing body so native bootstrap
-	// detection prevents firing a duplicate manual backfill.
+	// Collect auth headers ONLY from same-origin /api/ fetch requests; capture after parsing body
+	// so native bootstrap detection prevents firing a duplicate manual backfill.
 	const headersToCapture: Record<string, string> = {};
-	if (!isExtensionRequest) {
+	if (!isExtensionRequest && isSameOriginApi) {
 		const processHeader = (name: string, value: string) => {
 			const lower = name.toLowerCase();
 			const isAuth =
 				lower.includes('x-session') ||
-				lower.includes('x-castle') ||
 				lower.includes('x-ynab') ||
 				lower.includes('x-requested') ||
 				lower.startsWith('x-csrf') ||
 				lower === 'authorization';
-			if (isAuth) {
+			if (isAuth && !lower.startsWith('x-castle-')) {
 				headersToCapture[lower] = value;
 			}
 		};
@@ -665,7 +688,7 @@ const OriginalFetch = window.fetch;
 		}
 	}
 
-	if (!isExtensionRequest && headersToCapture['x-session-token']) {
+	if (!isExtensionRequest && isSameOriginApi && hasValidAuthHeaders(headersToCapture)) {
 		captureAuthHeaders(headersToCapture, isCatalog);
 	}
 
@@ -2747,7 +2770,7 @@ function resetBudgetPartitionBridgeState(nextBudgetId: string) {
 }
 
 async function triggerBackfill() {
-	if (!hasCapturedAuthHeaders || !capturedHeaders['x-session-token']) {
+	if (!hasCapturedAuthHeaders || !hasValidAuthHeaders(capturedHeaders)) {
 		pendingBackfill = true;
 		return;
 	}
@@ -2783,7 +2806,7 @@ async function triggerBackfill() {
 
 	const headers = new Headers();
 	for (const [name, value] of Object.entries(capturedHeaders)) {
-		if (name === 'content-length') continue;
+		if (name === 'content-length' || name.startsWith('x-castle-')) continue;
 		try {
 			headers.append(name, value);
 		} catch {}
@@ -4602,7 +4625,9 @@ function handleApplyNativeBatchWrite(payload: any) {
 								matchingSub?.entityId || matchingSub?.__entityId || matchingSub?.id || null;
 						}
 						if (!realCategoryId) {
-							throw new Error(`Failed to resolve created category ID for "${name}"`);
+							throw new Error(
+								`Failed to resolve created category ID (entity=category, tempCategoryId=${rawCategoryId || 'none'})`
+							);
 						}
 						if (rawCategoryId) {
 							createdCategories.push({

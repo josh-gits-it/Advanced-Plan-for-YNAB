@@ -23,6 +23,7 @@ const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const YNAB_URL_RE = /https:\/\/app\.ynab\.com[^\s)"']*/gi;
 const EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
+const QUOTED_USER_STRING_RE = /"[^"\r\n]{1,120}"/g;
 
 const RATE_WINDOW_MS = 10_000;
 const MAX_EVENTS_PER_WINDOW = 35;
@@ -54,11 +55,12 @@ function createId(): string {
 	});
 }
 
-function scrubBridgeText(text: string, maxLen = 300): string {
+export function scrubBridgeText(text: string, maxLen = 300): string {
 	const scrubbed = text
 		.replace(UUID_RE, '<uuid>')
 		.replace(YNAB_URL_RE, '<ynab-url>')
-		.replace(EXT_ORIGIN_RE, 'ext://');
+		.replace(EXT_ORIGIN_RE, 'ext://')
+		.replace(QUOTED_USER_STRING_RE, '"<redacted>"');
 	if (scrubbed.length <= maxLen) return scrubbed;
 	return scrubbed.slice(0, maxLen) + '...';
 }

@@ -1933,4 +1933,50 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			}
 		}
 	});
+
+	it('sanitizes createdCategories and failedItems in APPLY_NATIVE_BATCH_WRITE_SUCCESS before resolving ack callback', async () => {
+		const { sanitizeCreatedCategoriesPayload } = await import('./emberSync.svelte');
+		expect(
+			sanitizeCreatedCategoriesPayload([
+				{ tempCategoryId: 'temp_cat_123', realCategoryId: '11111111-2222-3333-4444-555555555555' },
+				{ tempCategoryId: 'bad/id', realCategoryId: '11111111-2222-3333-4444-555555555555' },
+				{ tempCategoryId: 'temp_cat_456', realCategoryId: 42 },
+				{ tempCategoryId: 'temp_cat_789', realCategoryId: 'valid_real_id' }
+			])
+		).toEqual([
+			{ tempCategoryId: 'temp_cat_123', realCategoryId: '11111111-2222-3333-4444-555555555555' },
+			{ tempCategoryId: 'temp_cat_789', realCategoryId: 'valid_real_id' }
+		]);
+
+		const ackSpy = vi.fn();
+		mgr.onBatchAcknowledged = ackSpy;
+		(mgr as unknown as { initPromise: Promise<void> }).initPromise = Promise.resolve();
+		await (
+			mgr as unknown as { handleExtensionMessage: (d: unknown) => Promise<void> }
+		).handleExtensionMessage({
+			type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
+			payload: {
+				batchId: 'batch-sec-1',
+				budgetId: '11111111-1111-4111-8111-111111111111',
+				deviceKnowledge: 55,
+				createdCategories: [
+					{ tempCategoryId: 'temp_cat_1', realCategoryId: 'cat-real-1' },
+					{ tempCategoryId: '../bad', realCategoryId: 'cat-real-2' }
+				],
+				failedItems: [
+					{ index: 0, error: 'ok' },
+					{ index: -1, error: 'bad index' },
+					{ index: '1', error: 'non-number' }
+				]
+			}
+		});
+
+		expect(ackSpy).toHaveBeenCalledWith(
+			'batch-sec-1',
+			true,
+			undefined,
+			[{ tempCategoryId: 'temp_cat_1', realCategoryId: 'cat-real-1' }],
+			[{ index: 0, error: 'ok' }]
+		);
+	});
 });

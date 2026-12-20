@@ -8,6 +8,7 @@ import {
 	TelemetryService,
 	telemetryService
 } from './telemetry';
+import { scrubBridgeText } from '../../extension/bridge/bridgeLogger';
 
 describe('telemetry privacy & sanitization', () => {
 	it('scrubs UUIDs, YNAB URLs, extension origins, and truncates long text', () => {
@@ -26,6 +27,18 @@ describe('telemetry privacy & sanitization', () => {
 
 		const long = 'x'.repeat(400);
 		expect(scrubTelemetryText(long, 100).length).toBe(103);
+	});
+
+	it('scrubBridgeText redacts double-quoted user strings along with UUIDs and URLs', () => {
+		const raw =
+			'Failed to resolve "Secret Rent Category" at https://app.ynab.com/11111111-2222-3333-4444-555555555555/budget for 11111111-2222-3333-4444-555555555555';
+		const scrubbed = scrubBridgeText(raw);
+		expect(scrubbed).not.toContain('Secret Rent Category');
+		expect(scrubbed).not.toContain('11111111');
+		expect(scrubbed).not.toContain('https://app.ynab.com');
+		expect(scrubbed).toContain('"<redacted>"');
+		expect(scrubbed).toContain('<ynab-url>');
+		expect(scrubbed).toContain('<uuid>');
 	});
 
 	it('sanitizes metadata to flat primitives, drops nested objects, and caps at 12 keys', () => {

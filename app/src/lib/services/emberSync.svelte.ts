@@ -29,9 +29,30 @@ const RECENT_EDIT_TTL_MS = 6000;
 const EMPTY_READONLY_SET: ReadonlySet<string> = new Set();
 const EMPTY_READONLY_NUMBER_MAP: ReadonlyMap<string, number> = new Map();
 export const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const SAFE_ENTITY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/i;
 
 function isValidBudgetUuid(val: unknown): val is string {
 	return typeof val === 'string' && STRICT_UUID_RE.test(val.trim());
+}
+
+export function sanitizeCreatedCategoriesPayload(
+	raw: unknown
+): Array<{ tempCategoryId: string; realCategoryId: string }> | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const valid: Array<{ tempCategoryId: string; realCategoryId: string }> = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== 'object') continue;
+		const { tempCategoryId, realCategoryId } = entry as Record<string, unknown>;
+		if (typeof tempCategoryId !== 'string' || typeof realCategoryId !== 'string') continue;
+		const trimmedTemp = tempCategoryId.trim();
+		const trimmedReal = realCategoryId.trim();
+		if (!SAFE_ENTITY_ID_RE.test(trimmedTemp) || !SAFE_ENTITY_ID_RE.test(trimmedReal)) {
+			log.warn('ember_sync.invalid_created_category_id_dropped');
+			continue;
+		}
+		valid.push({ tempCategoryId: trimmedTemp, realCategoryId: trimmedReal });
+	}
+	return valid;
 }
 const SYSTEM_MASTER_CATEGORY_INTERNAL_NAMES = new Set([
 	'MasterCategory/__Internal__',
@@ -1273,8 +1294,26 @@ export class EmberSyncManager {
 						this.maxDeviceKnowledgeByBudget.set(targetAckBudgetId, deviceKnowledge);
 					}
 				}
-				if (batchId && this.onBatchAcknowledged) {
-					this.onBatchAcknowledged(batchId, true, undefined, createdCategories, failedItems);
+				const safeCreatedCategories = sanitizeCreatedCategoriesPayload(createdCategories);
+				const safeFailedItems = Array.isArray(failedItems)
+					? failedItems.filter(
+							(item): item is { index: number; error: string } =>
+								Boolean(item) &&
+								typeof item === 'object' &&
+								typeof item.index === 'number' &&
+								Number.isInteger(item.index) &&
+								item.index >= 0 &&
+								typeof item.error === 'string'
+						)
+					: undefined;
+				if (typeof batchId === 'string' && batchId.trim() && this.onBatchAcknowledged) {
+					this.onBatchAcknowledged(
+						batchId.trim(),
+						true,
+						undefined,
+						safeCreatedCategories,
+						safeFailedItems
+					);
 				}
 			} else if (type === 'APPLY_NATIVE_BATCH_WRITE_ERROR') {
 				const { batchId, error: batchError, retryable } = payload || {};
