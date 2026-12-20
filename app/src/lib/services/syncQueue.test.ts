@@ -916,4 +916,40 @@ describe('syncManager Fresh Start scoping, snooze rollover seeding, and startup 
 		expect(collapsedCat0?.budgeted).toBe(25);
 		expect(collapsedCat0?.movement_amount).toBe(35);
 	});
+
+	it('does not resurrect deleted sync_queue items or re-arm recent edits when undo bumps queueEpoch mid-flight', async () => {
+		const { emberSync } = await import('./emberSync.svelte');
+		mockState.activeBudgetId = 'budget-a';
+		mockState.syncQueue = [
+			{
+				id: 501,
+				budget_id: 'budget-a',
+				category_id: 'cat-undo-race',
+				month: '2026-12-01',
+				operation_type: 'budget',
+				budgeted: 300,
+				movement_amount: 100,
+				status: 'pending',
+				timestamp: 1000
+			}
+		];
+		mockState.recentEditCalls = [];
+
+		vi.mocked(emberSync.applyNativeBatchWrite).mockImplementationOnce(async (payload) => {
+			const typed = payload as { batchId: string };
+			// Simulate native UNDO_REDO_EXECUTED clearing db.sync_queue and bumping queueEpoch while batch is in flight
+			mockState.syncQueue = [];
+			syncManager.bumpQueueEpoch('budget-a');
+			// In-flight batch subsequently fails (previously this resurrected item 501 back into db.sync_queue!)
+			syncManager.acknowledgeBatch(typed.batchId, false, 'Simulated post-undo failure');
+		});
+
+		syncManager._isOnline = true;
+		syncManager.startSyncWorker();
+		await new Promise((r) => setTimeout(r, 30));
+		syncManager.isOnline = false;
+
+		expect(mockState.syncQueue).toHaveLength(0);
+		expect(mockState.recentEditCalls).toHaveLength(0);
+	});
 });

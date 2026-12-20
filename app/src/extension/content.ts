@@ -29,10 +29,36 @@ let originalUrlPath = '';
 let savedNativeDocumentTitle = '';
 const startedWithExtensionRuntime = typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
 let notifiedContextInvalidated = false;
+let navPollInterval: ReturnType<typeof setInterval> | null = null;
+let navListenersAttached = false;
+
+const handleVisibilityChange = () => {
+	if (!document.hidden) {
+		invoke();
+	}
+};
+
+function cleanupExtensionLifecycle() {
+	if (navPollInterval !== null) {
+		clearInterval(navPollInterval);
+		navPollInterval = null;
+	}
+	if (navListenersAttached) {
+		navListenersAttached = false;
+		window.removeEventListener('popstate', invoke);
+		window.removeEventListener('hashchange', invoke);
+		document.removeEventListener('visibilitychange', handleVisibilityChange);
+	}
+	if (bridgeListenerAttached) {
+		bridgeListenerAttached = false;
+		window.removeEventListener('message', handleBridgeWindowMessage);
+	}
+}
 
 function checkExtensionContextInvalidated(): boolean {
 	const hasRuntime = typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
 	if (startedWithExtensionRuntime && !hasRuntime) {
+		cleanupExtensionLifecycle();
 		if (!notifiedContextInvalidated) {
 			notifiedContextInvalidated = true;
 			window.dispatchEvent(new CustomEvent('ynab-ext-context-invalidated'));
@@ -504,7 +530,9 @@ function deactivateMultiMonth(shouldTransitionToBudget = false, isTransitioningT
 let lastSyncedReconcileRoute = '';
 
 function invoke() {
-	checkExtensionContextInvalidated();
+	if (checkExtensionContextInvalidated()) {
+		return;
+	}
 	injectNavLink();
 	injectContentContainer();
 	const currentRouteKey = `${window.location.pathname}${window.location.hash}`;
@@ -640,18 +668,19 @@ function initExtension(): boolean {
 		injectExtensionCSS();
 		invoke();
 		// Keep polling every 500ms to handle SPA route changes that re-render the nav (skip while tab is hidden)
-		setInterval(() => {
-			if (document.hidden) return;
-			invoke();
-		}, 500);
-
-		window.addEventListener('popstate', invoke);
-		window.addEventListener('hashchange', invoke);
-		document.addEventListener('visibilitychange', () => {
-			if (!document.hidden) {
+		if (navPollInterval === null) {
+			navPollInterval = setInterval(() => {
+				if (document.hidden) return;
 				invoke();
-			}
-		});
+			}, 500);
+		}
+
+		if (!navListenersAttached) {
+			navListenersAttached = true;
+			window.addEventListener('popstate', invoke);
+			window.addEventListener('hashchange', invoke);
+			document.addEventListener('visibilitychange', handleVisibilityChange);
+		}
 		return true;
 	}
 	return false;

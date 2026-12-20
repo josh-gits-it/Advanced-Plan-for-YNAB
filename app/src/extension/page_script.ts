@@ -2385,6 +2385,7 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 		clearTimeout(socReconcileTimer);
 		socReconcileTimer = null;
 	}
+	tryHookUndoRedo();
 	try {
 		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
 		if (reason === 'periodic_watchdog') {
@@ -3177,6 +3178,7 @@ function buildScopedEmberAckPayload(
 		hasTargetOrCategoryChange: boolean;
 		hasScheduledChange?: boolean;
 		hasNoteChange?: boolean;
+		includeDeletedRtaReadback?: boolean;
 		source: string;
 		activeBudgetVersionId?: string;
 	}
@@ -3191,6 +3193,7 @@ function buildScopedEmberAckPayload(
 		hasTargetOrCategoryChange,
 		hasScheduledChange = false,
 		hasNoteChange = false,
+		includeDeletedRtaReadback = false,
 		source,
 		activeBudgetVersionId = ''
 	} = opts;
@@ -3251,7 +3254,8 @@ function buildScopedEmberAckPayload(
 
 	const isImmediateLocalAck = source === 'native_write_ack';
 	const isUndoRedoSource = source === 'undo' || source === 'redo';
-	const omitUnrecalculatedCalcs = isImmediateLocalAck || isUndoRedoSource;
+	const omitUnrecalculatedCalcs =
+		(isImmediateLocalAck && !includeDeletedRtaReadback) || isUndoRedoSource;
 
 	const includeMonthEntities = hasTargetOrCategoryChange || hasBudgetOrMonthChange;
 	const ackMcbs = includeMonthEntities
@@ -4235,6 +4239,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 		let hasTargetOrCategoryChange = false;
 		let hasNoteChange = false;
 		let hasBudgetOrMonthChange = false;
+		let hasCategoryDelete = false;
 		let earliestTouchedMonth: string | null = null;
 		const recordTouchedMonth = (monthPrefix: string) => {
 			if (!monthPrefix) return;
@@ -4427,6 +4432,11 @@ function handleApplyNativeBatchWrite(payload: any) {
 							typeof rawCurrentBudgeted === 'number' && Number.isFinite(rawCurrentBudgeted)
 								? rawCurrentBudgeted
 								: 0;
+						// Record pre-write budgeted value before Ember mutates target so autoTombstoneMoneyMovements
+						// never computes a zero delta on previously unloaded historical MCBs.
+						if (!previousBudgetedValues.has(mcbId)) {
+							previousBudgetedValues.set(mcbId, currentBudgetedMilliunits);
+						}
 						const targetBudgetedMilliunits =
 							targetBudgeted !== undefined
 								? Math.round(targetBudgeted * 1000)
@@ -4678,7 +4688,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 						}
 
 						touchedCategoryIds.add(categoryId);
-						hasNoteChange = true;
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === 'snooze') {
 						if (!isIsoMonthStr(month)) {
@@ -4817,6 +4827,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							bridgeLog.debug('category_renamed');
 						}
 						touchedCategoryIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === 'hide_category') {
 						const cat = em.getSubCategoryById?.(categoryId);
@@ -4834,6 +4845,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							cat.is_hidden = true;
 						}
 						touchedCategoryIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug('category_hidden');
 					} else if (type === 'unhide_category') {
@@ -4852,6 +4864,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							cat.is_hidden = false;
 						}
 						touchedCategoryIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug('category_unhidden');
 					} else if (type === 'delete_category') {
@@ -4873,7 +4886,10 @@ function handleApplyNativeBatchWrite(payload: any) {
 								cat.is_tombstone = true;
 								cat.isTombstone = true;
 							}
+							touchedCategoryIds.add(categoryId);
+							hasTargetOrCategoryChange = true;
 							hasBudgetOrMonthChange = true;
+							hasCategoryDelete = true;
 							appliedCount++;
 							bridgeLog.debug('category_deleted');
 						} else {
@@ -4898,6 +4914,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							bridgeLog.debug('group_renamed');
 						}
 						touchedGroupIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === 'hide_master_category') {
 						const group =
@@ -4916,6 +4933,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							group.is_hidden = true;
 						}
 						touchedGroupIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug('group_hidden');
 					} else if (type === 'unhide_master_category') {
@@ -4935,6 +4953,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							group.is_hidden = false;
 						}
 						touchedGroupIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug('group_unhidden');
 					} else if (type === 'delete_master_category') {
@@ -4957,7 +4976,10 @@ function handleApplyNativeBatchWrite(payload: any) {
 								group.is_tombstone = true;
 								group.isTombstone = true;
 							}
+							touchedGroupIds.add(categoryId);
+							hasTargetOrCategoryChange = true;
 							hasBudgetOrMonthChange = true;
+							hasCategoryDelete = true;
 							appliedCount++;
 							bridgeLog.debug('group_deleted');
 						} else {
@@ -5023,7 +5045,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 		// an unnecessary Dexie rw transaction + delta patch; server XHR reconciles authoritatively.
 		let ackBuildMs = 0;
 		let ackMcbsCount = 0;
-		if (hasTargetOrCategoryChange || hasNoteChange) {
+		if (hasTargetOrCategoryChange || hasNoteChange || hasCategoryDelete) {
 			const ackBuildStart = performance.now();
 			try {
 				const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
@@ -5033,6 +5055,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 					hasBudgetOrMonthChange,
 					hasTargetOrCategoryChange,
 					hasNoteChange,
+					includeDeletedRtaReadback: hasCategoryDelete,
 					source: 'native_write_ack',
 					activeBudgetVersionId
 				});
@@ -5424,8 +5447,11 @@ window.addEventListener('message', (event) => {
 		tryHookUndoRedo();
 		markNativeUndoStart();
 		try {
-			if (document.activeElement && typeof (document.activeElement as any).blur === 'function') {
-				(document.activeElement as any).blur();
+			if (
+				document.activeElement instanceof HTMLElement ||
+				document.activeElement instanceof SVGElement
+			) {
+				document.activeElement.blur();
 			}
 			const owner = getEmberOwner();
 			const em = owner?.lookup('service:budget')?.budgetViewModel?.getEntityManager();
@@ -5452,8 +5478,11 @@ window.addEventListener('message', (event) => {
 		tryHookUndoRedo();
 		clearNativeUndoState();
 		try {
-			if (document.activeElement && typeof (document.activeElement as any).blur === 'function') {
-				(document.activeElement as any).blur();
+			if (
+				document.activeElement instanceof HTMLElement ||
+				document.activeElement instanceof SVGElement
+			) {
+				document.activeElement.blur();
 			}
 			const owner = getEmberOwner();
 			const em = owner?.lookup('service:budget')?.budgetViewModel?.getEntityManager();
@@ -5542,10 +5571,13 @@ bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
 // Expose devtools router diagnostics in development builds only
 registerDevtoolsDiagnostics();
 
-// Periodic watchdog to reconcile SOC if page opened after native YNAB already booted
-[3000, 6000, 10000].forEach((delay) => {
+// Attach Undo/Redo manager hook as soon as Ember boots (even before Advanced Plan view is opened)
+[1000, 3000, 6000, 10000].forEach((delay) => {
 	const t = setTimeout(() => {
-		triggerSocReconciliation('periodic_watchdog');
+		tryHookUndoRedo();
+		if (delay >= 3000) {
+			triggerSocReconciliation('periodic_watchdog');
+		}
 	}, delay);
 	watchdogTimers.push(t);
 });

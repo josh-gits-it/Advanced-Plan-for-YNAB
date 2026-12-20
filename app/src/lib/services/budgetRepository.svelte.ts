@@ -765,6 +765,27 @@ class BudgetRepository {
 	private _pendingRefreshAgain = false;
 	private _pendingRefreshScopes: DbMutationScopes = { full: true };
 
+	private readonly handleDbMutated = (e: Event) => {
+		log.debug('repository.db_mutated_event');
+		this._dbVersion++;
+		const detail = (
+			e as CustomEvent<{
+				scopes?: DbMutationScopes;
+				immediate?: boolean;
+				delta?: DbMutationDelta;
+			}>
+		).detail;
+		if (detail?.delta && this.applyCommittedDelta(detail.delta)) {
+			return;
+		}
+		if (detail?.scopes) {
+			this.mergeRefreshScopes(detail.scopes);
+		} else {
+			this._pendingRefreshScopes.full = true;
+		}
+		this.scheduleRefresh(detail?.immediate ? 10 : 60);
+	};
+
 	constructor() {
 		log.debug('repository.constructor');
 		if (browser) {
@@ -775,26 +796,7 @@ class BudgetRepository {
 
 			// Listen for explicit DB mutation events from emberSync.
 			// Try zero-IDB incremental patching first for clean small deltas before falling back to refreshAllFromDB.
-			window.addEventListener('ynab-db-mutated', (e: Event) => {
-				log.debug('repository.db_mutated_event');
-				this._dbVersion++;
-				const detail = (
-					e as CustomEvent<{
-						scopes?: DbMutationScopes;
-						immediate?: boolean;
-						delta?: DbMutationDelta;
-					}>
-				).detail;
-				if (detail?.delta && this.applyCommittedDelta(detail.delta)) {
-					return;
-				}
-				if (detail?.scopes) {
-					this.mergeRefreshScopes(detail.scopes);
-				} else {
-					this._pendingRefreshScopes.full = true;
-				}
-				this.scheduleRefresh(detail?.immediate ? 10 : 60);
-			});
+			window.addEventListener('ynab-db-mutated', this.handleDbMutated);
 		}
 	}
 
@@ -1906,9 +1908,20 @@ class BudgetRepository {
 				typeof emberSync.getInternalSystemCategoryIds === 'function'
 					? emberSync.getInternalSystemCategoryIds(activeBudgetId)
 					: undefined;
+			const tombstonedCatIds =
+				typeof emberSync.getTombstonedCategoryIds === 'function'
+					? emberSync.getTombstonedCategoryIds(activeBudgetId)
+					: undefined;
+			const deletedCatIds = new Set<string>();
+			for (const c of cats) {
+				if (c.deleted) deletedCatIds.add(c.category_id);
+			}
 			const presentBudgetKeys = new Set<string>();
 
 			for (const b of allBudgets) {
+				if (deletedCatIds.has(b.category_id) || tombstonedCatIds?.has(b.category_id)) {
+					continue;
+				}
 				presentBudgetKeys.add(`${b.category_id}_${b.month}`);
 				if (!internalCatIds?.has(b.category_id)) {
 					budgetedTotals[b.month] = roundToCent((budgetedTotals[b.month] || 0) + b.budgeted);
@@ -2878,6 +2891,77 @@ class BudgetRepository {
 		}
 	}
 
+	private purgeDeletedCategoryBudgets(catIdSet: Set<string>) {
+		if (catIdSet.size === 0) return;
+
+		const activeBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || '';
+		if (typeof emberSync.markCategoryTombstoned === 'function') {
+			for (const catId of catIdSet) {
+				emberSync.markCategoryTombstoned(catId, activeBudgetId || undefined);
+			}
+		}
+
+		const nextBudgets: MonthlyBudget[] = [];
+		const nextBudgetedTotals = { ...this._monthlyBudgetedTotals };
+		const nextOverspendingTotals = { ...this._monthlyOverspendingTotals };
+		let removedAny = false;
+
+		for (const b of this._monthlyBudgets) {
+			if (catIdSet.has(b.category_id)) {
+				removedAny = true;
+				this._budgetsByKey.delete(`${b.category_id}_${b.month}`);
+				if (Math.abs(b.budgeted) > 0.0001) {
+					nextBudgetedTotals[b.month] = roundToCent(
+						(nextBudgetedTotals[b.month] || 0) - b.budgeted
+					);
+				}
+				if (b.balance < -0.005) {
+					nextOverspendingTotals[b.month] = Math.max(
+						0,
+						roundToCent((nextOverspendingTotals[b.month] || 0) - Math.abs(b.balance))
+					);
+				}
+			} else {
+				nextBudgets.push(b);
+			}
+		}
+
+		if (removedAny) {
+			this._monthlyBudgets = nextBudgets;
+			this.rebuildBudgetIndex(nextBudgets);
+			this._monthlyBudgetedTotals = nextBudgetedTotals;
+			this._monthlyOverspendingTotals = nextOverspendingTotals;
+		}
+
+		if (this._historicalBudgetsCache.length > 0) {
+			const nextHist: MonthlyBudget[] = [];
+			const nextHistBudgeted = { ...this._historicalBudgetedTotals };
+			const nextHistOver = { ...this._historicalOverspendingTotals };
+			let histRemoved = false;
+			for (const b of this._historicalBudgetsCache) {
+				if (catIdSet.has(b.category_id)) {
+					histRemoved = true;
+					if (Math.abs(b.budgeted) > 0.0001) {
+						nextHistBudgeted[b.month] = roundToCent((nextHistBudgeted[b.month] || 0) - b.budgeted);
+					}
+					if (b.balance < -0.005) {
+						nextHistOver[b.month] = Math.max(
+							0,
+							roundToCent((nextHistOver[b.month] || 0) - Math.abs(b.balance))
+						);
+					}
+				} else {
+					nextHist.push(b);
+				}
+			}
+			if (histRemoved) {
+				this._historicalBudgetsCache = nextHist;
+				this._historicalBudgetedTotals = nextHistBudgeted;
+				this._historicalOverspendingTotals = nextHistOver;
+			}
+		}
+	}
+
 	optimisticDeleteCategory(categoryId: string) {
 		const catIdx = this._categories.findIndex((c) => c.category_id === categoryId);
 		if (catIdx !== -1) {
@@ -2888,6 +2972,7 @@ class BudgetRepository {
 			};
 			this._categories = nextCategories;
 		}
+		this.purgeDeletedCategoryBudgets(new Set([categoryId]));
 	}
 
 	optimisticDeleteCategoryGroup(groupId: string) {
@@ -2901,20 +2986,25 @@ class BudgetRepository {
 			this._groups = nextGroups;
 		}
 		let nextCategories: Category[] | null = null;
+		const deletedChildCatIds = new Set<string>();
 		for (let i = 0; i < this._categories.length; i++) {
-			if (this._categories[i].group_id === groupId && !this._categories[i].deleted) {
-				if (!nextCategories) {
-					nextCategories = this._categories.slice();
+			if (this._categories[i].group_id === groupId) {
+				deletedChildCatIds.add(this._categories[i].category_id);
+				if (!this._categories[i].deleted) {
+					if (!nextCategories) {
+						nextCategories = this._categories.slice();
+					}
+					nextCategories[i] = {
+						...nextCategories[i],
+						deleted: true
+					};
 				}
-				nextCategories[i] = {
-					...nextCategories[i],
-					deleted: true
-				};
 			}
 		}
 		if (nextCategories) {
 			this._categories = nextCategories;
 		}
+		this.purgeDeletedCategoryBudgets(deletedChildCatIds);
 	}
 
 	// Async checker method to check local db population
@@ -3132,6 +3222,9 @@ class BudgetRepository {
 
 	// Disposal hook
 	destroy() {
+		if (browser && typeof window !== 'undefined') {
+			window.removeEventListener('ynab-db-mutated', this.handleDbMutated);
+		}
 		if (this._refreshTimeout) {
 			clearTimeout(this._refreshTimeout);
 			this._refreshTimeout = null;

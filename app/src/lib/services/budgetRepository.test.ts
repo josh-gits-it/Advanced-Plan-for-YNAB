@@ -86,6 +86,7 @@ const mockEmberSync = {
 	getExcludedSystemCategoryIds: vi.fn(() => mockRepoTables.excludedIds),
 	hasExcludedSystemCategoryIds: vi.fn(() => mockRepoTables.hasExcludedIds),
 	getSplitCategoryId: vi.fn<() => string | null>(() => null),
+	markCategoryTombstoned: vi.fn(),
 	accountMeta: {} as Record<string, { onBudget: boolean }>
 };
 
@@ -1409,5 +1410,72 @@ describe('budgetRepository.applyCommittedDelta and refreshAllFromDB invariants',
 		expect(queriedIds).toEqual(['tx-split-null', 'tx-split-uuid']);
 		expect(queriedIds).not.toContain('tx-regular-categorized');
 		mockEmberSync.getSplitCategoryId.mockReturnValue(null);
+	});
+
+	it('optimisticDeleteCategory purges monthly_budgets totals and marks category tombstoned', () => {
+		mockEmberSync.markCategoryTombstoned.mockClear();
+		budgetRepository.clearInMemoryState();
+		budgetRepository._categories = [
+			{
+				category_id: 'cat-keep',
+				budget_id: 'budget-A',
+				group_id: 'g-1',
+				name: 'Keep',
+				hidden: false,
+				deleted: false
+			},
+			{
+				category_id: 'cat-del',
+				budget_id: 'budget-A',
+				group_id: 'g-1',
+				name: 'Delete Me',
+				hidden: false,
+				deleted: false
+			}
+		];
+		const rows: MonthlyBudget[] = [
+			{
+				category_id: 'cat-keep',
+				budget_id: 'budget-A',
+				month: '2026-12-01',
+				budgeted: 100,
+				activity: 0,
+				balance: 100
+			},
+			{
+				category_id: 'cat-del',
+				budget_id: 'budget-A',
+				month: '2026-12-01',
+				budgeted: 50,
+				activity: -80,
+				balance: -30
+			}
+		];
+		budgetRepository._monthlyBudgets = rows;
+		const internalBudgetsByKey = (
+			budgetRepository as unknown as { _budgetsByKey: Map<string, MonthlyBudget> }
+		)._budgetsByKey;
+		for (const r of rows) {
+			internalBudgetsByKey.set(`${r.category_id}_${r.month}`, r);
+		}
+		(
+			budgetRepository as unknown as {
+				_monthlyBudgetedTotals: Record<string, number>;
+				_monthlyOverspendingTotals: Record<string, number>;
+			}
+		)._monthlyBudgetedTotals = { '2026-12-01': 150 };
+		(
+			budgetRepository as unknown as {
+				_monthlyBudgetedTotals: Record<string, number>;
+				_monthlyOverspendingTotals: Record<string, number>;
+			}
+		)._monthlyOverspendingTotals = { '2026-12-01': 30 };
+
+		budgetRepository.optimisticDeleteCategory('cat-del');
+
+		expect(mockEmberSync.markCategoryTombstoned).toHaveBeenCalledWith('cat-del', 'budget-A');
+		expect(budgetRepository.monthlyBudgetsByKey.has('cat-del_2026-12-01')).toBe(false);
+		expect(budgetRepository.monthlyBudgetedTotals['2026-12-01']).toBe(100);
+		expect(budgetRepository.monthlyOverspendingTotals['2026-12-01']).toBe(0);
 	});
 });

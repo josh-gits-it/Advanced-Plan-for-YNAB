@@ -55,6 +55,19 @@ class SyncManager {
 	private static readonly MAX_AUTO_RETRIES = 3;
 	private static readonly MAX_SOFT_BOOT_RETRIES = 6;
 	private failedRetryCounts = new Map<number, number>();
+	private queueEpochByBudget = new Map<string, number>();
+
+	public getQueueEpoch(budgetId?: string): number {
+		const key = budgetId || emberSync.activeBudgetId || '__global__';
+		return this.queueEpochByBudget.get(key) ?? 0;
+	}
+
+	public bumpQueueEpoch(budgetId?: string): number {
+		const key = budgetId || emberSync.activeBudgetId || '__global__';
+		const next = (this.queueEpochByBudget.get(key) ?? 0) + 1;
+		this.queueEpochByBudget.set(key, next);
+		return next;
+	}
 	private softBootRetries = 0;
 	private deferredWorkerTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -147,6 +160,10 @@ class SyncManager {
 
 			emberSync.onQueueChanged = () => {
 				void this.updateQueueLength();
+			};
+
+			emberSync.onQueueClearedByUndo = (budgetId: string) => {
+				this.bumpQueueEpoch(budgetId);
 			};
 
 			// Automatically tag newly created queue items with the active budget ID
@@ -1949,6 +1966,46 @@ class SyncManager {
 					);
 				}
 
+				// Snapshot queue epoch BEFORE dispatching so an in-flight batch superseded by
+				// native Undo/Redo cannot resurrect deleted queue items or re-arm recent-edit shields.
+				const batchBudgetKey = currentBudgetId || emberSync.activeBudgetId || '__global__';
+				const batchEpoch = this.getQueueEpoch(batchBudgetKey);
+				const isSupersededByUndo = () => this.getQueueEpoch(batchBudgetKey) !== batchEpoch;
+
+				const putExistingQueueItemsOnly = async (itemsToUpdate: SyncQueueItem[]) => {
+					const existingIds = new Set<number>();
+					const candidateIds = itemsToUpdate
+						.map((i) => i.id)
+						.filter((id): id is number => id !== undefined);
+					if (candidateIds.length > 0) {
+						if (typeof db.sync_queue.bulkGet === 'function') {
+							const rows = await db.sync_queue.bulkGet(candidateIds);
+							for (const row of rows) {
+								if (row && row.id !== undefined) existingIds.add(row.id);
+							}
+						} else if (typeof db.sync_queue.get === 'function') {
+							for (const id of candidateIds) {
+								const row = await db.sync_queue.get(id);
+								if (row && row.id !== undefined) existingIds.add(row.id);
+							}
+						} else {
+							const rows =
+								currentBudgetId && typeof db.sync_queue.where === 'function'
+									? await db.sync_queue.where('budget_id').equals(currentBudgetId).toArray()
+									: await db.sync_queue.toArray();
+							for (const row of rows) {
+								if (row && row.id !== undefined) existingIds.add(row.id);
+							}
+						}
+					}
+					for (const item of itemsToUpdate) {
+						if (item.id !== undefined && !existingIds.has(item.id)) {
+							continue;
+						}
+						await db.sync_queue.put(item);
+					}
+				};
+
 				// Update item statuses to syncing
 				await db.transaction('rw', [db.sync_queue], async () => {
 					for (const item of pendingItems) {
@@ -2138,6 +2195,16 @@ class SyncManager {
 						break;
 					}
 
+					if (isSupersededByUndo()) {
+						this.addLog(
+							'In-flight sync batch superseded by native undo/redo; skipping queue update and shield.',
+							'info'
+						);
+						await this.updateQueueLength();
+						this._status = 'idle';
+						continue;
+					}
+
 					if (result.success) {
 						this.softBootRetries = 0;
 						const failedByIndex = new Map<number, string>(
@@ -2281,12 +2348,14 @@ class SyncManager {
 								}
 							}
 
-							if (failedBatchItems.length > 0) {
+							if (failedBatchItems.length > 0 && !isSupersededByUndo()) {
+								const failedItemsToPut: SyncQueueItem[] = [];
 								for (const { item, error } of failedBatchItems) {
 									item.status = 'failed';
 									item.errorMessage = error;
-									await db.sync_queue.put(item);
+									failedItemsToPut.push(item);
 								}
+								await putExistingQueueItemsOnly(failedItemsToPut);
 							}
 
 							const activeIdInTx = emberSync.activeBudgetId;
@@ -2359,11 +2428,12 @@ class SyncManager {
 						if (isSoftBootRetry && this.softBootRetries < SyncManager.MAX_SOFT_BOOT_RETRIES) {
 							this.softBootRetries++;
 							await db.transaction('rw', [db.sync_queue], async () => {
+								if (isSupersededByUndo()) return;
 								for (const item of pendingItems) {
 									item.status = 'pending';
 									item.errorMessage = undefined;
-									await db.sync_queue.put(item);
 								}
+								await putExistingQueueItemsOnly(pendingItems);
 							});
 							log.debug('sync.soft_boot_retry', {
 								attempt: this.softBootRetries,
@@ -2375,11 +2445,12 @@ class SyncManager {
 						}
 
 						await db.transaction('rw', [db.sync_queue], async () => {
+							if (isSupersededByUndo()) return;
 							for (const item of pendingItems) {
 								item.status = 'failed';
 								item.errorMessage = result.error;
-								await db.sync_queue.put(item);
 							}
+							await putExistingQueueItemsOnly(pendingItems);
 						});
 						const exhausted = this.recordRetryFailure(pendingItems);
 						log.metric('sync.batch_result', batchDurationMs, {
@@ -2407,12 +2478,22 @@ class SyncManager {
 				} catch (err: unknown) {
 					const errMsg = err instanceof Error ? err.message : String(err);
 					this.inFlightBatchResolvers.delete(batchId);
+					if (isSupersededByUndo()) {
+						this.addLog(
+							'In-flight sync batch exception ignored after native undo/redo cleared queue.',
+							'info'
+						);
+						await this.updateQueueLength();
+						this._status = 'idle';
+						continue;
+					}
 					await db.transaction('rw', [db.sync_queue], async () => {
+						if (isSupersededByUndo()) return;
 						for (const item of pendingItems) {
 							item.status = 'failed';
 							item.errorMessage = errMsg;
-							await db.sync_queue.put(item);
 						}
+						await putExistingQueueItemsOnly(pendingItems);
 					});
 					const exhausted = this.recordRetryFailure(pendingItems);
 					log.metric('sync.batch_result', Math.round(performance.now() - batchStart), {
