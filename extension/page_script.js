@@ -3,6 +3,7 @@ var NAMESPACE$1 = "YNAB_EXT_DELTA_SYNC";
 var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 var YNAB_URL_RE = /https:\/\/app\.ynab\.com[^\s)"']*/gi;
 var EXT_ORIGIN_RE = /chrome-extension:\/\/[a-z]{32}\//gi;
+var QUOTED_USER_STRING_RE = /"[^"\r\n]{1,120}"/g;
 var RATE_WINDOW_MS = 1e4;
 var MAX_EVENTS_PER_WINDOW = 35;
 var MAX_META_KEYS = 12;
@@ -23,7 +24,7 @@ function createId() {
 	});
 }
 function scrubBridgeText(text, maxLen = 300) {
-	const scrubbed = text.replace(UUID_RE, "<uuid>").replace(YNAB_URL_RE, "<ynab-url>").replace(EXT_ORIGIN_RE, "ext://");
+	const scrubbed = text.replace(UUID_RE, "<uuid>").replace(YNAB_URL_RE, "<ynab-url>").replace(EXT_ORIGIN_RE, "ext://").replace(QUOTED_USER_STRING_RE, "\"<redacted>\"");
 	if (scrubbed.length <= maxLen) return scrubbed;
 	return scrubbed.slice(0, maxLen) + "...";
 }
@@ -1875,8 +1876,20 @@ var capturedActiveUserId = extractActiveUserIdFromDOM();
 var hasCapturedAuthHeaders = false;
 var pendingFetchBudget = false;
 var inFlightOrSeenNativeBootstrap = false;
+function isSameOriginApiUrl(rawUrl) {
+	if (!rawUrl || typeof rawUrl !== "string") return false;
+	try {
+		const resolved = new URL(rawUrl, window.location.origin);
+		return resolved.origin === window.location.origin && resolved.pathname.startsWith("/api/");
+	} catch {
+		return false;
+	}
+}
+function hasValidAuthHeaders(headers) {
+	return Boolean(headers["x-session-token"] || headers["authorization"]);
+}
 function captureAuthHeaders(headers, isCatalog) {
-	if (!headers["x-session-token"] && !headers["authorization"]) return false;
+	if (!hasValidAuthHeaders(headers)) return false;
 	const wasCaptured = hasCapturedAuthHeaders;
 	const sessionRotated = Boolean(headers["x-session-token"]) && headers["x-session-token"] !== capturedHeaders["x-session-token"] || Boolean(headers["authorization"]) && headers["authorization"] !== capturedHeaders["authorization"];
 	if (!hasCapturedAuthHeaders || isCatalog || sessionRotated) {
@@ -1886,8 +1899,7 @@ function captureAuthHeaders(headers, isCatalog) {
 			"content-type": "application/x-www-form-urlencoded; charset=UTF-8",
 			accept: "application/json, text/javascript, */*; q=0.01"
 		};
-		delete capturedHeaders["x-castle-client-id"];
-		delete capturedHeaders["x-castle-signature"];
+		for (const key of Object.keys(capturedHeaders)) if (key.startsWith("x-castle-")) delete capturedHeaders[key];
 		delete capturedHeaders["content-length"];
 		hasCapturedAuthHeaders = true;
 		if (!wasCaptured) bridgePostMessage({
@@ -1908,6 +1920,7 @@ window.XMLHttpRequest = function() {
 	const xhr = new OriginalXHR();
 	let requestUrl = "";
 	const pendingHeaders = {};
+	let isSameOriginApiRequest = false;
 	let isCatalogRequest = false;
 	let requestBody = "";
 	let isBackfillRequest = false;
@@ -1917,13 +1930,16 @@ window.XMLHttpRequest = function() {
 	const originalOpen = xhr.open.bind(xhr);
 	xhr.open = function(method, url, ...rest) {
 		requestUrl = url;
-		isCatalogRequest = url.includes("/api/v1/catalog");
+		isSameOriginApiRequest = isSameOriginApiUrl(url);
+		isCatalogRequest = isSameOriginApiRequest && url.includes("/api/v1/catalog");
 		return originalOpen(method, url, ...rest);
 	};
 	const originalSetRequestHeader = xhr.setRequestHeader.bind(xhr);
 	xhr.setRequestHeader = function(name, value) {
-		const lower = name.toLowerCase();
-		if (lower.includes("x-session") || lower.includes("x-castle") || lower.includes("x-ynab") || lower.includes("x-requested") || lower.startsWith("x-csrf") || lower === "authorization") pendingHeaders[lower] = value;
+		if (isSameOriginApiRequest) {
+			const lower = name.toLowerCase();
+			if ((lower.includes("x-session") || lower.includes("x-ynab") || lower.includes("x-requested") || lower.startsWith("x-csrf") || lower === "authorization") && !lower.startsWith("x-castle-")) pendingHeaders[lower] = value;
+		}
 		return originalSetRequestHeader(name, value);
 	};
 	const originalSend = xhr.send.bind(xhr);
@@ -1996,9 +2012,9 @@ window.XMLHttpRequest = function() {
 			xhr.addEventListener("error", clearBackfillInFlight);
 			xhr.addEventListener("abort", clearBackfillInFlight);
 		}
-		if (pendingHeaders["x-session-token"]) captureAuthHeaders(pendingHeaders, isCatalogRequest);
+		if (isSameOriginApiRequest && hasValidAuthHeaders(pendingHeaders)) captureAuthHeaders(pendingHeaders, isCatalogRequest);
 		xhr.addEventListener("load", function() {
-			if (!hasCapturedAuthHeaders && pendingHeaders["x-session-token"]) captureAuthHeaders(pendingHeaders, isCatalogRequest);
+			if (isSameOriginApiRequest && !hasCapturedAuthHeaders && hasValidAuthHeaders(pendingHeaders)) captureAuthHeaders(pendingHeaders, isCatalogRequest);
 			if (isCatalogRequest) try {
 				const networkMs = reqStart > 0 ? performance.now() - reqStart : 0;
 				const respKb = Math.round((xhr.responseText?.length || 0) / 1024 * 10) / 10;
@@ -2018,30 +2034,60 @@ window.XMLHttpRequest = function() {
 				}
 				const isInitialUserData = requestUrl.includes("operation_name=getInitialUserData") || requestBody && requestBody.includes("getInitialUserData");
 				const metricSyncType = isInitialUserData ? "initial_user_data" : reqSyncType;
-				const parseStart = performance.now();
-				const data = JSON.parse(xhr.responseText);
-				const parseMs = performance.now() - parseStart;
-				bridgeLog.metric("bridge.xhr_catalog_ms", networkMs, {
-					transport: "xhr",
-					syncType: metricSyncType,
-					reqParseMs,
-					parseMs: Math.round(parseMs * 10) / 10,
-					respKb
-				});
-				if (parseMs >= 5) bridgeLog.metric("bridge.xhr_parse_ms", parseMs, {
-					transport: "xhr",
-					syncType: metricSyncType,
-					respKb
-				});
-				if (data && data.changed_entities) cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
-				if (isInitialUserData) bridgePostMessage({
-					namespace: NAMESPACE,
-					type: "INITIAL_USER_DATA",
-					payload: data
-				});
-				else setTimeout(() => {
-					forwardCatalogResponse(data, requestBody);
-				}, 0);
+				const rawResponseText = xhr.responseText || "";
+				const processXhrPayload = () => {
+					try {
+						const parseStart = performance.now();
+						const data = JSON.parse(rawResponseText);
+						const parseMs = performance.now() - parseStart;
+						bridgeLog.metric("bridge.xhr_catalog_ms", networkMs, {
+							transport: "xhr",
+							syncType: metricSyncType,
+							reqParseMs,
+							parseMs: Math.round(parseMs * 10) / 10,
+							respKb
+						});
+						if (parseMs >= 5) bridgeLog.metric("bridge.xhr_parse_ms", parseMs, {
+							transport: "xhr",
+							syncType: metricSyncType,
+							respKb
+						});
+						if (data && data.changed_entities) cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
+						if (isInitialUserData) bridgePostMessage({
+							namespace: NAMESPACE,
+							type: "INITIAL_USER_DATA",
+							payload: data
+						});
+						else forwardCatalogResponse(data, requestBody);
+					} catch {}
+				};
+				if (!isInitialUserData && rawResponseText.length > 65536) setTimeout(processXhrPayload, 0);
+				else {
+					const parseStart = performance.now();
+					const data = JSON.parse(rawResponseText);
+					const parseMs = performance.now() - parseStart;
+					bridgeLog.metric("bridge.xhr_catalog_ms", networkMs, {
+						transport: "xhr",
+						syncType: metricSyncType,
+						reqParseMs,
+						parseMs: Math.round(parseMs * 10) / 10,
+						respKb
+					});
+					if (parseMs >= 5) bridgeLog.metric("bridge.xhr_parse_ms", parseMs, {
+						transport: "xhr",
+						syncType: metricSyncType,
+						respKb
+					});
+					if (data && data.changed_entities) cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
+					if (isInitialUserData) bridgePostMessage({
+						namespace: NAMESPACE,
+						type: "INITIAL_USER_DATA",
+						payload: data
+					});
+					else setTimeout(() => {
+						forwardCatalogResponse(data, requestBody);
+					}, 0);
+				}
 			} catch {}
 		});
 		return originalSend(body);
@@ -2059,7 +2105,8 @@ window.fetch = async function(input, init) {
 	if (typeof input === "string") url = input;
 	else if (input instanceof URL) url = input.toString();
 	else if (input instanceof Request) url = input.url;
-	const isCatalog = url.includes("/api/v1/catalog");
+	const isSameOriginApi = isSameOriginApiUrl(url);
+	const isCatalog = isSameOriginApi && url.includes("/api/v1/catalog");
 	let isBudgetData = isCatalog;
 	if (isCatalog) {
 		const bodyStr = init && init.body && typeof init.body === "string" ? init.body : "";
@@ -2084,10 +2131,10 @@ window.fetch = async function(input, init) {
 	};
 	const isExtensionRequest = getHeader("x-mm-client-request") === "true";
 	const headersToCapture = {};
-	if (!isExtensionRequest) {
+	if (!isExtensionRequest && isSameOriginApi) {
 		const processHeader = (name, value) => {
 			const lower = name.toLowerCase();
-			if (lower.includes("x-session") || lower.includes("x-castle") || lower.includes("x-ynab") || lower.includes("x-requested") || lower.startsWith("x-csrf") || lower === "authorization") headersToCapture[lower] = value;
+			if ((lower.includes("x-session") || lower.includes("x-ynab") || lower.includes("x-requested") || lower.startsWith("x-csrf") || lower === "authorization") && !lower.startsWith("x-castle-")) headersToCapture[lower] = value;
 		};
 		if (input instanceof Request && input.headers) input.headers.forEach((value, name) => processHeader(name, value));
 		if (init && init.headers) {
@@ -2158,7 +2205,7 @@ window.fetch = async function(input, init) {
 			reqParseMs = Math.round((performance.now() - reqParseStart) * 10) / 10;
 		}
 	}
-	if (!isExtensionRequest && headersToCapture["x-session-token"]) captureAuthHeaders(headersToCapture, isCatalog);
+	if (!isExtensionRequest && isSameOriginApi && hasValidAuthHeaders(headersToCapture)) captureAuthHeaders(headersToCapture, isCatalog);
 	let response;
 	try {
 		response = await OriginalFetch(fetchInput, fetchInit);
@@ -3048,12 +3095,14 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 	const subtransactions = Array.isArray(payload.subtransactions) ? payload.subtransactions : [];
 	const CHUNK_THRESHOLD = 2500;
 	const CHUNK_SIZE = 3e3;
-	if (!(skipHistoricalMcbs || mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD)) {
+	const needsChunking = skipHistoricalMcbs || mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD;
+	const nonBackfillSyncType = payload.source === "ember_soc_reconcile" ? "soc_reconcile" : payload.syncType && payload.syncType !== "backfill" ? payload.syncType : "delta";
+	if (!needsChunking) {
 		const singlePayload = { ...payload };
 		if (hasTrailingBackfillBatch) delete singlePayload.backfillWatermarkMeta;
 		postBudgetDataResponse({
 			...singlePayload,
-			syncType: isBackfillSnapshot ? "backfill" : payload.syncType || "delta",
+			syncType: isBackfillSnapshot ? "backfill" : nonBackfillSyncType,
 			...isBackfillSnapshot && hasTrailingBackfillBatch ? { isBackfillChunk: true } : {}
 		});
 		onDrained?.();
@@ -3091,11 +3140,6 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 		const mb = extractMonthPrefix(b);
 		return ma < mb ? -1 : ma > mb ? 1 : 0;
 	});
-	const sortedTransactions = transactions.length > 1 ? [...transactions].sort((a, b) => {
-		const da = typeof a?.date === "string" ? a.date : "";
-		const db = typeof b?.date === "string" ? b.date : "";
-		return da < db ? -1 : da > db ? 1 : 0;
-	}) : transactions;
 	const expectedBudgetId = payload.budgetVersionId || payload.budgetId || "";
 	const baseMeta = {
 		budgetVersionId: payload.budgetVersionId,
@@ -3105,7 +3149,7 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 		deviceKnowledge: payload.deviceKnowledge,
 		source: payload.source
 	};
-	const chunkSyncType = isBackfillSnapshot ? "backfill" : "delta";
+	const chunkSyncType = isBackfillSnapshot ? "backfill" : nonBackfillSyncType;
 	const chunks = [];
 	const histMcbTotal = Math.max(histMcbs.length, histMcbcs.length);
 	for (let i = 0; i < histMcbTotal; i += CHUNK_SIZE) chunks.push({
@@ -3115,9 +3159,9 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 		syncType: chunkSyncType,
 		...isBackfillSnapshot ? { isBackfillChunk: true } : {}
 	});
-	for (let i = 0; i < sortedTransactions.length; i += CHUNK_SIZE) chunks.push({
+	for (let i = 0; i < transactions.length; i += CHUNK_SIZE) chunks.push({
 		...baseMeta,
-		transactions: sortedTransactions.slice(i, i + CHUNK_SIZE),
+		transactions: transactions.slice(i, i + CHUNK_SIZE),
 		subtransactions: [],
 		syncType: chunkSyncType,
 		...isBackfillSnapshot ? { isBackfillChunk: true } : {}
@@ -3140,7 +3184,7 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 			transactions: [],
 			subtransactions: [],
 			...hasCategorySnapshot ? { isCategorySnapshot: true } : {},
-			syncType: isBackfillSnapshot ? "backfill" : "delta",
+			syncType: isBackfillSnapshot ? "backfill" : nonBackfillSyncType,
 			...isBackfillSnapshot && hasTrailingBackfillBatch ? { isBackfillChunk: true } : {}
 		});
 		onDrained?.();
@@ -3161,7 +3205,7 @@ function dispatchSocPayload(payload, isBackfillSnapshot, skipHistoricalMcbs = fa
 		transactions: [],
 		subtransactions: [],
 		...hasCategorySnapshot ? { isCategorySnapshot: true } : {},
-		syncType: isBackfillSnapshot ? "backfill" : "delta",
+		syncType: isBackfillSnapshot ? "backfill" : nonBackfillSyncType,
 		...isBackfillSnapshot ? { isBackfillChunk: true } : {}
 	});
 	const phase1PostMs = Math.round((performance.now() - postStart) * 10) / 10;
@@ -3187,6 +3231,7 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		clearTimeout(socReconcileTimer);
 		socReconcileTimer = null;
 	}
+	tryHookUndoRedo();
 	try {
 		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
 		if (reason === "periodic_watchdog") {
@@ -3284,30 +3329,108 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		});
 		const expectedBudget = currentBudget;
 		const scheduleYieldedTxScrape = () => {
-			const deferredTimer = setTimeout(() => {
+			const TX_SLICE_SIZE = 1500;
+			const txColl = getCollectionByName(em, "transactionsCollection");
+			const subTxColl = getCollectionByName(em, "subTransactionsCollection");
+			const txSocDict = txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			const txLiveDict = txColl?.collectionByEntityId?.dictionaryObj || {};
+			const subSocDict = subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			const subLiveDict = subTxColl?.collectionByEntityId?.dictionaryObj || {};
+			const txKeySet = new Set(Object.keys(txSocDict));
+			for (const k of Object.keys(txLiveDict)) txKeySet.add(k);
+			const txKeys = Array.from(txKeySet);
+			const subKeySet = new Set(Object.keys(subSocDict));
+			for (const k of Object.keys(subLiveDict)) subKeySet.add(k);
+			const subKeys = Array.from(subKeySet);
+			const baseMeta = {
+				budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
+				budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
+				activeUserId: capturedActiveUserId || extractActiveUserIdFromDOM(),
+				serverKnowledge: em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0,
+				deviceKnowledge: em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0,
+				source: "ember_soc_reconcile"
+			};
+			const sliceSyncType = isBackfillSnapshot ? "backfill" : "soc_reconcile";
+			const materializeSlice = (keys, start, end, socDict, liveDict) => {
+				const out = [];
+				for (let i = start; i < end; i++) {
+					const k = keys[i];
+					const socVal = socDict[k];
+					const liveRaw = liveDict[k];
+					if (liveRaw) {
+						const liveVal = typeof liveRaw.toServerObject === "function" ? liveRaw.toServerObject() : liveRaw;
+						if (liveVal && typeof liveVal === "object") {
+							if (!socVal || typeof socVal !== "object") out.push(liveVal);
+							else {
+								const merged = { ...socVal };
+								for (const [fieldKey, fieldVal] of Object.entries(liveVal)) if (fieldVal !== void 0) merged[fieldKey] = fieldVal;
+								out.push(merged);
+							}
+							continue;
+						}
+					}
+					if (socVal && typeof socVal === "object") out.push(socVal);
+				}
+				return out;
+			};
+			let txCursor = 0;
+			let subCursor = 0;
+			let totalScrapeMs = 0;
+			let totalPostMs = 0;
+			let totalTxSent = 0;
+			let chunksSent = 0;
+			const pumpNextSlice = () => {
 				const activeNow = capturedBudgetVersionId || capturedBudgetId || extractBudgetVersionFromPage();
 				if (expectedBudget && activeNow && activeNow !== expectedBudget) return;
-				const txScrapeStart = performance.now();
-				const txPayload = scrapeServerObjectCollections(em, {
-					onlyTransactions: true,
-					includeTransactions: true
-				});
-				if (!txPayload) return;
-				const txScrapeMs = performance.now() - txScrapeStart;
-				if (watermarkMeta) txPayload.backfillWatermarkMeta = watermarkMeta;
-				const txPostMs = dispatchSocPayload(txPayload, isBackfillSnapshot, true);
-				bridgeLog.metric("bridge.soc_scrape_ms", txScrapeMs, {
-					reason: `${reason}_tx_yielded`,
-					includeTxs: true,
-					wmSkipTxs: false,
-					wmSkipHistMcbs: true,
-					postMs: txPostMs,
-					mcbs: 0,
-					txs: txPayload.transactions.length,
-					cats: 0
-				});
-				scheduleReconcileSummaryBroadcast(`soc_${reason}`);
-			}, 50);
+				const sliceStart = performance.now();
+				let batchTxs = [];
+				let batchSubs = [];
+				if (txCursor < txKeys.length) {
+					const nextEnd = Math.min(txCursor + TX_SLICE_SIZE, txKeys.length);
+					batchTxs = materializeSlice(txKeys, txCursor, nextEnd, txSocDict, txLiveDict);
+					txCursor = nextEnd;
+					totalTxSent += batchTxs.length;
+				} else if (subCursor < subKeys.length) {
+					const nextEnd = Math.min(subCursor + TX_SLICE_SIZE, subKeys.length);
+					batchSubs = materializeSlice(subKeys, subCursor, nextEnd, subSocDict, subLiveDict);
+					subCursor = nextEnd;
+				}
+				const isFinalSlice = txCursor >= txKeys.length && subCursor >= subKeys.length;
+				const sliceScrapeMs = performance.now() - sliceStart;
+				totalScrapeMs += sliceScrapeMs;
+				if (batchTxs.length > 0 || batchSubs.length > 0 || isFinalSlice) {
+					const pStart = performance.now();
+					postBudgetDataResponse({
+						...baseMeta,
+						transactions: batchTxs,
+						subtransactions: batchSubs,
+						syncType: sliceSyncType,
+						...isBackfillSnapshot && !isFinalSlice ? { isBackfillChunk: true } : {},
+						...isBackfillSnapshot && isFinalSlice && watermarkMeta ? { backfillWatermarkMeta: watermarkMeta } : {}
+					});
+					totalPostMs += performance.now() - pStart;
+					chunksSent++;
+				}
+				if (!isFinalSlice) {
+					const t = setTimeout(pumpNextSlice, 0);
+					chunkDispatchTimers.push(t);
+				} else {
+					bridgeLog.metric("bridge.soc_scrape_ms", totalScrapeMs, {
+						reason: `${reason}_tx_yielded`,
+						includeTxs: true,
+						wmSkipTxs: false,
+						wmSkipHistMcbs: true,
+						sliced: true,
+						chunks: chunksSent,
+						postMs: Math.round(totalPostMs * 10) / 10,
+						mcbs: 0,
+						txs: totalTxSent,
+						cats: 0
+					});
+					scheduleReconcileSummaryBroadcast(`soc_${reason}`);
+				}
+			};
+			const deferredTimer = setTimeout(pumpNextSlice, 50);
 			chunkDispatchTimers.push(deferredTimer);
 		};
 		const postMs = dispatchSocPayload(payload, isBackfillSnapshot, wmSkipHistMcbs, shouldYieldColdTxScrape ? {
@@ -3473,7 +3596,7 @@ function resetBudgetPartitionBridgeState(nextBudgetId) {
 	resetReconcileSummaryState();
 }
 async function triggerBackfill() {
-	if (!hasCapturedAuthHeaders || !capturedHeaders["x-session-token"]) {
+	if (!hasCapturedAuthHeaders || !hasValidAuthHeaders(capturedHeaders)) {
 		pendingBackfill = true;
 		return;
 	}
@@ -3502,7 +3625,7 @@ async function triggerBackfill() {
 	}).toString();
 	const headers = new Headers();
 	for (const [name, value] of Object.entries(capturedHeaders)) {
-		if (name === "content-length") continue;
+		if (name === "content-length" || name.startsWith("x-castle-")) continue;
 		try {
 			headers.append(name, value);
 		} catch {}
@@ -3637,7 +3760,7 @@ function extractChangesetScope(changes) {
 	};
 }
 function buildScopedEmberAckPayload(em, opts) {
-	const { touchedCategoryIds, touchedGroupIds, touchedTransactionIds, touchedSubtransactionIds, earliestTouchedMonth, hasBudgetOrMonthChange, hasTargetOrCategoryChange, hasScheduledChange = false, hasNoteChange = false, source, activeBudgetVersionId = "" } = opts;
+	const { touchedCategoryIds, touchedGroupIds, touchedTransactionIds, touchedSubtransactionIds, earliestTouchedMonth, hasBudgetOrMonthChange, hasTargetOrCategoryChange, hasScheduledChange = false, hasNoteChange = false, includeDeletedRtaReadback = false, source, activeBudgetVersionId = "" } = opts;
 	const mcbColl = em.budgetSourceCollections?.map?.["monthlySubCategoryBudgetsCollection"];
 	const mcbcColl = em.budgetCalcCollections?.map?.["monthlySubCategoryBudgetCalculationsCollection"];
 	const mbColl = em.budgetSourceCollections?.map?.["monthlyBudgetsCollection"];
@@ -3661,7 +3784,7 @@ function buildScopedEmberAckPayload(em, opts) {
 	};
 	const isImmediateLocalAck = source === "native_write_ack";
 	const isUndoRedoSource = source === "undo" || source === "redo";
-	const omitUnrecalculatedCalcs = isImmediateLocalAck || isUndoRedoSource;
+	const omitUnrecalculatedCalcs = isImmediateLocalAck && !includeDeletedRtaReadback || isUndoRedoSource;
 	const includeMonthEntities = hasTargetOrCategoryChange || hasBudgetOrMonthChange;
 	const ackMcbs = includeMonthEntities ? filterRelevantMonthEntities(getEntitiesFromCollection(mcbColl)) : [];
 	const ackMcbcs = omitUnrecalculatedCalcs || !includeMonthEntities ? [] : filterRelevantMonthEntities(getEntitiesFromCollection(mcbcColl));
@@ -4367,6 +4490,7 @@ function handleApplyNativeBatchWrite(payload) {
 		let hasTargetOrCategoryChange = false;
 		let hasNoteChange = false;
 		let hasBudgetOrMonthChange = false;
+		let hasCategoryDelete = false;
 		let earliestTouchedMonth = null;
 		const recordTouchedMonth = (monthPrefix) => {
 			if (!monthPrefix) return;
@@ -4468,6 +4592,7 @@ function handleApplyNativeBatchWrite(payload) {
 						sessionEditedMcbs.add(mcbId);
 						const rawCurrentBudgeted = target.budgeted;
 						const currentBudgetedMilliunits = typeof rawCurrentBudgeted === "number" && Number.isFinite(rawCurrentBudgeted) ? rawCurrentBudgeted : 0;
+						if (!previousBudgetedValues.has(mcbId)) previousBudgetedValues.set(mcbId, currentBudgetedMilliunits);
 						const targetBudgetedMilliunits = targetBudgeted !== void 0 ? Math.round(targetBudgeted * 1e3) : currentBudgetedMilliunits + Math.round((movementAmount || 0) * 1e3);
 						if (!Number.isFinite(targetBudgetedMilliunits)) throw new Error("Computed non-finite targetBudgetedMilliunits");
 						const deltaMilliunits = targetBudgetedMilliunits - currentBudgetedMilliunits;
@@ -4600,7 +4725,7 @@ function handleApplyNativeBatchWrite(payload) {
 							cat.goalDay = gDay;
 						}
 						touchedCategoryIds.add(categoryId);
-						hasNoteChange = true;
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === "snooze") {
 						if (!isIsoMonthStr(month)) throw new Error(`Invalid month format for snooze: ${String(month)}`);
@@ -4654,7 +4779,7 @@ function handleApplyNativeBatchWrite(payload) {
 							});
 							realCategoryId = matchingSub?.entityId || matchingSub?.__entityId || matchingSub?.id || null;
 						}
-						if (!realCategoryId) throw new Error(`Failed to resolve created category ID for "${name}"`);
+						if (!realCategoryId) throw new Error(`Failed to resolve created category ID (entity=category, tempCategoryId=${rawCategoryId || "none"})`);
 						if (rawCategoryId) {
 							createdCategories.push({
 								tempCategoryId: rawCategoryId,
@@ -4678,6 +4803,7 @@ function handleApplyNativeBatchWrite(payload) {
 							bridgeLog.debug("category_renamed");
 						}
 						touchedCategoryIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === "hide_category") {
 						const cat = em.getSubCategoryById?.(categoryId);
@@ -4692,6 +4818,7 @@ function handleApplyNativeBatchWrite(payload) {
 							cat.is_hidden = true;
 						}
 						touchedCategoryIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug("category_hidden");
 					} else if (type === "unhide_category") {
@@ -4707,6 +4834,7 @@ function handleApplyNativeBatchWrite(payload) {
 							cat.is_hidden = false;
 						}
 						touchedCategoryIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug("category_unhidden");
 					} else if (type === "delete_category") {
@@ -4724,7 +4852,10 @@ function handleApplyNativeBatchWrite(payload) {
 								cat.is_tombstone = true;
 								cat.isTombstone = true;
 							}
+							touchedCategoryIds.add(categoryId);
+							hasTargetOrCategoryChange = true;
 							hasBudgetOrMonthChange = true;
+							hasCategoryDelete = true;
 							appliedCount++;
 							bridgeLog.debug("category_deleted");
 						} else {
@@ -4742,6 +4873,7 @@ function handleApplyNativeBatchWrite(payload) {
 							bridgeLog.debug("group_renamed");
 						}
 						touchedGroupIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === "hide_master_category") {
 						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
@@ -4756,6 +4888,7 @@ function handleApplyNativeBatchWrite(payload) {
 							group.is_hidden = true;
 						}
 						touchedGroupIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug("group_hidden");
 					} else if (type === "unhide_master_category") {
@@ -4771,6 +4904,7 @@ function handleApplyNativeBatchWrite(payload) {
 							group.is_hidden = false;
 						}
 						touchedGroupIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug("group_unhidden");
 					} else if (type === "delete_master_category") {
@@ -4788,7 +4922,10 @@ function handleApplyNativeBatchWrite(payload) {
 								group.is_tombstone = true;
 								group.isTombstone = true;
 							}
+							touchedGroupIds.add(categoryId);
+							hasTargetOrCategoryChange = true;
 							hasBudgetOrMonthChange = true;
+							hasCategoryDelete = true;
 							appliedCount++;
 							bridgeLog.debug("group_deleted");
 						} else {
@@ -4837,7 +4974,7 @@ function handleApplyNativeBatchWrite(payload) {
 		});
 		let ackBuildMs = 0;
 		let ackMcbsCount = 0;
-		if (hasTargetOrCategoryChange || hasNoteChange) {
+		if (hasTargetOrCategoryChange || hasNoteChange || hasCategoryDelete) {
 			const ackBuildStart = performance.now();
 			try {
 				const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
@@ -4847,6 +4984,7 @@ function handleApplyNativeBatchWrite(payload) {
 					hasBudgetOrMonthChange,
 					hasTargetOrCategoryChange,
 					hasNoteChange,
+					includeDeletedRtaReadback: hasCategoryDelete,
 					source: "native_write_ack",
 					activeBudgetVersionId
 				});
@@ -5107,7 +5245,7 @@ window.addEventListener("message", (event) => {
 		tryHookUndoRedo();
 		markNativeUndoStart();
 		try {
-			if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
+			if (document.activeElement instanceof HTMLElement || document.activeElement instanceof SVGElement) document.activeElement.blur();
 			const em = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
 			const urm = em?._sharedLibInstance?.getUndoRedoManager ? em._sharedLibInstance.getUndoRedoManager() : em?._sharedLibInstance?.undoRedoManager;
 			if (urm && typeof urm.undo === "function") {
@@ -5127,7 +5265,7 @@ window.addEventListener("message", (event) => {
 		tryHookUndoRedo();
 		clearNativeUndoState();
 		try {
-			if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
+			if (document.activeElement instanceof HTMLElement || document.activeElement instanceof SVGElement) document.activeElement.blur();
 			const em = getEmberOwner()?.lookup("service:budget")?.budgetViewModel?.getEntityManager();
 			const urm = em?._sharedLibInstance?.getUndoRedoManager ? em._sharedLibInstance.getUndoRedoManager() : em?._sharedLibInstance?.undoRedoManager;
 			if (urm && typeof urm.redo === "function") {
@@ -5189,12 +5327,14 @@ bridgePostMessage({
 	type: "PAGE_SCRIPT_READY"
 });
 [
+	1e3,
 	3e3,
 	6e3,
 	1e4
 ].forEach((delay) => {
 	const t = setTimeout(() => {
-		triggerSocReconciliation("periodic_watchdog");
+		tryHookUndoRedo();
+		if (delay >= 3e3) triggerSocReconciliation("periodic_watchdog");
 	}, delay);
 	watchdogTimers.push(t);
 });

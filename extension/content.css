@@ -2696,11 +2696,6 @@
     outline-width: 1px;
   }
 
-  #ynab-advanced-plan-container .blur {
-    --tw-blur: blur(8px);
-    filter: var(--tw-blur, ) var(--tw-brightness, ) var(--tw-contrast, ) var(--tw-grayscale, ) var(--tw-hue-rotate, ) var(--tw-invert, ) var(--tw-saturate, ) var(--tw-sepia, ) var(--tw-drop-shadow, );
-  }
-
   #ynab-advanced-plan-container .filter {
     filter: var(--tw-blur, ) var(--tw-brightness, ) var(--tw-contrast, ) var(--tw-grayscale, ) var(--tw-hue-rotate, ) var(--tw-invert, ) var(--tw-saturate, ) var(--tw-sepia, ) var(--tw-drop-shadow, );
   }
@@ -4301,12 +4296,12 @@ body.theme-light #ynab-ap-reconcile-overlay, body.theme-classic #ynab-ap-reconci
 }
 
 .ynab-advanced-plan-root .modal-budget-move-money .modal-actions .ynab-button.primary:not([disabled]):hover {
-  background-color: var(--ynab-color-accent);
+  background-color: var(--buttonPrimaryHoverBg, var(--ynab-color-accent));
 }
 
 @supports (color: color-mix(in lab, red, red)) {
   .ynab-advanced-plan-root .modal-budget-move-money .modal-actions .ynab-button.primary:not([disabled]):hover {
-    background-color: color-mix(in srgb, var(--ynab-color-accent) 88%, black);
+    background-color: var(--buttonPrimaryHoverBg, color-mix(in srgb, var(--ynab-color-accent) 88%, var(--ynab-color-text-primary)));
   }
 }
 
@@ -5090,12 +5085,12 @@ body.theme-light #ynab-ap-reconcile-overlay, body.theme-classic #ynab-ap-reconci
 }
 
 .ynab-advanced-plan-root .target-inspector-card .ynab-button.primary:hover {
-  background-color: var(--ynab-color-accent);
+  background-color: var(--buttonPrimaryHoverBg, var(--ynab-color-accent));
 }
 
 @supports (color: color-mix(in lab, red, red)) {
   .ynab-advanced-plan-root .target-inspector-card .ynab-button.primary:hover {
-    background-color: color-mix(in srgb, var(--ynab-color-accent) 88%, black);
+    background-color: var(--buttonPrimaryHoverBg, color-mix(in srgb, var(--ynab-color-accent) 88%, var(--ynab-color-text-primary)));
   }
 }
 
