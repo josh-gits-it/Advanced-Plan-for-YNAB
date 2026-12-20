@@ -6433,7 +6433,9 @@
 																	handleSelectGroupInspector(group.group.group_id, mStr);
 																	e.currentTarget.select();
 																}}
-																class="ember-text-field ember-view is-editing w-full"
+																class="ember-text-field ember-view is-editing w-full tabular-nums"
+																aria-label="Group budget for {group.group
+																	.name} in {formatMonthHeader(mStr)}"
 																style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important;"
 															/>
 														</div>
@@ -6650,6 +6652,7 @@
 												<!-- Column 1: Assigned (Editable Input) -->
 												<BudgetCell
 													categoryId={row.category.category_id}
+													categoryName={row.category.name}
 													month={mStr}
 													budgeted={budget.budgeted}
 													{qStatus}

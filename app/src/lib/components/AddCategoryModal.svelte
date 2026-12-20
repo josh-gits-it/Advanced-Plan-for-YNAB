@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import { createLogger } from '$lib/services/logger';
 	import { syncManager } from '$lib/services/syncQueue.svelte';
 	import type { Category } from '$lib/db';
@@ -134,6 +135,7 @@
 	style="pointer-events: auto;"
 >
 	<div
+		use:dialogFocusTrap={{ trapTab: true, restoreFocus: true, autoFocus: false }}
 		class="modal"
 		role="dialog"
 		aria-modal="true"

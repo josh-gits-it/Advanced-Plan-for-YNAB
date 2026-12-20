@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import { createLogger } from '$lib/services/logger';
 	import { formatCurrency, formatCurrencyWithSymbol, evaluateMathExpression } from '$lib/utils';
 	import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
@@ -374,6 +375,7 @@
 	style="pointer-events: auto;"
 >
 	<div
+		use:dialogFocusTrap={{ trapTab: true, restoreFocus: true, autoFocus: false }}
 		class="modal"
 		role="dialog"
 		aria-modal="true"
@@ -410,6 +412,7 @@
 					<button
 						type="button"
 						class="direction-btn {direction === 'to' ? 'is-active' : ''}"
+						aria-pressed={direction === 'to'}
 						onclick={() => setDirection('to')}
 					>
 						To...
@@ -417,6 +420,7 @@
 					<button
 						type="button"
 						class="direction-btn {direction === 'from' ? 'is-active' : ''}"
+						aria-pressed={direction === 'from'}
 						onclick={() => setDirection('from')}
 					>
 						From...

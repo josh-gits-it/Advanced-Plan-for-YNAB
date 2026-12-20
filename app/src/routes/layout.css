@@ -1264,7 +1264,10 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	.modal-budget-move-money
 	.modal-actions
 	.ynab-button.primary:not([disabled]):hover {
-	background-color: color-mix(in srgb, var(--ynab-color-accent) 88%, black);
+	background-color: var(
+		--buttonPrimaryHoverBg,
+		color-mix(in srgb, var(--ynab-color-accent) 88%, var(--ynab-color-text-primary))
+	);
 }
 
 .ynab-advanced-plan-root .modal-budget-move-money .modal-actions .ynab-button[disabled],
@@ -2163,7 +2166,10 @@ body.theme-light
 }
 
 .ynab-advanced-plan-root .target-inspector-card .ynab-button.primary:hover {
-	background-color: color-mix(in srgb, var(--ynab-color-accent) 88%, black);
+	background-color: var(
+		--buttonPrimaryHoverBg,
+		color-mix(in srgb, var(--ynab-color-accent) 88%, var(--ynab-color-text-primary))
+	);
 }
 
 .ynab-advanced-plan-root .target-inspector-card .ynab-button.secondary {
