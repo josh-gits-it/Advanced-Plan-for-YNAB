@@ -464,40 +464,92 @@ const OriginalXHR = window.XMLHttpRequest;
 						requestUrl.includes('operation_name=getInitialUserData') ||
 						(requestBody && requestBody.includes('getInitialUserData'));
 					const metricSyncType = isInitialUserData ? 'initial_user_data' : reqSyncType;
+					const rawResponseText = xhr.responseText || '';
 
-					const parseStart = performance.now();
-					const data = JSON.parse(xhr.responseText);
-					const parseMs = performance.now() - parseStart;
+					const processXhrPayload = () => {
+						try {
+							const parseStart = performance.now();
+							const data = JSON.parse(rawResponseText);
+							const parseMs = performance.now() - parseStart;
 
-					bridgeLog.metric('bridge.xhr_catalog_ms', networkMs, {
-						transport: 'xhr',
-						syncType: metricSyncType,
-						reqParseMs,
-						parseMs: Math.round(parseMs * 10) / 10,
-						respKb
-					});
-					if (parseMs >= 5) {
-						bridgeLog.metric('bridge.xhr_parse_ms', parseMs, {
+							bridgeLog.metric('bridge.xhr_catalog_ms', networkMs, {
+								transport: 'xhr',
+								syncType: metricSyncType,
+								reqParseMs,
+								parseMs: Math.round(parseMs * 10) / 10,
+								respKb
+							});
+							if (parseMs >= 5) {
+								bridgeLog.metric('bridge.xhr_parse_ms', parseMs, {
+									transport: 'xhr',
+									syncType: metricSyncType,
+									respKb
+								});
+							}
+
+							if (data && data.changed_entities) {
+								cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
+							}
+							if (import.meta.env.DEV) {
+								bridgeLog.debug('xhr_response_intercepted', {
+									length: rawResponseText.length
+								});
+							}
+							if (isInitialUserData) {
+								bridgePostMessage({
+									namespace: NAMESPACE,
+									type: 'INITIAL_USER_DATA',
+									payload: data
+								});
+							} else {
+								forwardCatalogResponse(data, requestBody);
+							}
+						} catch {}
+					};
+
+					// Defer large catalog JSON.parse off the synchronous XHR load critical path so YNAB's
+					// own load handler finishes without double-parsing multi-MB payloads in the same frame.
+					if (!isInitialUserData && rawResponseText.length > 65_536) {
+						setTimeout(processXhrPayload, 0);
+					} else {
+						const parseStart = performance.now();
+						const data = JSON.parse(rawResponseText);
+						const parseMs = performance.now() - parseStart;
+
+						bridgeLog.metric('bridge.xhr_catalog_ms', networkMs, {
 							transport: 'xhr',
 							syncType: metricSyncType,
+							reqParseMs,
+							parseMs: Math.round(parseMs * 10) / 10,
 							respKb
 						});
-					}
+						if (parseMs >= 5) {
+							bridgeLog.metric('bridge.xhr_parse_ms', parseMs, {
+								transport: 'xhr',
+								syncType: metricSyncType,
+								respKb
+							});
+						}
 
-					if (data && data.changed_entities) {
-						cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
-					}
-					if (import.meta.env.DEV) {
-						bridgeLog.debug('xhr_response_intercepted', {
-							length: xhr.responseText.length
-						});
-					}
-					if (isInitialUserData) {
-						bridgePostMessage({ namespace: NAMESPACE, type: 'INITIAL_USER_DATA', payload: data });
-					} else {
-						setTimeout(() => {
-							forwardCatalogResponse(data, requestBody);
-						}, 0);
+						if (data && data.changed_entities) {
+							cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
+						}
+						if (import.meta.env.DEV) {
+							bridgeLog.debug('xhr_response_intercepted', {
+								length: rawResponseText.length
+							});
+						}
+						if (isInitialUserData) {
+							bridgePostMessage({
+								namespace: NAMESPACE,
+								type: 'INITIAL_USER_DATA',
+								payload: data
+							});
+						} else {
+							setTimeout(() => {
+								forwardCatalogResponse(data, requestBody);
+							}, 0);
+						}
 					}
 				} catch {}
 			}
@@ -2132,6 +2184,13 @@ function dispatchSocPayload(
 	const needsChunking =
 		skipHistoricalMcbs || mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD;
 
+	const nonBackfillSyncType =
+		payload.source === 'ember_soc_reconcile'
+			? 'soc_reconcile'
+			: payload.syncType && payload.syncType !== 'backfill'
+				? payload.syncType
+				: 'delta';
+
 	if (!needsChunking) {
 		const singlePayload = { ...payload };
 		if (hasTrailingBackfillBatch) {
@@ -2139,7 +2198,7 @@ function dispatchSocPayload(
 		}
 		postBudgetDataResponse({
 			...singlePayload,
-			syncType: isBackfillSnapshot ? 'backfill' : payload.syncType || 'delta',
+			syncType: isBackfillSnapshot ? 'backfill' : nonBackfillSyncType,
 			...(isBackfillSnapshot && hasTrailingBackfillBatch ? { isBackfillChunk: true } : {})
 		});
 		onDrained?.();
@@ -2178,8 +2237,8 @@ function dispatchSocPayload(
 		else if (!skipHistoricalMcbs) histMcbcs.push(c);
 	}
 
-	// Sort historical mcbs/mcbcs by month and transactions by date so each 3,000-row chunk
-	// has a tight contiguous index range in Dexie instead of triggering 7x full-table scans.
+	// Sort historical mcbs/mcbcs by month so each 3,000-row chunk has a tight contiguous index range;
+	// skip JS sorting of 20k+ transactions since Dexie indexes by [budget_id+date].
 	if (histMcbs.length > 1) {
 		histMcbs.sort((a, b) => {
 			const ma = extractMonthPrefix(a);
@@ -2194,14 +2253,6 @@ function dispatchSocPayload(
 			return ma < mb ? -1 : ma > mb ? 1 : 0;
 		});
 	}
-	const sortedTransactions =
-		transactions.length > 1
-			? [...transactions].sort((a, b) => {
-					const da = typeof a?.date === 'string' ? a.date : '';
-					const db = typeof b?.date === 'string' ? b.date : '';
-					return da < db ? -1 : da > db ? 1 : 0;
-				})
-			: transactions;
 
 	const expectedBudgetId = payload.budgetVersionId || payload.budgetId || '';
 	const baseMeta = {
@@ -2214,7 +2265,7 @@ function dispatchSocPayload(
 	};
 
 	// Build remaining async historical chunks before deciding if Phase 1 is already complete
-	const chunkSyncType = isBackfillSnapshot ? 'backfill' : 'delta';
+	const chunkSyncType = isBackfillSnapshot ? 'backfill' : nonBackfillSyncType;
 	const chunks: Array<Record<string, any>> = [];
 	const histMcbTotal = Math.max(histMcbs.length, histMcbcs.length);
 	for (let i = 0; i < histMcbTotal; i += CHUNK_SIZE) {
@@ -2226,10 +2277,10 @@ function dispatchSocPayload(
 			...(isBackfillSnapshot ? { isBackfillChunk: true } : {})
 		});
 	}
-	for (let i = 0; i < sortedTransactions.length; i += CHUNK_SIZE) {
+	for (let i = 0; i < transactions.length; i += CHUNK_SIZE) {
 		chunks.push({
 			...baseMeta,
-			transactions: sortedTransactions.slice(i, i + CHUNK_SIZE),
+			transactions: transactions.slice(i, i + CHUNK_SIZE),
 			subtransactions: [],
 			syncType: chunkSyncType,
 			...(isBackfillSnapshot ? { isBackfillChunk: true } : {})
@@ -2263,7 +2314,7 @@ function dispatchSocPayload(
 			transactions: [],
 			subtransactions: [],
 			...(hasCategorySnapshot ? { isCategorySnapshot: true } : {}),
-			syncType: isBackfillSnapshot ? 'backfill' : 'delta',
+			syncType: isBackfillSnapshot ? 'backfill' : nonBackfillSyncType,
 			...(isBackfillSnapshot && hasTrailingBackfillBatch ? { isBackfillChunk: true } : {})
 		});
 		onDrained?.();
@@ -2299,7 +2350,7 @@ function dispatchSocPayload(
 			transactions: [],
 			subtransactions: [],
 			...(hasCategorySnapshot ? { isCategorySnapshot: true } : {}),
-			syncType: isBackfillSnapshot ? 'backfill' : 'delta',
+			syncType: isBackfillSnapshot ? 'backfill' : nonBackfillSyncType,
 			...(isBackfillSnapshot ? { isBackfillChunk: true } : {})
 		});
 	}
@@ -2498,33 +2549,141 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 
 		const expectedBudget = currentBudget;
 		const scheduleYieldedTxScrape = () => {
-			const deferredTimer = setTimeout(() => {
+			const TX_SLICE_SIZE = 1500;
+			const txColl = getCollectionByName(em, 'transactionsCollection');
+			const subTxColl = getCollectionByName(em, 'subTransactionsCollection');
+			const txSocDict: Record<string, any> =
+				txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			const txLiveDict: Record<string, any> = txColl?.collectionByEntityId?.dictionaryObj || {};
+			const subSocDict: Record<string, any> =
+				subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			const subLiveDict: Record<string, any> = subTxColl?.collectionByEntityId?.dictionaryObj || {};
+
+			// Build deduplicated key lists once (lightweight reference pass), then materialize & post in
+			// ~1,500-record time-sliced macrotasks without sorting 20k+ rows on the main thread.
+			const txKeySet = new Set<string>(Object.keys(txSocDict));
+			for (const k of Object.keys(txLiveDict)) txKeySet.add(k);
+			const txKeys = Array.from(txKeySet);
+
+			const subKeySet = new Set<string>(Object.keys(subSocDict));
+			for (const k of Object.keys(subLiveDict)) subKeySet.add(k);
+			const subKeys = Array.from(subKeySet);
+
+			const baseMeta = {
+				budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
+				budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
+				activeUserId: capturedActiveUserId || extractActiveUserIdFromDOM(),
+				serverKnowledge:
+					em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0,
+				deviceKnowledge:
+					em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0,
+				source: 'ember_soc_reconcile'
+			};
+			const sliceSyncType = isBackfillSnapshot ? 'backfill' : 'soc_reconcile';
+
+			const materializeSlice = (
+				keys: string[],
+				start: number,
+				end: number,
+				socDict: Record<string, any>,
+				liveDict: Record<string, any>
+			): any[] => {
+				const out: any[] = [];
+				for (let i = start; i < end; i++) {
+					const k = keys[i];
+					const socVal = socDict[k];
+					const liveRaw = liveDict[k];
+					if (liveRaw) {
+						const liveVal =
+							typeof liveRaw.toServerObject === 'function' ? liveRaw.toServerObject() : liveRaw;
+						if (liveVal && typeof liveVal === 'object') {
+							if (!socVal || typeof socVal !== 'object') {
+								out.push(liveVal);
+							} else {
+								const merged: Record<string, any> = { ...socVal };
+								for (const [fieldKey, fieldVal] of Object.entries(liveVal)) {
+									if (fieldVal !== undefined) merged[fieldKey] = fieldVal;
+								}
+								out.push(merged);
+							}
+							continue;
+						}
+					}
+					if (socVal && typeof socVal === 'object') {
+						out.push(socVal);
+					}
+				}
+				return out;
+			};
+
+			let txCursor = 0;
+			let subCursor = 0;
+			let totalScrapeMs = 0;
+			let totalPostMs = 0;
+			let totalTxSent = 0;
+			let chunksSent = 0;
+
+			const pumpNextSlice = () => {
 				const activeNow =
 					capturedBudgetVersionId || capturedBudgetId || extractBudgetVersionFromPage();
 				if (expectedBudget && activeNow && activeNow !== expectedBudget) return;
-				const txScrapeStart = performance.now();
-				const txPayload = scrapeServerObjectCollections(em, {
-					onlyTransactions: true,
-					includeTransactions: true
-				});
-				if (!txPayload) return;
-				const txScrapeMs = performance.now() - txScrapeStart;
-				if (watermarkMeta) {
-					txPayload.backfillWatermarkMeta = watermarkMeta;
+
+				const sliceStart = performance.now();
+				let batchTxs: any[] = [];
+				let batchSubs: any[] = [];
+
+				if (txCursor < txKeys.length) {
+					const nextEnd = Math.min(txCursor + TX_SLICE_SIZE, txKeys.length);
+					batchTxs = materializeSlice(txKeys, txCursor, nextEnd, txSocDict, txLiveDict);
+					txCursor = nextEnd;
+					totalTxSent += batchTxs.length;
+				} else if (subCursor < subKeys.length) {
+					const nextEnd = Math.min(subCursor + TX_SLICE_SIZE, subKeys.length);
+					batchSubs = materializeSlice(subKeys, subCursor, nextEnd, subSocDict, subLiveDict);
+					subCursor = nextEnd;
 				}
-				const txPostMs = dispatchSocPayload(txPayload, isBackfillSnapshot, true);
-				bridgeLog.metric('bridge.soc_scrape_ms', txScrapeMs, {
-					reason: `${reason}_tx_yielded`,
-					includeTxs: true,
-					wmSkipTxs: false,
-					wmSkipHistMcbs: true,
-					postMs: txPostMs,
-					mcbs: 0,
-					txs: txPayload.transactions.length,
-					cats: 0
-				});
-				scheduleReconcileSummaryBroadcast(`soc_${reason}`);
-			}, 50);
+
+				const isFinalSlice = txCursor >= txKeys.length && subCursor >= subKeys.length;
+				const sliceScrapeMs = performance.now() - sliceStart;
+				totalScrapeMs += sliceScrapeMs;
+
+				if (batchTxs.length > 0 || batchSubs.length > 0 || isFinalSlice) {
+					const pStart = performance.now();
+					postBudgetDataResponse({
+						...baseMeta,
+						transactions: batchTxs,
+						subtransactions: batchSubs,
+						syncType: sliceSyncType,
+						...(isBackfillSnapshot && !isFinalSlice ? { isBackfillChunk: true } : {}),
+						...(isBackfillSnapshot && isFinalSlice && watermarkMeta
+							? { backfillWatermarkMeta: watermarkMeta }
+							: {})
+					});
+					totalPostMs += performance.now() - pStart;
+					chunksSent++;
+				}
+
+				if (!isFinalSlice) {
+					const t = setTimeout(pumpNextSlice, 0);
+					chunkDispatchTimers.push(t);
+				} else {
+					bridgeLog.metric('bridge.soc_scrape_ms', totalScrapeMs, {
+						reason: `${reason}_tx_yielded`,
+						includeTxs: true,
+						wmSkipTxs: false,
+						wmSkipHistMcbs: true,
+						sliced: true,
+						chunks: chunksSent,
+						postMs: Math.round(totalPostMs * 10) / 10,
+						mcbs: 0,
+						txs: totalTxSent,
+						cats: 0
+					});
+					scheduleReconcileSummaryBroadcast(`soc_${reason}`);
+				}
+			};
+
+			const deferredTimer = setTimeout(pumpNextSlice, 50);
 			chunkDispatchTimers.push(deferredTimer);
 		};
 

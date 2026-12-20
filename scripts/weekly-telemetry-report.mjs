@@ -457,21 +457,25 @@ function main() {
 			a[0].localeCompare(b[0])
 		)) {
 			const sorted = [...vals].sort((a, b) => a - b);
-			const p50 = percentile(sorted, 50);
-			const p95 = percentile(sorted, 95);
-			const max = sorted[sorted.length - 1];
 			const spec = METRIC_TARGETS[name];
 			let status = '-';
+			let effectiveStat = sorted;
 			if (spec) {
 				const targetVals = metricTargetGroups.get(name) || [];
 				if (targetVals.length > 0) {
 					const sortedTargetVals = [...targetVals].sort((a, b) => a - b);
 					const targetP95 = percentile(sortedTargetVals, 95);
 					status = targetP95 > spec.limit ? 'REGRESSION' : 'OK';
+					if (spec.filter) {
+						effectiveStat = sortedTargetVals;
+					}
 				}
 			}
+			const p50 = percentile(effectiveStat, 50);
+			const p95 = percentile(effectiveStat, 95);
+			const max = effectiveStat[effectiveStat.length - 1];
 			console.log(
-				`| \`${name}\` | ${sorted.length} | ${formatMs(p50)} | ${formatMs(p95)} | ${formatMs(max)} | ${spec ? spec.target : '-'} | ${status} |`
+				`| \`${name}\` | ${effectiveStat.length} | ${formatMs(p50)} | ${formatMs(p95)} | ${formatMs(max)} | ${spec ? spec.target : '-'} | ${status} |`
 			);
 		}
 		console.log('');

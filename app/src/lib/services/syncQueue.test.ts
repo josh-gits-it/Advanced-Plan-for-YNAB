@@ -171,6 +171,9 @@ vi.mock('../db', () => ({
 						if (index === 'status') {
 							return mockState.syncQueue.filter((i) => i.status === val);
 						}
+						if (index === 'budget_id') {
+							return mockState.syncQueue.filter((i) => i.budget_id === val);
+						}
 						return [...mockState.syncQueue];
 					})
 				})),
@@ -207,6 +210,20 @@ vi.mock('../db', () => ({
 				const idx = mockState.syncQueue.findIndex((i) => i.id === item.id);
 				if (idx >= 0) mockState.syncQueue[idx] = { ...item };
 				else mockState.syncQueue.push({ ...item });
+			}),
+			bulkPut: vi.fn(async (items: SyncQueueItem[]) => {
+				for (const item of items) {
+					if (item.id !== undefined) {
+						const idx = mockState.syncQueue.findIndex((i) => i.id === item.id);
+						if (idx >= 0) {
+							mockState.syncQueue[idx] = { ...item };
+							continue;
+						}
+					}
+					const nextId =
+						mockState.syncQueue.reduce((max, row) => Math.max(max, row.id ?? 0), 0) + 1;
+					mockState.syncQueue.push({ ...item, id: item.id ?? nextId });
+				}
 			}),
 			bulkDelete: vi.fn(async (ids: number[]) => {
 				const idSet = new Set(ids);
@@ -843,5 +860,60 @@ describe('syncManager Fresh Start scoping, snooze rollover seeding, and startup 
 		expect(dispatchedPayloads).toHaveLength(1);
 		const itemTypes = dispatchedPayloads[0].items.map((i) => i.type).sort();
 		expect(itemTypes).toEqual(['note', 'target']);
+	});
+
+	it('batches >8 category budget updates using a single [budget_id+month] read and single sync_queue.bulkPut', async () => {
+		const { db } = await import('../db');
+		mockState.activeBudgetId = 'budget-a';
+		mockState.allMonths = ['2026-10-01', '2026-11-01'];
+		mockState.monthlyMetadata = [
+			{
+				id: 'budget-a_2026-11-01',
+				budget_id: 'budget-a',
+				month: '2026-11-01',
+				income: 5000,
+				budgeted: 0,
+				to_be_budgeted: 5000,
+				available_to_budget: 5000
+			}
+		];
+		mockState.syncQueue = [
+			{
+				id: 1,
+				budget_id: 'budget-a',
+				category_id: 'cat-0',
+				month: '2026-11-01',
+				operation_type: 'budget',
+				budgeted: 10,
+				movement_amount: 10,
+				status: 'pending',
+				timestamp: 100
+			}
+		];
+
+		const updates = Array.from({ length: 10 }, (_, i) => ({
+			categoryId: `cat-${i}`,
+			month: '2026-11-01',
+			newBudgeted: (i + 1) * 25,
+			categoryName: `Category ${i}`
+		}));
+
+		vi.mocked(db.monthly_budgets.where).mockClear();
+		vi.mocked(db.sync_queue.bulkPut).mockClear();
+		vi.mocked(db.sync_queue.where).mockClear();
+
+		syncManager._isOnline = false;
+		await syncManager.bulkUpdateBudgets(updates);
+
+		// Used single [budget_id+month] range query instead of 10 per-category queries
+		const budgetWhereIndexes = vi.mocked(db.monthly_budgets.where).mock.calls.map((c) => c[0]);
+		expect(budgetWhereIndexes).toEqual(['[budget_id+month]']);
+
+		// Preloaded & refreshed queue via budget_id index and committed all 10 updates in 1 bulkPut
+		expect(vi.mocked(db.sync_queue.bulkPut)).toHaveBeenCalledTimes(1);
+		expect(mockState.syncQueue).toHaveLength(10);
+		const collapsedCat0 = mockState.syncQueue.find((q) => q.category_id === 'cat-0');
+		expect(collapsedCat0?.budgeted).toBe(25);
+		expect(collapsedCat0?.movement_amount).toBe(35);
 	});
 });

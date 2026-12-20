@@ -342,6 +342,14 @@ export interface DbMutationDelta {
 	budgetsPut: MonthlyBudget[];
 	metadataPut: MonthlyMetadata[];
 	txsPut?: Transaction[];
+	txsDeleted?: Array<{ id: string; category_id?: string | null; date?: string }>;
+	subTxsPut?: Array<{
+		id: string;
+		transaction_id: string;
+		category_id?: string | null;
+		deleted?: boolean;
+		date?: string;
+	}>;
 }
 
 function applyBudgetDeltaToCollections(
@@ -849,6 +857,8 @@ class BudgetRepository {
 		}
 
 		const txsPut = delta.txsPut ?? [];
+		const txsDeleted = delta.txsDeleted ?? [];
+		const subTxsPut = delta.subTxsPut ?? [];
 		for (const t of txsPut) {
 			if (
 				!t.deleted &&
@@ -859,6 +869,22 @@ class BudgetRepository {
 				!t.transfer_account_id
 			) {
 				return false;
+			}
+		}
+		for (const st of subTxsPut) {
+			if (!st.deleted && (!st.category_id || !st.date)) {
+				return false;
+			}
+		}
+		for (const dt of txsDeleted) {
+			if (dt.category_id && dt.date) {
+				const dMonth = dt.date.slice(0, 7) + '-01';
+				const updatedBudget = budgetsPutByKey.get(`${dt.category_id}_${dMonth}`);
+				// If deleting a categorized transaction dropped activity to 0 (or budget row wasn't updated),
+				// fall back to refreshAllFromDB so _activityHasTransactions stays exact.
+				if (!updatedBudget || Math.abs(updatedBudget.activity) <= 0.005) {
+					return false;
+				}
 			}
 		}
 
@@ -987,12 +1013,15 @@ class BudgetRepository {
 		let nextUncat = this._uncategorizedTransactions;
 		let uncatChanged = false;
 		let addedActivityKeys: string[] | null = null;
-		if (txsPut.length > 0) {
-			const txPutById = new Map<string, Transaction>(txsPut.map((t) => [t.id, t]));
-			if (this._uncategorizedTransactions.length > 0) {
+		if (txsPut.length > 0 || txsDeleted.length > 0 || subTxsPut.length > 0) {
+			const removedUncatIds = new Set<string>();
+			for (const t of txsPut) removedUncatIds.add(t.id);
+			for (const dt of txsDeleted) removedUncatIds.add(dt.id);
+			for (const st of subTxsPut) removedUncatIds.add(st.id);
+			if (this._uncategorizedTransactions.length > 0 && removedUncatIds.size > 0) {
 				const filteredUncat: UncategorizedTransactionEntry[] = [];
 				for (const u of this._uncategorizedTransactions) {
-					if (txPutById.has(u.id)) {
+					if (removedUncatIds.has(u.id)) {
 						uncatChanged = true;
 						if (u.amount < 0 && u.date) {
 							const uMonth = u.date.slice(0, 7) + '-01';
@@ -1020,6 +1049,15 @@ class BudgetRepository {
 					t.date
 				) {
 					const aKey = `${t.category_id}_${t.date.slice(0, 7) + '-01'}`;
+					if (!this._activityHasTransactions.has(aKey)) {
+						if (!addedActivityKeys) addedActivityKeys = [];
+						addedActivityKeys.push(aKey);
+					}
+				}
+			}
+			for (const st of subTxsPut) {
+				if (!st.deleted && st.category_id && st.date) {
+					const aKey = `${st.category_id}_${st.date.slice(0, 7) + '-01'}`;
 					if (!this._activityHasTransactions.has(aKey)) {
 						if (!addedActivityKeys) addedActivityKeys = [];
 						addedActivityKeys.push(aKey);
@@ -1159,6 +1197,8 @@ class BudgetRepository {
 
 			// Batch all required reads into one 'r' transaction scoped strictly to activeBudgetId.
 			const idbStart = performance.now();
+			let txLockWaitMs = 0;
+			let idbReadMs = 0;
 			const readTables: Array<
 				| typeof db.categories
 				| typeof db.category_groups
@@ -1181,7 +1221,7 @@ class BudgetRepository {
 				readTables.push(db.transactions, db.subtransactions);
 			}
 
-			const activeParentIdSet = new Set<string>();
+			const candidateParentIdSet = new Set<string>();
 			const [
 				rawCats,
 				rawGroups,
@@ -1193,6 +1233,9 @@ class BudgetRepository {
 				activeWindowTxs,
 				scopedSubtxs
 			] = await db.transaction('r', readTables, async () => {
+				const txStart = performance.now();
+				txLockWaitMs = Math.max(0, txStart - idbStart);
+
 				const [
 					rCats,
 					rGroups,
@@ -1201,8 +1244,7 @@ class BudgetRepository {
 					rQueueRows,
 					rSchedTxs,
 					rSchedSubtxs,
-					rActiveWindowTxs,
-					rSubtxs
+					rActiveWindowTxs
 				] = await Promise.all([
 					needCats
 						? db.categories.where('budget_id').equals(activeBudgetId).toArray()
@@ -1228,7 +1270,9 @@ class BudgetRepository {
 								.between([activeBudgetId, ''], [activeBudgetId, '~'], true, true)
 								.toArray()
 						: Promise.resolve(this._monthlyMetadataList.slice()),
-					db.sync_queue.toArray(),
+					typeof db.sync_queue.where === 'function'
+						? db.sync_queue.where('budget_id').equals(activeBudgetId).toArray()
+						: db.sync_queue.toArray(),
 					needSchedRefresh
 						? db.scheduled_transactions.where('budget_id').equals(activeBudgetId).toArray()
 						: Promise.resolve([] as ScheduledTransactionEntry[]),
@@ -1240,13 +1284,30 @@ class BudgetRepository {
 								.where('[budget_id+date]')
 								.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
 								.toArray()
-						: Promise.resolve([] as Transaction[]),
-					needTxRefresh
-						? db.subtransactions.where('budget_id').equals(activeBudgetId).toArray()
-						: Promise.resolve([] as Subtransaction[])
+						: Promise.resolve([] as Transaction[])
 				]);
 
-				if (needTxRefresh) {
+				let rSubtxs: Subtransaction[] = [];
+				if (needTxRefresh && rActiveWindowTxs.length > 0) {
+					const splitSubcatId =
+						typeof emberSync.getSplitCategoryId === 'function'
+							? emberSync.getSplitCategoryId(activeBudgetId)
+							: null;
+					const knownCatIds =
+						splitSubcatId === null && rCats.length > 0
+							? new Set(rCats.map((c) => c.category_id))
+							: null;
+					const immediateIncomeId =
+						splitSubcatId === null && typeof localStorage !== 'undefined'
+							? localStorage.getItem(`ynab_immediate_income_category_id_${activeBudgetId}`) ||
+								localStorage.getItem('ynab_immediate_income_category_id')
+							: null;
+					const deferredIncomeId =
+						splitSubcatId === null && typeof localStorage !== 'undefined'
+							? localStorage.getItem(`ynab_deferred_income_category_id_${activeBudgetId}`) ||
+								localStorage.getItem('ynab_deferred_income_category_id')
+							: null;
+
 					for (const t of rActiveWindowTxs) {
 						if (
 							t.deleted ||
@@ -1256,18 +1317,38 @@ class BudgetRepository {
 						) {
 							continue;
 						}
-						activeParentIdSet.add(t.id);
-						if (t.id.includes('_')) {
-							activeParentIdSet.add(t.id.split('_')[0]);
+						const isSplitCandidate =
+							!t.category_id ||
+							(splitSubcatId !== null
+								? t.category_id === splitSubcatId
+								: knownCatIds !== null
+									? !knownCatIds.has(t.category_id) &&
+										t.category_id !== immediateIncomeId &&
+										t.category_id !== deferredIncomeId
+									: false);
+						if (isSplitCandidate) {
+							candidateParentIdSet.add(t.id);
+							if (t.id.includes('_')) {
+								candidateParentIdSet.add(t.id.split('_')[0]);
+							}
 						}
 						if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
-							activeParentIdSet.add(t.matched_transaction_id);
+							candidateParentIdSet.add(t.matched_transaction_id);
 							if (t.matched_transaction_id.includes('_')) {
-								activeParentIdSet.add(t.matched_transaction_id.split('_')[0]);
+								candidateParentIdSet.add(t.matched_transaction_id.split('_')[0]);
 							}
 						}
 					}
+
+					if (candidateParentIdSet.size > 0) {
+						rSubtxs = await db.subtransactions
+							.where('transaction_id')
+							.anyOf(Array.from(candidateParentIdSet))
+							.toArray();
+					}
 				}
+
+				idbReadMs = performance.now() - txStart;
 
 				return [
 					rCats,
@@ -1292,12 +1373,12 @@ class BudgetRepository {
 			}
 
 			const activeWindowSubtxs: Subtransaction[] = [];
-			if (needTxRefresh && activeParentIdSet.size > 0) {
+			if (needTxRefresh && candidateParentIdSet.size > 0) {
 				for (const st of scopedSubtxs) {
 					if (
 						!st.deleted &&
 						(!st.budget_id || st.budget_id === activeBudgetId) &&
-						activeParentIdSet.has(st.transaction_id)
+						candidateParentIdSet.has(st.transaction_id)
 					) {
 						activeWindowSubtxs.push(st);
 					}
@@ -2234,6 +2315,8 @@ class BudgetRepository {
 					txRefresh: needTxRefresh,
 					schedRefresh: needSchedRefresh,
 					idbMs: Math.round(idbMs * 10) / 10,
+					txLockWaitMs: Math.round(txLockWaitMs * 10) / 10,
+					idbReadMs: Math.round(idbReadMs * 10) / 10,
 					cats: bucketCount(cats.length, [50, 150]),
 					months: bucketCount(computedAllMonths.length, [12, 36]),
 					txns: bucketCount(activeWindowTxs.length, [500, 2500])

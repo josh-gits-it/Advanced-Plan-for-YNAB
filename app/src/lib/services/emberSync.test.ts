@@ -186,6 +186,15 @@ vi.mock('../db', () => {
 			},
 			sync_queue: {
 				...makeTable('sync_queue'),
+				where: vi.fn((index: string) => ({
+					equals: vi.fn((val: string) => ({
+						toArray: vi.fn(async () =>
+							index === 'budget_id'
+								? mockState.syncQueue.filter((i) => !i.budget_id || i.budget_id === val)
+								: [...mockState.syncQueue]
+						)
+					}))
+				})),
 				toArray: vi.fn(async () => [...mockState.syncQueue]),
 				bulkDelete: vi.fn(async () => {})
 			},
@@ -1978,5 +1987,33 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			[{ tempCategoryId: 'temp_cat_1', realCategoryId: 'cat-real-1' }],
 			[{ index: 0, error: 'ok' }]
 		);
+	});
+
+	it('tracks Category/__Split__ ID and logs perf.soc_reconcile_ms instead of perf.delta_sync_ms for soc_reconcile', async () => {
+		telemetryService.resetForTests();
+		const ingest = (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData.bind(mgr);
+
+		await ingest({
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
+			syncType: 'soc_reconcile',
+			source: 'ember_soc_reconcile',
+			masterCategories: [{ id: 'g-bills', name: 'Bills', sortable_index: 1 }],
+			subcategories: [
+				{ id: 'c-split-id', name: 'Split', internal_name: 'Category/__Split__' },
+				{ id: 'c-rent', name: 'Rent', entities_master_category_id: 'g-bills', sortable_index: 1 }
+			],
+			mcbs: [{ id: 'mcb/2026-12/c-rent', budgeted: 100000 }],
+			mcbcs: [{ id: 'mcbc/2026-12/c-rent', balance: 100000 }]
+		});
+
+		expect(mgr.getSplitCategoryId('11111111-1111-4111-8111-111111111111')).toBe('c-split-id');
+		const metricNames = telemetryService
+			.getRecentEvents()
+			.filter((e) => e.kind === 'metric')
+			.map((e) => e.name);
+		expect(metricNames).toContain('perf.soc_reconcile_ms');
+		expect(metricNames).not.toContain('perf.delta_sync_ms');
 	});
 });

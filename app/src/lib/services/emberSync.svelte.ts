@@ -140,6 +140,7 @@ export class EmberSyncManager {
 	private maxDeviceKnowledgeByBudget = new Map<string, number>();
 	private excludedSystemCatIdsByBudget = new Map<string, Set<string>>();
 	private internalSystemCatIdsByBudget = new Map<string, Set<string>>();
+	private splitCategoryIdByBudget = new Map<string, string>();
 	private excludedSystemCatIdsVersion = 0;
 	private tombstonedCatIdsByBudget = new Map<string, Set<string>>();
 	private tombstonedCatIdsVersion = 0;
@@ -237,6 +238,21 @@ export class EmberSyncManager {
 	public getBackfillWatermark(budgetId?: string): BackfillWatermark | null {
 		const bId = budgetId || this._activeBudgetId || '';
 		return (bId && this.backfillWatermarkByBudget.get(bId)) || null;
+	}
+
+	public getSplitCategoryId(budgetId?: string): string | null {
+		const bId = budgetId || this._activeBudgetId || '';
+		if (!bId) return null;
+		const cached = this.splitCategoryIdByBudget.get(bId);
+		if (cached) return cached;
+		if (typeof localStorage !== 'undefined') {
+			const stored = localStorage.getItem(`ynab_split_category_id_${bId}`);
+			if (stored) {
+				this.splitCategoryIdByBudget.set(bId, stored);
+				return stored;
+			}
+		}
+		return null;
 	}
 
 	// Reactive state for the UI
@@ -474,6 +490,7 @@ export class EmberSyncManager {
 		this.maxDeviceKnowledgeByBudget.delete(targetId);
 		this.excludedSystemCatIdsByBudget.delete(targetId);
 		this.internalSystemCatIdsByBudget.delete(targetId);
+		this.splitCategoryIdByBudget.delete(targetId);
 		this.tombstonedCatIdsByBudget.delete(targetId);
 		this.untrackedBudgetedByBudget.delete(targetId);
 		this.backfillWatermarkByBudget.delete(targetId);
@@ -2167,7 +2184,8 @@ export class EmberSyncManager {
 		}
 		const accountMap = new Map<string, string>(Object.entries(this.accounts));
 
-		const isDelta = syncType === 'delta';
+		const isDelta = syncType === 'delta' || syncType === 'soc_reconcile';
+		const isPureDelta = syncType === 'delta';
 		const isUndoRedoSource = source === 'undo' || source === 'redo';
 
 		let isStaleDeviceKnowledge = false;
@@ -2448,8 +2466,12 @@ export class EmberSyncManager {
 				}
 
 				if (shouldPreReadSyncQueue) {
+					const readQueuePromise =
+						incomingId && typeof db.sync_queue.where === 'function'
+							? db.sync_queue.where('budget_id').equals(incomingId).toArray()
+							: db.sync_queue.toArray();
 					reads.push(
-						db.sync_queue.toArray().then((rows) => {
+						readQueuePromise.then((rows) => {
 							preReadSyncQueue = rows;
 						})
 					);
@@ -3239,6 +3261,10 @@ export class EmberSyncManager {
 			};
 			if (syncType === 'bootstrap' || syncType === 'backfill') {
 				log.metric('perf.initial_hydrate_ms', preTxMs, scaleMeta);
+			} else if (syncType === 'soc_reconcile') {
+				if (preTxMs >= 50 || queueWaitMs >= 50) {
+					log.metric('perf.soc_reconcile_ms', preTxMs, scaleMeta);
+				}
 			} else if (preTxMs >= 50 || queueWaitMs >= 50) {
 				log.metric('perf.delta_sync_ms', preTxMs, scaleMeta);
 			}
@@ -3424,7 +3450,9 @@ export class EmberSyncManager {
 					}
 				})(),
 				isUndoRedoSource && transactionTables.includes(db.sync_queue)
-					? db.sync_queue.toArray()
+					? incomingId && typeof db.sync_queue.where === 'function'
+						? db.sync_queue.where('budget_id').equals(incomingId).toArray()
+						: db.sync_queue.toArray()
 					: Promise.resolve(preReadSyncQueue),
 				needGroupsRead
 					? db.category_groups
@@ -3599,6 +3627,15 @@ export class EmberSyncManager {
 					if (typeof localStorage !== 'undefined') {
 						localStorage.setItem(`ynab_deferred_income_category_id_${incomingId}`, cat.id);
 						localStorage.setItem('ynab_deferred_income_category_id', cat.id);
+					}
+					continue;
+				}
+				if (cat.internal_name === 'Category/__Split__') {
+					excludedSet.add(cat.id);
+					internalSet.add(cat.id);
+					this.splitCategoryIdByBudget.set(incomingId, cat.id);
+					if (typeof localStorage !== 'undefined') {
+						localStorage.setItem(`ynab_split_category_id_${incomingId}`, cat.id);
 					}
 					continue;
 				}
@@ -4380,14 +4417,14 @@ export class EmberSyncManager {
 			// content scripts, so we dispatch an explicit event after the transaction commits.
 			if (typeof window !== 'undefined') {
 				const canEmitDeltaPatch =
-					isDelta &&
+					isPureDelta &&
 					!isBudgetSwitch &&
 					!isFullSnapshot &&
 					!changedScopes.groups &&
 					!changedScopes.categories &&
 					!changedScopes.scheduled &&
-					txsToDelete.length === 0 &&
-					subTxsToPut.length === 0 &&
+					txsToDelete.length <= 20 &&
+					subTxsToPut.length <= 20 &&
 					subTxsToDelete.length === 0 &&
 					convertedSchedTxIds.length === 0 &&
 					txsToPut.length <= 20 &&
@@ -4395,7 +4432,35 @@ export class EmberSyncManager {
 					committedMetadataDelta.length <= 36 &&
 					(committedBudgetsDelta.length > 0 ||
 						committedMetadataDelta.length > 0 ||
-						txsToPut.length > 0);
+						txsToPut.length > 0 ||
+						txsToDelete.length > 0 ||
+						subTxsToPut.length > 0);
+				const txsDeletedDelta =
+					canEmitDeltaPatch && txsToDelete.length > 0
+						? txsToDelete.map((id) => {
+								const prev = existingTxsMap.get(id);
+								return {
+									id,
+									category_id: prev?.category_id ?? null,
+									date: prev?.date
+								};
+							})
+						: undefined;
+				const subTxsPutDelta =
+					canEmitDeltaPatch && subTxsToPut.length > 0
+						? subTxsToPut.map((st) => {
+								const parent =
+									txsToPut.find((t) => t.id === st.transaction_id) ||
+									existingTxsMap.get(st.transaction_id);
+								return {
+									id: st.id,
+									transaction_id: st.transaction_id,
+									category_id: st.category_id,
+									deleted: st.deleted,
+									date: parent?.date
+								};
+							})
+						: undefined;
 				window.dispatchEvent(
 					new CustomEvent('ynab-db-mutated', {
 						detail: {
@@ -4407,7 +4472,9 @@ export class EmberSyncManager {
 											budgetId: incomingId,
 											budgetsPut: committedBudgetsDelta,
 											metadataPut: committedMetadataDelta,
-											txsPut: txsToPut
+											txsPut: txsToPut,
+											...(txsDeletedDelta ? { txsDeleted: txsDeletedDelta } : {}),
+											...(subTxsPutDelta ? { subTxsPut: subTxsPutDelta } : {})
 										}
 									}
 								: {})
@@ -4435,6 +4502,8 @@ export class EmberSyncManager {
 		};
 		if (syncType === 'bootstrap' || syncType === 'backfill') {
 			log.metric('perf.initial_hydrate_ms', ingestMs, scaleMeta);
+		} else if (syncType === 'soc_reconcile') {
+			log.metric('perf.soc_reconcile_ms', ingestMs, scaleMeta);
 		} else {
 			log.metric('perf.delta_sync_ms', ingestMs, scaleMeta);
 		}
