@@ -391,6 +391,7 @@ export interface TargetStatusLike {
 	activity?: number;
 	balance?: number;
 	prevBalance?: number;
+	rollover?: number;
 	overallFunded?: number;
 	overallLeft?: number;
 	required?: number;
@@ -896,6 +897,7 @@ export function computeUnifiedTargetStatus(
 				activity,
 				balance,
 				prevBalance,
+				rollover: currentRollover,
 				overallFunded,
 				overallLeft,
 				required: manualRequired,
@@ -1251,6 +1253,7 @@ export function computeUnifiedTargetStatus(
 		activity,
 		balance,
 		prevBalance,
+		rollover: currentRollover,
 		overallFunded,
 		overallLeft,
 		required,
@@ -1346,7 +1349,8 @@ export function calculateAutoAssignEngine(
 	option: string,
 	categories: Category[],
 	budgetLookupMap: Map<string, MonthlyBudget>,
-	rawMonthlyBudgetsMap: Map<string, MonthlyBudget>
+	rawMonthlyBudgetsMap: Map<string, MonthlyBudget>,
+	groupSettingsMap?: Map<string, GroupCompanionSettings>
 ): number {
 	const category = categories.find((c) => c.category_id === catId);
 	if (!category) return 0;
@@ -1368,17 +1372,35 @@ export function calculateAutoAssignEngine(
 	}
 
 	if (option === 'reduce_overfunding' || option === 'underfunded') {
+		let groupSettings = groupSettingsMap?.get(category.group_id);
+		if (!groupSettings) {
+			const groupCats = categories.filter(
+				(c) => c.group_id === category.group_id && !c.hidden && !c.deleted
+			);
+			groupSettings = getGroupCompanionSettings(groupCats);
+		}
+		const hasGroupTarget = !!groupSettings.groupTargetType;
 		const unified = computeUnifiedTargetStatus(category, monthStr, budgetLookupMap);
 
 		if (option === 'underfunded') {
 			const overspending = unified.balance < -0.005 ? roundToCent(-unified.balance) : 0;
-			if (!unified.hasTarget || !unified.appliesThisMonth || unified.goal_snoozed_at) {
+			if (
+				hasGroupTarget ||
+				!unified.hasTarget ||
+				!unified.appliesThisMonth ||
+				unified.goal_snoozed_at
+			) {
 				return overspending;
 			}
 			return Math.max(unified.monthlyNeedsMore, overspending);
 		}
 
-		if (!unified.hasTarget || !unified.appliesThisMonth || unified.goal_snoozed_at) {
+		if (
+			hasGroupTarget ||
+			!unified.hasTarget ||
+			!unified.appliesThisMonth ||
+			unified.goal_snoozed_at
+		) {
 			return 0;
 		}
 

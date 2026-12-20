@@ -46,6 +46,7 @@
 		activity: number;
 		balance: number;
 		prevBalance: number;
+		rollover?: number;
 		overallFunded: number;
 		overallLeft: number;
 		required: number;
@@ -74,6 +75,7 @@
 		isTransitioningView: boolean;
 		cashSpending: number;
 		creditSpending: number;
+		scheduledActivity?: number;
 		upcomingCount: number;
 		upcomingTotal: number;
 		isAvailableBalanceSectionOpen?: boolean;
@@ -156,6 +158,7 @@
 		isTransitioningView,
 		cashSpending,
 		creditSpending,
+		scheduledActivity = 0,
 		upcomingCount,
 		upcomingTotal,
 		isAvailableBalanceSectionOpen = $bindable(true),
@@ -389,7 +392,8 @@
 					{#if status.hasTarget && status.appliesThisMonth}
 						{@const progressPercent = status.percent ?? 0}
 						{@const isSnoozed = !!status.goal_snoozed_at}
-						{@const isCompleted = !isSnoozed && (status.isMet || progressPercent >= 100)}
+						{@const isCompleted =
+							!isSnoozed && status.balance >= -0.005 && (status.isMet || progressPercent >= 100)}
 						{#if isCompleted}
 							<!-- Completed Checkmark SVG -->
 							<svg
@@ -460,17 +464,18 @@
 			</div>
 
 			{#if isAvailableBalanceSectionOpen}
+				{@const rolloverAmount = status.rollover ?? Math.max(0, status.prevBalance)}
 				<div transition:slide={{ duration: 150 }} class="card-body" id="controls-available-balance">
 					<div class="ynab-breakdown">
 						<div>
 							<div>Cash Left Over From Last Month</div>
-							<div class="user-data" title={formatCurrencyWithSymbol(status.prevBalance)}>
+							<div class="user-data" title={formatCurrencyWithSymbol(rolloverAmount)}>
 								<span
-									class="user-data currency tabular-nums {status.prevBalance > 0
+									class="user-data currency tabular-nums {rolloverAmount > 0
 										? 'positive'
-										: status.prevBalance < 0
+										: rolloverAmount < 0
 											? 'negative'
-											: 'zero'}">{formatCurrencyWithSymbol(status.prevBalance)}</span
+											: 'zero'}">{formatCurrencyWithSymbol(rolloverAmount)}</span
 								>
 							</div>
 						</div>
@@ -508,6 +513,24 @@
 								>
 							</div>
 						</div>
+
+						{#if settingsService.enableScheduledInActivity && Math.abs(scheduledActivity) > 0.005}
+							<div>
+								<div>Scheduled Activity</div>
+								<div title={formatCurrencyWithSymbol(scheduledActivity)}>
+									<span
+										class="user-data currency tabular-nums {scheduledActivity < 0
+											? 'negative'
+											: scheduledActivity > 0
+												? 'positive'
+												: 'zero'}"
+										>{scheduledActivity > 0 ? '+' : ''}{formatCurrencyWithSymbol(
+											scheduledActivity
+										)}</span
+									>
+								</div>
+							</div>
+						{/if}
 					</div>
 
 					{#if upcomingCount > 0}

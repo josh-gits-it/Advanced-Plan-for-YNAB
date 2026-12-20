@@ -321,9 +321,10 @@
 		if (direction === newDirection) return;
 		direction = newDirection;
 		if (newDirection === 'to') {
-			amountInput = sourceAvailable > 0 ? formatCurrency(sourceAvailable) : '0.00';
+			amountInput = sourceAvailable > 0 ? formatCurrency(sourceAvailable) : formatCurrency(0);
 		} else {
-			amountInput = '0.00';
+			amountInput =
+				sourceAvailable < 0 ? formatCurrency(Math.abs(sourceAvailable)) : formatCurrency(0);
 		}
 		tick().then(() => {
 			if (inputRef) {
@@ -342,7 +343,7 @@
 			amountInput = formatCurrency(Math.abs(sourceAvailable));
 		} else {
 			direction = 'from';
-			amountInput = '0.00';
+			amountInput = formatCurrency(0);
 		}
 
 		// Focus and select the amount input on open

@@ -1008,7 +1008,8 @@
 		if (budgetForMonth.cash_outflows !== undefined && budgetForMonth.cash_outflows !== null) {
 			return budgetForMonth.cash_outflows;
 		}
-		return budgetForMonth.activity;
+		const rawBudget = rawMonthlyBudgetsMap.get(`${selId}_${inspectorMonth}`);
+		return rawBudget ? rawBudget.activity : 0;
 	});
 
 	let creditSpending = $derived.by(() => {
@@ -1020,6 +1021,18 @@
 			return budgetForMonth.credit_outflows;
 		}
 		return 0;
+	});
+
+	let inspectorScheduledActivity = $derived.by(() => {
+		if (
+			!settingsService.enableScheduledInActivity ||
+			inspectorCategoryIds.size !== 1 ||
+			!inspectorMonth
+		) {
+			return 0;
+		}
+		const selId = Array.from(inspectorCategoryIds)[0];
+		return scheduledCategoryMonthSums.get(`${selId}_${inspectorMonth}`) || 0;
 	});
 
 	let upcomingTransactionsForCategory = $derived.by(() => {
@@ -2514,6 +2527,7 @@
 			let rawAvailableTotal = 0;
 
 			for (const c of categories) {
+				if (c.deleted) continue;
 				const adjustedB = budgetLookupMap.get(`${c.category_id}_${m}`);
 				if (adjustedB) {
 					budgeted += adjustedB.budgeted;
@@ -3777,6 +3791,7 @@
 						if (
 							matchedTx &&
 							(matchedTx.category_id ||
+								matchedTx.transfer_account_id ||
 								splitParentIds.has(matchedTx.id) ||
 								(matchedTx.id.includes('_') && splitParentIds.has(matchedTx.id.split('_')[0])))
 						) {
@@ -3817,7 +3832,8 @@
 							!parent.date.startsWith(yearMonth) ||
 							parent.deleted ||
 							parent.is_pending ||
-							parent.source === 'matched_pending'
+							parent.source === 'matched_pending' ||
+							parent.source === 'matched_import'
 						)
 							return null;
 
@@ -4346,7 +4362,8 @@
 			option,
 			categories,
 			budgetLookupMap,
-			rawMonthlyBudgetsMap
+			rawMonthlyBudgetsMap,
+			groupCompanionSettingsMap
 		);
 	}
 
@@ -6009,6 +6026,7 @@
 													{isTransitioningView}
 													{cashSpending}
 													{creditSpending}
+													scheduledActivity={inspectorScheduledActivity}
 													{upcomingCount}
 													{upcomingTotal}
 													bind:isAvailableBalanceSectionOpen
@@ -6819,7 +6837,9 @@
 																	tStatus.goal_snoozed_at || budget?.goal_snoozed_at
 																)}
 																{@const isCompleted =
-																	!isSnoozed && (tStatus.isMet || progressPercent >= 100)}
+																	!isSnoozed &&
+																	budget.balance >= -0.005 &&
+																	(tStatus.isMet || progressPercent >= 100)}
 																{#if isCompleted}
 																	<!-- Completed Checkmark SVG -->
 																	<svg

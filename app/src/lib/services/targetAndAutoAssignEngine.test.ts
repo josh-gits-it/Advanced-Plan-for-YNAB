@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Category, MonthlyBudget } from '$lib/db';
-import { formatCategoryNote } from '$lib/utils';
+import { formatCategoryNote, type GroupCompanionSettings } from '$lib/utils';
 import {
 	calculateAutoAssignEngine,
 	ceilToCentFromDivision,
@@ -1027,5 +1027,177 @@ describe('capped monthly and weekly custom targets (CAPPED_MF)', () => {
 		expect(getAvailableTooltipText(weeklyCat, { balance: 400 }, wStatus, '2026-03-01')).toBe(
 			"$400.00 You've reached your $400.00 balance cap!"
 		);
+	});
+});
+
+describe('rollover breakdown & group-target auto-assign suppression', () => {
+	it('exposes non-negative rollover reconciling balance = rollover + assigned + activity', () => {
+		const cat = makeCategory({
+			category_id: 'cat-rollover',
+			goal_type: 'MF',
+			goal_target: 200,
+			goal_creation_month: '2026-01-01'
+		});
+
+		// Prior month was overspent (-50): YNAB never rolls negative overspending forward
+		const overspentPrevMap = makeBudgetMap([
+			makeBudget('cat-rollover', '2026-02-01', { budgeted: 100, activity: -150, balance: -50 }),
+			makeBudget('cat-rollover', '2026-03-01', { budgeted: 120, activity: -20, balance: 100 })
+		]);
+		const overspentStatus = computeUnifiedTargetStatus(cat, '2026-03-01', overspentPrevMap);
+		expect(overspentStatus.prevBalance).toBe(-50);
+		expect(overspentStatus.rollover).toBe(0);
+
+		// Earliest loaded month without prevBudget still preserves true rollover (balance - assigned - activity)
+		const earliestMap = makeBudgetMap([
+			makeBudget('cat-rollover', '2026-01-01', { budgeted: 50, activity: -30, balance: 95 })
+		]);
+		const earliestStatus = computeUnifiedTargetStatus(cat, '2026-01-01', earliestMap);
+		expect(earliestStatus.prevBalance).toBe(0);
+		expect(earliestStatus.rollover).toBe(75);
+
+		// CAPPED_MF custom target also exposes rollover
+		const cappedCat = makeCategory({
+			category_id: 'cat-capped-rollover',
+			note: formatCategoryNote('', {
+				events: [],
+				customTarget: {
+					type: 'CAPPED_MF',
+					amount: 100,
+					cap: 500,
+					cadence: 'monthly',
+					startMonth: '2026-01-01'
+				}
+			})
+		});
+		const cappedMap = makeBudgetMap([
+			makeBudget('cat-capped-rollover', '2026-02-01', {
+				budgeted: 100,
+				activity: -40,
+				balance: 210
+			})
+		]);
+		const cappedStatus = computeUnifiedTargetStatus(cappedCat, '2026-02-01', cappedMap);
+		expect(cappedStatus.rollover).toBe(150);
+	});
+
+	it('suppresses individual category target funding in auto-assign when group has an active groupTargetType', () => {
+		const cat = makeCategory({
+			category_id: 'cat-in-grp',
+			group_id: 'grp-target',
+			goal_type: 'MF',
+			goal_target: 300,
+			goal_creation_month: '2026-01-01'
+		});
+
+		const groupSettingsMap = new Map<string, GroupCompanionSettings>([
+			[
+				'grp-target',
+				{
+					groupNote: '',
+					groupTargetType: 'MF',
+					groupTargetAmount: 500,
+					groupTargetMonth: null,
+					groupTargetNeedsWholeAmount: null
+				}
+			]
+		]);
+
+		// Underfunded category (needs $200 more for individual target, but positive balance)
+		const underfundedMap = makeBudgetMap([
+			makeBudget('cat-in-grp', '2026-03-01', { budgeted: 100, activity: 0, balance: 100 })
+		]);
+		// Without group target, underfunded = 200
+		expect(
+			calculateAutoAssignEngine(
+				'cat-in-grp',
+				'2026-03-01',
+				'underfunded',
+				[cat],
+				underfundedMap,
+				underfundedMap
+			)
+		).toBe(200);
+		// With active group target, individual target funding is suppressed -> 0
+		expect(
+			calculateAutoAssignEngine(
+				'cat-in-grp',
+				'2026-03-01',
+				'underfunded',
+				[cat],
+				underfundedMap,
+				underfundedMap,
+				groupSettingsMap
+			)
+		).toBe(0);
+
+		// Overspent category in a group-targeted group still covers cash overspending, not individual target
+		const overspentMap = makeBudgetMap([
+			makeBudget('cat-in-grp', '2026-03-01', { budgeted: 50, activity: -90, balance: -40 })
+		]);
+		expect(
+			calculateAutoAssignEngine(
+				'cat-in-grp',
+				'2026-03-01',
+				'underfunded',
+				[cat],
+				overspentMap,
+				overspentMap,
+				groupSettingsMap
+			)
+		).toBe(40);
+
+		// Overfunded category in a group-targeted group suppresses individual reduce_overfunding -> 0
+		const overfundedMap = makeBudgetMap([
+			makeBudget('cat-in-grp', '2026-03-01', { budgeted: 450, activity: 0, balance: 450 })
+		]);
+		expect(
+			calculateAutoAssignEngine(
+				'cat-in-grp',
+				'2026-03-01',
+				'reduce_overfunding',
+				[cat],
+				overfundedMap,
+				overfundedMap
+			)
+		).toBe(150);
+		expect(
+			calculateAutoAssignEngine(
+				'cat-in-grp',
+				'2026-03-01',
+				'reduce_overfunding',
+				[cat],
+				overfundedMap,
+				overfundedMap,
+				groupSettingsMap
+			)
+		).toBe(0);
+
+		// Also suppresses via note-backed fallback when groupSettingsMap is omitted
+		const noteTargetedCat = makeCategory({
+			category_id: 'cat-note-grp',
+			group_id: 'grp-note-target',
+			goal_type: 'MF',
+			goal_target: 300,
+			goal_creation_month: '2026-01-01',
+			note: formatCategoryNote('', {
+				events: [],
+				groupTargetType: 'NEED',
+				groupTargetAmount: 600
+			})
+		});
+		const noteMap = makeBudgetMap([
+			makeBudget('cat-note-grp', '2026-03-01', { budgeted: 100, activity: 0, balance: 100 })
+		]);
+		expect(
+			calculateAutoAssignEngine(
+				'cat-note-grp',
+				'2026-03-01',
+				'underfunded',
+				[noteTargetedCat],
+				noteMap,
+				noteMap
+			)
+		).toBe(0);
 	});
 });
