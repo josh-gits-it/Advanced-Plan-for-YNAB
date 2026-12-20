@@ -2819,12 +2819,6 @@
 						setCurrencyFormat(
 							budget_version.currency_format as Parameters<typeof setCurrencyFormat>[0]
 						);
-						localStorage.setItem(
-							'ynab_currency_format',
-							typeof budget_version.currency_format === 'string'
-								? budget_version.currency_format
-								: JSON.stringify(budget_version.currency_format)
-						);
 					}
 					if (budget_version.date_format) {
 						localStorage.setItem(
@@ -4152,7 +4146,7 @@
 	) {
 		if (!import.meta.env.DEV) return;
 		const { generateSimulatedTransactions: generateSimulatedTransactionsEngine } =
-			await import('$lib/services/targetAndAutoAssignEngine');
+			await import('$lib/dev/simulatedTransactions');
 		if (requestSeq !== undefined && requestSeq !== txModalRequestSeq) return;
 		const groupCats = isGroup ? getGroupCategories(id) : [];
 		modalTransactions = generateSimulatedTransactionsEngine(

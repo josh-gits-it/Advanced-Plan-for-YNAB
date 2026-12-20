@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
 	adjustMonthStr,
 	cleanPayeeName,
+	clearParseCategoryNoteCache,
 	evaluateMathExpression,
 	formatCategoryNote,
 	formatCurrency,
@@ -10,6 +11,7 @@ import {
 	getCustomTargetSignature,
 	getGroupBudgetStatus,
 	getGroupCompanionSettings,
+	getParseCategoryNoteCacheSize,
 	getPreviousMonthStr,
 	getTrailing12Months,
 	parseCategoryNote,
@@ -512,5 +514,55 @@ describe('custom target note parsing and formatting', () => {
 		expect(legacyParsed.settings.groupNote).toBe('-----------------------------------');
 		expect(legacyParsed.settings.customTarget?.amount).toBe(80);
 		expect(legacyParsed.settings.customTarget?.cap).toBe(240);
+	});
+
+	it('memoizes parseCategoryNote with mutation isolation and bounded 500-entry eviction', () => {
+		clearParseCategoryNoteCache();
+		expect(getParseCategoryNoteCacheSize()).toBe(0);
+
+		const noteA = formatCategoryNote('Groceries note', {
+			events: [{ type: 'active', month: '2026-03', amount: 300 }],
+			customTarget: {
+				type: 'CAPPED_MF',
+				cadence: 'monthly',
+				amount: 100,
+				cap: 500,
+				snoozedMonths: ['2026-04']
+			}
+		});
+
+		const first = parseCategoryNote(noteA);
+		expect(getParseCategoryNoteCacheSize()).toBe(1);
+
+		// Mutate returned arrays/objects like callers in +page.svelte do
+		first.settings.events.push({ type: 'disabled', month: '2026-05' });
+		first.settings.events[0].amount = 9999;
+		first.settings.customTarget!.amount = 1;
+		first.settings.customTarget!.snoozedMonths!.push('2026-06');
+
+		// Cache hit must return an uncorrupted clone and keep size at 1
+		const second = parseCategoryNote(noteA);
+		expect(getParseCategoryNoteCacheSize()).toBe(1);
+		expect(second.settings.events).toEqual([{ type: 'active', month: '2026-03', amount: 300 }]);
+		expect(second.settings.customTarget?.amount).toBe(100);
+		expect(second.settings.customTarget?.snoozedMonths).toEqual(['2026-04']);
+
+		// Changing the note string invalidates lookup via new key
+		const noteB = formatCategoryNote('Updated note', {
+			events: [{ type: 'active', month: '2026-04', amount: 450 }]
+		});
+		const parsedB = parseCategoryNote(noteB);
+		expect(parsedB.userNote).toBe('Updated note');
+		expect(parsedB.settings.events).toEqual([{ type: 'active', month: '2026-04', amount: 450 }]);
+		expect(getParseCategoryNoteCacheSize()).toBe(2);
+
+		// Bounded capacity never exceeds 500 entries
+		for (let i = 0; i < 600; i++) {
+			parseCategoryNote(`Unique note ${i}`);
+		}
+		expect(getParseCategoryNoteCacheSize()).toBe(500);
+
+		clearParseCategoryNoteCache();
+		expect(getParseCategoryNoteCacheSize()).toBe(0);
 	});
 });

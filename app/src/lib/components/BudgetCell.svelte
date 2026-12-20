@@ -264,14 +264,17 @@
 							<button
 								type="button"
 								class="ynab-button secondary cursor-pointer"
-								onmousedown={() => {
-									isCancelling = true;
+								onmousedown={(e) => {
+									e.preventDefault();
 								}}
 								onclick={(e) => {
 									e.stopPropagation();
 									e.preventDefault();
+									isCancelling = true;
+									optimisticValue = null;
 									inputElement.value = budgeted.toFixed(2);
 									onCancelEdit();
+									inputElement.blur();
 									isCancelling = false;
 								}}
 							>
@@ -280,6 +283,9 @@
 							<button
 								type="button"
 								class="ynab-button primary cursor-pointer"
+								onmousedown={(e) => {
+									e.preventDefault();
+								}}
 								onclick={(e) => {
 									e.stopPropagation();
 									e.preventDefault();
