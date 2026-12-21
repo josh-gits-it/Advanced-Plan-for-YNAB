@@ -15,6 +15,7 @@
 		formatCurrencyWithSymbol,
 		getGroupCompanionSettings
 	} from '$lib/utils';
+	import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
 	import InspectorCard from '$lib/components/InspectorCard.svelte';
 
 	interface Props {
@@ -78,8 +79,18 @@
 	let groupSettings = $derived(getGroupCompanionSettings(groupCats));
 	let currentGroup = $derived(groups.find((g) => g.group_id === inspectorGroupId));
 
+	let parsedGroupTargetAmount = $derived(
+		evaluateMathExpression(String(groupTargetAmountInput ?? ''))
+	);
+	let isGroupTargetInvalid = $derived(
+		groupTargetTypeInput !== 'none' &&
+			(parsedGroupTargetAmount === null ||
+				!Number.isFinite(parsedGroupTargetAmount) ||
+				roundToCent(parsedGroupTargetAmount) <= 0)
+	);
+
 	async function handleSaveGroupTarget() {
-		if (isSavingTarget) return;
+		if (isSavingTarget || isGroupTargetInvalid) return;
 		const targetGroupId = inspectorGroupId;
 		isSavingTarget = true;
 		const resolvedTargetType =
@@ -88,13 +99,14 @@
 				: groupTargetTypeInput === 'TBD'
 					? 'TB'
 					: groupTargetTypeInput;
+		const resolvedTargetAmount =
+			resolvedTargetType === null || parsedGroupTargetAmount === null
+				? null
+				: roundToCent(parsedGroupTargetAmount);
 		try {
 			await onSaveGroupSettings(targetGroupId, {
 				targetType: resolvedTargetType,
-				targetAmount:
-					resolvedTargetType === null
-						? null
-						: evaluateMathExpression(String(groupTargetAmountInput ?? '')) || 0
+				targetAmount: resolvedTargetAmount
 			});
 			if (inspectorGroupId === targetGroupId) {
 				editingGroupTarget = false;
@@ -273,7 +285,7 @@
 						<button
 							type="button"
 							onclick={() => void handleSaveGroupTarget()}
-							disabled={isSavingTarget}
+							disabled={isSavingTarget || isGroupTargetInvalid}
 							class="flex cursor-pointer items-center space-x-1.5 rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-[11px] font-bold tracking-wide text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
 						>
 							{#if isSavingTarget}

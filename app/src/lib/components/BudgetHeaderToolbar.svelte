@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import { formatMonthHeader, getMonthString } from '$lib/utils';
 	import { Calendar, Settings } from '@lucide/svelte';
 
@@ -98,6 +99,8 @@
 						class="budget-header-calendar-date-button"
 						style="width: 100%; display: flex; justify-content: center; align-items: center; gap: 4px;"
 						type="button"
+						aria-expanded={showMonthPicker}
+						aria-haspopup="dialog"
 					>
 						{anchorMonthStr ? formatMonthHeader(anchorMonthStr) : 'Select Month'}
 						<svg class="ynab-new-icon" width="12" height="12">
@@ -120,6 +123,7 @@
 				<!-- YNAB Native Month Picker Popover -->
 				{#if showMonthPicker}
 					<div
+						use:dialogFocusTrap={{ trapTab: false, restoreFocus: true, autoFocus: true }}
 						class="modal absolute top-full left-1/2 z-50 mt-3 -translate-x-1/2 select-none"
 						role="dialog"
 						aria-label="Select budget month"

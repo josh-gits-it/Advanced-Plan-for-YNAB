@@ -4,6 +4,7 @@ import {
 	computeAccountReconcileSummaryFromEntities,
 	isLoanAccountType
 } from '../../extension/bridge/reconcileSummary';
+import { parseAccountItem } from './reconcileStore.svelte';
 
 describe('isLoanAccountType', () => {
 	it('identifies mortgage, loan, and debt account types while excluding credit cards and lines of credit', () => {
@@ -413,5 +414,19 @@ describe('collectCandidateTransactionsForReconcile', () => {
 			'tx-live-cleared',
 			'tx-soc-unapproved'
 		]);
+	});
+
+	it('parseAccountItem rejects malformed or path-traversal accountId values and accepts safe entity IDs', () => {
+		expect(parseAccountItem({ accountId: '../evil/path', name: 'Bad' })).toBeNull();
+		expect(parseAccountItem({ accountId: 'acc 1?x=1', name: 'Bad' })).toBeNull();
+		expect(parseAccountItem({ accountId: '', name: 'Empty' })).toBeNull();
+		expect(parseAccountItem({ accountId: 12345, name: 'NonString' })).toBeNull();
+
+		const valid = parseAccountItem({
+			accountId: '11111111-2222-3333-4444-555555555555',
+			name: 'Checking'
+		});
+		expect(valid).not.toBeNull();
+		expect(valid?.accountId).toBe('11111111-2222-3333-4444-555555555555');
 	});
 });

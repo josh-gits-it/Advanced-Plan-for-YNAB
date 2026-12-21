@@ -85,6 +85,8 @@ const mockEmberSync = {
 	getActiveRecentEdits: vi.fn(() => mockRepoTables.recentEdits),
 	getExcludedSystemCategoryIds: vi.fn(() => mockRepoTables.excludedIds),
 	hasExcludedSystemCategoryIds: vi.fn(() => mockRepoTables.hasExcludedIds),
+	getSplitCategoryId: vi.fn<() => string | null>(() => null),
+	markCategoryTombstoned: vi.fn(),
 	accountMeta: {} as Record<string, { onBudget: boolean }>
 };
 
@@ -115,6 +117,15 @@ vi.mock('../db', () => ({
 			}))
 		},
 		sync_queue: {
+			where: vi.fn((index: string) => ({
+				equals: vi.fn((val: string) => ({
+					toArray: vi.fn(async () =>
+						index === 'budget_id'
+							? mockRepoTables.queue.filter((q) => !q.budget_id || q.budget_id === val)
+							: [...mockRepoTables.queue]
+					)
+				}))
+			})),
 			toArray: vi.fn(async () => [...mockRepoTables.queue])
 		},
 		transactions: {
@@ -1246,11 +1257,11 @@ describe('budgetRepository.applyCommittedDelta and refreshAllFromDB invariants',
 
 		await budgetRepository.refreshAllFromDB();
 
-		// Subtransactions queried concurrently in single Promise.all via budget_id index (no dependent anyOf stall),
-		// while still filtering out historical sub-old-ignored against activeParentIdSet in memory.
-		expect(mockSubtxWhere).toHaveBeenCalledWith('budget_id');
-		expect(mockSubtxEquals).toHaveBeenCalledWith('budget-A');
-		expect(mockSubtxAnyOf).not.toHaveBeenCalled();
+		// Subtransactions queried strictly for candidate split parent IDs via transaction_id.anyOf,
+		// avoiding an all-time budget_id scan and excluding historical sub-old-ignored.
+		expect(mockSubtxWhere).toHaveBeenCalledWith('transaction_id');
+		expect(mockSubtxAnyOf).toHaveBeenCalledWith(['tx-active-1']);
+		expect(mockSubtxEquals).not.toHaveBeenCalled();
 		expect(budgetRepository.activityHasTransactions.has(`c-roll_${currMonth}`)).toBe(true);
 		expect(budgetRepository.uncategorizedTransactions.some((t) => t.id === 'sub-old-ignored')).toBe(
 			false
@@ -1309,5 +1320,162 @@ describe('budgetRepository.applyCommittedDelta and refreshAllFromDB invariants',
 		await budgetRepository.refreshAllFromDB({ scheduled: true });
 		expect(mockMonthlyBudgetsWhere).not.toHaveBeenCalled();
 		expect(mockSubtxWhere).not.toHaveBeenCalled();
+	});
+
+	it('refreshAllFromDB queries subtransactions only for candidate split parents via transaction_id.anyOf', async () => {
+		const now = new Date();
+		const currMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+
+		mockEmberSync.getSplitCategoryId.mockReturnValue('cat-split-uuid');
+		mockRepoTables.categories = [
+			{
+				category_id: 'cat-food',
+				budget_id: 'budget-A',
+				group_id: 'g-1',
+				name: 'Food',
+				hidden: false,
+				deleted: false
+			}
+		];
+		mockRepoTables.groups = [
+			{
+				group_id: 'g-1',
+				budget_id: 'budget-A',
+				name: 'Everyday',
+				hidden: false,
+				deleted: false
+			}
+		];
+		mockRepoTables.txRows = [
+			{
+				id: 'tx-regular-categorized',
+				budget_id: 'budget-A',
+				category_id: 'cat-food',
+				date: currMonth,
+				amount: -50,
+				payee: 'Grocer',
+				memo: '',
+				deleted: false
+			},
+			{
+				id: 'tx-split-null',
+				budget_id: 'budget-A',
+				category_id: '',
+				date: currMonth,
+				amount: -80,
+				payee: 'Target',
+				memo: '',
+				deleted: false
+			},
+			{
+				id: 'tx-split-uuid',
+				budget_id: 'budget-A',
+				category_id: 'cat-split-uuid',
+				date: currMonth,
+				amount: -90,
+				payee: 'Costco',
+				memo: '',
+				deleted: false
+			}
+		];
+		mockRepoTables.subtxRows = [
+			{
+				id: 'sub-1',
+				budget_id: 'budget-A',
+				transaction_id: 'tx-split-null',
+				category_id: 'cat-food',
+				amount: -80,
+				memo: '',
+				deleted: false
+			},
+			{
+				id: 'sub-2',
+				budget_id: 'budget-A',
+				transaction_id: 'tx-split-uuid',
+				category_id: 'cat-food',
+				amount: -90,
+				memo: '',
+				deleted: false
+			}
+		];
+
+		mockSubtxEquals.mockClear();
+		mockSubtxAnyOf.mockClear();
+		await budgetRepository.refreshAllFromDB({ transactions: true });
+
+		// Never performs a full all-time budget_id subtransactions scan
+		expect(mockSubtxEquals).not.toHaveBeenCalled();
+		expect(mockSubtxAnyOf).toHaveBeenCalledTimes(1);
+		const queriedIds = [...(mockSubtxAnyOf.mock.calls[0]?.[0] ?? [])].sort();
+		expect(queriedIds).toEqual(['tx-split-null', 'tx-split-uuid']);
+		expect(queriedIds).not.toContain('tx-regular-categorized');
+		mockEmberSync.getSplitCategoryId.mockReturnValue(null);
+	});
+
+	it('optimisticDeleteCategory purges monthly_budgets totals and marks category tombstoned', () => {
+		mockEmberSync.markCategoryTombstoned.mockClear();
+		budgetRepository.clearInMemoryState();
+		budgetRepository._categories = [
+			{
+				category_id: 'cat-keep',
+				budget_id: 'budget-A',
+				group_id: 'g-1',
+				name: 'Keep',
+				hidden: false,
+				deleted: false
+			},
+			{
+				category_id: 'cat-del',
+				budget_id: 'budget-A',
+				group_id: 'g-1',
+				name: 'Delete Me',
+				hidden: false,
+				deleted: false
+			}
+		];
+		const rows: MonthlyBudget[] = [
+			{
+				category_id: 'cat-keep',
+				budget_id: 'budget-A',
+				month: '2026-12-01',
+				budgeted: 100,
+				activity: 0,
+				balance: 100
+			},
+			{
+				category_id: 'cat-del',
+				budget_id: 'budget-A',
+				month: '2026-12-01',
+				budgeted: 50,
+				activity: -80,
+				balance: -30
+			}
+		];
+		budgetRepository._monthlyBudgets = rows;
+		const internalBudgetsByKey = (
+			budgetRepository as unknown as { _budgetsByKey: Map<string, MonthlyBudget> }
+		)._budgetsByKey;
+		for (const r of rows) {
+			internalBudgetsByKey.set(`${r.category_id}_${r.month}`, r);
+		}
+		(
+			budgetRepository as unknown as {
+				_monthlyBudgetedTotals: Record<string, number>;
+				_monthlyOverspendingTotals: Record<string, number>;
+			}
+		)._monthlyBudgetedTotals = { '2026-12-01': 150 };
+		(
+			budgetRepository as unknown as {
+				_monthlyBudgetedTotals: Record<string, number>;
+				_monthlyOverspendingTotals: Record<string, number>;
+			}
+		)._monthlyOverspendingTotals = { '2026-12-01': 30 };
+
+		budgetRepository.optimisticDeleteCategory('cat-del');
+
+		expect(mockEmberSync.markCategoryTombstoned).toHaveBeenCalledWith('cat-del', 'budget-A');
+		expect(budgetRepository.monthlyBudgetsByKey.has('cat-del_2026-12-01')).toBe(false);
+		expect(budgetRepository.monthlyBudgetedTotals['2026-12-01']).toBe(100);
+		expect(budgetRepository.monthlyOverspendingTotals['2026-12-01']).toBe(0);
 	});
 });

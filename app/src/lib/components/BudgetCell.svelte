@@ -1,11 +1,12 @@
 <script lang="ts">
-	import { formatCurrencyWithSymbol, evaluateMathExpression } from '$lib/utils';
+	import { formatCurrencyWithSymbol, formatMonthHeader, evaluateMathExpression } from '$lib/utils';
 	import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
 	import { Lock } from '@lucide/svelte';
 
 	interface Props {
 		// Data
 		categoryId: string;
+		categoryName?: string;
 		month: string;
 		budgeted: number;
 		qStatus: 'pending' | 'syncing' | 'failed' | null;
@@ -37,6 +38,7 @@
 
 	let {
 		categoryId,
+		categoryName = '',
 		month,
 		budgeted,
 		qStatus: _qStatus,
@@ -201,7 +203,12 @@
 							}
 							onKeyDown(e);
 						}}
-						class="ember-text-field ember-view h-full w-full {isEditingThis ? 'is-editing' : ''}"
+						class="ember-text-field ember-view h-full w-full tabular-nums {isEditingThis
+							? 'is-editing'
+							: ''}"
+						aria-label={categoryName
+							? `Assigned for ${categoryName} in ${formatMonthHeader(month)}`
+							: `Assigned for ${formatMonthHeader(month)}`}
 						title={disabled ? 'This category is managed at the group level.' : undefined}
 						style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important; {!isEditingThis
 							? 'opacity: 0; display: block;'
@@ -264,14 +271,17 @@
 							<button
 								type="button"
 								class="ynab-button secondary cursor-pointer"
-								onmousedown={() => {
-									isCancelling = true;
+								onmousedown={(e) => {
+									e.preventDefault();
 								}}
 								onclick={(e) => {
 									e.stopPropagation();
 									e.preventDefault();
+									isCancelling = true;
+									optimisticValue = null;
 									inputElement.value = budgeted.toFixed(2);
 									onCancelEdit();
+									inputElement.blur();
 									isCancelling = false;
 								}}
 							>
@@ -280,6 +290,9 @@
 							<button
 								type="button"
 								class="ynab-button primary cursor-pointer"
+								onmousedown={(e) => {
+									e.preventDefault();
+								}}
 								onclick={(e) => {
 									e.stopPropagation();
 									e.preventDefault();

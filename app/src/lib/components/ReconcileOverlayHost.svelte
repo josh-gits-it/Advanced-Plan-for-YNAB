@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { untrack } from 'svelte';
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import {
 		Check,
 		CheckCircle2,
@@ -187,15 +188,6 @@
 	}
 
 	$effect(() => {
-		if (!reconcileStore.checklistOpen) return;
-		void tick().then(() => {
-			if (reconcileStore.checklistOpen) {
-				popoverEl?.focus();
-			}
-		});
-	});
-
-	$effect(() => {
 		if (!reconcileStore.checklistOpen || typeof window === 'undefined') return;
 
 		let listenerAttached = false;
@@ -268,6 +260,7 @@
 	{#if reconcileStore.checklistOpen}
 		<div
 			bind:this={popoverEl}
+			use:dialogFocusTrap={{ trapTab: false, restoreFocus: true, autoFocus: true }}
 			data-ap-reconcile-popover="true"
 			class="ap-rec-popover"
 			style={popoverStyle}

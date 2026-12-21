@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import { db } from '$lib/db';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { emberSync } from '$lib/services/emberSync.svelte';
@@ -40,7 +41,27 @@
 	let categoryNameMap = $state<Record<string, string>>({});
 	let selectedMemberId = $state('');
 	let activeFilter = $state<'all' | 'moved' | 'assigned'>('all');
+	const filterOptions: Array<'all' | 'moved' | 'assigned'> = ['all', 'moved', 'assigned'];
 	let activeUserId = $state('');
+
+	function handleFilterTabKeyDown(e: KeyboardEvent, currentIndex: number) {
+		let nextIndex: number | null = null;
+		if (e.key === 'ArrowRight') {
+			nextIndex = (currentIndex + 1) % filterOptions.length;
+		} else if (e.key === 'ArrowLeft') {
+			nextIndex = (currentIndex - 1 + filterOptions.length) % filterOptions.length;
+		} else if (e.key === 'Home') {
+			nextIndex = 0;
+		} else if (e.key === 'End') {
+			nextIndex = filterOptions.length - 1;
+		}
+		if (nextIndex === null) return;
+		e.preventDefault();
+		activeFilter = filterOptions[nextIndex];
+		const tablist = (e.currentTarget as HTMLElement | null)?.closest('[role="tablist"]');
+		const tabs = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+		tabs?.[nextIndex]?.focus();
+	}
 	let isReverting = $state(false);
 
 	let modalStyle = $state('display: none;');
@@ -111,6 +132,7 @@
 		window.addEventListener('resize', handleResize);
 		window.addEventListener('scroll', handleResize, { passive: true });
 		window.addEventListener('keydown', handleWindowKeyDown);
+		calculatePosition();
 
 		(async () => {
 			await loadCategoryNames();
@@ -374,6 +396,7 @@
 
 <div class="custom-modal-overlay" role="presentation" onclick={onClose}>
 	<div
+		use:dialogFocusTrap={{ trapTab: true, restoreFocus: true, autoFocus: true }}
 		class="custom-modal"
 		role="dialog"
 		aria-modal="true"
@@ -419,30 +442,33 @@
 					>
 						<button
 							onclick={() => (activeFilter = 'all')}
+							onkeydown={(e) => handleFilterTabKeyDown(e, 0)}
 							class="segmented-control-button {activeFilter === 'all' ? 'selected' : ''}"
 							aria-selected={activeFilter === 'all'}
 							role="tab"
-							tabindex="0"
+							tabindex={activeFilter === 'all' ? 0 : -1}
 							type="button"
 						>
 							All
 						</button>
 						<button
 							onclick={() => (activeFilter = 'moved')}
+							onkeydown={(e) => handleFilterTabKeyDown(e, 1)}
 							class="segmented-control-button {activeFilter === 'moved' ? 'selected' : ''}"
 							aria-selected={activeFilter === 'moved'}
 							role="tab"
-							tabindex="0"
+							tabindex={activeFilter === 'moved' ? 0 : -1}
 							type="button"
 						>
 							Moved
 						</button>
 						<button
 							onclick={() => (activeFilter = 'assigned')}
+							onkeydown={(e) => handleFilterTabKeyDown(e, 2)}
 							class="segmented-control-button {activeFilter === 'assigned' ? 'selected' : ''}"
 							aria-selected={activeFilter === 'assigned'}
 							role="tab"
-							tabindex="0"
+							tabindex={activeFilter === 'assigned' ? 0 : -1}
 							type="button"
 						>
 							Assigned

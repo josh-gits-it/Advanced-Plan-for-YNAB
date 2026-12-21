@@ -55,6 +55,19 @@ class SyncManager {
 	private static readonly MAX_AUTO_RETRIES = 3;
 	private static readonly MAX_SOFT_BOOT_RETRIES = 6;
 	private failedRetryCounts = new Map<number, number>();
+	private queueEpochByBudget = new Map<string, number>();
+
+	public getQueueEpoch(budgetId?: string): number {
+		const key = budgetId || emberSync.activeBudgetId || '__global__';
+		return this.queueEpochByBudget.get(key) ?? 0;
+	}
+
+	public bumpQueueEpoch(budgetId?: string): number {
+		const key = budgetId || emberSync.activeBudgetId || '__global__';
+		const next = (this.queueEpochByBudget.get(key) ?? 0) + 1;
+		this.queueEpochByBudget.set(key, next);
+		return next;
+	}
 	private softBootRetries = 0;
 	private deferredWorkerTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -147,6 +160,10 @@ class SyncManager {
 
 			emberSync.onQueueChanged = () => {
 				void this.updateQueueLength();
+			};
+
+			emberSync.onQueueClearedByUndo = (budgetId: string) => {
+				this.bumpQueueEpoch(budgetId);
 			};
 
 			// Automatically tag newly created queue items with the active budget ID
@@ -318,6 +335,8 @@ class SyncManager {
 		let txWaitMs = 0;
 		let dirtyBudgetsCount = 0;
 		let dirtyMetasCount = 0;
+		const uniqueCategorySet = new Set(uniqueCategoryIds);
+		const useBudgetRangeRead = Boolean(currentBudgetId && uniqueCategoryIds.length > 8);
 
 		await db.transaction(
 			'rw',
@@ -325,21 +344,29 @@ class SyncManager {
 			async () => {
 				txWaitMs = Math.round((performance.now() - persistStart) * 10) / 10;
 
-				const [existingMetaList, categoryBudgetRows] = await Promise.all([
+				const [existingMetaList, categoryBudgetRowsOrFlat, existingQueueRows] = await Promise.all([
 					currentBudgetId
 						? db.monthly_metadata
 								.where('[budget_id+month]')
 								.between([currentBudgetId, minEditMonth], [currentBudgetId, '9999-12-31'])
 								.toArray()
 						: db.monthly_metadata.filter((m) => m.month >= minEditMonth).toArray(),
-					Promise.all(
-						uniqueCategoryIds.map((catId) =>
-							db.monthly_budgets
-								.where('[category_id+month]')
-								.between([catId, prevOfMin], [catId, '9999-12-31'])
+					useBudgetRangeRead
+						? db.monthly_budgets
+								.where('[budget_id+month]')
+								.between([currentBudgetId, prevOfMin], [currentBudgetId, '9999-12-31'])
 								.toArray()
-						)
-					)
+						: Promise.all(
+								uniqueCategoryIds.map((catId) =>
+									db.monthly_budgets
+										.where('[category_id+month]')
+										.between([catId, prevOfMin], [catId, '9999-12-31'])
+										.toArray()
+								)
+							),
+					currentBudgetId && typeof db.sync_queue.where === 'function'
+						? db.sync_queue.where('budget_id').equals(currentBudgetId).toArray()
+						: db.sync_queue.toArray()
 				]);
 
 				const metaByMonth = new Map<string, MonthlyMetadata>();
@@ -356,12 +383,13 @@ class SyncManager {
 				// across future months is exact and requires only a single bulkPut at the end.
 				const catBudgetsByCategory = new Map<string, Map<string, MonthlyBudget>>();
 				const maxMaterializedByCategory = new Map<string, string>();
-				for (let idx = 0; idx < uniqueCategoryIds.length; idx++) {
-					const catId = uniqueCategoryIds[idx];
-					const rows = categoryBudgetRows[idx];
-					const byMonth = new Map<string, MonthlyBudget>();
-					let maxMat = '';
-					for (const r of rows) {
+				if (useBudgetRangeRead) {
+					for (const catId of uniqueCategoryIds) {
+						catBudgetsByCategory.set(catId, new Map<string, MonthlyBudget>());
+						maxMaterializedByCategory.set(catId, '');
+					}
+					for (const r of categoryBudgetRowsOrFlat as MonthlyBudget[]) {
+						if (!uniqueCategorySet.has(r.category_id)) continue;
 						if (!currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId) {
 							if (
 								maxMetaMonth &&
@@ -371,12 +399,36 @@ class SyncManager {
 								ghostKeysToDelete.push([r.category_id, r.month]);
 								continue;
 							}
+							const byMonth = catBudgetsByCategory.get(r.category_id)!;
 							byMonth.set(r.month, r);
-							if (r.month > maxMat) maxMat = r.month;
+							const prevMax = maxMaterializedByCategory.get(r.category_id) || '';
+							if (r.month > prevMax) maxMaterializedByCategory.set(r.category_id, r.month);
 						}
 					}
-					catBudgetsByCategory.set(catId, byMonth);
-					maxMaterializedByCategory.set(catId, maxMat);
+				} else {
+					const categoryBudgetRows = categoryBudgetRowsOrFlat as MonthlyBudget[][];
+					for (let idx = 0; idx < uniqueCategoryIds.length; idx++) {
+						const catId = uniqueCategoryIds[idx];
+						const rows = categoryBudgetRows[idx];
+						const byMonth = new Map<string, MonthlyBudget>();
+						let maxMat = '';
+						for (const r of rows) {
+							if (!currentBudgetId || !r.budget_id || r.budget_id === currentBudgetId) {
+								if (
+									maxMetaMonth &&
+									!editedKeys.has(`${r.category_id}_${r.month}`) &&
+									isGhostSyntheticBudgetRow(r, maxMetaMonth)
+								) {
+									ghostKeysToDelete.push([r.category_id, r.month]);
+									continue;
+								}
+								byMonth.set(r.month, r);
+								if (r.month > maxMat) maxMat = r.month;
+							}
+						}
+						catBudgetsByCategory.set(catId, byMonth);
+						maxMaterializedByCategory.set(catId, maxMat);
+					}
 				}
 
 				const allMonthsInRepo = budgetRepository.allMonths;
@@ -390,39 +442,88 @@ class SyncManager {
 					alwaysMarkEditedCellDirty: true
 				});
 
+				// Collapse/enqueue all sync_queue updates in memory against the preloaded budget queue,
+				// then commit in a single bulkPut (+ bulkDelete if duplicate editable rows existed).
+				const queueByCell = new Map<string, SyncQueueItem[]>();
+				for (const qi of existingQueueRows) {
+					if (currentBudgetId && qi.budget_id && qi.budget_id !== currentBudgetId) continue;
+					const key = `${qi.category_id}_${qi.month}`;
+					let bucket = queueByCell.get(key);
+					if (!bucket) {
+						bucket = [];
+						queueByCell.set(key, bucket);
+					}
+					bucket.push(qi);
+				}
+
+				const queueIdsToDelete: number[] = [];
+				const dirtyQueueItems = new Set<SyncQueueItem>();
+				const nowTs = Date.now();
+
 				for (let idx = 0; idx < sortedUpdates.length; idx++) {
 					const u = sortedUpdates[idx];
 					const applied = appliedUpdates[idx];
 					const parsedBudgeted = applied.parsedBudgeted;
 					const movementAmount = applied.movementAmount;
+					const cellKey = `${u.categoryId}_${u.month}`;
+					const scopedItems = queueByCell.get(cellKey) ?? [];
+					const editableItems = scopedItems.filter(
+						(i) => i.status === 'pending' || i.status === 'failed'
+					);
 
-					// Collapse or enqueue sync_queue item (budget-scoped, handles in-flight 'syncing' rows)
 					let prevVal = 0;
-					const { collapsed, hasActiveSync } = await this.upsertPendingQueueItem(
-						u.categoryId,
-						u.month,
-						currentBudgetId || undefined,
-						(existingItem, duplicates) => {
-							prevVal = existingItem.budgeted ?? 0;
-							const dupMovement = duplicates.reduce((sum, d) => sum + (d.movement_amount ?? 0), 0);
-							const prevMovement = existingItem.movement_amount ?? 0;
-							existingItem.movement_amount = roundToCent(
-								prevMovement + dupMovement + movementAmount
+					let collapsed = false;
+					let hasActiveSync = false;
+
+					if (editableItems.length > 0) {
+						const [primary, ...duplicates] = editableItems;
+						const dupIds = duplicates
+							.map((d) => d.id)
+							.filter((id): id is number => id !== undefined);
+						for (const id of dupIds) {
+							queueIdsToDelete.push(id);
+							this.failedRetryCounts.delete(id);
+						}
+						if (duplicates.length > 0) {
+							const dupSet = new Set(duplicates);
+							queueByCell.set(
+								cellKey,
+								scopedItems.filter((item) => !dupSet.has(item))
 							);
-							existingItem.budgeted = parsedBudgeted;
-							existingItem.operation_type = 'budget';
-						},
-						() => ({
+						}
+						prevVal = primary.budgeted ?? 0;
+						const dupMovement = duplicates.reduce((sum, d) => sum + (d.movement_amount ?? 0), 0);
+						const prevMovement = primary.movement_amount ?? 0;
+						primary.movement_amount = roundToCent(prevMovement + dupMovement + movementAmount);
+						primary.budgeted = parsedBudgeted;
+						primary.operation_type = 'budget';
+						if (currentBudgetId && !primary.budget_id) {
+							primary.budget_id = currentBudgetId;
+						}
+						primary.timestamp = nowTs;
+						primary.status = 'pending';
+						primary.errorMessage = undefined;
+						if (primary.id !== undefined) {
+							this.failedRetryCounts.delete(primary.id);
+						}
+						dirtyQueueItems.add(primary);
+						collapsed = true;
+					} else {
+						hasActiveSync = scopedItems.some((i) => i.status === 'syncing');
+						const newItem: SyncQueueItem = {
 							category_id: u.categoryId,
 							month: u.month,
 							operation_type: 'budget',
 							budgeted: parsedBudgeted,
 							movement_amount: movementAmount,
 							status: 'pending',
-							timestamp: Date.now(),
+							timestamp: nowTs,
 							budget_id: currentBudgetId || undefined
-						})
-					);
+						};
+						scopedItems.push(newItem);
+						queueByCell.set(cellKey, scopedItems);
+						dirtyQueueItems.add(newItem);
+					}
 
 					if (logIndividual) {
 						if (collapsed) {
@@ -450,6 +551,23 @@ class SyncManager {
 				}
 
 				const writeOps: Array<Promise<unknown>> = [];
+				if (queueIdsToDelete.length > 0) {
+					writeOps.push(db.sync_queue.bulkDelete(queueIdsToDelete));
+				}
+				if (dirtyQueueItems.size > 0) {
+					const queueList = Array.from(dirtyQueueItems);
+					if (typeof db.sync_queue.bulkPut === 'function') {
+						writeOps.push(db.sync_queue.bulkPut(queueList));
+					} else {
+						writeOps.push(
+							Promise.all(
+								queueList.map((item) =>
+									item.id !== undefined ? db.sync_queue.put(item) : db.sync_queue.add(item)
+								)
+							)
+						);
+					}
+				}
 				if (ghostKeysToDelete.length > 0 && typeof db.monthly_budgets.bulkDelete === 'function') {
 					writeOps.push(db.monthly_budgets.bulkDelete(ghostKeysToDelete));
 				}
@@ -1284,7 +1402,10 @@ class SyncManager {
 				await db.categories.put(category);
 			}
 
-			const allQueueItems = await db.sync_queue.toArray();
+			const allQueueItems =
+				currentBudgetId && typeof db.sync_queue.where === 'function'
+					? await db.sync_queue.where('budget_id').equals(currentBudgetId).toArray()
+					: await db.sync_queue.toArray();
 			const scopedCatItems = allQueueItems.filter(
 				(i) =>
 					i.category_id === categoryId &&
@@ -1610,7 +1731,10 @@ class SyncManager {
 			}
 
 			const childCatIdSet = new Set(childCats.map((c) => c.category_id));
-			const allQueueItems = await db.sync_queue.toArray();
+			const allQueueItems =
+				currentBudgetId && typeof db.sync_queue.where === 'function'
+					? await db.sync_queue.where('budget_id').equals(currentBudgetId).toArray()
+					: await db.sync_queue.toArray();
 			const scopedItems = allQueueItems.filter(
 				(i) => !currentBudgetId || !i.budget_id || i.budget_id === currentBudgetId
 			);
@@ -1702,9 +1826,33 @@ class SyncManager {
 	private async resetInterruptedSyncs(): Promise<void> {
 		await db.transaction('rw', [db.sync_queue], async () => {
 			const interrupted = await db.sync_queue.where('status').equals('syncing').toArray();
+			const activeId = emberSync.activeBudgetId || undefined;
+			const toPut: SyncQueueItem[] = [];
 			for (const item of interrupted) {
 				item.status = 'pending';
-				await db.sync_queue.put(item);
+				if (activeId && !item.budget_id) {
+					item.budget_id = activeId;
+				}
+				toPut.push(item);
+			}
+			// Backfill any legacy sync_queue items lacking budget_id so indexed budget_id queries find them.
+			if (activeId) {
+				const allRows = await db.sync_queue.toArray();
+				for (const item of allRows) {
+					if (!item.budget_id && !toPut.includes(item)) {
+						item.budget_id = activeId;
+						toPut.push(item);
+					}
+				}
+			}
+			if (toPut.length > 0) {
+				if (typeof db.sync_queue.bulkPut === 'function') {
+					await db.sync_queue.bulkPut(toPut);
+				} else {
+					for (const item of toPut) {
+						await db.sync_queue.put(item);
+					}
+				}
 			}
 			if (interrupted.length > 0) {
 				this.addLog(
@@ -1720,16 +1868,17 @@ class SyncManager {
 	 */
 	async updateQueueLength() {
 		const activeId = emberSync.activeBudgetId;
-		if (activeId) {
-			const items = await db.sync_queue
-				.filter((i) => !i.budget_id || i.budget_id === activeId)
-				.toArray();
+		if (activeId && typeof db.sync_queue.where === 'function') {
+			const items = await db.sync_queue.where('budget_id').equals(activeId).toArray();
 			this._queueLength = items.length;
 			budgetRepository.setSyncQueue(items);
 		} else {
 			const items = await db.sync_queue.toArray();
-			this._queueLength = items.length;
-			budgetRepository.setSyncQueue(items);
+			const scoped = activeId
+				? items.filter((i) => !i.budget_id || i.budget_id === activeId)
+				: items;
+			this._queueLength = scoped.length;
+			budgetRepository.setSyncQueue(scoped);
 		}
 	}
 
@@ -1816,6 +1965,46 @@ class SyncManager {
 						'info'
 					);
 				}
+
+				// Snapshot queue epoch BEFORE dispatching so an in-flight batch superseded by
+				// native Undo/Redo cannot resurrect deleted queue items or re-arm recent-edit shields.
+				const batchBudgetKey = currentBudgetId || emberSync.activeBudgetId || '__global__';
+				const batchEpoch = this.getQueueEpoch(batchBudgetKey);
+				const isSupersededByUndo = () => this.getQueueEpoch(batchBudgetKey) !== batchEpoch;
+
+				const putExistingQueueItemsOnly = async (itemsToUpdate: SyncQueueItem[]) => {
+					const existingIds = new Set<number>();
+					const candidateIds = itemsToUpdate
+						.map((i) => i.id)
+						.filter((id): id is number => id !== undefined);
+					if (candidateIds.length > 0) {
+						if (typeof db.sync_queue.bulkGet === 'function') {
+							const rows = await db.sync_queue.bulkGet(candidateIds);
+							for (const row of rows) {
+								if (row && row.id !== undefined) existingIds.add(row.id);
+							}
+						} else if (typeof db.sync_queue.get === 'function') {
+							for (const id of candidateIds) {
+								const row = await db.sync_queue.get(id);
+								if (row && row.id !== undefined) existingIds.add(row.id);
+							}
+						} else {
+							const rows =
+								currentBudgetId && typeof db.sync_queue.where === 'function'
+									? await db.sync_queue.where('budget_id').equals(currentBudgetId).toArray()
+									: await db.sync_queue.toArray();
+							for (const row of rows) {
+								if (row && row.id !== undefined) existingIds.add(row.id);
+							}
+						}
+					}
+					for (const item of itemsToUpdate) {
+						if (item.id !== undefined && !existingIds.has(item.id)) {
+							continue;
+						}
+						await db.sync_queue.put(item);
+					}
+				};
 
 				// Update item statuses to syncing
 				await db.transaction('rw', [db.sync_queue], async () => {
@@ -2006,6 +2195,16 @@ class SyncManager {
 						break;
 					}
 
+					if (isSupersededByUndo()) {
+						this.addLog(
+							'In-flight sync batch superseded by native undo/redo; skipping queue update and shield.',
+							'info'
+						);
+						await this.updateQueueLength();
+						this._status = 'idle';
+						continue;
+					}
+
 					if (result.success) {
 						this.softBootRetries = 0;
 						const failedByIndex = new Map<number, string>(
@@ -2149,15 +2348,20 @@ class SyncManager {
 								}
 							}
 
-							if (failedBatchItems.length > 0) {
+							if (failedBatchItems.length > 0 && !isSupersededByUndo()) {
+								const failedItemsToPut: SyncQueueItem[] = [];
 								for (const { item, error } of failedBatchItems) {
 									item.status = 'failed';
 									item.errorMessage = error;
-									await db.sync_queue.put(item);
+									failedItemsToPut.push(item);
 								}
+								await putExistingQueueItemsOnly(failedItemsToPut);
 							}
 
-							return await db.sync_queue.toArray();
+							const activeIdInTx = emberSync.activeBudgetId;
+							return activeIdInTx && typeof db.sync_queue.where === 'function'
+								? await db.sync_queue.where('budget_id').equals(activeIdInTx).toArray()
+								: await db.sync_queue.toArray();
 						});
 
 						const activeIdAfter = emberSync.activeBudgetId;
@@ -2224,11 +2428,12 @@ class SyncManager {
 						if (isSoftBootRetry && this.softBootRetries < SyncManager.MAX_SOFT_BOOT_RETRIES) {
 							this.softBootRetries++;
 							await db.transaction('rw', [db.sync_queue], async () => {
+								if (isSupersededByUndo()) return;
 								for (const item of pendingItems) {
 									item.status = 'pending';
 									item.errorMessage = undefined;
-									await db.sync_queue.put(item);
 								}
+								await putExistingQueueItemsOnly(pendingItems);
 							});
 							log.debug('sync.soft_boot_retry', {
 								attempt: this.softBootRetries,
@@ -2240,11 +2445,12 @@ class SyncManager {
 						}
 
 						await db.transaction('rw', [db.sync_queue], async () => {
+							if (isSupersededByUndo()) return;
 							for (const item of pendingItems) {
 								item.status = 'failed';
 								item.errorMessage = result.error;
-								await db.sync_queue.put(item);
 							}
+							await putExistingQueueItemsOnly(pendingItems);
 						});
 						const exhausted = this.recordRetryFailure(pendingItems);
 						log.metric('sync.batch_result', batchDurationMs, {
@@ -2272,12 +2478,22 @@ class SyncManager {
 				} catch (err: unknown) {
 					const errMsg = err instanceof Error ? err.message : String(err);
 					this.inFlightBatchResolvers.delete(batchId);
+					if (isSupersededByUndo()) {
+						this.addLog(
+							'In-flight sync batch exception ignored after native undo/redo cleared queue.',
+							'info'
+						);
+						await this.updateQueueLength();
+						this._status = 'idle';
+						continue;
+					}
 					await db.transaction('rw', [db.sync_queue], async () => {
+						if (isSupersededByUndo()) return;
 						for (const item of pendingItems) {
 							item.status = 'failed';
 							item.errorMessage = errMsg;
-							await db.sync_queue.put(item);
 						}
+						await putExistingQueueItemsOnly(pendingItems);
 					});
 					const exhausted = this.recordRetryFailure(pendingItems);
 					log.metric('sync.batch_result', Math.round(performance.now() - batchStart), {

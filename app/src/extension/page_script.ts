@@ -202,12 +202,26 @@ let capturedBudgetId = extractBudgetVersionFromPage();
 let capturedBudgetVersionId = '';
 let capturedSchemaVersion = 42;
 let capturedActiveUserId = extractActiveUserIdFromDOM();
-let hasCapturedAuthHeaders = false; // true once capturedHeaders['x-session-token'] is populated
+let hasCapturedAuthHeaders = false; // true once valid YNAB API auth headers are populated
 let pendingFetchBudget = false; // FETCH_BUDGET arrived before headers captured
 let inFlightOrSeenNativeBootstrap = false; // true once a native bootstrap request starts
 
+function isSameOriginApiUrl(rawUrl: string): boolean {
+	if (!rawUrl || typeof rawUrl !== 'string') return false;
+	try {
+		const resolved = new URL(rawUrl, window.location.origin);
+		return resolved.origin === window.location.origin && resolved.pathname.startsWith('/api/');
+	} catch {
+		return false;
+	}
+}
+
+function hasValidAuthHeaders(headers: Record<string, string>): boolean {
+	return Boolean(headers['x-session-token'] || headers['authorization']);
+}
+
 function captureAuthHeaders(headers: Record<string, string>, isCatalog: boolean): boolean {
-	if (!headers['x-session-token'] && !headers['authorization']) return false;
+	if (!hasValidAuthHeaders(headers)) return false;
 	const wasCaptured = hasCapturedAuthHeaders;
 	const sessionRotated =
 		(Boolean(headers['x-session-token']) &&
@@ -222,9 +236,12 @@ function captureAuthHeaders(headers: Record<string, string>, isCatalog: boolean)
 			'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
 			accept: 'application/json, text/javascript, */*; q=0.01'
 		};
-		// Castle tokens are often one-time-use per request body signature. Remove it so we don't trigger 401s
-		delete capturedHeaders['x-castle-client-id'];
-		delete capturedHeaders['x-castle-signature'];
+		// Castle tokens are one-time-use per request body signature; strip every x-castle-* header so we don't trigger 401s
+		for (const key of Object.keys(capturedHeaders)) {
+			if (key.startsWith('x-castle-')) {
+				delete capturedHeaders[key];
+			}
+		}
 		delete capturedHeaders['content-length'];
 		hasCapturedAuthHeaders = true;
 
@@ -258,6 +275,7 @@ const OriginalXHR = window.XMLHttpRequest;
 	const xhr = new OriginalXHR();
 	let requestUrl = '';
 	const pendingHeaders: Record<string, string> = {};
+	let isSameOriginApiRequest = false;
 	let isCatalogRequest = false;
 	let requestBody = '';
 	let isBackfillRequest = false;
@@ -268,25 +286,26 @@ const OriginalXHR = window.XMLHttpRequest;
 	const originalOpen = xhr.open.bind(xhr);
 	xhr.open = function (method: string, url: string, ...rest: any[]) {
 		requestUrl = url;
-		isCatalogRequest = url.includes('/api/v1/catalog');
+		isSameOriginApiRequest = isSameOriginApiUrl(url);
+		isCatalogRequest = isSameOriginApiRequest && url.includes('/api/v1/catalog');
 		return (originalOpen as any)(method, url, ...rest);
 	};
 
 	const originalSetRequestHeader = xhr.setRequestHeader.bind(xhr);
 	xhr.setRequestHeader = function (name: string, value: string) {
-		// Capture headers from ANY authenticated YNAB API call
-		// (they all share the same session token, Castle token, etc.)
-		const lower = name.toLowerCase();
-		const isAuthHeader =
-			lower.includes('x-session') ||
-			lower.includes('x-castle') ||
-			lower.includes('x-ynab') ||
-			lower.includes('x-requested') ||
-			lower.startsWith('x-csrf') ||
-			lower === 'authorization';
+		// Capture headers ONLY from same-origin YNAB /api/ calls
+		if (isSameOriginApiRequest) {
+			const lower = name.toLowerCase();
+			const isAuthHeader =
+				lower.includes('x-session') ||
+				lower.includes('x-ynab') ||
+				lower.includes('x-requested') ||
+				lower.startsWith('x-csrf') ||
+				lower === 'authorization';
 
-		if (isAuthHeader) {
-			pendingHeaders[lower] = value;
+			if (isAuthHeader && !lower.startsWith('x-castle-')) {
+				pendingHeaders[lower] = value;
+			}
 		}
 		return originalSetRequestHeader(name, value);
 	};
@@ -389,13 +408,17 @@ const OriginalXHR = window.XMLHttpRequest;
 		}
 
 		// Capture auth headers directly in xhr.send (after setRequestHeader and bootstrap detection)
-		if (pendingHeaders['x-session-token']) {
+		if (isSameOriginApiRequest && hasValidAuthHeaders(pendingHeaders)) {
 			captureAuthHeaders(pendingHeaders, isCatalogRequest);
 		}
 
 		xhr.addEventListener('load', function () {
 			// Defensive header refresh on load if not yet captured
-			if (!hasCapturedAuthHeaders && pendingHeaders['x-session-token']) {
+			if (
+				isSameOriginApiRequest &&
+				!hasCapturedAuthHeaders &&
+				hasValidAuthHeaders(pendingHeaders)
+			) {
 				captureAuthHeaders(pendingHeaders, isCatalogRequest);
 			}
 
@@ -441,40 +464,92 @@ const OriginalXHR = window.XMLHttpRequest;
 						requestUrl.includes('operation_name=getInitialUserData') ||
 						(requestBody && requestBody.includes('getInitialUserData'));
 					const metricSyncType = isInitialUserData ? 'initial_user_data' : reqSyncType;
+					const rawResponseText = xhr.responseText || '';
 
-					const parseStart = performance.now();
-					const data = JSON.parse(xhr.responseText);
-					const parseMs = performance.now() - parseStart;
+					const processXhrPayload = () => {
+						try {
+							const parseStart = performance.now();
+							const data = JSON.parse(rawResponseText);
+							const parseMs = performance.now() - parseStart;
 
-					bridgeLog.metric('bridge.xhr_catalog_ms', networkMs, {
-						transport: 'xhr',
-						syncType: metricSyncType,
-						reqParseMs,
-						parseMs: Math.round(parseMs * 10) / 10,
-						respKb
-					});
-					if (parseMs >= 5) {
-						bridgeLog.metric('bridge.xhr_parse_ms', parseMs, {
+							bridgeLog.metric('bridge.xhr_catalog_ms', networkMs, {
+								transport: 'xhr',
+								syncType: metricSyncType,
+								reqParseMs,
+								parseMs: Math.round(parseMs * 10) / 10,
+								respKb
+							});
+							if (parseMs >= 5) {
+								bridgeLog.metric('bridge.xhr_parse_ms', parseMs, {
+									transport: 'xhr',
+									syncType: metricSyncType,
+									respKb
+								});
+							}
+
+							if (data && data.changed_entities) {
+								cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
+							}
+							if (import.meta.env.DEV) {
+								bridgeLog.debug('xhr_response_intercepted', {
+									length: rawResponseText.length
+								});
+							}
+							if (isInitialUserData) {
+								bridgePostMessage({
+									namespace: NAMESPACE,
+									type: 'INITIAL_USER_DATA',
+									payload: data
+								});
+							} else {
+								forwardCatalogResponse(data, requestBody);
+							}
+						} catch {}
+					};
+
+					// Defer large catalog JSON.parse off the synchronous XHR load critical path so YNAB's
+					// own load handler finishes without double-parsing multi-MB payloads in the same frame.
+					if (!isInitialUserData && rawResponseText.length > 65_536) {
+						setTimeout(processXhrPayload, 0);
+					} else {
+						const parseStart = performance.now();
+						const data = JSON.parse(rawResponseText);
+						const parseMs = performance.now() - parseStart;
+
+						bridgeLog.metric('bridge.xhr_catalog_ms', networkMs, {
 							transport: 'xhr',
 							syncType: metricSyncType,
+							reqParseMs,
+							parseMs: Math.round(parseMs * 10) / 10,
 							respKb
 						});
-					}
+						if (parseMs >= 5) {
+							bridgeLog.metric('bridge.xhr_parse_ms', parseMs, {
+								transport: 'xhr',
+								syncType: metricSyncType,
+								respKb
+							});
+						}
 
-					if (data && data.changed_entities) {
-						cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
-					}
-					if (import.meta.env.DEV) {
-						bridgeLog.debug('xhr_response_intercepted', {
-							length: xhr.responseText.length
-						});
-					}
-					if (isInitialUserData) {
-						bridgePostMessage({ namespace: NAMESPACE, type: 'INITIAL_USER_DATA', payload: data });
-					} else {
-						setTimeout(() => {
-							forwardCatalogResponse(data, requestBody);
-						}, 0);
+						if (data && data.changed_entities) {
+							cacheBudgetedValues(data.changed_entities.be_monthly_subcategory_budgets);
+						}
+						if (import.meta.env.DEV) {
+							bridgeLog.debug('xhr_response_intercepted', {
+								length: rawResponseText.length
+							});
+						}
+						if (isInitialUserData) {
+							bridgePostMessage({
+								namespace: NAMESPACE,
+								type: 'INITIAL_USER_DATA',
+								payload: data
+							});
+						} else {
+							setTimeout(() => {
+								forwardCatalogResponse(data, requestBody);
+							}, 0);
+						}
 					}
 				} catch {}
 			}
@@ -508,7 +583,8 @@ const OriginalFetch = window.fetch;
 		url = input.url;
 	}
 
-	const isCatalog = url.includes('/api/v1/catalog');
+	const isSameOriginApi = isSameOriginApiUrl(url);
+	const isCatalog = isSameOriginApi && url.includes('/api/v1/catalog');
 	let isBudgetData = isCatalog;
 	if (isCatalog) {
 		const bodyStr = init && init.body && typeof init.body === 'string' ? init.body : '';
@@ -541,20 +617,19 @@ const OriginalFetch = window.fetch;
 
 	const isExtensionRequest = getHeader('x-mm-client-request') === 'true';
 
-	// Collect auth headers from fetch requests; capture after parsing body so native bootstrap
-	// detection prevents firing a duplicate manual backfill.
+	// Collect auth headers ONLY from same-origin /api/ fetch requests; capture after parsing body
+	// so native bootstrap detection prevents firing a duplicate manual backfill.
 	const headersToCapture: Record<string, string> = {};
-	if (!isExtensionRequest) {
+	if (!isExtensionRequest && isSameOriginApi) {
 		const processHeader = (name: string, value: string) => {
 			const lower = name.toLowerCase();
 			const isAuth =
 				lower.includes('x-session') ||
-				lower.includes('x-castle') ||
 				lower.includes('x-ynab') ||
 				lower.includes('x-requested') ||
 				lower.startsWith('x-csrf') ||
 				lower === 'authorization';
-			if (isAuth) {
+			if (isAuth && !lower.startsWith('x-castle-')) {
 				headersToCapture[lower] = value;
 			}
 		};
@@ -665,7 +740,7 @@ const OriginalFetch = window.fetch;
 		}
 	}
 
-	if (!isExtensionRequest && headersToCapture['x-session-token']) {
+	if (!isExtensionRequest && isSameOriginApi && hasValidAuthHeaders(headersToCapture)) {
 		captureAuthHeaders(headersToCapture, isCatalog);
 	}
 
@@ -2109,6 +2184,13 @@ function dispatchSocPayload(
 	const needsChunking =
 		skipHistoricalMcbs || mcbs.length > CHUNK_THRESHOLD || transactions.length > CHUNK_THRESHOLD;
 
+	const nonBackfillSyncType =
+		payload.source === 'ember_soc_reconcile'
+			? 'soc_reconcile'
+			: payload.syncType && payload.syncType !== 'backfill'
+				? payload.syncType
+				: 'delta';
+
 	if (!needsChunking) {
 		const singlePayload = { ...payload };
 		if (hasTrailingBackfillBatch) {
@@ -2116,7 +2198,7 @@ function dispatchSocPayload(
 		}
 		postBudgetDataResponse({
 			...singlePayload,
-			syncType: isBackfillSnapshot ? 'backfill' : payload.syncType || 'delta',
+			syncType: isBackfillSnapshot ? 'backfill' : nonBackfillSyncType,
 			...(isBackfillSnapshot && hasTrailingBackfillBatch ? { isBackfillChunk: true } : {})
 		});
 		onDrained?.();
@@ -2155,8 +2237,8 @@ function dispatchSocPayload(
 		else if (!skipHistoricalMcbs) histMcbcs.push(c);
 	}
 
-	// Sort historical mcbs/mcbcs by month and transactions by date so each 3,000-row chunk
-	// has a tight contiguous index range in Dexie instead of triggering 7x full-table scans.
+	// Sort historical mcbs/mcbcs by month so each 3,000-row chunk has a tight contiguous index range;
+	// skip JS sorting of 20k+ transactions since Dexie indexes by [budget_id+date].
 	if (histMcbs.length > 1) {
 		histMcbs.sort((a, b) => {
 			const ma = extractMonthPrefix(a);
@@ -2171,14 +2253,6 @@ function dispatchSocPayload(
 			return ma < mb ? -1 : ma > mb ? 1 : 0;
 		});
 	}
-	const sortedTransactions =
-		transactions.length > 1
-			? [...transactions].sort((a, b) => {
-					const da = typeof a?.date === 'string' ? a.date : '';
-					const db = typeof b?.date === 'string' ? b.date : '';
-					return da < db ? -1 : da > db ? 1 : 0;
-				})
-			: transactions;
 
 	const expectedBudgetId = payload.budgetVersionId || payload.budgetId || '';
 	const baseMeta = {
@@ -2191,7 +2265,7 @@ function dispatchSocPayload(
 	};
 
 	// Build remaining async historical chunks before deciding if Phase 1 is already complete
-	const chunkSyncType = isBackfillSnapshot ? 'backfill' : 'delta';
+	const chunkSyncType = isBackfillSnapshot ? 'backfill' : nonBackfillSyncType;
 	const chunks: Array<Record<string, any>> = [];
 	const histMcbTotal = Math.max(histMcbs.length, histMcbcs.length);
 	for (let i = 0; i < histMcbTotal; i += CHUNK_SIZE) {
@@ -2203,10 +2277,10 @@ function dispatchSocPayload(
 			...(isBackfillSnapshot ? { isBackfillChunk: true } : {})
 		});
 	}
-	for (let i = 0; i < sortedTransactions.length; i += CHUNK_SIZE) {
+	for (let i = 0; i < transactions.length; i += CHUNK_SIZE) {
 		chunks.push({
 			...baseMeta,
-			transactions: sortedTransactions.slice(i, i + CHUNK_SIZE),
+			transactions: transactions.slice(i, i + CHUNK_SIZE),
 			subtransactions: [],
 			syncType: chunkSyncType,
 			...(isBackfillSnapshot ? { isBackfillChunk: true } : {})
@@ -2240,7 +2314,7 @@ function dispatchSocPayload(
 			transactions: [],
 			subtransactions: [],
 			...(hasCategorySnapshot ? { isCategorySnapshot: true } : {}),
-			syncType: isBackfillSnapshot ? 'backfill' : 'delta',
+			syncType: isBackfillSnapshot ? 'backfill' : nonBackfillSyncType,
 			...(isBackfillSnapshot && hasTrailingBackfillBatch ? { isBackfillChunk: true } : {})
 		});
 		onDrained?.();
@@ -2276,7 +2350,7 @@ function dispatchSocPayload(
 			transactions: [],
 			subtransactions: [],
 			...(hasCategorySnapshot ? { isCategorySnapshot: true } : {}),
-			syncType: isBackfillSnapshot ? 'backfill' : 'delta',
+			syncType: isBackfillSnapshot ? 'backfill' : nonBackfillSyncType,
 			...(isBackfillSnapshot ? { isBackfillChunk: true } : {})
 		});
 	}
@@ -2311,6 +2385,7 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 		clearTimeout(socReconcileTimer);
 		socReconcileTimer = null;
 	}
+	tryHookUndoRedo();
 	try {
 		const currentBudget = capturedBudgetVersionId || extractBudgetVersionFromPage();
 		if (reason === 'periodic_watchdog') {
@@ -2475,33 +2550,141 @@ function triggerSocReconciliation(reason = 'backfill_complete') {
 
 		const expectedBudget = currentBudget;
 		const scheduleYieldedTxScrape = () => {
-			const deferredTimer = setTimeout(() => {
+			const TX_SLICE_SIZE = 1500;
+			const txColl = getCollectionByName(em, 'transactionsCollection');
+			const subTxColl = getCollectionByName(em, 'subTransactionsCollection');
+			const txSocDict: Record<string, any> =
+				txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			const txLiveDict: Record<string, any> = txColl?.collectionByEntityId?.dictionaryObj || {};
+			const subSocDict: Record<string, any> =
+				subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			const subLiveDict: Record<string, any> = subTxColl?.collectionByEntityId?.dictionaryObj || {};
+
+			// Build deduplicated key lists once (lightweight reference pass), then materialize & post in
+			// ~1,500-record time-sliced macrotasks without sorting 20k+ rows on the main thread.
+			const txKeySet = new Set<string>(Object.keys(txSocDict));
+			for (const k of Object.keys(txLiveDict)) txKeySet.add(k);
+			const txKeys = Array.from(txKeySet);
+
+			const subKeySet = new Set<string>(Object.keys(subSocDict));
+			for (const k of Object.keys(subLiveDict)) subKeySet.add(k);
+			const subKeys = Array.from(subKeySet);
+
+			const baseMeta = {
+				budgetVersionId: capturedBudgetVersionId || extractBudgetVersionFromPage(),
+				budgetId: capturedBudgetId || extractBudgetVersionFromPage(),
+				activeUserId: capturedActiveUserId || extractActiveUserIdFromDOM(),
+				serverKnowledge:
+					em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0,
+				deviceKnowledge:
+					em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0,
+				source: 'ember_soc_reconcile'
+			};
+			const sliceSyncType = isBackfillSnapshot ? 'backfill' : 'soc_reconcile';
+
+			const materializeSlice = (
+				keys: string[],
+				start: number,
+				end: number,
+				socDict: Record<string, any>,
+				liveDict: Record<string, any>
+			): any[] => {
+				const out: any[] = [];
+				for (let i = start; i < end; i++) {
+					const k = keys[i];
+					const socVal = socDict[k];
+					const liveRaw = liveDict[k];
+					if (liveRaw) {
+						const liveVal =
+							typeof liveRaw.toServerObject === 'function' ? liveRaw.toServerObject() : liveRaw;
+						if (liveVal && typeof liveVal === 'object') {
+							if (!socVal || typeof socVal !== 'object') {
+								out.push(liveVal);
+							} else {
+								const merged: Record<string, any> = { ...socVal };
+								for (const [fieldKey, fieldVal] of Object.entries(liveVal)) {
+									if (fieldVal !== undefined) merged[fieldKey] = fieldVal;
+								}
+								out.push(merged);
+							}
+							continue;
+						}
+					}
+					if (socVal && typeof socVal === 'object') {
+						out.push(socVal);
+					}
+				}
+				return out;
+			};
+
+			let txCursor = 0;
+			let subCursor = 0;
+			let totalScrapeMs = 0;
+			let totalPostMs = 0;
+			let totalTxSent = 0;
+			let chunksSent = 0;
+
+			const pumpNextSlice = () => {
 				const activeNow =
 					capturedBudgetVersionId || capturedBudgetId || extractBudgetVersionFromPage();
 				if (expectedBudget && activeNow && activeNow !== expectedBudget) return;
-				const txScrapeStart = performance.now();
-				const txPayload = scrapeServerObjectCollections(em, {
-					onlyTransactions: true,
-					includeTransactions: true
-				});
-				if (!txPayload) return;
-				const txScrapeMs = performance.now() - txScrapeStart;
-				if (watermarkMeta) {
-					txPayload.backfillWatermarkMeta = watermarkMeta;
+
+				const sliceStart = performance.now();
+				let batchTxs: any[] = [];
+				let batchSubs: any[] = [];
+
+				if (txCursor < txKeys.length) {
+					const nextEnd = Math.min(txCursor + TX_SLICE_SIZE, txKeys.length);
+					batchTxs = materializeSlice(txKeys, txCursor, nextEnd, txSocDict, txLiveDict);
+					txCursor = nextEnd;
+					totalTxSent += batchTxs.length;
+				} else if (subCursor < subKeys.length) {
+					const nextEnd = Math.min(subCursor + TX_SLICE_SIZE, subKeys.length);
+					batchSubs = materializeSlice(subKeys, subCursor, nextEnd, subSocDict, subLiveDict);
+					subCursor = nextEnd;
 				}
-				const txPostMs = dispatchSocPayload(txPayload, isBackfillSnapshot, true);
-				bridgeLog.metric('bridge.soc_scrape_ms', txScrapeMs, {
-					reason: `${reason}_tx_yielded`,
-					includeTxs: true,
-					wmSkipTxs: false,
-					wmSkipHistMcbs: true,
-					postMs: txPostMs,
-					mcbs: 0,
-					txs: txPayload.transactions.length,
-					cats: 0
-				});
-				scheduleReconcileSummaryBroadcast(`soc_${reason}`);
-			}, 50);
+
+				const isFinalSlice = txCursor >= txKeys.length && subCursor >= subKeys.length;
+				const sliceScrapeMs = performance.now() - sliceStart;
+				totalScrapeMs += sliceScrapeMs;
+
+				if (batchTxs.length > 0 || batchSubs.length > 0 || isFinalSlice) {
+					const pStart = performance.now();
+					postBudgetDataResponse({
+						...baseMeta,
+						transactions: batchTxs,
+						subtransactions: batchSubs,
+						syncType: sliceSyncType,
+						...(isBackfillSnapshot && !isFinalSlice ? { isBackfillChunk: true } : {}),
+						...(isBackfillSnapshot && isFinalSlice && watermarkMeta
+							? { backfillWatermarkMeta: watermarkMeta }
+							: {})
+					});
+					totalPostMs += performance.now() - pStart;
+					chunksSent++;
+				}
+
+				if (!isFinalSlice) {
+					const t = setTimeout(pumpNextSlice, 0);
+					chunkDispatchTimers.push(t);
+				} else {
+					bridgeLog.metric('bridge.soc_scrape_ms', totalScrapeMs, {
+						reason: `${reason}_tx_yielded`,
+						includeTxs: true,
+						wmSkipTxs: false,
+						wmSkipHistMcbs: true,
+						sliced: true,
+						chunks: chunksSent,
+						postMs: Math.round(totalPostMs * 10) / 10,
+						mcbs: 0,
+						txs: totalTxSent,
+						cats: 0
+					});
+					scheduleReconcileSummaryBroadcast(`soc_${reason}`);
+				}
+			};
+
+			const deferredTimer = setTimeout(pumpNextSlice, 50);
 			chunkDispatchTimers.push(deferredTimer);
 		};
 
@@ -2747,7 +2930,7 @@ function resetBudgetPartitionBridgeState(nextBudgetId: string) {
 }
 
 async function triggerBackfill() {
-	if (!hasCapturedAuthHeaders || !capturedHeaders['x-session-token']) {
+	if (!hasCapturedAuthHeaders || !hasValidAuthHeaders(capturedHeaders)) {
 		pendingBackfill = true;
 		return;
 	}
@@ -2783,7 +2966,7 @@ async function triggerBackfill() {
 
 	const headers = new Headers();
 	for (const [name, value] of Object.entries(capturedHeaders)) {
-		if (name === 'content-length') continue;
+		if (name === 'content-length' || name.startsWith('x-castle-')) continue;
 		try {
 			headers.append(name, value);
 		} catch {}
@@ -2995,6 +3178,7 @@ function buildScopedEmberAckPayload(
 		hasTargetOrCategoryChange: boolean;
 		hasScheduledChange?: boolean;
 		hasNoteChange?: boolean;
+		includeDeletedRtaReadback?: boolean;
 		source: string;
 		activeBudgetVersionId?: string;
 	}
@@ -3009,6 +3193,7 @@ function buildScopedEmberAckPayload(
 		hasTargetOrCategoryChange,
 		hasScheduledChange = false,
 		hasNoteChange = false,
+		includeDeletedRtaReadback = false,
 		source,
 		activeBudgetVersionId = ''
 	} = opts;
@@ -3069,7 +3254,8 @@ function buildScopedEmberAckPayload(
 
 	const isImmediateLocalAck = source === 'native_write_ack';
 	const isUndoRedoSource = source === 'undo' || source === 'redo';
-	const omitUnrecalculatedCalcs = isImmediateLocalAck || isUndoRedoSource;
+	const omitUnrecalculatedCalcs =
+		(isImmediateLocalAck && !includeDeletedRtaReadback) || isUndoRedoSource;
 
 	const includeMonthEntities = hasTargetOrCategoryChange || hasBudgetOrMonthChange;
 	const ackMcbs = includeMonthEntities
@@ -4053,6 +4239,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 		let hasTargetOrCategoryChange = false;
 		let hasNoteChange = false;
 		let hasBudgetOrMonthChange = false;
+		let hasCategoryDelete = false;
 		let earliestTouchedMonth: string | null = null;
 		const recordTouchedMonth = (monthPrefix: string) => {
 			if (!monthPrefix) return;
@@ -4245,6 +4432,11 @@ function handleApplyNativeBatchWrite(payload: any) {
 							typeof rawCurrentBudgeted === 'number' && Number.isFinite(rawCurrentBudgeted)
 								? rawCurrentBudgeted
 								: 0;
+						// Record pre-write budgeted value before Ember mutates target so autoTombstoneMoneyMovements
+						// never computes a zero delta on previously unloaded historical MCBs.
+						if (!previousBudgetedValues.has(mcbId)) {
+							previousBudgetedValues.set(mcbId, currentBudgetedMilliunits);
+						}
 						const targetBudgetedMilliunits =
 							targetBudgeted !== undefined
 								? Math.round(targetBudgeted * 1000)
@@ -4496,7 +4688,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 						}
 
 						touchedCategoryIds.add(categoryId);
-						hasNoteChange = true;
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === 'snooze') {
 						if (!isIsoMonthStr(month)) {
@@ -4602,7 +4794,9 @@ function handleApplyNativeBatchWrite(payload: any) {
 								matchingSub?.entityId || matchingSub?.__entityId || matchingSub?.id || null;
 						}
 						if (!realCategoryId) {
-							throw new Error(`Failed to resolve created category ID for "${name}"`);
+							throw new Error(
+								`Failed to resolve created category ID (entity=category, tempCategoryId=${rawCategoryId || 'none'})`
+							);
 						}
 						if (rawCategoryId) {
 							createdCategories.push({
@@ -4633,6 +4827,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							bridgeLog.debug('category_renamed');
 						}
 						touchedCategoryIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === 'hide_category') {
 						const cat = em.getSubCategoryById?.(categoryId);
@@ -4650,6 +4845,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							cat.is_hidden = true;
 						}
 						touchedCategoryIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug('category_hidden');
 					} else if (type === 'unhide_category') {
@@ -4668,6 +4864,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							cat.is_hidden = false;
 						}
 						touchedCategoryIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug('category_unhidden');
 					} else if (type === 'delete_category') {
@@ -4689,7 +4886,10 @@ function handleApplyNativeBatchWrite(payload: any) {
 								cat.is_tombstone = true;
 								cat.isTombstone = true;
 							}
+							touchedCategoryIds.add(categoryId);
+							hasTargetOrCategoryChange = true;
 							hasBudgetOrMonthChange = true;
+							hasCategoryDelete = true;
 							appliedCount++;
 							bridgeLog.debug('category_deleted');
 						} else {
@@ -4714,6 +4914,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							bridgeLog.debug('group_renamed');
 						}
 						touchedGroupIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 					} else if (type === 'hide_master_category') {
 						const group =
@@ -4732,6 +4933,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							group.is_hidden = true;
 						}
 						touchedGroupIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug('group_hidden');
 					} else if (type === 'unhide_master_category') {
@@ -4751,6 +4953,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 							group.is_hidden = false;
 						}
 						touchedGroupIds.add(categoryId);
+						hasTargetOrCategoryChange = true;
 						appliedCount++;
 						bridgeLog.debug('group_unhidden');
 					} else if (type === 'delete_master_category') {
@@ -4773,7 +4976,10 @@ function handleApplyNativeBatchWrite(payload: any) {
 								group.is_tombstone = true;
 								group.isTombstone = true;
 							}
+							touchedGroupIds.add(categoryId);
+							hasTargetOrCategoryChange = true;
 							hasBudgetOrMonthChange = true;
+							hasCategoryDelete = true;
 							appliedCount++;
 							bridgeLog.debug('group_deleted');
 						} else {
@@ -4839,7 +5045,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 		// an unnecessary Dexie rw transaction + delta patch; server XHR reconciles authoritatively.
 		let ackBuildMs = 0;
 		let ackMcbsCount = 0;
-		if (hasTargetOrCategoryChange || hasNoteChange) {
+		if (hasTargetOrCategoryChange || hasNoteChange || hasCategoryDelete) {
 			const ackBuildStart = performance.now();
 			try {
 				const { payload: ackPayload, mcbsCount } = buildScopedEmberAckPayload(em, {
@@ -4849,6 +5055,7 @@ function handleApplyNativeBatchWrite(payload: any) {
 					hasBudgetOrMonthChange,
 					hasTargetOrCategoryChange,
 					hasNoteChange,
+					includeDeletedRtaReadback: hasCategoryDelete,
 					source: 'native_write_ack',
 					activeBudgetVersionId
 				});
@@ -5240,8 +5447,11 @@ window.addEventListener('message', (event) => {
 		tryHookUndoRedo();
 		markNativeUndoStart();
 		try {
-			if (document.activeElement && typeof (document.activeElement as any).blur === 'function') {
-				(document.activeElement as any).blur();
+			if (
+				document.activeElement instanceof HTMLElement ||
+				document.activeElement instanceof SVGElement
+			) {
+				document.activeElement.blur();
 			}
 			const owner = getEmberOwner();
 			const em = owner?.lookup('service:budget')?.budgetViewModel?.getEntityManager();
@@ -5268,8 +5478,11 @@ window.addEventListener('message', (event) => {
 		tryHookUndoRedo();
 		clearNativeUndoState();
 		try {
-			if (document.activeElement && typeof (document.activeElement as any).blur === 'function') {
-				(document.activeElement as any).blur();
+			if (
+				document.activeElement instanceof HTMLElement ||
+				document.activeElement instanceof SVGElement
+			) {
+				document.activeElement.blur();
 			}
 			const owner = getEmberOwner();
 			const em = owner?.lookup('service:budget')?.budgetViewModel?.getEntityManager();
@@ -5358,10 +5571,13 @@ bridgePostMessage({ namespace: NAMESPACE, type: 'PAGE_SCRIPT_READY' });
 // Expose devtools router diagnostics in development builds only
 registerDevtoolsDiagnostics();
 
-// Periodic watchdog to reconcile SOC if page opened after native YNAB already booted
-[3000, 6000, 10000].forEach((delay) => {
+// Attach Undo/Redo manager hook as soon as Ember boots (even before Advanced Plan view is opened)
+[1000, 3000, 6000, 10000].forEach((delay) => {
 	const t = setTimeout(() => {
-		triggerSocReconciliation('periodic_watchdog');
+		tryHookUndoRedo();
+		if (delay >= 3000) {
+			triggerSocReconciliation('periodic_watchdog');
+		}
 	}, delay);
 	watchdogTimers.push(t);
 });

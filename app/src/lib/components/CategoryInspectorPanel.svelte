@@ -46,6 +46,7 @@
 		activity: number;
 		balance: number;
 		prevBalance: number;
+		rollover?: number;
 		overallFunded: number;
 		overallLeft: number;
 		required: number;
@@ -74,6 +75,7 @@
 		isTransitioningView: boolean;
 		cashSpending: number;
 		creditSpending: number;
+		scheduledActivity?: number;
 		upcomingCount: number;
 		upcomingTotal: number;
 		isAvailableBalanceSectionOpen?: boolean;
@@ -156,6 +158,7 @@
 		isTransitioningView,
 		cashSpending,
 		creditSpending,
+		scheduledActivity = 0,
 		upcomingCount,
 		upcomingTotal,
 		isAvailableBalanceSectionOpen = $bindable(true),
@@ -198,6 +201,32 @@
 		onRunAutoAssign,
 		onSaveCategoryNote
 	}: Props = $props();
+
+	const targetFrequencies: Array<'weekly' | 'monthly' | 'yearly' | 'custom'> = [
+		'weekly',
+		'monthly',
+		'yearly',
+		'custom'
+	];
+
+	function handleFrequencyTabKeyDown(e: KeyboardEvent, currentIndex: number) {
+		let nextIndex: number | null = null;
+		if (e.key === 'ArrowRight') {
+			nextIndex = (currentIndex + 1) % targetFrequencies.length;
+		} else if (e.key === 'ArrowLeft') {
+			nextIndex = (currentIndex - 1 + targetFrequencies.length) % targetFrequencies.length;
+		} else if (e.key === 'Home') {
+			nextIndex = 0;
+		} else if (e.key === 'End') {
+			nextIndex = targetFrequencies.length - 1;
+		}
+		if (nextIndex === null) return;
+		e.preventDefault();
+		onSetTargetFrequency(targetFrequencies[nextIndex]);
+		const tablist = (e.currentTarget as HTMLElement | null)?.closest('[role="tablist"]');
+		const tabs = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+		tabs?.[nextIndex]?.focus();
+	}
 
 	function getTargetInspectorTexts(s: InspectorTargetStatus) {
 		return getTargetInspectorTextsEngine(s, categories);
@@ -389,7 +418,8 @@
 					{#if status.hasTarget && status.appliesThisMonth}
 						{@const progressPercent = status.percent ?? 0}
 						{@const isSnoozed = !!status.goal_snoozed_at}
-						{@const isCompleted = !isSnoozed && (status.isMet || progressPercent >= 100)}
+						{@const isCompleted =
+							!isSnoozed && status.balance >= -0.005 && (status.isMet || progressPercent >= 100)}
 						{#if isCompleted}
 							<!-- Completed Checkmark SVG -->
 							<svg
@@ -460,17 +490,18 @@
 			</div>
 
 			{#if isAvailableBalanceSectionOpen}
+				{@const rolloverAmount = status.rollover ?? Math.max(0, status.prevBalance)}
 				<div transition:slide={{ duration: 150 }} class="card-body" id="controls-available-balance">
 					<div class="ynab-breakdown">
 						<div>
 							<div>Cash Left Over From Last Month</div>
-							<div class="user-data" title={formatCurrencyWithSymbol(status.prevBalance)}>
+							<div class="user-data" title={formatCurrencyWithSymbol(rolloverAmount)}>
 								<span
-									class="user-data currency tabular-nums {status.prevBalance > 0
+									class="user-data currency tabular-nums {rolloverAmount > 0
 										? 'positive'
-										: status.prevBalance < 0
+										: rolloverAmount < 0
 											? 'negative'
-											: 'zero'}">{formatCurrencyWithSymbol(status.prevBalance)}</span
+											: 'zero'}">{formatCurrencyWithSymbol(rolloverAmount)}</span
 								>
 							</div>
 						</div>
@@ -508,6 +539,24 @@
 								>
 							</div>
 						</div>
+
+						{#if settingsService.enableScheduledInActivity && Math.abs(scheduledActivity) > 0.005}
+							<div>
+								<div>Scheduled Activity</div>
+								<div title={formatCurrencyWithSymbol(scheduledActivity)}>
+									<span
+										class="user-data currency tabular-nums {scheduledActivity < 0
+											? 'negative'
+											: scheduledActivity > 0
+												? 'positive'
+												: 'zero'}"
+										>{scheduledActivity > 0 ? '+' : ''}{formatCurrencyWithSymbol(
+											scheduledActivity
+										)}</span
+									>
+								</div>
+							</div>
+						{/if}
 					</div>
 
 					{#if upcomingCount > 0}
@@ -651,9 +700,11 @@
 																: ''}"
 															aria-selected={targetFrequency === 'weekly'}
 															role="tab"
+															tabindex={targetFrequency === 'weekly' ? 0 : -1}
 															id="frequency_weekly"
 															type="button"
 															onclick={() => onSetTargetFrequency('weekly')}
+															onkeydown={(e) => handleFrequencyTabKeyDown(e, 0)}
 														>
 															Weekly
 														</button>
@@ -664,9 +715,11 @@
 																: ''}"
 															aria-selected={targetFrequency === 'monthly'}
 															role="tab"
+															tabindex={targetFrequency === 'monthly' ? 0 : -1}
 															id="frequency_monthly"
 															type="button"
 															onclick={() => onSetTargetFrequency('monthly')}
+															onkeydown={(e) => handleFrequencyTabKeyDown(e, 1)}
 														>
 															Monthly
 														</button>
@@ -677,9 +730,11 @@
 																: ''}"
 															aria-selected={targetFrequency === 'yearly'}
 															role="tab"
+															tabindex={targetFrequency === 'yearly' ? 0 : -1}
 															id="frequency_yearly"
 															type="button"
 															onclick={() => onSetTargetFrequency('yearly')}
+															onkeydown={(e) => handleFrequencyTabKeyDown(e, 2)}
 														>
 															Yearly
 														</button>
@@ -690,9 +745,11 @@
 																: ''}"
 															aria-selected={targetFrequency === 'custom'}
 															role="tab"
+															tabindex={targetFrequency === 'custom' ? 0 : -1}
 															id="frequency_custom"
 															type="button"
 															onclick={() => onSetTargetFrequency('custom')}
+															onkeydown={(e) => handleFrequencyTabKeyDown(e, 3)}
 														>
 															Custom
 														</button>

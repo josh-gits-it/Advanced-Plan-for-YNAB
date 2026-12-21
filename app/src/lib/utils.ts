@@ -399,13 +399,59 @@ export interface CompanionSettings {
 export const START_MARKER = '--- YNAB Advanced Plan Settings ---';
 export const END_MARKER = '-----------------------------------';
 
-export function parseCategoryNote(fullNote: string | null | undefined): {
+type ParsedCategoryNote = {
 	userNote: string;
 	settings: CompanionSettings;
-} {
+};
+
+const PARSE_CATEGORY_NOTE_CACHE_MAX = 500;
+const parseCategoryNoteCache = new Map<string, ParsedCategoryNote>();
+
+function cloneParsedCategoryNote(entry: ParsedCategoryNote): ParsedCategoryNote {
+	const s = entry.settings;
+	const settings: CompanionSettings = {
+		...s,
+		events: s.events.map((e) => ({ ...e }))
+	};
+	if (s.customTarget) {
+		settings.customTarget = {
+			...s.customTarget,
+			...(s.customTarget.snoozedMonths ? { snoozedMonths: [...s.customTarget.snoozedMonths] } : {})
+		};
+	}
+	return { userNote: entry.userNote, settings };
+}
+
+function cacheParsedCategoryNote(key: string, result: ParsedCategoryNote): ParsedCategoryNote {
+	if (parseCategoryNoteCache.size >= PARSE_CATEGORY_NOTE_CACHE_MAX) {
+		const oldestKey = parseCategoryNoteCache.keys().next().value;
+		if (oldestKey !== undefined) {
+			parseCategoryNoteCache.delete(oldestKey);
+		}
+	}
+	parseCategoryNoteCache.set(key, result);
+	return cloneParsedCategoryNote(result);
+}
+
+export function clearParseCategoryNoteCache(): void {
+	parseCategoryNoteCache.clear();
+}
+
+export function getParseCategoryNoteCacheSize(): number {
+	return parseCategoryNoteCache.size;
+}
+
+export function parseCategoryNote(fullNote: string | null | undefined): ParsedCategoryNote {
 	const settings: CompanionSettings = { events: [] };
 	if (!fullNote) {
 		return { userNote: '', settings };
+	}
+
+	const cached = parseCategoryNoteCache.get(fullNote);
+	if (cached) {
+		parseCategoryNoteCache.delete(fullNote);
+		parseCategoryNoteCache.set(fullNote, cached);
+		return cloneParsedCategoryNote(cached);
 	}
 
 	let startIdx = fullNote.indexOf(START_MARKER);
@@ -597,10 +643,10 @@ export function parseCategoryNote(fullNote: string | null | undefined): {
 		}
 
 		settings.events.sort((a, b) => a.month.localeCompare(b.month));
-		return { userNote, settings };
+		return cacheParsedCategoryNote(fullNote, { userNote, settings });
 	}
 
-	return { userNote: fullNote.trim(), settings };
+	return cacheParsedCategoryNote(fullNote, { userNote: fullNote.trim(), settings });
 }
 
 export function formatCategoryNote(userNote: string, settings: CompanionSettings): string {

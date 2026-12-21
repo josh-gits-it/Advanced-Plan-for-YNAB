@@ -6,6 +6,20 @@ The format follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), k
 
 ---
 
+## [1.2.1] - 2026-12-20
+
+### Fixed
+- **Security & Bridge Hardening**: Restricted bridge auth-header capture to same-origin `/api/` requests (`isSameOriginApiUrl`), stripped `x-castle-*` headers, unified `hasValidAuthHeaders`, removed raw category name interpolation from `create_category` errors (`page_script.ts`), exported `scrubBridgeText` with double-quoted string redaction (`bridgeLogger.ts`), and validated `createdCategories`/`failedItems` and `accountId`/`budgetId` at bridge boundaries (`emberSync.svelte.ts`, `reconcileStore.svelte.ts`).
+- **Sync, Data Integrity & Lifecycle Cleanup**: Purged/zeroed deleted categories from `monthly_budgets` and `tombstonedCatIdsByBudget`, added `0ms` `native_write_ack` RTA/MCBC readback on category/group deletions, captured pre-write `previousBudgetedValues` for `autoTombstoneMoneyMovements`, attached `tryHookUndoRedo()` during Ember bootstrap readiness (`budgetRepository.svelte.ts`, `page_script.ts`), hardened Fresh Start sibling collision detection via `bulkGet` with deterministic watermark eviction, guarded `bulkDelete` on transaction/scheduled tables by `budget_id`, added per-budget `queueEpoch` + row-existence undo/redo race guards (`emberSync.svelte.ts`, `syncQueue.svelte.ts`), and cleaned up `navPollInterval` and event listeners on extension context invalidation and `BudgetRepository.destroy()` (`content.ts`).
+- **Target Math, Inspector Breakdowns & Filters**: Reconciled inspector balance/rollover breakdowns, suppressed overlapping Auto-Assign group targets, and fixed uncategorized filter handling (`CategoryInspectorPanel.svelte`, `GroupInspectorPanel.svelte`, `MoveMoneyModal.svelte`, `targetAndAutoAssignEngine.ts`, `+page.svelte`).
+- **UI/UX, Accessibility & Token Parity**: Added reusable `dialogFocusTrap` action for modal focus trapping and focus restoration (`dialogFocusTrap.ts`, `AddCategoryModal.svelte`, `EditCategoryModal.svelte`, `MoveMoneyModal.svelte`, `RecentMovesModal.svelte`), added roving tablists, ARIA states, `tabular-nums`, and native YNAB design token parity across toolbar, cell, inspector, and reconcile overlay components (`BudgetCell.svelte`, `BudgetHeaderToolbar.svelte`, `CategoryInspectorPanel.svelte`, `ReconcileOverlayHost.svelte`, `+page.svelte`, `layout.css`).
+
+### Changed
+- **Sync & Refresh Performance**: Scoped `budgetRepository.refreshAllFromDB()` subtransaction reads to split-candidate `transaction_id`s, tracked `txLockWaitMs` separately from `idbReadMs`, extended `applyCommittedDelta` for `txsDeleted`/`subTxsPut`, batched `syncQueue` `monthly_budgets` reads via `[budget_id+month]` with in-memory queue collapsing and indexed `budget_id` scans (`syncQueue.svelte.ts`, `emberSync.svelte.ts`), chunked cold-start transaction scrapes (`1,500` records/tick), tagged non-backfill SOC reconciles (`perf.soc_reconcile_ms`), deferred `>64KB` XHR `JSON.parse` (`page_script.ts`), and printed `effectiveStat` in `scripts/weekly-telemetry-report.mjs`.
+- **Code Quality & Maintainability**: Added bounded memoization with mutation isolation to `parseCategoryNote`, removed currency cache overwrite (`utils.ts`), fixed inline calculator race (`BudgetCell.svelte`, `+page.svelte`), and extracted DEV-only simulated transaction mocks into `app/src/lib/dev/simulatedTransactions.ts`.
+
+---
+
 ## [1.2.0] - 2026-12-14
 
 ### Added

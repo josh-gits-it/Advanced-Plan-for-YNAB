@@ -186,6 +186,15 @@ vi.mock('../db', () => {
 			},
 			sync_queue: {
 				...makeTable('sync_queue'),
+				where: vi.fn((index: string) => ({
+					equals: vi.fn((val: string) => ({
+						toArray: vi.fn(async () =>
+							index === 'budget_id'
+								? mockState.syncQueue.filter((i) => !i.budget_id || i.budget_id === val)
+								: [...mockState.syncQueue]
+						)
+					}))
+				})),
 				toArray: vi.fn(async () => [...mockState.syncQueue]),
 				bulkDelete: vi.fn(async () => {})
 			},
@@ -1926,6 +1935,183 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			} else {
 				(globalThis as { window?: unknown }).window = origWindow;
 			}
+			if (origLocalStorage === undefined) {
+				delete (globalThis as { localStorage?: unknown }).localStorage;
+			} else {
+				(globalThis as { localStorage?: unknown }).localStorage = origLocalStorage;
+			}
+		}
+	});
+
+	it('sanitizes createdCategories and failedItems in APPLY_NATIVE_BATCH_WRITE_SUCCESS before resolving ack callback', async () => {
+		const { sanitizeCreatedCategoriesPayload } = await import('./emberSync.svelte');
+		expect(
+			sanitizeCreatedCategoriesPayload([
+				{ tempCategoryId: 'temp_cat_123', realCategoryId: '11111111-2222-3333-4444-555555555555' },
+				{ tempCategoryId: 'bad/id', realCategoryId: '11111111-2222-3333-4444-555555555555' },
+				{ tempCategoryId: 'temp_cat_456', realCategoryId: 42 },
+				{ tempCategoryId: 'temp_cat_789', realCategoryId: 'valid_real_id' }
+			])
+		).toEqual([
+			{ tempCategoryId: 'temp_cat_123', realCategoryId: '11111111-2222-3333-4444-555555555555' },
+			{ tempCategoryId: 'temp_cat_789', realCategoryId: 'valid_real_id' }
+		]);
+
+		const ackSpy = vi.fn();
+		mgr.onBatchAcknowledged = ackSpy;
+		(mgr as unknown as { initPromise: Promise<void> }).initPromise = Promise.resolve();
+		await (
+			mgr as unknown as { handleExtensionMessage: (d: unknown) => Promise<void> }
+		).handleExtensionMessage({
+			type: 'APPLY_NATIVE_BATCH_WRITE_SUCCESS',
+			payload: {
+				batchId: 'batch-sec-1',
+				budgetId: '11111111-1111-4111-8111-111111111111',
+				deviceKnowledge: 55,
+				createdCategories: [
+					{ tempCategoryId: 'temp_cat_1', realCategoryId: 'cat-real-1' },
+					{ tempCategoryId: '../bad', realCategoryId: 'cat-real-2' }
+				],
+				failedItems: [
+					{ index: 0, error: 'ok' },
+					{ index: -1, error: 'bad index' },
+					{ index: '1', error: 'non-number' }
+				]
+			}
+		});
+
+		expect(ackSpy).toHaveBeenCalledWith(
+			'batch-sec-1',
+			true,
+			undefined,
+			[{ tempCategoryId: 'temp_cat_1', realCategoryId: 'cat-real-1' }],
+			[{ index: 0, error: 'ok' }]
+		);
+	});
+
+	it('tracks Category/__Split__ ID and logs perf.soc_reconcile_ms instead of perf.delta_sync_ms for soc_reconcile', async () => {
+		telemetryService.resetForTests();
+		const ingest = (
+			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+		).ingestCatalogData.bind(mgr);
+
+		await ingest({
+			budgetVersionId: '11111111-1111-4111-8111-111111111111',
+			syncType: 'soc_reconcile',
+			source: 'ember_soc_reconcile',
+			masterCategories: [{ id: 'g-bills', name: 'Bills', sortable_index: 1 }],
+			subcategories: [
+				{ id: 'c-split-id', name: 'Split', internal_name: 'Category/__Split__' },
+				{ id: 'c-rent', name: 'Rent', entities_master_category_id: 'g-bills', sortable_index: 1 }
+			],
+			mcbs: [{ id: 'mcb/2026-12/c-rent', budgeted: 100000 }],
+			mcbcs: [{ id: 'mcbc/2026-12/c-rent', balance: 100000 }]
+		});
+
+		expect(mgr.getSplitCategoryId('11111111-1111-4111-8111-111111111111')).toBe('c-split-id');
+		const metricNames = telemetryService
+			.getRecentEvents()
+			.filter((e) => e.kind === 'metric')
+			.map((e) => e.name);
+		expect(metricNames).toContain('perf.soc_reconcile_ms');
+		expect(metricNames).not.toContain('perf.delta_sync_ms');
+	});
+
+	it('detects Fresh Start sibling collisions on ember_soc_reconcile, evicts sibling watermark, and fires onQueueClearedByUndo on undo', async () => {
+		const budgetA = '11111111-1111-4111-8111-111111111111';
+		const budgetB = '22222222-2222-4222-8222-222222222222';
+		const storageMap = new Map<string, string>();
+		storageMap.set(`ynab_backfill_watermark_${budgetA}`, JSON.stringify({ serverKnowledge: 900 }));
+		const origLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+		(globalThis as { localStorage?: unknown }).localStorage = {
+			getItem: (k: string) => storageMap.get(k) ?? null,
+			setItem: (k: string, v: string) => {
+				storageMap.set(k, v);
+			},
+			removeItem: (k: string) => {
+				storageMap.delete(k);
+			}
+		};
+
+		try {
+			// Seed sibling budget A rows sharing category_id 'cat-shared' and group 'grp-shared'
+			mockState.categoryGroups.set('grp-shared', {
+				group_id: 'grp-shared',
+				budget_id: budgetA,
+				name: 'Bills',
+				hidden: false,
+				deleted: false
+			});
+			mockState.categories.set('cat-shared', {
+				category_id: 'cat-shared',
+				budget_id: budgetA,
+				group_id: 'grp-shared',
+				name: 'Rent',
+				hidden: false,
+				deleted: false
+			});
+			mockState.monthlyBudgets.set('cat-shared_2026-12-01', {
+				category_id: 'cat-shared',
+				budget_id: budgetA,
+				month: '2026-12-01',
+				budgeted: 500,
+				activity: 0,
+				balance: 500
+			});
+			(
+				mgr as unknown as { backfillWatermarkByBudget: Map<string, unknown> }
+			).backfillWatermarkByBudget.set(budgetA, {
+				budgetId: budgetA,
+				serverKnowledge: 900,
+				txCount: 10,
+				subTxCount: 0,
+				mcbCount: 1,
+				localTxCount: 10,
+				localMcbCount: 1
+			});
+
+			const ingest = (
+				mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+			).ingestCatalogData.bind(mgr);
+
+			await ingest({
+				budgetVersionId: budgetB,
+				syncType: 'soc_reconcile',
+				source: 'ember_soc_reconcile',
+				masterCategories: [{ id: 'grp-shared', name: 'Bills', sortable_index: 1 }],
+				subcategories: [
+					{ id: 'cat-shared', name: 'Rent', entities_master_category_id: 'grp-shared' }
+				],
+				mcbs: [{ id: 'mcb/2026-12/cat-shared', budgeted: 750000 }],
+				mcbcs: [{ id: 'mcbc/2026-12/cat-shared', balance: 750000 }]
+			});
+
+			expect(storageMap.has(`ynab_backfill_watermark_${budgetA}`)).toBe(false);
+			expect(mgr.getBackfillWatermark(budgetA)).toBeNull();
+
+			// Verify undo fires onQueueClearedByUndo synchronously
+			const undoSpy = vi.fn();
+			mgr.onQueueClearedByUndo = undoSpy;
+			mockState.syncQueue = [
+				{
+					id: 99,
+					budget_id: budgetB,
+					category_id: 'cat-shared',
+					month: '2026-12-01',
+					operation_type: 'budget',
+					budgeted: 800,
+					status: 'syncing',
+					timestamp: Date.now()
+				}
+			];
+			await ingest({
+				budgetVersionId: budgetB,
+				syncType: 'delta',
+				source: 'undo',
+				mcbs: [{ id: 'mcb/2026-12/cat-shared', budgeted: 750000 }]
+			});
+			expect(undoSpy).toHaveBeenCalledWith(budgetB);
+		} finally {
 			if (origLocalStorage === undefined) {
 				delete (globalThis as { localStorage?: unknown }).localStorage;
 			} else {

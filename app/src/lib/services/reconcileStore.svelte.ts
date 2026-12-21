@@ -4,6 +4,11 @@ import { settingsService } from './settingsService.svelte';
 
 const log = createLogger('reconcileStore');
 const NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
+const SAFE_ENTITY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/i;
+
+function isSafeEntityId(value: unknown): value is string {
+	return typeof value === 'string' && SAFE_ENTITY_ID_RE.test(value.trim());
+}
 
 export interface AccountReconcileItem {
 	accountId: string;
@@ -51,12 +56,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseAccountItem(raw: unknown): AccountReconcileItem | null {
-	if (!isRecord(raw) || typeof raw.accountId !== 'string' || !raw.accountId) {
+export function parseAccountItem(raw: unknown): AccountReconcileItem | null {
+	if (!isRecord(raw) || !isSafeEntityId(raw.accountId)) {
 		return null;
 	}
 	return {
-		accountId: raw.accountId,
+		accountId: raw.accountId.trim(),
 		name: typeof raw.name === 'string' ? raw.name : 'Unnamed Account',
 		onBudget: raw.onBudget !== false,
 		closed: Boolean(raw.closed),
@@ -219,7 +224,7 @@ class ReconcileStore {
 		if (type === 'ACCOUNT_RECONCILE_SUMMARY') {
 			const payload = detail.payload;
 			if (!isRecord(payload)) return;
-			const incomingBudgetId = typeof payload.budgetId === 'string' ? payload.budgetId : '';
+			const incomingBudgetId = isSafeEntityId(payload.budgetId) ? payload.budgetId.trim() : '';
 			const rawAccounts = Array.isArray(payload.accounts) ? payload.accounts : [];
 			const nextList: AccountReconcileItem[] = [];
 			const nextMap: Record<string, AccountReconcileItem> = {};
