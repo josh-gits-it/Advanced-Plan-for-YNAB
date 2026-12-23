@@ -16,6 +16,7 @@
 		getGroupCompanionSettings
 	} from '$lib/utils';
 	import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
+	import { settingsService } from '$lib/services/settingsService.svelte';
 	import InspectorCard from '$lib/components/InspectorCard.svelte';
 
 	interface Props {
@@ -72,6 +73,15 @@
 		onRunGroupAutoAssign,
 		onGroupNoteKeyDown
 	}: Props = $props();
+
+	const showRtaRemaining = $derived(
+		(settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rta-only') &&
+			Math.abs(autoAssignOptionTotals.rta_remaining || 0) > 0.005
+	);
+	const showRolloverRemaining = $derived(
+		(settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rollover-only') &&
+			Math.abs(autoAssignOptionTotals.rollover_rta_remaining || 0) > 0.005
+	);
 
 	let groupCats = $derived(
 		categories.filter((c) => c.group_id === inspectorGroupId && !c.hidden && !c.deleted)
@@ -384,6 +394,51 @@
 							>{formatCurrencyWithSymbol(autoAssignOptionTotals.underfunded)}</span
 						>
 					</button>
+				</div>
+			{/if}
+
+			{#if showRtaRemaining || showRolloverRemaining}
+				<div class="flex flex-col space-y-1.5">
+					{#if showRtaRemaining}
+						{@const rtaVal = autoAssignOptionTotals.rta_remaining || 0}
+						<button
+							type="button"
+							title={rtaVal > 0
+								? 'Assign remaining Ready to Assign across this group.'
+								: 'Deduct negative Ready to Assign from this group (clamped to 0).'}
+							onclick={() => onRunGroupAutoAssign('rta_remaining')}
+							disabled={isAssigningInProgress}
+							class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+						>
+							<span>Ready to Assign</span>
+							<span
+								class="font-mono tabular-nums"
+								style="color: {rtaVal > 0
+									? 'var(--ynab-color-positive)'
+									: 'var(--ynab-color-negative)'};">{formatCurrencyWithSymbol(rtaVal)}</span
+							>
+						</button>
+					{/if}
+					{#if showRolloverRemaining}
+						{@const rolloverVal = autoAssignOptionTotals.rollover_rta_remaining || 0}
+						<button
+							type="button"
+							title={rolloverVal > 0
+								? 'Assign remaining Rollover RTA across this group.'
+								: 'Deduct negative Rollover RTA from this group (clamped to 0).'}
+							onclick={() => onRunGroupAutoAssign('rollover_rta_remaining')}
+							disabled={isAssigningInProgress}
+							class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+						>
+							<span>Rollover RTA</span>
+							<span
+								class="font-mono tabular-nums"
+								style="color: {rolloverVal > 0
+									? 'var(--ynab-color-positive)'
+									: 'var(--ynab-color-negative)'};">{formatCurrencyWithSymbol(rolloverVal)}</span
+							>
+						</button>
+					{/if}
 				</div>
 			{/if}
 

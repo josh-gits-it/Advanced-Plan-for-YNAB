@@ -148,21 +148,97 @@
 		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 	}
 
-	.ap-rec-row.svelte-19t1rxa {
+	.ap-rec-row-wrap.svelte-19t1rxa {
 		display: flex;
 		align-items: center;
-		gap: 9px;
-		padding: 7px 8px;
+		gap: 4px;
+		padding-right: 4px;
 		border-radius: 7px;
-		cursor: pointer;
 		transition: background-color 0.12s ease;
 	}
 
-	.ap-rec-row.svelte-19t1rxa:hover {
+	.ap-rec-row-wrap.svelte-19t1rxa:hover,
+	.ap-rec-row-wrap.svelte-19t1rxa:focus-within {
 		background-color: var(
 			--backgroundGroupedPrimary,
 			color-mix(in srgb, var(--ynab-color-accent) 8%, transparent)
 		);
+	}
+
+	.ap-rec-row.svelte-19t1rxa {
+		display: flex;
+		align-items: center;
+		gap: 9px;
+		padding: 7px 6px 7px 8px;
+		border-radius: 7px;
+		cursor: pointer;
+		flex: 1;
+		min-width: 0;
+	}
+
+	.ap-rec-row-wrap[data-excluded-default='true'].svelte-19t1rxa .ap-rec-row-name:where(.svelte-19t1rxa) {
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
+	}
+
+	.ap-rec-default-btn.svelte-19t1rxa {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 22px;
+		min-width: 22px;
+		padding: 0 5px;
+		border-radius: 9999px;
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
+		font-family: inherit;
+		font-size: 10px;
+		font-weight: 700;
+		letter-spacing: 0.02em;
+		cursor: pointer;
+		flex-shrink: 0;
+		opacity: 0;
+		transition:
+			opacity 0.12s ease,
+			background-color 0.12s ease,
+			color 0.12s ease,
+			border-color 0.12s ease;
+	}
+
+	.ap-rec-row-wrap.svelte-19t1rxa:hover .ap-rec-default-btn:where(.svelte-19t1rxa),
+	.ap-rec-row-wrap.svelte-19t1rxa:focus-within .ap-rec-default-btn:where(.svelte-19t1rxa),
+	.ap-rec-default-btn.is-manual.svelte-19t1rxa {
+		opacity: 1;
+	}
+
+	.ap-rec-default-btn.svelte-19t1rxa:hover {
+		color: var(--labelPrimary, var(--ynab-color-text-primary));
+		background-color: var(
+			--backgroundSecondary,
+			color-mix(in srgb, var(--ynab-color-text-primary) 8%, transparent)
+		);
+		border-color: var(--separatorStandard, var(--ynab-border-default));
+	}
+
+	.ap-rec-default-btn.is-manual.svelte-19t1rxa {
+		background-color: color-mix(
+			in srgb,
+			var(--statusWarning, var(--ynab-color-warning)) 14%,
+			transparent
+		);
+		border-color: color-mix(
+			in srgb,
+			var(--statusWarning, var(--ynab-color-warning)) 32%,
+			transparent
+		);
+		color: var(--statusWarning, var(--ynab-color-warning));
+		padding: 0 7px;
+	}
+
+	.ap-rec-default-btn.svelte-19t1rxa:focus-visible {
+		outline: 2px solid var(--actionPrimary, var(--ynab-color-accent));
+		outline-offset: 1px;
+		opacity: 1;
 	}
 
 	.ap-rec-checkbox-wrap.svelte-19t1rxa {
@@ -297,22 +373,24 @@
 		cursor: not-allowed;
 	}
 
-	/* Floating Stepper HUD — matches YNAB's native dark-navy bottom floating toolbar */
+	/* Stepper HUD — pinned to the top-right reconcile corner across all phases:
+	   below the native reconcile modal when open, below the Reconcile header button
+	   when hidden, and parked top-right during start/navigation/completion */
 	.ap-rec-hud.svelte-19t1rxa {
 		position: fixed;
-		bottom: 20px;
-		left: 50%;
-		transform: translateX(-50%);
-		z-index: 10005;
+		top: 64px;
+		right: 20px;
+		width: 264px;
+		z-index: 2147483000;
 		pointer-events: auto;
 		max-width: calc(100vw - 24px);
-		border-radius: 12px;
+		border-radius: 10px;
 		background-color: var(--sidebarBackground, var(--ynab-color-surface));
 		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		border: 1px solid
 			color-mix(
 				in srgb,
-				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 12%,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 14%,
 				transparent
 			);
 		box-shadow:
@@ -320,14 +398,147 @@
 			0 2px 8px color-mix(in srgb, var(--ynab-color-background) 25%, transparent);
 		font-family: Figtree, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif;
 		overflow: hidden;
+		box-sizing: border-box;
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa {
+		border-radius: 10px;
+		max-width: none;
 	}
 
 	.ap-rec-hud-body.svelte-19t1rxa {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		height: 44px;
-		padding: 0 10px;
+		gap: 8px;
+		min-height: 44px;
+		padding: 6px 10px;
+		box-sizing: border-box;
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-body:where(.svelte-19t1rxa) {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 0;
+		min-height: 0;
+		padding: 0;
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-left:where(.svelte-19t1rxa) {
+		width: 100%;
+		padding: 8px 8px 7px 10px;
+		gap: 6px;
+		box-sizing: border-box;
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-name:where(.svelte-19t1rxa) {
+		flex: 1 1 auto;
+		max-width: none;
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-close-end:where(.svelte-19t1rxa) {
+		margin-left: auto;
+		width: 22px;
+		height: 22px;
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa > .ap-rec-hud-body:where(.svelte-19t1rxa) > .ap-rec-hud-divider:where(.svelte-19t1rxa) {
+		width: 100%;
+		height: 1px;
+		background-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 12%,
+			transparent
+		);
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-actions:where(.svelte-19t1rxa) {
+		width: 100%;
+		justify-content: stretch;
+		flex-wrap: nowrap;
+		gap: 6px;
+		padding: 7px 8px 8px;
+		box-sizing: border-box;
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-btn:where(.svelte-19t1rxa) {
+		flex: 1 1 0;
+		min-width: 0;
+		justify-content: center;
+		height: 30px;
+		padding: 0 8px;
+		font-size: 12px;
+		font-weight: 700;
+		gap: 4px;
+		border-radius: 6px;
+		border: 1px solid
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 16%,
+				transparent
+			);
+		background-color: var(
+			--sidebarButtonSecondaryBackground,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 10%,
+				transparent
+			)
+		);
+		transition:
+			background-color 0.12s ease,
+			border-color 0.12s ease,
+			opacity 0.12s ease;
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-btn:where(.svelte-19t1rxa):hover:not(:disabled) {
+		background-color: var(
+			--sidebarButtonTertiaryBackground,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 18%,
+				transparent
+			)
+		);
+		border-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 28%,
+			transparent
+		);
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-btn:where(.svelte-19t1rxa):disabled {
+		opacity: 0.38;
+		background-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 4%,
+			transparent
+		);
+		border-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 10%,
+			transparent
+		);
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-btn-primary:where(.svelte-19t1rxa) {
+		background-color: var(--actionPrimary, var(--ynab-color-accent));
+		border-color: transparent;
+		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
+	}
+
+	.ap-rec-hud.is-attached.svelte-19t1rxa .ap-rec-hud-btn-primary:where(.svelte-19t1rxa):hover:not(:disabled) {
+		background-color: color-mix(
+			in srgb,
+			var(--actionPrimary, var(--ynab-color-accent)) 88%,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary))
+		);
+		border-color: transparent;
+	}
+
+	.ap-rec-hud-close.svelte-19t1rxa:focus-visible,
+	.ap-rec-hud-btn.svelte-19t1rxa:focus-visible {
+		outline: 2px solid var(--actionPrimary, var(--ynab-color-accent));
+		outline-offset: 1px;
 	}
 
 	.ap-rec-hud-close.svelte-19t1rxa {
@@ -370,12 +581,13 @@
 	.ap-rec-hud-left.svelte-19t1rxa {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: 7px;
 		min-width: 0;
+		flex: 1;
 	}
 
 	.ap-rec-hud-step.svelte-19t1rxa {
-		font-size: 13px;
+		font-size: 12px;
 		font-weight: 700;
 		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		font-variant-numeric: tabular-nums;
@@ -384,10 +596,11 @@
 	}
 
 	.ap-rec-hud-name.svelte-19t1rxa {
-		font-size: 13px;
+		font-size: 12.5px;
 		font-weight: 600;
 		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		max-width: 200px;
+		min-width: 0;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -448,15 +661,15 @@
 	.ap-rec-hud-btn.svelte-19t1rxa {
 		display: inline-flex;
 		align-items: center;
-		gap: 5px;
+		gap: 4px;
 		height: 28px;
-		padding: 0 9px;
+		padding: 0 7px;
 		border-radius: 6px;
 		border: none;
 		background: transparent;
 		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		font-family: inherit;
-		font-size: 13px;
+		font-size: 12.5px;
 		font-weight: 600;
 		cursor: pointer;
 		white-space: nowrap;
@@ -1296,6 +1509,10 @@
     height: 100%;
   }
 
+  #ynab-advanced-plan-container .max-h-40 {
+    max-height: calc(var(--spacing) * 40);
+  }
+
   #ynab-advanced-plan-container .max-h-\[85vh\] {
     max-height: 85vh;
   }
@@ -1508,6 +1725,10 @@
 
   #ynab-advanced-plan-container .flex-col {
     flex-direction: column;
+  }
+
+  #ynab-advanced-plan-container .flex-wrap {
+    flex-wrap: wrap;
   }
 
   #ynab-advanced-plan-container .items-center {
@@ -2940,6 +3161,10 @@
 
     #ynab-advanced-plan-container .hover\:bg-\[var\(--inputBackground\,var\(--ynab-color-surface\)\)\]:hover {
       background-color: var(--inputBackground, var(--ynab-color-surface));
+    }
+
+    #ynab-advanced-plan-container .hover\:bg-\[var\(--ynab-color-background\)\]:hover {
+      background-color: var(--ynab-color-background);
     }
 
     #ynab-advanced-plan-container .hover\:bg-\[var\(--ynab-color-surface\)\]:hover {

@@ -55,6 +55,7 @@
 		computeCellTargetStatusEngine,
 		computeInspectorTargetStatusEngine,
 		calculateAutoAssignEngine,
+		computeRemainingRtaUpdates,
 		type TargetStatusLike
 	} from '$lib/services/targetAndAutoAssignEngine';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
@@ -4479,6 +4480,8 @@
 		if (!month || catIds.length === 0) {
 			return {
 				underfunded: 0,
+				rta_remaining: 0,
+				rollover_rta_remaining: 0,
 				assigned_last: 0,
 				spent_last: 0,
 				avg_assigned: 0,
@@ -4498,6 +4501,25 @@
 		const reset_assigned = calculateBulkAutoAssignTotal(catIds, month, 'reset_assigned');
 		let reduce_overfunding = calculateBulkAutoAssignTotal(catIds, month, 'reduce_overfunding');
 
+		const rtaCatItems = catIds
+			.map((id) => {
+				const cat = categoryByIdMap.get(id);
+				if (!cat) return null;
+				const currBudget = budgetLookupMap.get(`${id}_${month}`);
+				return {
+					categoryId: id,
+					categoryName: cat.name,
+					currentAssigned: currBudget ? currBudget.budgeted : 0
+				};
+			})
+			.filter((x): x is NonNullable<typeof x> => x !== null);
+		const breakdown = rtaBreakdowns[month];
+		let rta_remaining = computeRemainingRtaUpdates(rtaCatItems, breakdown?.total ?? 0).totalDelta;
+		let rollover_rta_remaining = computeRemainingRtaUpdates(
+			rtaCatItems,
+			breakdown?.rolloverRta ?? 0
+		).totalDelta;
+
 		// Override underfunded / reduce_overfunding calculations for groups based on collective group-level target
 		if (selectedGroupId && selectedCategoryIds.size === 0) {
 			const groupCats = categories.filter(
@@ -4507,10 +4529,31 @@
 			const groupTotals = computeGroupTargetAutoAssign(groupCats, month, groupSettings);
 			underfunded = groupTotals.underfunded;
 			reduce_overfunding = groupTotals.reduce_overfunding;
+
+			if (isGroupBudgeted(selectedGroupId, month)) {
+				const rtaVal = roundToCent(breakdown?.total ?? 0);
+				const rolloverVal = roundToCent(breakdown?.rolloverRta ?? 0);
+				rta_remaining =
+					rtaVal >= 0
+						? rtaVal
+						: roundToCent(
+								Math.max(0, roundToCent(groupTotals.currentlyAssigned + rtaVal)) -
+									groupTotals.currentlyAssigned
+							);
+				rollover_rta_remaining =
+					rolloverVal >= 0
+						? rolloverVal
+						: roundToCent(
+								Math.max(0, roundToCent(groupTotals.currentlyAssigned + rolloverVal)) -
+									groupTotals.currentlyAssigned
+							);
+			}
 		}
 
 		return {
 			underfunded,
+			rta_remaining,
+			rollover_rta_remaining,
 			assigned_last,
 			spent_last,
 			avg_assigned,
@@ -4826,6 +4869,54 @@
 				return;
 			}
 
+			// Handle remaining Ready to Assign / Rollover RTA (positive assigns across group; negative deducts clamped to 0)
+			if (option === 'rta_remaining' || option === 'rollover_rta_remaining') {
+				const breakdown = rtaBreakdowns[monthStr];
+				const rtaAmount = roundToCent(
+					option === 'rta_remaining' ? (breakdown?.total ?? 0) : (breakdown?.rolloverRta ?? 0)
+				);
+				if (Math.abs(rtaAmount) < 0.005) return;
+
+				if (isGroupBudgeted(groupId, monthStr)) {
+					const currentlyAssigned = roundToCent(
+						groupCats.reduce((sum, cat) => {
+							const b = budgetLookupMap.get(`${cat.category_id}_${monthStr}`);
+							return sum + (b ? b.budgeted : 0);
+						}, 0)
+					);
+					const newTotalBudget = Math.max(0, roundToCent(currentlyAssigned + rtaAmount));
+					if (Math.abs(newTotalBudget - currentlyAssigned) < 0.005) return;
+					const groupName = groups.find((g) => g.group_id === groupId)?.name || 'Group';
+					await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, groupName);
+					return;
+				}
+
+				const catItems = groupCats.map((cat) => {
+					const b = budgetLookupMap.get(`${cat.category_id}_${monthStr}`);
+					return {
+						categoryId: cat.category_id,
+						categoryName: cat.name,
+						currentAssigned: b ? b.budgeted : 0
+					};
+				});
+				const { updates } = computeRemainingRtaUpdates(catItems, rtaAmount);
+				if (updates.length > 0) {
+					await syncManager.bulkUpdateBudgets(
+						updates.map((u) => ({
+							categoryId: u.categoryId,
+							month: monthStr,
+							newBudgeted: u.newBudgeted,
+							categoryName: u.categoryName
+						}))
+					);
+					syncManager.addLog(
+						`Group Auto-Assign (${option === 'rta_remaining' ? 'Ready to Assign' : 'Rollover RTA'}) completed for ${updates.length} categories in ${formatMonthHeader(monthStr)}!`,
+						'success'
+					);
+				}
+				return;
+			}
+
 			// Otherwise, iterate through all sub-categories and apply standard auto-assign
 			const updatesToApply: Array<{
 				categoryId: string;
@@ -4907,6 +4998,8 @@
 	async function runAutoAssign(
 		option:
 			| 'underfunded'
+			| 'rta_remaining'
+			| 'rollover_rta_remaining'
 			| 'assigned_last'
 			| 'spent_last'
 			| 'avg_assigned'
@@ -4932,6 +5025,41 @@
 				`Starting bulk Auto-Assign for ${catsToProcess.length} categories in ${formatMonthHeader(monthStr)} using "${option}"`,
 				'info'
 			);
+
+			if (option === 'rta_remaining' || option === 'rollover_rta_remaining') {
+				const breakdown = rtaBreakdowns[monthStr];
+				const rtaAmount = roundToCent(
+					option === 'rta_remaining' ? (breakdown?.total ?? 0) : (breakdown?.rolloverRta ?? 0)
+				);
+				const catItems = catsToProcess
+					.map((catId) => {
+						const category = categoryByIdMap.get(catId);
+						if (!category || isGroupBudgeted(category.group_id, monthStr)) return null;
+						const currBudget = budgetLookupMap.get(`${catId}_${monthStr}`);
+						return {
+							categoryId: catId,
+							categoryName: category.name,
+							currentAssigned: currBudget ? currBudget.budgeted : 0
+						};
+					})
+					.filter((x): x is NonNullable<typeof x> => x !== null);
+				const { updates } = computeRemainingRtaUpdates(catItems, rtaAmount);
+				if (updates.length > 0) {
+					await syncManager.bulkUpdateBudgets(
+						updates.map((u) => ({
+							categoryId: u.categoryId,
+							month: monthStr,
+							newBudgeted: u.newBudgeted,
+							categoryName: u.categoryName
+						}))
+					);
+				}
+				syncManager.addLog(
+					`Auto-Assign (${option === 'rta_remaining' ? 'Ready to Assign' : 'Rollover RTA'}) completed for ${updates.length} categories in ${formatMonthHeader(monthStr)}!`,
+					'success'
+				);
+				return;
+			}
 
 			for (const catId of catsToProcess) {
 				const category = categoryByIdMap.get(catId);

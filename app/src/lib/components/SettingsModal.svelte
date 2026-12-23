@@ -2,6 +2,7 @@
 	import { onMount, tick } from 'svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
+	import { reconcileStore } from '$lib/services/reconcileStore.svelte';
 	import { telemetryService, type TelemetryStatus } from '$lib/services/telemetry';
 	import {
 		Settings,
@@ -26,6 +27,9 @@
 	let dialogRef = $state<HTMLDivElement | null>(null);
 
 	onMount(() => {
+		if (reconcileStore.accountList.length === 0) {
+			reconcileStore.requestSummary();
+		}
 		const previousFocus =
 			document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		void tick().then(() => {
@@ -397,6 +401,73 @@
 					<span class="toggle-slider"></span>
 				</label>
 			</div>
+
+			{#if settingsService.enableBulkReconcile}
+				<div
+					class="flex flex-col gap-2 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"
+				>
+					<div class="flex flex-col gap-0.5">
+						<span class="text-xs font-bold text-[var(--ynab-color-text-primary)]"
+							>Default Batch Accounts</span
+						>
+						<span class="text-[11px] text-[var(--ynab-color-text-secondary)]"
+							>Uncheck accounts you prefer to reconcile manually (e.g. Cash)</span
+						>
+					</div>
+					{#if reconcileStore.configurableAccounts.length === 0}
+						<span class="py-1 text-[11px] text-[var(--ynab-color-text-secondary)]"
+							>No active accounts loaded for this budget yet.</span
+						>
+					{:else}
+						<div
+							class="flex max-h-40 flex-col gap-1 overflow-y-auto pr-1"
+							role="group"
+							aria-label="Default batch reconcile accounts"
+						>
+							{#each reconcileStore.configurableAccounts as acc (acc.accountId)}
+								{@const included = !reconcileStore.isAccountExcludedByDefault(acc.accountId)}
+								<label
+									class="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-xs transition hover:bg-[var(--ynab-color-background)]"
+								>
+									<span class="flex min-w-0 items-center gap-2">
+										<input
+											type="checkbox"
+											checked={included}
+											onchange={(e) =>
+												reconcileStore.setAccountExcludedByDefault(
+													acc.accountId,
+													!e.currentTarget.checked
+												)}
+											class="cursor-pointer accent-[var(--ynab-color-accent)]"
+										/>
+										<span
+											class="truncate font-medium"
+											class:text-[var(--ynab-color-text-primary)]={included}
+											class:text-[var(--ynab-color-text-secondary)]={!included}
+										>
+											{acc.name}
+										</span>
+									</span>
+									{#if !included}
+										<span
+											class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold"
+											style="background-color: color-mix(in srgb, var(--ynab-color-warning) 16%, transparent); color: var(--ynab-color-warning);"
+										>
+											Manual
+										</span>
+									{:else if !acc.onBudget}
+										<span
+											class="shrink-0 text-[10px] font-medium text-[var(--ynab-color-text-secondary)]"
+										>
+											Tracking
+										</span>
+									{/if}
+								</label>
+							{/each}
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</div>
 
 		<!-- Diagnostics & Telemetry -->

@@ -5,6 +5,7 @@
 		Check,
 		CheckCircle2,
 		ChevronLeft,
+		EyeOff,
 		Play,
 		RefreshCw,
 		SkipForward,
@@ -14,14 +15,25 @@
 	import {
 		formatRelativeReconciled,
 		reconcileStore,
-		type AccountReconcileItem
+		type AccountReconcileItem,
+		type AnchorRect
 	} from '$lib/services/reconcileStore.svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 
 	const log = createLogger('reconcileOverlay');
 
+	type HudAnchor = { mode: 'modal' | 'button'; rect: AnchorRect };
+
 	let selectedIds = $state<string[]>([]);
 	let popoverEl = $state<HTMLDivElement | null>(null);
+	let hudEl = $state<HTMLDivElement | null>(null);
+	let hudAnchor = $state<HudAnchor | null>(null);
+	let hudHeight = $state<number>(76);
+	let viewportSize = $state<{ width: number; height: number }>({
+		width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+		height: typeof window !== 'undefined' ? window.innerHeight : 800
+	});
+	let pointerDownInsideHud = false;
 	let wasChecklistOpen = false;
 	let prevIncludeTracking = settingsService.reconcileIncludeTracking;
 
@@ -33,21 +45,145 @@
 		return true;
 	}
 
+	function sameAnchorRect(a: AnchorRect | null, b: AnchorRect | null): boolean {
+		if (a === b) return true;
+		if (!a || !b) return false;
+		return (
+			Math.abs(a.top - b.top) < 0.5 &&
+			Math.abs(a.left - b.left) < 0.5 &&
+			Math.abs(a.width - b.width) < 0.5 &&
+			Math.abs(a.height - b.height) < 0.5
+		);
+	}
+
+	function directClick(node: HTMLButtonElement, handler: () => void) {
+		let currentHandler = handler;
+		const onClick = (e: MouseEvent) => {
+			e.stopPropagation();
+			if (node.disabled) return;
+			pointerDownInsideHud = false;
+			currentHandler();
+		};
+		node.addEventListener('click', onClick);
+		return {
+			update(nextHandler: () => void) {
+				currentHandler = nextHandler;
+			},
+			destroy() {
+				node.removeEventListener('click', onClick);
+			}
+		};
+	}
+
+	function portalToBody(node: HTMLElement) {
+		const onPointerDown = (e: PointerEvent) => {
+			pointerDownInsideHud = true;
+			e.preventDefault();
+			e.stopPropagation();
+		};
+		const onMouseDown = (e: MouseEvent) => {
+			pointerDownInsideHud = true;
+			e.preventDefault();
+			e.stopPropagation();
+		};
+		const onPointerUp = (e: PointerEvent) => {
+			pointerDownInsideHud = false;
+			e.stopPropagation();
+		};
+		const onMouseUp = (e: MouseEvent) => {
+			pointerDownInsideHud = false;
+			e.stopPropagation();
+		};
+		const onClick = (e: MouseEvent) => {
+			pointerDownInsideHud = false;
+			e.stopPropagation();
+		};
+
+		node.addEventListener('pointerdown', onPointerDown);
+		node.addEventListener('mousedown', onMouseDown);
+		node.addEventListener('pointerup', onPointerUp);
+		node.addEventListener('mouseup', onMouseUp);
+		node.addEventListener('click', onClick);
+
+		if (typeof document !== 'undefined' && document.body) {
+			document.body.appendChild(node);
+		}
+		return {
+			destroy() {
+				node.removeEventListener('pointerdown', onPointerDown);
+				node.removeEventListener('mousedown', onMouseDown);
+				node.removeEventListener('pointerup', onPointerUp);
+				node.removeEventListener('mouseup', onMouseUp);
+				node.removeEventListener('click', onClick);
+				node.remove();
+			}
+		};
+	}
+
+	function findReconcileHeaderButton(): HTMLElement | null {
+		if (typeof document === 'undefined') return null;
+		const btn = document.querySelector<HTMLElement>('button.accounts-header-reconcile');
+		if (!btn) return null;
+		const rect = btn.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return null;
+		return btn;
+	}
+
+	function sameHudAnchor(a: HudAnchor | null, b: HudAnchor | null): boolean {
+		if (a === b) return true;
+		if (!a || !b) return false;
+		return a.mode === b.mode && sameAnchorRect(a.rect, b.rect);
+	}
+
+	function toRectObj(el: HTMLElement): AnchorRect {
+		const r = el.getBoundingClientRect();
+		return {
+			top: r.top,
+			left: r.left,
+			right: r.right,
+			bottom: r.bottom,
+			width: r.width,
+			height: r.height
+		};
+	}
+
+	function findActiveReconcileModal(): HTMLElement | null {
+		if (typeof document === 'undefined') return null;
+		const overlay = document.querySelector<HTMLElement>(
+			'.modal-overlay.active.modal-account-reconcile'
+		);
+		if (!overlay) return null;
+		// Ignore YNAB's auto-hidden completion celebration dialog
+		if (
+			!overlay.querySelector('button, input') &&
+			(overlay.textContent || '').toLowerCase().includes('account reconciled')
+		) {
+			return null;
+		}
+		const modal = overlay.querySelector<HTMLElement>('.modal') ?? overlay;
+		const rect = modal.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return null;
+		return modal;
+	}
+
 	$effect(() => {
 		const isOpen = reconcileStore.checklistOpen;
 		const eligible = reconcileStore.eligibleAccounts;
+		const excludedSet = reconcileStore.excludedDefaultIdSet;
 		const includeTracking = settingsService.reconcileIncludeTracking;
 		const currentSelected = untrack(() => selectedIds);
 
 		let nextSelected = currentSelected;
 		if (isOpen && !wasChecklistOpen) {
-			nextSelected = eligible.map((a) => a.accountId);
+			nextSelected = eligible.filter((a) => !excludedSet.has(a.accountId)).map((a) => a.accountId);
 		} else if (isOpen && includeTracking !== prevIncludeTracking) {
 			const eligibleSet = new Set(eligible.map((a) => a.accountId));
 			if (includeTracking) {
 				const merged = new Set(currentSelected.filter((id) => eligibleSet.has(id)));
 				for (const acc of eligible) {
-					if (!acc.onBudget) merged.add(acc.accountId);
+					if (!acc.onBudget && !excludedSet.has(acc.accountId)) {
+						merged.add(acc.accountId);
+					}
 				}
 				nextSelected = eligible.map((a) => a.accountId).filter((id) => merged.has(id));
 			} else {
@@ -64,6 +200,166 @@
 		if (!sameStringArray(currentSelected, nextSelected)) {
 			selectedIds = nextSelected;
 		}
+	});
+
+	const isWalkthroughHudVisible = $derived(
+		reconcileStore.walkthroughStatus === 'navigating' ||
+			reconcileStore.walkthroughStatus === 'awaiting_reconcile' ||
+			reconcileStore.walkthroughStatus === 'paused'
+	);
+
+	// Track the native YNAB reconcile modal (or fall back to the Reconcile header button)
+	// while the walkthrough HUD is active so the bar stays anchored in the same corner.
+	$effect(() => {
+		if (
+			!isWalkthroughHudVisible ||
+			typeof window === 'undefined' ||
+			typeof document === 'undefined'
+		) {
+			hudAnchor = null;
+			pointerDownInsideHud = false;
+			return;
+		}
+
+		let observedTarget: HTMLElement | null = null;
+		let targetResizeObserver: ResizeObserver | null = null;
+		let hudResizeObserver: ResizeObserver | null = null;
+		let bodyObserver: MutationObserver | null = null;
+		let rafId: number | null = null;
+		let lastTopAnchor: HudAnchor | null = null;
+
+		const measure = () => {
+			rafId = null;
+			viewportSize = { width: window.innerWidth, height: window.innerHeight };
+
+			if (hudEl) {
+				const h = Math.ceil(hudEl.getBoundingClientRect().height);
+				if (h > 0 && Math.abs(h - hudHeight) >= 1) {
+					hudHeight = h;
+				}
+			}
+
+			// Do not jump the HUD position mid-click if YNAB closes the modal during pointerdown
+			if (pointerDownInsideHud) {
+				return;
+			}
+
+			const modal = findActiveReconcileModal();
+			const reconcileBtn = modal ? null : findReconcileHeaderButton();
+			const target = modal ?? reconcileBtn;
+
+			if (target !== observedTarget) {
+				targetResizeObserver?.disconnect();
+				observedTarget = target;
+				if (target && typeof ResizeObserver !== 'undefined') {
+					targetResizeObserver = new ResizeObserver(scheduleMeasure);
+					targetResizeObserver.observe(target);
+				}
+			}
+
+			let nextAnchor: HudAnchor | null = null;
+			if (modal) {
+				nextAnchor = { mode: 'modal', rect: toRectObj(modal) };
+				lastTopAnchor = nextAnchor;
+			} else if (reconcileBtn) {
+				nextAnchor = { mode: 'button', rect: toRectObj(reconcileBtn) };
+				lastTopAnchor = nextAnchor;
+			} else if (reconcileStore.walkthroughStatus === 'navigating' && lastTopAnchor) {
+				// Keep the toolbar parked at its last top-right spot during brief route transitions
+				nextAnchor = lastTopAnchor;
+			}
+
+			if (!sameHudAnchor(hudAnchor, nextAnchor)) {
+				hudAnchor = nextAnchor;
+			}
+		};
+
+		const scheduleMeasure = () => {
+			if (rafId !== null) return;
+			rafId = window.requestAnimationFrame(measure);
+		};
+
+		const handlePointerEnd = () => {
+			if (!pointerDownInsideHud) return;
+			pointerDownInsideHud = false;
+			scheduleMeasure();
+		};
+
+		measure();
+
+		if (typeof MutationObserver !== 'undefined') {
+			bodyObserver = new MutationObserver(scheduleMeasure);
+			bodyObserver.observe(document.body, {
+				childList: true,
+				subtree: true,
+				attributes: true,
+				attributeFilter: ['class', 'style']
+			});
+		}
+
+		if (hudEl && typeof ResizeObserver !== 'undefined') {
+			hudResizeObserver = new ResizeObserver(scheduleMeasure);
+			hudResizeObserver.observe(hudEl);
+		}
+
+		window.addEventListener('resize', scheduleMeasure, { passive: true });
+		window.addEventListener('scroll', scheduleMeasure, true);
+		window.addEventListener('pointerup', handlePointerEnd, true);
+		window.addEventListener('pointercancel', handlePointerEnd, true);
+
+		return () => {
+			if (rafId !== null) window.cancelAnimationFrame(rafId);
+			targetResizeObserver?.disconnect();
+			hudResizeObserver?.disconnect();
+			bodyObserver?.disconnect();
+			window.removeEventListener('resize', scheduleMeasure);
+			window.removeEventListener('scroll', scheduleMeasure, true);
+			window.removeEventListener('pointerup', handlePointerEnd, true);
+			window.removeEventListener('pointercancel', handlePointerEnd, true);
+			pointerDownInsideHud = false;
+		};
+	});
+
+	const isHudAttached = $derived(hudAnchor !== null);
+
+	const hudStyle = $derived.by(() => {
+		const anchor = hudAnchor;
+		const zRule = 'pointer-events: auto; z-index: 2147483000;';
+		if (!anchor) {
+			return `top: 64px; right: 20px; left: auto; bottom: auto; width: 264px; transform: none; ${zRule}`;
+		}
+		const rect = anchor.rect;
+		const vw = viewportSize.width;
+		const vh = viewportSize.height;
+		const gap = anchor.mode === 'modal' ? 6 : 8;
+
+		// Match the native reconcile popover's exact subpixel edges and width when open
+		// without clamping it leftward off its own right edge near the viewport border.
+		let desiredWidth: number;
+		let left: number;
+		if (anchor.mode === 'modal') {
+			desiredWidth = rect.width;
+			left = rect.left;
+		} else {
+			const edgeMargin = 8;
+			desiredWidth = Math.min(264, vw - edgeMargin * 2);
+			left = Math.max(
+				edgeMargin,
+				Math.min(rect.right - desiredWidth, vw - desiredWidth - edgeMargin)
+			);
+		}
+
+		const estimatedHeight = Math.max(hudHeight, 74);
+		let top = rect.bottom + gap;
+		// Flip above the anchor if it would clip below the viewport
+		const vMargin = 8;
+		if (top + estimatedHeight > vh - vMargin && rect.top - gap - estimatedHeight >= vMargin) {
+			top = rect.top - gap - estimatedHeight;
+		} else {
+			top = Math.max(vMargin, Math.min(top, vh - estimatedHeight - vMargin));
+		}
+
+		return `top: ${top.toFixed(2)}px; left: ${left.toFixed(2)}px; width: ${desiredWidth.toFixed(2)}px; bottom: auto; transform: none; ${zRule}`;
 	});
 
 	const selectedSet = $derived(new Set(selectedIds));
@@ -116,8 +412,22 @@
 		selectedIds = [];
 	}
 
+	function selectDefaults() {
+		selectedIds = [...reconcileStore.defaultSelectedAccountIds];
+	}
+
 	function selectMatchedOnly() {
 		selectedIds = [...matchedEligibleIds];
+	}
+
+	async function toggleAccountDefault(acc: AccountReconcileItem) {
+		const nextExcluded = !reconcileStore.isAccountExcludedByDefault(acc.accountId);
+		await reconcileStore.setAccountExcludedByDefault(acc.accountId, nextExcluded);
+		if (nextExcluded) {
+			selectedIds = selectedIds.filter((id) => id !== acc.accountId);
+		} else if (!selectedSet.has(acc.accountId)) {
+			selectedIds = [...selectedIds, acc.accountId];
+		}
 	}
 
 	function handleStart() {
@@ -303,6 +613,17 @@
 					<button type="button" class="ap-rec-link-btn" onclick={selectAll}>All</button>
 					<span class="ap-rec-sep">·</span>
 					<button type="button" class="ap-rec-link-btn" onclick={selectNone}>None</button>
+					{#if reconcileStore.hasExcludedDefaultsInEligible}
+						<span class="ap-rec-sep">·</span>
+						<button
+							type="button"
+							class="ap-rec-link-btn"
+							onclick={selectDefaults}
+							title="Reset selection to your saved default accounts"
+						>
+							Defaults
+						</button>
+					{/if}
 					{#if matchedEligibleIds.length > 0 && matchedEligibleIds.length < reconcileStore.eligibleCount}
 						<span class="ap-rec-sep">·</span>
 						<button type="button" class="ap-rec-link-btn" onclick={selectMatchedOnly}>
@@ -321,6 +642,54 @@
 				</label>
 			</div>
 
+			{#snippet accountRow(acc: AccountReconcileItem)}
+				{@const excludedByDefault = reconcileStore.isAccountExcludedByDefault(acc.accountId)}
+				<div class="ap-rec-row-wrap" data-excluded-default={excludedByDefault ? 'true' : 'false'}>
+					<label class="ap-rec-row">
+						<span class="ap-rec-checkbox-wrap">
+							<input
+								type="checkbox"
+								checked={selectedSet.has(acc.accountId)}
+								onchange={() => toggleAccount(acc.accountId)}
+							/>
+							<span class="ap-rec-checkbox-box" aria-hidden="true">
+								{#if selectedSet.has(acc.accountId)}
+									<Check size={11} strokeWidth={3} />
+								{/if}
+							</span>
+						</span>
+						<span
+							class="ap-rec-dot"
+							data-status={acc.bankBalanceMatchesCleared ? 'matched' : 'attention'}
+							aria-hidden="true"
+						></span>
+						<span class="ap-rec-row-info">
+							<span class="ap-rec-row-name">{acc.name}</span>
+							<span class="ap-rec-row-meta">{accountSubline(acc)}</span>
+						</span>
+					</label>
+					<button
+						type="button"
+						class="ap-rec-default-btn"
+						class:is-manual={excludedByDefault}
+						aria-pressed={excludedByDefault}
+						aria-label={excludedByDefault
+							? `Include ${acc.name} by default in bulk reconcile`
+							: `Skip ${acc.name} by default in bulk reconcile`}
+						title={excludedByDefault
+							? 'Excluded from default batch reconcile — click to include by default'
+							: 'Always skip in default batch reconcile'}
+						onclick={() => toggleAccountDefault(acc)}
+					>
+						{#if excludedByDefault}
+							<span>Manual</span>
+						{:else}
+							<EyeOff size={12} />
+						{/if}
+					</button>
+				</div>
+			{/snippet}
+
 			<div class="ap-rec-list">
 				{#if reconcileStore.eligibleAccounts.length === 0}
 					<div class="ap-rec-empty">
@@ -330,58 +699,14 @@
 					{#if reconcileStore.eligibleCashAccounts.length > 0}
 						<div class="ap-rec-group-label">Cash &amp; Credit</div>
 						{#each reconcileStore.eligibleCashAccounts as acc (acc.accountId)}
-							<label class="ap-rec-row">
-								<span class="ap-rec-checkbox-wrap">
-									<input
-										type="checkbox"
-										checked={selectedSet.has(acc.accountId)}
-										onchange={() => toggleAccount(acc.accountId)}
-									/>
-									<span class="ap-rec-checkbox-box" aria-hidden="true">
-										{#if selectedSet.has(acc.accountId)}
-											<Check size={11} strokeWidth={3} />
-										{/if}
-									</span>
-								</span>
-								<span
-									class="ap-rec-dot"
-									data-status={acc.bankBalanceMatchesCleared ? 'matched' : 'attention'}
-									aria-hidden="true"
-								></span>
-								<span class="ap-rec-row-info">
-									<span class="ap-rec-row-name">{acc.name}</span>
-									<span class="ap-rec-row-meta">{accountSubline(acc)}</span>
-								</span>
-							</label>
+							{@render accountRow(acc)}
 						{/each}
 					{/if}
 
 					{#if reconcileStore.eligibleTrackingAccounts.length > 0}
 						<div class="ap-rec-group-label">Tracking</div>
 						{#each reconcileStore.eligibleTrackingAccounts as acc (acc.accountId)}
-							<label class="ap-rec-row">
-								<span class="ap-rec-checkbox-wrap">
-									<input
-										type="checkbox"
-										checked={selectedSet.has(acc.accountId)}
-										onchange={() => toggleAccount(acc.accountId)}
-									/>
-									<span class="ap-rec-checkbox-box" aria-hidden="true">
-										{#if selectedSet.has(acc.accountId)}
-											<Check size={11} strokeWidth={3} />
-										{/if}
-									</span>
-								</span>
-								<span
-									class="ap-rec-dot"
-									data-status={acc.bankBalanceMatchesCleared ? 'matched' : 'attention'}
-									aria-hidden="true"
-								></span>
-								<span class="ap-rec-row-info">
-									<span class="ap-rec-row-name">{acc.name}</span>
-									<span class="ap-rec-row-meta">{accountSubline(acc)}</span>
-								</span>
-							</label>
+							{@render accountRow(acc)}
 						{/each}
 					{/if}
 				{/if}
@@ -411,25 +736,19 @@
 		</div>
 	{/if}
 
-	{#if reconcileStore.walkthroughStatus === 'navigating' || reconcileStore.walkthroughStatus === 'awaiting_reconcile' || reconcileStore.walkthroughStatus === 'paused'}
+	{#if isWalkthroughHudVisible}
 		<div
+			bind:this={hudEl}
+			use:portalToBody
 			data-ap-reconcile-hud="true"
-			class="ap-rec-hud"
-			style="pointer-events: auto; z-index: 10005;"
+			data-attached={isHudAttached ? 'true' : 'false'}
+			class="ap-rec-hud is-attached"
+			class:is-paused={reconcileStore.walkthroughStatus === 'paused'}
+			style={hudStyle}
 			role="status"
 			aria-live="polite"
 		>
 			<div class="ap-rec-hud-body">
-				<button
-					type="button"
-					class="ap-rec-hud-close"
-					onclick={() => reconcileStore.stopWalkthrough()}
-					title="Stop bulk reconcile"
-					aria-label="Stop bulk reconcile"
-				>
-					<X size={14} />
-				</button>
-
 				<div class="ap-rec-hud-left">
 					<span class="ap-rec-hud-step">
 						{reconcileStore.currentIndex + 1} of {reconcileStore.queue.length}
@@ -456,36 +775,44 @@
 							</span>
 						{/if}
 					{/if}
+					<button
+						type="button"
+						class="ap-rec-hud-close ap-rec-hud-close-end"
+						use:directClick={() => reconcileStore.stopWalkthrough()}
+						title="Stop bulk reconcile"
+						aria-label="Stop bulk reconcile"
+					>
+						<X size={14} />
+					</button>
 				</div>
 
 				<span class="ap-rec-hud-divider" aria-hidden="true"></span>
 
 				<div class="ap-rec-hud-actions">
-					{#if reconcileStore.walkthroughStatus === 'paused'}
-						<button
-							type="button"
-							class="ap-rec-hud-btn ap-rec-hud-btn-primary"
-							onclick={() => reconcileStore.reopenNativeReconcile()}
-						>
-							<RefreshCw size={13} />
-							<span>Reconcile</span>
-						</button>
-						<span class="ap-rec-hud-divider" aria-hidden="true"></span>
-					{/if}
 					<button
 						type="button"
 						class="ap-rec-hud-btn"
 						disabled={reconcileStore.currentIndex === 0}
-						onclick={() => reconcileStore.goPrevious()}
+						use:directClick={() => reconcileStore.goPrevious()}
 						title="Previous account"
 					>
 						<ChevronLeft size={14} />
 						<span>Prev</span>
 					</button>
+					{#if reconcileStore.walkthroughStatus === 'paused'}
+						<button
+							type="button"
+							class="ap-rec-hud-btn ap-rec-hud-btn-primary"
+							use:directClick={() => reconcileStore.reopenNativeReconcile()}
+						>
+							<RefreshCw size={12} />
+							<span>Reconcile</span>
+						</button>
+					{/if}
 					<button
 						type="button"
 						class="ap-rec-hud-btn"
-						onclick={() => reconcileStore.skipCurrent()}
+						use:directClick={() => reconcileStore.skipCurrent()}
 						title="Skip to next account"
 					>
 						<span>Skip</span>
@@ -581,21 +908,12 @@
 		{:else}
 			<div
 				data-ap-reconcile-hud="true"
-				class="ap-rec-hud ap-rec-hud-complete"
+				class="ap-rec-hud is-attached ap-rec-hud-complete"
 				style="pointer-events: auto; z-index: 10005;"
 				role="status"
 				aria-live="polite"
 			>
 				<div class="ap-rec-hud-body">
-					<button
-						type="button"
-						class="ap-rec-hud-close"
-						aria-label="Dismiss"
-						title="Dismiss"
-						onclick={() => reconcileStore.dismissCompletion()}
-					>
-						<X size={14} />
-					</button>
 					<div class="ap-rec-hud-left">
 						<span class="ap-rec-complete-icon">
 							<CheckCircle2 size={15} />
@@ -603,6 +921,15 @@
 						<span class="ap-rec-hud-name">
 							0 of {reconcileStore.completionSummary.total} reconciled
 						</span>
+						<button
+							type="button"
+							class="ap-rec-hud-close ap-rec-hud-close-end"
+							aria-label="Dismiss"
+							title="Dismiss"
+							onclick={() => reconcileStore.dismissCompletion()}
+						>
+							<X size={14} />
+						</button>
 					</div>
 					<span class="ap-rec-hud-divider" aria-hidden="true"></span>
 					<div class="ap-rec-hud-actions">
@@ -773,21 +1100,97 @@
 		color: var(--labelSecondary, var(--ynab-color-text-secondary));
 	}
 
-	.ap-rec-row {
+	.ap-rec-row-wrap {
 		display: flex;
 		align-items: center;
-		gap: 9px;
-		padding: 7px 8px;
+		gap: 4px;
+		padding-right: 4px;
 		border-radius: 7px;
-		cursor: pointer;
 		transition: background-color 0.12s ease;
 	}
 
-	.ap-rec-row:hover {
+	.ap-rec-row-wrap:hover,
+	.ap-rec-row-wrap:focus-within {
 		background-color: var(
 			--backgroundGroupedPrimary,
 			color-mix(in srgb, var(--ynab-color-accent) 8%, transparent)
 		);
+	}
+
+	.ap-rec-row {
+		display: flex;
+		align-items: center;
+		gap: 9px;
+		padding: 7px 6px 7px 8px;
+		border-radius: 7px;
+		cursor: pointer;
+		flex: 1;
+		min-width: 0;
+	}
+
+	.ap-rec-row-wrap[data-excluded-default='true'] .ap-rec-row-name {
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
+	}
+
+	.ap-rec-default-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 22px;
+		min-width: 22px;
+		padding: 0 5px;
+		border-radius: 9999px;
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--labelSecondary, var(--ynab-color-text-secondary));
+		font-family: inherit;
+		font-size: 10px;
+		font-weight: 700;
+		letter-spacing: 0.02em;
+		cursor: pointer;
+		flex-shrink: 0;
+		opacity: 0;
+		transition:
+			opacity 0.12s ease,
+			background-color 0.12s ease,
+			color 0.12s ease,
+			border-color 0.12s ease;
+	}
+
+	.ap-rec-row-wrap:hover .ap-rec-default-btn,
+	.ap-rec-row-wrap:focus-within .ap-rec-default-btn,
+	.ap-rec-default-btn.is-manual {
+		opacity: 1;
+	}
+
+	.ap-rec-default-btn:hover {
+		color: var(--labelPrimary, var(--ynab-color-text-primary));
+		background-color: var(
+			--backgroundSecondary,
+			color-mix(in srgb, var(--ynab-color-text-primary) 8%, transparent)
+		);
+		border-color: var(--separatorStandard, var(--ynab-border-default));
+	}
+
+	.ap-rec-default-btn.is-manual {
+		background-color: color-mix(
+			in srgb,
+			var(--statusWarning, var(--ynab-color-warning)) 14%,
+			transparent
+		);
+		border-color: color-mix(
+			in srgb,
+			var(--statusWarning, var(--ynab-color-warning)) 32%,
+			transparent
+		);
+		color: var(--statusWarning, var(--ynab-color-warning));
+		padding: 0 7px;
+	}
+
+	.ap-rec-default-btn:focus-visible {
+		outline: 2px solid var(--actionPrimary, var(--ynab-color-accent));
+		outline-offset: 1px;
+		opacity: 1;
 	}
 
 	.ap-rec-checkbox-wrap {
@@ -922,22 +1325,24 @@
 		cursor: not-allowed;
 	}
 
-	/* Floating Stepper HUD — matches YNAB's native dark-navy bottom floating toolbar */
+	/* Stepper HUD — pinned to the top-right reconcile corner across all phases:
+	   below the native reconcile modal when open, below the Reconcile header button
+	   when hidden, and parked top-right during start/navigation/completion */
 	.ap-rec-hud {
 		position: fixed;
-		bottom: 20px;
-		left: 50%;
-		transform: translateX(-50%);
-		z-index: 10005;
+		top: 64px;
+		right: 20px;
+		width: 264px;
+		z-index: 2147483000;
 		pointer-events: auto;
 		max-width: calc(100vw - 24px);
-		border-radius: 12px;
+		border-radius: 10px;
 		background-color: var(--sidebarBackground, var(--ynab-color-surface));
 		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		border: 1px solid
 			color-mix(
 				in srgb,
-				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 12%,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 14%,
 				transparent
 			);
 		box-shadow:
@@ -945,14 +1350,147 @@
 			0 2px 8px color-mix(in srgb, var(--ynab-color-background) 25%, transparent);
 		font-family: Figtree, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif;
 		overflow: hidden;
+		box-sizing: border-box;
+	}
+
+	.ap-rec-hud.is-attached {
+		border-radius: 10px;
+		max-width: none;
 	}
 
 	.ap-rec-hud-body {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		height: 44px;
-		padding: 0 10px;
+		gap: 8px;
+		min-height: 44px;
+		padding: 6px 10px;
+		box-sizing: border-box;
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-body {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 0;
+		min-height: 0;
+		padding: 0;
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-left {
+		width: 100%;
+		padding: 8px 8px 7px 10px;
+		gap: 6px;
+		box-sizing: border-box;
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-name {
+		flex: 1 1 auto;
+		max-width: none;
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-close-end {
+		margin-left: auto;
+		width: 22px;
+		height: 22px;
+	}
+
+	.ap-rec-hud.is-attached > .ap-rec-hud-body > .ap-rec-hud-divider {
+		width: 100%;
+		height: 1px;
+		background-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 12%,
+			transparent
+		);
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-actions {
+		width: 100%;
+		justify-content: stretch;
+		flex-wrap: nowrap;
+		gap: 6px;
+		padding: 7px 8px 8px;
+		box-sizing: border-box;
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-btn {
+		flex: 1 1 0;
+		min-width: 0;
+		justify-content: center;
+		height: 30px;
+		padding: 0 8px;
+		font-size: 12px;
+		font-weight: 700;
+		gap: 4px;
+		border-radius: 6px;
+		border: 1px solid
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 16%,
+				transparent
+			);
+		background-color: var(
+			--sidebarButtonSecondaryBackground,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 10%,
+				transparent
+			)
+		);
+		transition:
+			background-color 0.12s ease,
+			border-color 0.12s ease,
+			opacity 0.12s ease;
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-btn:hover:not(:disabled) {
+		background-color: var(
+			--sidebarButtonTertiaryBackground,
+			color-mix(
+				in srgb,
+				var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 18%,
+				transparent
+			)
+		);
+		border-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 28%,
+			transparent
+		);
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-btn:disabled {
+		opacity: 0.38;
+		background-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 4%,
+			transparent
+		);
+		border-color: color-mix(
+			in srgb,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary)) 10%,
+			transparent
+		);
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-btn-primary {
+		background-color: var(--actionPrimary, var(--ynab-color-accent));
+		border-color: transparent;
+		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
+	}
+
+	.ap-rec-hud.is-attached .ap-rec-hud-btn-primary:hover:not(:disabled) {
+		background-color: color-mix(
+			in srgb,
+			var(--actionPrimary, var(--ynab-color-accent)) 88%,
+			var(--sidebarLabelPrimary, var(--ynab-color-text-primary))
+		);
+		border-color: transparent;
+	}
+
+	.ap-rec-hud-close:focus-visible,
+	.ap-rec-hud-btn:focus-visible {
+		outline: 2px solid var(--actionPrimary, var(--ynab-color-accent));
+		outline-offset: 1px;
 	}
 
 	.ap-rec-hud-close {
@@ -995,12 +1533,13 @@
 	.ap-rec-hud-left {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: 7px;
 		min-width: 0;
+		flex: 1;
 	}
 
 	.ap-rec-hud-step {
-		font-size: 13px;
+		font-size: 12px;
 		font-weight: 700;
 		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		font-variant-numeric: tabular-nums;
@@ -1009,10 +1548,11 @@
 	}
 
 	.ap-rec-hud-name {
-		font-size: 13px;
+		font-size: 12.5px;
 		font-weight: 600;
 		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		max-width: 200px;
+		min-width: 0;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -1073,15 +1613,15 @@
 	.ap-rec-hud-btn {
 		display: inline-flex;
 		align-items: center;
-		gap: 5px;
+		gap: 4px;
 		height: 28px;
-		padding: 0 9px;
+		padding: 0 7px;
 		border-radius: 6px;
 		border: none;
 		background: transparent;
 		color: var(--sidebarLabelPrimary, var(--ynab-color-text-primary));
 		font-family: inherit;
-		font-size: 13px;
+		font-size: 12.5px;
 		font-weight: 600;
 		cursor: pointer;
 		white-space: nowrap;

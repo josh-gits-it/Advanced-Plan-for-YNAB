@@ -1,11 +1,15 @@
+import { createLogger } from '$lib/services/logger';
 import {
 	formatAccountTooltip,
 	isAccountEligibleForReconcile,
-	reconcileStore
+	reconcileStore,
+	type AccountReconcileItem
 } from '$lib/services/reconcileStore.svelte';
 import { settingsService } from '$lib/services/settingsService.svelte';
 
+const log = createLogger('reconcileDom');
 const STYLE_ID = 'ynab-ap-reconcile-native-styles';
+const EDIT_ACCOUNT_SECTION_ATTR = 'data-ap-edit-account-reconcile';
 const ACCOUNT_HREF_RE =
 	/\/accounts\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i;
 const ALL_ACCOUNTS_PATH_RE =
@@ -135,6 +139,123 @@ function ensureNativeReconcileStyles(): void {
 			opacity: 0 !important;
 			pointer-events: none !important;
 			transition: none !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] {
+			margin: 14px 0 14px !important;
+			padding: 14px 20px 0 !important;
+			border-top: 1px solid var(--separatorStandard, var(--ynab-border-default)) !important;
+			font-family: Figtree, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif !important;
+			box-sizing: border-box !important;
+		}
+
+		.modal-content [data-ap-edit-account-reconcile="true"],
+		.modal-body [data-ap-edit-account-reconcile="true"],
+		form [data-ap-edit-account-reconcile="true"] {
+			padding-left: 0 !important;
+			padding-right: 0 !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-row {
+			display: flex !important;
+			flex-direction: row !important;
+			align-items: center !important;
+			justify-content: space-between !important;
+			gap: 16px !important;
+			margin: 0 !important;
+			padding: 0 !important;
+			width: 100% !important;
+			cursor: pointer !important;
+			user-select: none !important;
+			font-weight: normal !important;
+			text-align: left !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-text {
+			display: flex !important;
+			flex-direction: column !important;
+			gap: 2px !important;
+			min-width: 0 !important;
+			flex: 1 1 auto !important;
+			text-align: left !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-label {
+			font-size: 13.5px !important;
+			font-weight: 700 !important;
+			line-height: 1.3 !important;
+			color: var(--labelPrimary, var(--ynab-color-text-primary)) !important;
+			margin: 0 !important;
+			padding: 0 !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-help {
+			font-size: 12px !important;
+			font-weight: 400 !important;
+			line-height: 1.35 !important;
+			color: var(--labelSecondary, var(--ynab-color-text-secondary)) !important;
+			margin: 0 !important;
+			padding: 0 !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-switch {
+			position: relative !important;
+			display: inline-block !important;
+			width: 38px !important;
+			height: 20px !important;
+			min-width: 38px !important;
+			margin: 0 !important;
+			padding: 0 !important;
+			flex: 0 0 38px !important;
+			cursor: pointer !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-checkbox {
+			position: absolute !important;
+			opacity: 0 !important;
+			width: 0 !important;
+			height: 0 !important;
+			min-width: 0 !important;
+			min-height: 0 !important;
+			margin: 0 !important;
+			padding: 0 !important;
+			border: 0 !important;
+			pointer-events: none !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-slider {
+			position: absolute !important;
+			inset: 0 !important;
+			cursor: pointer !important;
+			background-color: var(--separatorStrong, var(--ynab-border-default)) !important;
+			border-radius: 20px !important;
+			transition: background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-slider::before {
+			position: absolute !important;
+			content: '' !important;
+			width: 14px !important;
+			height: 14px !important;
+			left: 3px !important;
+			bottom: 3px !important;
+			background-color: var(--sidebarLabelPrimary, var(--backgroundPrimary)) !important;
+			border-radius: 50% !important;
+			box-shadow: 0 1px 3px color-mix(in srgb, var(--labelPrimary, var(--ynab-color-text-primary)) 25%, transparent) !important;
+			transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-checkbox:checked + .ap-edit-account-reconcile-slider {
+			background-color: var(--actionPrimary, var(--ynab-color-accent)) !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-checkbox:checked + .ap-edit-account-reconcile-slider::before {
+			transform: translateX(18px) !important;
+		}
+
+		[data-ap-edit-account-reconcile="true"] .ap-edit-account-reconcile-checkbox:focus-visible + .ap-edit-account-reconcile-slider {
+			outline: 2px solid var(--actionPrimary, var(--ynab-color-accent)) !important;
+			outline-offset: 2px !important;
 		}
 	`;
 	document.head.appendChild(style);
@@ -385,6 +506,345 @@ function syncAllAccountsHeaderButton(): void {
 	}
 }
 
+export interface ResolveEditAccountIdInput {
+	accountList: AccountReconcileItem[];
+	clickedAccountId: string | null;
+	clickedAt: number;
+	nicknameValue: string;
+	pathname: string;
+	now?: number;
+}
+
+export function resolveEditAccountId(input: ResolveEditAccountIdInput): string | null {
+	const now = input.now ?? Date.now();
+	const activeById = new Map<string, AccountReconcileItem>();
+	for (const acc of input.accountList) {
+		if (!acc.closed && !acc.isLoan) {
+			activeById.set(acc.accountId, acc);
+		}
+	}
+
+	const trimmedName = input.nicknameValue.trim();
+
+	if (input.clickedAccountId && activeById.has(input.clickedAccountId)) {
+		const clickedAcc = activeById.get(input.clickedAccountId)!;
+		if (now - input.clickedAt <= 5000 || (trimmedName && clickedAcc.name.trim() === trimmedName)) {
+			return clickedAcc.accountId;
+		}
+	}
+
+	if (trimmedName) {
+		const lowerName = trimmedName.toLowerCase();
+		const exactMatches = Array.from(activeById.values()).filter(
+			(acc) => acc.name.trim() === trimmedName
+		);
+		if (exactMatches.length === 1) {
+			return exactMatches[0].accountId;
+		}
+		if (exactMatches.length === 0) {
+			const ciMatches = Array.from(activeById.values()).filter(
+				(acc) => acc.name.trim().toLowerCase() === lowerName
+			);
+			if (ciMatches.length === 1) {
+				return ciMatches[0].accountId;
+			}
+		}
+	}
+
+	const urlMatch = input.pathname.match(ACCOUNT_HREF_RE);
+	if (urlMatch && activeById.has(urlMatch[1])) {
+		const urlAcc = activeById.get(urlMatch[1])!;
+		if (!trimmedName || urlAcc.name.trim() === trimmedName) {
+			return urlAcc.accountId;
+		}
+	}
+
+	return null;
+}
+
+let lastEditedAccountId: string | null = null;
+let lastEditedAccountAt = 0;
+let activeEditModalEl: HTMLElement | null = null;
+let activeEditModalAccountId: string | null = null;
+let detachEditModalListeners: (() => void) | null = null;
+
+function clearEditModalState(): void {
+	detachEditModalListeners?.();
+	detachEditModalListeners = null;
+	activeEditModalEl = null;
+	activeEditModalAccountId = null;
+}
+
+interface EditAccountModalMatch {
+	modal: HTMLElement;
+	nicknameInput: HTMLInputElement | null;
+	actionsEl: HTMLElement;
+	saveBtn: HTMLButtonElement;
+}
+
+function isElementVisible(el: HTMLElement): boolean {
+	if (el.offsetParent !== null) return true;
+	const style = window.getComputedStyle(el);
+	if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+		return false;
+	}
+	const rect = el.getBoundingClientRect();
+	return rect.width > 0 && rect.height > 0;
+}
+
+function findButtonByText(root: ParentNode, targetText: string): HTMLButtonElement | null {
+	const buttons = root.querySelectorAll<HTMLButtonElement>('button');
+	for (const btn of Array.from(buttons)) {
+		const txt = (btn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+		if (txt === targetText) {
+			return btn;
+		}
+	}
+	return null;
+}
+
+function findActionsContainer(
+	modal: HTMLElement,
+	saveBtn: HTMLButtonElement,
+	cancelBtn: HTMLButtonElement | null
+): HTMLElement | null {
+	const knownFooter = saveBtn.closest<HTMLElement>(
+		'.modal-actions, .modal-footer, .modal-fresh-footer, footer'
+	);
+	if (knownFooter && modal.contains(knownFooter)) {
+		return knownFooter;
+	}
+
+	// Walk up from Save until we have the row containing both Cancel and Save (and not the form fields)
+	let current: HTMLElement | null = saveBtn.parentElement;
+	let best: HTMLElement | null = saveBtn.parentElement;
+	while (current && current !== modal) {
+		const txt = (current.textContent || '').toLowerCase();
+		if (txt.includes('account nickname') || txt.includes('account information')) {
+			break;
+		}
+		if (!cancelBtn || current.contains(cancelBtn)) {
+			best = current;
+			// Stop at the direct wrapper that contains the footer buttons (e.g. Close Account + Cancel + Save)
+			if (
+				current.parentElement &&
+				(current.parentElement.textContent || '').toLowerCase().includes('account nickname')
+			) {
+				break;
+			}
+		}
+		current = current.parentElement;
+	}
+	return best;
+}
+
+function findNicknameInput(modal: HTMLElement): HTMLInputElement | null {
+	const labels = modal.querySelectorAll<HTMLElement>('label, h3, h4, span, div');
+	for (const label of Array.from(labels)) {
+		if (label.children.length > 0) continue;
+		const txt = (label.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+		if (txt !== 'account nickname') continue;
+
+		if (label instanceof HTMLLabelElement && label.htmlFor) {
+			const byId = document.getElementById(label.htmlFor);
+			if (byId instanceof HTMLInputElement) return byId;
+		}
+		const inside = label.querySelector<HTMLInputElement>('input');
+		if (inside) return inside;
+		const parentInput = label.parentElement?.querySelector<HTMLInputElement>(
+			'input[type="text"], input:not([type])'
+		);
+		if (parentInput) return parentInput;
+		const nextSiblingInput = label.nextElementSibling?.matches('input')
+			? (label.nextElementSibling as HTMLInputElement)
+			: label.nextElementSibling?.querySelector<HTMLInputElement>('input');
+		if (nextSiblingInput) return nextSiblingInput;
+	}
+	return modal.querySelector<HTMLInputElement>('input[type="text"], input:not([type])');
+}
+
+function findEditAccountModal(): EditAccountModalMatch | null {
+	const candidates = document.querySelectorAll<HTMLElement>(
+		'.modal-overlay, [role="dialog"], .modal-popup, .modal-container .modal, .modal'
+	);
+	const seen = new Set<HTMLElement>();
+
+	for (const candidate of Array.from(candidates)) {
+		if (candidate.classList.contains('modal-account-reconcile')) continue;
+		if (
+			candidate.closest('#ynab-advanced-plan-container') ||
+			candidate.closest('#ynab-ap-reconcile-overlay') ||
+			candidate.closest('.modal-account-reconcile')
+		) {
+			continue;
+		}
+
+		// Prefer the inner dialog box if this candidate is an outer overlay
+		const modal = candidate.matches('.modal-overlay')
+			? (candidate.querySelector<HTMLElement>('[role="dialog"], .modal-popup, .modal') ?? candidate)
+			: candidate;
+
+		if (seen.has(modal)) continue;
+		seen.add(modal);
+
+		if (!isElementVisible(modal)) continue;
+
+		const fullText = (modal.textContent || '').replace(/\s+/g, ' ').toLowerCase();
+		if (!fullText.includes('edit account')) continue;
+		if (!fullText.includes('account nickname') && !fullText.includes('account information')) {
+			continue;
+		}
+
+		const saveBtn = findButtonByText(modal, 'save');
+		const cancelBtn = findButtonByText(modal, 'cancel');
+		if (!saveBtn || !cancelBtn) continue;
+
+		const actionsEl = findActionsContainer(modal, saveBtn, cancelBtn);
+		if (!actionsEl || !actionsEl.parentElement) continue;
+
+		const nicknameInput = findNicknameInput(modal);
+		return { modal, nicknameInput, actionsEl, saveBtn };
+	}
+
+	return null;
+}
+
+function syncEditAccountModal(): void {
+	const found = findEditAccountModal();
+	if (!found || !settingsService.enableBulkReconcile) {
+		if (activeEditModalEl) {
+			activeEditModalEl.querySelector(`[${EDIT_ACCOUNT_SECTION_ATTR}="true"]`)?.remove();
+		}
+		clearEditModalState();
+		return;
+	}
+
+	const { modal, nicknameInput, actionsEl, saveBtn } = found;
+	const accountId = resolveEditAccountId({
+		accountList: reconcileStore.accountList,
+		clickedAccountId: lastEditedAccountId,
+		clickedAt: lastEditedAccountAt,
+		nicknameValue: nicknameInput?.value ?? '',
+		pathname: window.location.pathname
+	});
+
+	if (!accountId) {
+		log.debug('edit_account_modal.account_unresolved', {
+			nickname: nicknameInput?.value ?? '',
+			accountCount: reconcileStore.accountList.length,
+			clickedAccountId: lastEditedAccountId
+		});
+		modal.querySelector(`[${EDIT_ACCOUNT_SECTION_ATTR}="true"]`)?.remove();
+		clearEditModalState();
+		return;
+	}
+
+	// Keep existing injected checkbox and draft state intact if already mounted for this account
+	if (
+		activeEditModalEl === modal &&
+		activeEditModalAccountId === accountId &&
+		modal.querySelector(`[${EDIT_ACCOUNT_SECTION_ATTR}="true"]`)
+	) {
+		return;
+	}
+
+	modal.querySelector(`[${EDIT_ACCOUNT_SECTION_ATTR}="true"]`)?.remove();
+	clearEditModalState();
+
+	if (!actionsEl.parentElement) return;
+
+	const section = document.createElement('div');
+	section.className = 'ap-edit-account-reconcile';
+	section.setAttribute(EDIT_ACCOUNT_SECTION_ATTR, 'true');
+
+	const label = document.createElement('label');
+	label.className = 'ap-edit-account-reconcile-row';
+
+	const textWrap = document.createElement('span');
+	textWrap.className = 'ap-edit-account-reconcile-text';
+
+	const titleSpan = document.createElement('span');
+	titleSpan.className = 'ap-edit-account-reconcile-label';
+	titleSpan.textContent = 'Include in Bulk Reconcile';
+
+	const helpSpan = document.createElement('span');
+	helpSpan.className = 'ap-edit-account-reconcile-help';
+	helpSpan.textContent = 'Turn off for accounts you reconcile manually';
+
+	const switchWrap = document.createElement('span');
+	switchWrap.className = 'ap-edit-account-reconcile-switch';
+
+	const checkbox = document.createElement('input');
+	checkbox.type = 'checkbox';
+	checkbox.className = 'ap-edit-account-reconcile-checkbox';
+	checkbox.setAttribute('data-ap-edit-account-reconcile-toggle', 'true');
+	checkbox.setAttribute('aria-label', 'Include in Bulk Reconcile');
+	checkbox.checked = !reconcileStore.isAccountExcludedByDefault(accountId);
+
+	const slider = document.createElement('span');
+	slider.className = 'ap-edit-account-reconcile-slider';
+	slider.setAttribute('aria-hidden', 'true');
+
+	switchWrap.append(checkbox, slider);
+	textWrap.append(titleSpan, helpSpan);
+	label.append(textWrap, switchWrap);
+	section.appendChild(label);
+
+	actionsEl.parentElement.insertBefore(section, actionsEl);
+	log.debug('edit_account_modal.injected', { accountId });
+
+	const persistChoice = () => {
+		void reconcileStore.setAccountExcludedByDefault(accountId, !checkbox.checked);
+	};
+
+	const onSaveClick = () => {
+		if (saveBtn.disabled || saveBtn.getAttribute('aria-disabled') === 'true') {
+			return;
+		}
+		persistChoice();
+	};
+	const form =
+		modal.querySelector<HTMLFormElement>('form') ?? modal.closest<HTMLFormElement>('form');
+	const onFormSubmit = () => {
+		if (saveBtn.disabled || saveBtn.getAttribute('aria-disabled') === 'true') {
+			return;
+		}
+		persistChoice();
+	};
+
+	saveBtn.addEventListener('click', onSaveClick, true);
+	form?.addEventListener('submit', onFormSubmit, true);
+
+	activeEditModalEl = modal;
+	activeEditModalAccountId = accountId;
+	detachEditModalListeners = () => {
+		saveBtn.removeEventListener('click', onSaveClick, true);
+		form?.removeEventListener('submit', onFormSubmit, true);
+	};
+}
+
+const BUDGET_ROUTE_PATH_RE =
+	/^\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\/|$)/i;
+
+function isBudgetRoute(): boolean {
+	if (typeof window === 'undefined') return false;
+	return BUDGET_ROUTE_PATH_RE.test(window.location.pathname);
+}
+
+function isMissingAllAccountsButton(): boolean {
+	if (!isAllAccountsRoute() || !settingsService.enableBulkReconcile) return false;
+	if (
+		reconcileStore.walkthroughStatus !== 'idle' &&
+		reconcileStore.walkthroughStatus !== 'completed'
+	) {
+		return false;
+	}
+	if (reconcileStore.eligibleCount <= 0) return false;
+	const actionsEl = document.querySelector<HTMLElement>('.accounts-header-actions');
+	if (!actionsEl || actionsEl.querySelector('.accounts-header-reconcile')) return false;
+	return !actionsEl.querySelector('[data-ap-bulk-reconcile-btn="true"]');
+}
+
 export function syncReconcileDom(): void {
 	if (typeof document === 'undefined') return;
 	const isWalkthroughActive =
@@ -394,13 +854,17 @@ export function syncReconcileDom(): void {
 	document.documentElement.classList.toggle('ap-bulk-reconcile-active', isWalkthroughActive);
 	ensureNativeReconcileStyles();
 	attachDomObservers();
+	if (reconcileStore.accountList.length === 0 && isBudgetRoute()) {
+		reconcileStore.requestSummaryIfEmpty(window.location.pathname);
+	}
 	syncSidebarAccountDots();
 	syncAllAccountsSidebarBadge();
 	syncAllAccountsHeaderButton();
+	syncEditAccountModal();
 }
 
 const EXTENSION_RECONCILE_SELECTOR =
-	'[data-ap-reconcile-dot], [data-ap-reconcile-badge], [data-ap-bulk-reconcile-btn]';
+	'[data-ap-reconcile-dot], [data-ap-reconcile-badge], [data-ap-bulk-reconcile-btn], [data-ap-edit-account-reconcile]';
 
 function isExtensionManagedReconcileNode(node: Node | null): boolean {
 	const el = node instanceof Element ? node : (node?.parentElement ?? null);
@@ -438,6 +902,53 @@ let observedSidebar: Element | null = null;
 let observedHeader: Element | null = null;
 let sidebarObserver: MutationObserver | null = null;
 let headerObserver: MutationObserver | null = null;
+let modalObserver: MutationObserver | null = null;
+let editClickListenerAttached = false;
+
+const MODAL_CANDIDATE_SELECTOR = '.modal-overlay, [role="dialog"], .modal-popup, .modal';
+
+function nodeInvolvesModalOverlay(node: Node): boolean {
+	if (!(node instanceof Element)) return false;
+	return (
+		node.matches(MODAL_CANDIDATE_SELECTOR) || node.querySelector(MODAL_CANDIDATE_SELECTOR) !== null
+	);
+}
+
+function handleDocumentClickForEditAccount(e: MouseEvent): void {
+	const target =
+		e.target instanceof Element
+			? e.target
+			: e.target instanceof Node
+				? e.target.parentElement
+				: null;
+	if (!target) return;
+
+	const row = target.closest<HTMLElement>('.nav-account-row');
+	if (row) {
+		const href =
+			row.getAttribute('href') ||
+			row.querySelector('a')?.getAttribute('href') ||
+			row.closest('a')?.getAttribute('href') ||
+			'';
+		const match = href.match(ACCOUNT_HREF_RE);
+		const accountId = (match ? match[1] : '') || row.getAttribute('data-account-id') || '';
+		if (accountId) {
+			lastEditedAccountId = accountId;
+			lastEditedAccountAt = Date.now();
+			scheduleDomSync();
+		}
+		return;
+	}
+
+	if (target.closest('.accounts-header')) {
+		const match = window.location.pathname.match(ACCOUNT_HREF_RE);
+		if (match) {
+			lastEditedAccountId = match[1];
+			lastEditedAccountAt = Date.now();
+			scheduleDomSync();
+		}
+	}
+}
 
 function scheduleDomSync(): void {
 	if (syncTimer) return;
@@ -452,7 +963,9 @@ export function hasReconcileDomTargetsChanged(): boolean {
 	if (typeof document === 'undefined') return false;
 	return (
 		document.querySelector('.sidebar') !== observedSidebar ||
-		document.querySelector('.accounts-header') !== observedHeader
+		document.querySelector('.accounts-header') !== observedHeader ||
+		(isBudgetRoute() && reconcileStore.shouldRetryEmptySummary(window.location.pathname)) ||
+		isMissingAllAccountsButton()
 	);
 }
 
@@ -484,6 +997,48 @@ function attachDomObservers(): void {
 			headerObserver.observe(header, { childList: true, subtree: true });
 		}
 	}
+	if (!modalObserver && document.body) {
+		modalObserver = new MutationObserver((mutations) => {
+			for (const mutation of mutations) {
+				if (isExtensionManagedReconcileNode(mutation.target)) continue;
+				if (mutation.type === 'attributes') {
+					if (
+						mutation.target instanceof Element &&
+						mutation.target.matches(MODAL_CANDIDATE_SELECTOR)
+					) {
+						scheduleDomSync();
+						return;
+					}
+					continue;
+				}
+				if (mutation.type === 'childList') {
+					const changedNodes = [
+						...Array.from(mutation.addedNodes),
+						...Array.from(mutation.removedNodes)
+					];
+					if (
+						changedNodes.some(
+							(n) => !isExtensionManagedReconcileNode(n) && nodeInvolvesModalOverlay(n)
+						)
+					) {
+						scheduleDomSync();
+						return;
+					}
+				}
+			}
+		});
+		modalObserver.observe(document.body, {
+			childList: true,
+			subtree: true,
+			attributes: true,
+			attributeFilter: ['class']
+		});
+	}
+
+	if (!editClickListenerAttached) {
+		editClickListenerAttached = true;
+		document.addEventListener('click', handleDocumentClickForEditAccount, true);
+	}
 }
 
 export function startReconcileDomSync(): () => void {
@@ -502,6 +1057,7 @@ export function startReconcileDomSync(): () => void {
 			void settingsService.showReconcileIndicator;
 			void settingsService.enableBulkReconcile;
 			void settingsService.reconcileIncludeTracking;
+			void settingsService.reconcileExcludedAccountIds;
 			syncReconcileDom();
 		});
 	});
@@ -512,8 +1068,15 @@ export function startReconcileDomSync(): () => void {
 		document.documentElement.classList.remove('ap-bulk-reconcile-active');
 		sidebarObserver?.disconnect();
 		headerObserver?.disconnect();
+		modalObserver?.disconnect();
+		if (editClickListenerAttached) {
+			editClickListenerAttached = false;
+			document.removeEventListener('click', handleDocumentClickForEditAccount, true);
+		}
+		clearEditModalState();
 		observedSidebar = null;
 		observedHeader = null;
+		modalObserver = null;
 		if (syncTimer) {
 			clearTimeout(syncTimer);
 			syncTimer = null;

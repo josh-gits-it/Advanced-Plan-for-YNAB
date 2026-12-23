@@ -88,6 +88,7 @@ Each month header can display two RTA perspectives (configurable in Settings):
   - **Assigned Last Month**
   - **Spent Last Month**
   - **Average Assigned** / **Average Spent**
+  - **Ready to Assign** / **Rollover RTA** (follows your **Ready to Assign Display** setting; assigns the remaining amount or deducts negative RTA clamped to `0`)
   - **Reset Assigned Amounts** / **Reset Available Amounts**
 - **Capped Monthly & Weekly Targets (`$X/mo` or `$X/week` up to `$Y`):**
   - **Setup:** Open a category in the right-hand Inspector, click **+ Set a Target** (or **Edit Target**), choose **Monthly** or **Weekly**, select **Set aside $X up to a balance** (or **Set aside $X/week up to a balance**), and enter the **Up to a balance of** cap amount (`$Y`).
@@ -125,10 +126,14 @@ Selecting one or more categories (or a category group) opens the right-hand **In
   - On the **All Accounts** page, the header also adds a **Reconcile All** button showing the ready-account count to toggle the same checklist popover.
 - **Bulk Reconcile Checklist Popover:**
   - Lists eligible accounts grouped under **Cash & Credit** and (when enabled) **Tracking**, showing cleared transaction count, bank-match status, and time since last reconciliation.
-  - Includes quick-select actions (**All**, **None**, **Bank Matched**), an inline **Tracking** toggle, and **Start Walkthrough (`N`)**.
+  - Includes quick-select actions (**All**, **None**, **Defaults** when any account is excluded by default, **Bank Matched**), an inline **Tracking** toggle, per-account **Manual** / skip-by-default toggles (persisted per budget), and **Start Walkthrough (`N`)**.
+- **Per-Account Default Selection:**
+  - Toggle whether any active non-loan account is pre-selected in Bulk Reconcile from three places: the inline toggle / **Manual** pill in the checklist popover, the **Default Batch Accounts** list in **Advanced Plan Settings**, or the **Include in Bulk Reconcile** switch inside YNAB's native **Edit Account** modal (saved when clicking **Save**).
+  - Excluded-by-default accounts (e.g., cash wallet) still show sidebar status dots and remain selectable manually for one-off walkthroughs.
 - **Guided Sequential Walkthrough HUD:**
   - Automatically navigates through your selected accounts one at a time and opens YNAB's native **Reconcile** dialog for each account.
-  - Shows step progress (`1 of N`), the active account name and status dot, and walkthrough controls (**Prev**, **Skip**, **Reconcile** when paused, and **Stop**), followed by a completion summary when finished (`Escape` closes the checklist or dismisses completion).
+  - Anchors cleanly in the top-right corner as a two-row toolbar: flush underneath YNAB's native **Reconcile** popover when open, right-aligned underneath the **Reconcile** header button when hidden, and parked top-right during transitions and completion.
+  - Supports single-click controls (**Prev**, **Skip**, **Reconcile** when paused, and **Stop**), followed by a completion summary when finished (`Escape` closes the checklist or dismisses completion).
 
 ![Sidebar Reconcile Indicators and Bulk Reconcile Checklist](docs/screenshots/bulk-reconcile.png)
 
@@ -144,6 +149,7 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
 | **Sidebar Reconcile Indicators** | `On` (default) / `Off` | Show green/amber dot for cleared, unreconciled accounts in YNAB's left sidebar. |
 | **Bulk Reconcile Walkthrough** | `On` (default) / `Off` | Add the **All Accounts** count badge, **Reconcile All** button, checklist popover, and sequential walkthrough HUD. |
 | **Include Tracking Accounts** | `On` / `Off` (default) | Show reconcile indicators and include tracking accounts in Bulk Reconcile. |
+| **Default Batch Accounts** | Per-account checkboxes | Choose which active accounts are pre-selected by default in Bulk Reconcile (persisted per budget; also configurable in the checklist and YNAB's **Edit Account** modal). |
 | **Verbose Debug Logging** | `On` / `Off` (default) | Print detailed diagnostic logs to the browser DevTools console. |
 | **Developer Diagnostics (Local Only)** | `On` / `Off` (default) | Opt-in local buffering of sanitized errors and performance metrics, with **Flush Now** (to `http://127.0.0.1:47321`), **Export JSON**, and **Clear** controls. |
 

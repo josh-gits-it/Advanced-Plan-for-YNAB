@@ -1281,3 +1281,76 @@ export function calculateAutoAssignEngine(
 
 	return 0;
 }
+
+export interface RemainingRtaCategoryItem {
+	categoryId: string;
+	categoryName: string;
+	currentAssigned: number;
+}
+
+export interface RemainingRtaUpdate {
+	categoryId: string;
+	categoryName: string;
+	newBudgeted: number;
+}
+
+/**
+ * Computes budget updates to assign a remaining RTA (or Rollover RTA) amount to one
+ * or more categories, or deduct it when negative (clamping each category to >= 0).
+ */
+export function computeRemainingRtaUpdates(
+	catItems: RemainingRtaCategoryItem[],
+	rtaAmount: number
+): { updates: RemainingRtaUpdate[]; totalDelta: number } {
+	const roundedRta = roundToCent(safeNum(rtaAmount));
+	if (catItems.length === 0 || Math.abs(roundedRta) < 0.005) {
+		return { updates: [], totalDelta: 0 };
+	}
+
+	const updates: RemainingRtaUpdate[] = [];
+	let totalDelta = 0;
+
+	if (roundedRta > 0) {
+		const totalCents = Math.round(roundedRta * 100);
+		const baseCents = Math.floor(totalCents / catItems.length);
+		const remainderCents = totalCents - baseCents * catItems.length;
+
+		for (let i = 0; i < catItems.length; i++) {
+			const item = catItems[i];
+			const shareCents = baseCents + (i < remainderCents ? 1 : 0);
+			if (shareCents <= 0) continue;
+			const share = shareCents / 100;
+			const newBudgeted = roundToCent(safeNum(item.currentAssigned) + share);
+			updates.push({
+				categoryId: item.categoryId,
+				categoryName: item.categoryName,
+				newBudgeted
+			});
+			totalDelta = roundToCent(totalDelta + (newBudgeted - safeNum(item.currentAssigned)));
+		}
+
+		return { updates, totalDelta };
+	}
+
+	// Negative RTA: deduct sequentially, clamping each category's assigned value to >= 0
+	let remainingToDeduct = Math.abs(roundedRta);
+	for (const item of catItems) {
+		if (remainingToDeduct < 0.005) break;
+		const currentAssigned = roundToCent(safeNum(item.currentAssigned));
+		if (currentAssigned <= 0) continue;
+		const deduction = roundToCent(Math.min(currentAssigned, remainingToDeduct));
+		if (deduction < 0.005) continue;
+		const newBudgeted = Math.max(0, roundToCent(currentAssigned - deduction));
+		const actualDelta = roundToCent(newBudgeted - currentAssigned);
+		if (Math.abs(actualDelta) < 0.005) continue;
+		updates.push({
+			categoryId: item.categoryId,
+			categoryName: item.categoryName,
+			newBudgeted
+		});
+		totalDelta = roundToCent(totalDelta + actualDelta);
+		remainingToDeduct = roundToCent(remainingToDeduct - deduction);
+	}
+
+	return { updates, totalDelta };
+}

@@ -5,8 +5,35 @@ import { telemetryService } from './telemetry';
 const log = createLogger('settings');
 const DEFAULT_COLLECTOR_URL = 'http://127.0.0.1:47321/ingest';
 const BRIDGE_NAMESPACE = 'YNAB_EXT_DELTA_SYNC';
+const SAFE_ENTITY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/i;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export type RtaDisplayMode = 'both' | 'rta-only' | 'rollover-only';
+export type ExcludedAccountsByBudget = Record<string, string[]>;
+
+export function sanitizeExcludedAccountsByBudget(raw: unknown): ExcludedAccountsByBudget {
+	const result: ExcludedAccountsByBudget = {};
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+	const entries = Object.entries(raw as Record<string, unknown>);
+	for (const [rawBudgetId, rawIds] of entries) {
+		const budgetId = rawBudgetId.trim();
+		if (!budgetId || FORBIDDEN_KEYS.has(budgetId) || !SAFE_ENTITY_ID_RE.test(budgetId)) continue;
+		if (!Array.isArray(rawIds)) continue;
+		const seen = new Set<string>();
+		const cleanIds: string[] = [];
+		for (const rawId of rawIds) {
+			if (typeof rawId !== 'string') continue;
+			const id = rawId.trim();
+			if (!id || FORBIDDEN_KEYS.has(id) || !SAFE_ENTITY_ID_RE.test(id) || seen.has(id)) continue;
+			seen.add(id);
+			cleanIds.push(id);
+		}
+		if (cleanIds.length > 0) {
+			result[budgetId] = cleanIds;
+		}
+	}
+	return result;
+}
 
 export type SettingKeyMap = {
 	rtaDisplay: RtaDisplayMode;
@@ -15,6 +42,7 @@ export type SettingKeyMap = {
 	showReconcileIndicator: boolean;
 	enableBulkReconcile: boolean;
 	reconcileIncludeTracking: boolean;
+	reconcileExcludedAccountIds: ExcludedAccountsByBudget;
 	debugLogging: boolean;
 	telemetryEnabled: boolean;
 	telemetryCollectorUrl: string;
@@ -33,6 +61,7 @@ class SettingsService {
 	showReconcileIndicator = $state<boolean>(true);
 	enableBulkReconcile = $state<boolean>(true);
 	reconcileIncludeTracking = $state<boolean>(false);
+	reconcileExcludedAccountIds = $state<ExcludedAccountsByBudget>({});
 	debugLogging = $state<boolean>(false);
 	telemetryEnabled = $state<boolean>(false);
 	telemetryCollectorUrl = $state<string>(DEFAULT_COLLECTOR_URL);
@@ -79,7 +108,8 @@ class SettingsService {
 					scheduledProjectionMonths: 3,
 					showReconcileIndicator: true,
 					enableBulkReconcile: true,
-					reconcileIncludeTracking: false
+					reconcileIncludeTracking: false,
+					reconcileExcludedAccountIds: {}
 				});
 				this.rtaDisplay = result.rtaDisplay as RtaDisplayMode;
 				this.enableScheduledInActivity = !!result.enableScheduledInActivity;
@@ -87,6 +117,9 @@ class SettingsService {
 				this.showReconcileIndicator = result.showReconcileIndicator !== false;
 				this.enableBulkReconcile = result.enableBulkReconcile !== false;
 				this.reconcileIncludeTracking = Boolean(result.reconcileIncludeTracking);
+				this.reconcileExcludedAccountIds = sanitizeExcludedAccountsByBudget(
+					result.reconcileExcludedAccountIds
+				);
 			} catch (e) {
 				log.error('settings.sync_load_failed', e);
 				this.loadSyncFallback();
@@ -147,6 +180,16 @@ class SettingsService {
 		if (incTracking !== null) {
 			this.reconcileIncludeTracking = incTracking === 'true';
 		}
+		const excludedRaw = localStorage.getItem('ynab_settings_reconcile_excluded_accounts');
+		if (excludedRaw) {
+			try {
+				this.reconcileExcludedAccountIds = sanitizeExcludedAccountsByBudget(
+					JSON.parse(excludedRaw)
+				);
+			} catch {
+				this.reconcileExcludedAccountIds = {};
+			}
+		}
 	}
 
 	private loadLocalFallback() {
@@ -186,6 +229,11 @@ class SettingsService {
 					}
 					if (changes.reconcileIncludeTracking) {
 						this.reconcileIncludeTracking = Boolean(changes.reconcileIncludeTracking.newValue);
+					}
+					if (changes.reconcileExcludedAccountIds) {
+						this.reconcileExcludedAccountIds = sanitizeExcludedAccountsByBudget(
+							changes.reconcileExcludedAccountIds.newValue
+						);
 					}
 				} else if (areaName === 'local') {
 					let diagnosticsChanged = false;
@@ -227,6 +275,9 @@ class SettingsService {
 			this.enableBulkReconcile = Boolean(value);
 		} else if (key === 'reconcileIncludeTracking') {
 			this.reconcileIncludeTracking = Boolean(value);
+		} else if (key === 'reconcileExcludedAccountIds') {
+			this.reconcileExcludedAccountIds = sanitizeExcludedAccountsByBudget(value);
+			value = this.reconcileExcludedAccountIds as SettingKeyMap[K];
 		} else if (key === 'debugLogging') {
 			this.debugLogging = Boolean(value);
 			const effectiveDebug = this.debugLogging || Boolean(import.meta.env?.DEV);
@@ -259,7 +310,10 @@ class SettingsService {
 		}
 	}
 
-	private saveFallback(key: string, value: RtaDisplayMode | boolean | number | string) {
+	private saveFallback(
+		key: string,
+		value: RtaDisplayMode | boolean | number | string | ExcludedAccountsByBudget
+	) {
 		if (typeof localStorage === 'undefined') return;
 		if (key === 'rtaDisplay') {
 			localStorage.setItem('ynab_settings_rta_display', String(value));
@@ -273,6 +327,11 @@ class SettingsService {
 			localStorage.setItem('ynab_settings_enable_bulk_reconcile', String(value));
 		} else if (key === 'reconcileIncludeTracking') {
 			localStorage.setItem('ynab_settings_reconcile_include_tracking', String(value));
+		} else if (key === 'reconcileExcludedAccountIds') {
+			localStorage.setItem(
+				'ynab_settings_reconcile_excluded_accounts',
+				JSON.stringify(sanitizeExcludedAccountsByBudget(value))
+			);
 		} else if (key === 'debugLogging') {
 			localStorage.setItem('ynab_settings_debug_logging', String(value));
 		} else if (key === 'telemetryEnabled') {
@@ -280,6 +339,50 @@ class SettingsService {
 		} else if (key === 'telemetryCollectorUrl') {
 			localStorage.setItem('ynab_settings_telemetry_collector_url', String(value));
 		}
+	}
+
+	getExcludedReconcileAccountIds(budgetId: string): string[] {
+		const id = budgetId.trim();
+		if (!id || FORBIDDEN_KEYS.has(id) || !SAFE_ENTITY_ID_RE.test(id)) return [];
+		return this.reconcileExcludedAccountIds[id] ?? [];
+	}
+
+	isAccountExcludedFromReconcileDefault(budgetId: string, accountId: string): boolean {
+		const excluded = this.getExcludedReconcileAccountIds(budgetId);
+		return excluded.includes(accountId.trim());
+	}
+
+	async setAccountExcludedFromReconcileDefault(
+		budgetId: string,
+		accountId: string,
+		excluded: boolean
+	): Promise<void> {
+		const cleanBudgetId = budgetId.trim();
+		const cleanAccountId = accountId.trim();
+		if (
+			!cleanBudgetId ||
+			!cleanAccountId ||
+			FORBIDDEN_KEYS.has(cleanBudgetId) ||
+			FORBIDDEN_KEYS.has(cleanAccountId) ||
+			!SAFE_ENTITY_ID_RE.test(cleanBudgetId) ||
+			!SAFE_ENTITY_ID_RE.test(cleanAccountId)
+		) {
+			return;
+		}
+		const current = this.getExcludedReconcileAccountIds(cleanBudgetId);
+		const nextSet = new Set(current);
+		if (excluded) {
+			nextSet.add(cleanAccountId);
+		} else {
+			nextSet.delete(cleanAccountId);
+		}
+		const nextMap: ExcludedAccountsByBudget = { ...this.reconcileExcludedAccountIds };
+		if (nextSet.size > 0) {
+			nextMap[cleanBudgetId] = Array.from(nextSet);
+		} else {
+			delete nextMap[cleanBudgetId];
+		}
+		await this.saveSetting('reconcileExcludedAccountIds', nextMap);
 	}
 }
 
