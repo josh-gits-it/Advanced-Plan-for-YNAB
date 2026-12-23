@@ -6,6 +6,23 @@ The format follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), k
 
 ---
 
+## [1.3.0] - 2026-12-22
+
+### Added
+- **Per-Account Bulk Reconcile Defaults**: Added per-budget `reconcileExcludedAccountIds` persistence (`chrome.storage.sync` with `localStorage` fallback, live `onChanged` sync, and entity-ID/prototype-key sanitization) so accounts you reconcile manually (e.g., Cash) can be excluded from default batch selection while remaining visible in the sidebar and selectable on demand (`settingsService.svelte.ts`, `reconcileStore.svelte.ts`).
+- **Three Places to Manage Default Accounts**: Added inline default toggles with persistent **Manual** pills and a **Defaults** quick-select link in the Bulk Reconcile checklist popover (`ReconcileOverlayHost.svelte`), a **Default Batch Accounts** list in **Advanced Plan Settings** (`SettingsModal.svelte`), and an **Include in Bulk Reconcile** toggle switch injected into YNAB's native **Edit Account** modal that respects **Save**/**Cancel** (`reconcileDom.svelte.ts`).
+- **Remaining Ready to Assign & Rollover RTA Auto-Assign Buttons**: Added `computeRemainingRtaUpdates` (`targetAndAutoAssignEngine.ts`) and **Ready to Assign** / **Rollover RTA** Auto-Assign buttons across `CategoryInspectorPanel.svelte`, `GroupInspectorPanel.svelte`, and `BulkSelectionInspector.svelte`. Visibility automatically follows your `Ready to Assign Display` setting (`both` / `rta-only` / `rollover-only`), positive amounts assign (splitting evenly across group/bulk selections), and negative amounts deduct sequentially while clamping each category at `0` (`+page.svelte`).
+
+### Fixed
+- **Single-Click Walkthrough Controls (`Skip`, `Prev`, `Reconcile`, `X`)**: Portaled the active walkthrough HUD to `document.body` so YNAB's `.modal-overlay` stacking context cannot intercept clicks, bound direct button click listeners (`use:directClick`) so Svelte 5 event delegation is never blocked by propagation guards, froze HUD bounds during active pointer presses, and dismissed the native reconcile modal immediately on `Skip`/`Prev` (`ReconcileOverlayHost.svelte`, `reconcileStore.svelte.ts`).
+- **Fresh-Login `Reconcile All` Button Hydration**: Added throttled, capped retry hydration (`shouldRetryEmptySummary` / `requestSummaryIfEmpty`, up to 10 retries per route) when initial `GET_RECONCILE_SUMMARY` runs before YNAB's Ember `budgetViewModel` finishes loading, reset retry state on `BUDGET_SWITCH_STARTING`, and added an `isMissingAllAccountsButton()` self-heal guard (`reconcileStore.svelte.ts`, `reconcileDom.svelte.ts`).
+- **Edit Account Modal Injection Isolation**: Replaced rigid class/heading checks with DOM-agnostic dialog detection and scoped high-specificity pill toggle styles (using root-defined YNAB tokens) so YNAB's modal stylesheet cannot distort the toggle (`reconcileDom.svelte.ts`).
+
+### Changed
+- **Top-Right Two-Row Walkthrough HUD**: Unified the walkthrough toolbar into a balanced two-row card pinned in the top-right reconcile corner across every phase — flush underneath YNAB's native reconcile popover (matching exact subpixel `left`/`width`), right-aligned below the **Reconcile** header button when the popup is hidden, and parked top-right during start/navigation/completion with zero bottom-screen flash — featuring full-width **Prev** / **Reconcile** / **Skip** pill buttons (`ReconcileOverlayHost.svelte`).
+
+---
+
 ## [1.2.1] - 2026-12-20
 
 ### Fixed
