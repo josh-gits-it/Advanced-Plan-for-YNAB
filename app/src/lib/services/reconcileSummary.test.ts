@@ -430,3 +430,253 @@ describe('collectCandidateTransactionsForReconcile', () => {
 		expect(valid?.accountId).toBe('11111111-2222-3333-4444-555555555555');
 	});
 });
+
+describe('per-account default batch reconcile selection', () => {
+	it('sanitizeExcludedAccountsByBudget rejects invalid/prototype keys, deduplicates IDs, and drops empty lists', async () => {
+		const { sanitizeExcludedAccountsByBudget } = await import('./settingsService.svelte');
+		const input = JSON.parse(
+			'{"budget-1":["acc-cash","acc-cash","bad id","__proto__"],"__proto__":["evil"],"bad budget":["acc-1"],"budget-empty":["bad id"],"budget-not-array":"acc-1"}'
+		);
+		const sanitized = sanitizeExcludedAccountsByBudget(input);
+		expect(sanitized).toEqual({
+			'budget-1': ['acc-cash']
+		});
+	});
+
+	it('isolates excluded default accounts per budget and drives defaultSelectedAccountIds and configurableAccounts', async () => {
+		const { settingsService } = await import('./settingsService.svelte');
+		const { reconcileStore } = await import('./reconcileStore.svelte');
+
+		const prevExcluded = settingsService.reconcileExcludedAccountIds;
+		const prevBudgetId = reconcileStore.budgetId;
+		const prevList = reconcileStore.accountList;
+		const prevIncludeTracking = settingsService.reconcileIncludeTracking;
+
+		try {
+			await settingsService.saveSetting('reconcileExcludedAccountIds', {});
+			await settingsService.saveSetting('reconcileIncludeTracking', false);
+
+			reconcileStore.budgetId = 'budget-a';
+			reconcileStore.accountList = [
+				{
+					accountId: 'acc-checking',
+					name: 'Checking',
+					onBudget: true,
+					closed: false,
+					accountType: 'Checking',
+					isLoan: false,
+					sortableIndex: 1,
+					clearedUnreconciledCount: 3,
+					unclearedCount: 0,
+					unapprovedCount: 0,
+					clearedBalance: 1000,
+					isLinked: true,
+					isDirectImportError: false,
+					directImportBalance: 1000,
+					directImportBalanceUpdatedRecently: true,
+					bankBalanceMatchesCleared: true,
+					lastReconciledAt: null
+				},
+				{
+					accountId: 'acc-cash',
+					name: 'Cash',
+					onBudget: true,
+					closed: false,
+					accountType: 'Cash',
+					isLoan: false,
+					sortableIndex: 2,
+					clearedUnreconciledCount: 2,
+					unclearedCount: 0,
+					unapprovedCount: 0,
+					clearedBalance: 500,
+					isLinked: false,
+					isDirectImportError: false,
+					directImportBalance: null,
+					directImportBalanceUpdatedRecently: false,
+					bankBalanceMatchesCleared: false,
+					lastReconciledAt: null
+				},
+				{
+					accountId: 'acc-tracking',
+					name: 'Brokerage',
+					onBudget: false,
+					closed: false,
+					accountType: 'OtherAsset',
+					isLoan: false,
+					sortableIndex: 3,
+					clearedUnreconciledCount: 1,
+					unclearedCount: 0,
+					unapprovedCount: 0,
+					clearedBalance: 2000,
+					isLinked: false,
+					isDirectImportError: false,
+					directImportBalance: null,
+					directImportBalanceUpdatedRecently: false,
+					bankBalanceMatchesCleared: false,
+					lastReconciledAt: null
+				},
+				{
+					accountId: 'acc-closed',
+					name: 'Old Account',
+					onBudget: true,
+					closed: true,
+					accountType: 'Checking',
+					isLoan: false,
+					sortableIndex: 4,
+					clearedUnreconciledCount: 1,
+					unclearedCount: 0,
+					unapprovedCount: 0,
+					clearedBalance: 0,
+					isLinked: false,
+					isDirectImportError: false,
+					directImportBalance: null,
+					directImportBalanceUpdatedRecently: false,
+					bankBalanceMatchesCleared: false,
+					lastReconciledAt: null
+				}
+			];
+
+			expect(reconcileStore.defaultSelectedAccountIds).toEqual(['acc-checking', 'acc-cash']);
+			expect(reconcileStore.hasExcludedDefaultsInEligible).toBe(false);
+			expect(reconcileStore.configurableAccounts.map((a) => a.accountId)).toEqual([
+				'acc-checking',
+				'acc-cash'
+			]);
+
+			await reconcileStore.setAccountExcludedByDefault('acc-cash', true);
+			expect(reconcileStore.isAccountExcludedByDefault('acc-cash')).toBe(true);
+			expect(reconcileStore.defaultSelectedAccountIds).toEqual(['acc-checking']);
+			expect(reconcileStore.hasExcludedDefaultsInEligible).toBe(true);
+
+			// Switching budgets isolates the exclusion list
+			reconcileStore.budgetId = 'budget-b';
+			expect(reconcileStore.isAccountExcludedByDefault('acc-cash')).toBe(false);
+			expect(reconcileStore.defaultSelectedAccountIds).toEqual(['acc-checking', 'acc-cash']);
+
+			// Including tracking accounts surfaces Brokerage in configurableAccounts
+			await settingsService.saveSetting('reconcileIncludeTracking', true);
+			expect(reconcileStore.configurableAccounts.map((a) => a.accountId)).toEqual([
+				'acc-checking',
+				'acc-cash',
+				'acc-tracking'
+			]);
+
+			// Clearing the exclusion removes the empty budget bucket cleanly
+			reconcileStore.budgetId = 'budget-a';
+			await reconcileStore.setAccountExcludedByDefault('acc-cash', false);
+			expect(settingsService.reconcileExcludedAccountIds['budget-a']).toBeUndefined();
+			expect(reconcileStore.hasExcludedDefaultsInEligible).toBe(false);
+		} finally {
+			await settingsService.saveSetting('reconcileExcludedAccountIds', prevExcluded);
+			await settingsService.saveSetting('reconcileIncludeTracking', prevIncludeTracking);
+			reconcileStore.budgetId = prevBudgetId;
+			reconcileStore.accountList = prevList;
+		}
+	});
+
+	it('resolveEditAccountId prefers recent click, falls back to unique nickname, then URL, and excludes closed/loan accounts', async () => {
+		const { resolveEditAccountId } = await import('../../extension/reconcileDom.svelte');
+		const base = {
+			onBudget: true,
+			closed: false,
+			accountType: 'Checking',
+			isLoan: false,
+			sortableIndex: 1,
+			clearedUnreconciledCount: 0,
+			unclearedCount: 0,
+			unapprovedCount: 0,
+			clearedBalance: 0,
+			isLinked: false,
+			isDirectImportError: false,
+			directImportBalance: null,
+			directImportBalanceUpdatedRecently: false,
+			bankBalanceMatchesCleared: false,
+			lastReconciledAt: null
+		};
+		const accountList = [
+			{
+				...base,
+				accountId: '11111111-1111-4111-8111-111111111111',
+				name: 'Savings'
+			},
+			{
+				...base,
+				accountId: '22222222-2222-4222-8222-222222222222',
+				name: 'Savings'
+			},
+			{
+				...base,
+				accountId: '33333333-3333-4333-8333-333333333333',
+				name: 'Cash',
+				accountType: 'Cash'
+			},
+			{
+				...base,
+				accountId: '44444444-4444-4444-8444-444444444444',
+				name: 'Old Loan',
+				isLoan: true
+			}
+		];
+
+		// Duplicate nickname resolved by recent sidebar click
+		expect(
+			resolveEditAccountId({
+				accountList,
+				clickedAccountId: '22222222-2222-4222-8222-222222222222',
+				clickedAt: 1000,
+				nicknameValue: 'Savings',
+				pathname: '/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/accounts',
+				now: 2500
+			})
+		).toBe('22222222-2222-4222-8222-222222222222');
+
+		// Unique nickname fallback when no recent click exists
+		expect(
+			resolveEditAccountId({
+				accountList,
+				clickedAccountId: null,
+				clickedAt: 0,
+				nicknameValue: 'Cash',
+				pathname: '/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/budget',
+				now: 10000
+			})
+		).toBe('33333333-3333-4333-8333-333333333333');
+
+		// URL fallback when duplicate nickname matches active account route
+		expect(
+			resolveEditAccountId({
+				accountList,
+				clickedAccountId: null,
+				clickedAt: 0,
+				nicknameValue: 'Savings',
+				pathname:
+					'/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/accounts/11111111-1111-4111-8111-111111111111',
+				now: 10000
+			})
+		).toBe('11111111-1111-4111-8111-111111111111');
+
+		// Ambiguous duplicate nickname with no click/URL match returns null
+		expect(
+			resolveEditAccountId({
+				accountList,
+				clickedAccountId: null,
+				clickedAt: 0,
+				nicknameValue: 'Savings',
+				pathname: '/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/budget',
+				now: 10000
+			})
+		).toBeNull();
+
+		// Loan account is ignored even if clicked/named directly
+		expect(
+			resolveEditAccountId({
+				accountList,
+				clickedAccountId: '44444444-4444-4444-8444-444444444444',
+				clickedAt: 1000,
+				nicknameValue: 'Old Loan',
+				pathname: '/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/budget',
+				now: 2000
+			})
+		).toBeNull();
+	});
+});

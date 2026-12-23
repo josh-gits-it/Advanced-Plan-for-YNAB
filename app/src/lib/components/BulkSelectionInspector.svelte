@@ -2,6 +2,7 @@
 	import { slide } from 'svelte/transition';
 	import { ChevronDown, ChevronRight, RefreshCw, Sparkles, X } from '@lucide/svelte';
 	import { formatCurrencyWithSymbol, formatMonthHeader } from '$lib/utils';
+	import { settingsService } from '$lib/services/settingsService.svelte';
 
 	interface Props {
 		selectedCount: number;
@@ -12,6 +13,8 @@
 		onRunAutoAssign: (
 			option:
 				| 'underfunded'
+				| 'rta_remaining'
+				| 'rollover_rta_remaining'
 				| 'assigned_last'
 				| 'spent_last'
 				| 'avg_assigned'
@@ -32,6 +35,15 @@
 		onRunAutoAssign,
 		onCancelSelection
 	}: Props = $props();
+
+	const showRtaRemaining = $derived(
+		(settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rta-only') &&
+			Math.abs(autoAssignOptionTotals.rta_remaining || 0) > 0.005
+	);
+	const showRolloverRemaining = $derived(
+		(settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rollover-only') &&
+			Math.abs(autoAssignOptionTotals.rollover_rta_remaining || 0) > 0.005
+	);
 </script>
 
 <!-- State B: Bulk Selection (Multiple Categories Selected) -->
@@ -101,6 +113,51 @@
 							>{formatCurrencyWithSymbol(autoAssignOptionTotals.underfunded)}</span
 						>
 					</button>
+				</div>
+			{/if}
+
+			{#if showRtaRemaining || showRolloverRemaining}
+				<div class="flex flex-col space-y-1.5">
+					{#if showRtaRemaining}
+						{@const rtaVal = autoAssignOptionTotals.rta_remaining || 0}
+						<button
+							type="button"
+							title={rtaVal > 0
+								? 'Assign remaining Ready to Assign across selected categories.'
+								: 'Deduct negative Ready to Assign from selected categories (clamped to 0).'}
+							onclick={() => onRunAutoAssign('rta_remaining')}
+							disabled={isAssigningInProgress}
+							class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+						>
+							<span>Ready to Assign</span>
+							<span
+								class="font-mono tabular-nums"
+								style="color: {rtaVal > 0
+									? 'var(--ynab-color-positive)'
+									: 'var(--ynab-color-negative)'};">{formatCurrencyWithSymbol(rtaVal)}</span
+							>
+						</button>
+					{/if}
+					{#if showRolloverRemaining}
+						{@const rolloverVal = autoAssignOptionTotals.rollover_rta_remaining || 0}
+						<button
+							type="button"
+							title={rolloverVal > 0
+								? 'Assign remaining Rollover RTA across selected categories.'
+								: 'Deduct negative Rollover RTA from selected categories (clamped to 0).'}
+							onclick={() => onRunAutoAssign('rollover_rta_remaining')}
+							disabled={isAssigningInProgress}
+							class="flex w-full cursor-pointer items-center justify-between rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] px-3 py-2 text-left text-[11px] font-bold text-[var(--ynab-color-text-secondary)] transition duration-150 hover:border-[color-mix(in_srgb,var(--ynab-color-accent)_45%,var(--ynab-border-default))] hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+						>
+							<span>Rollover RTA</span>
+							<span
+								class="font-mono tabular-nums"
+								style="color: {rolloverVal > 0
+									? 'var(--ynab-color-positive)'
+									: 'var(--ynab-color-negative)'};">{formatCurrencyWithSymbol(rolloverVal)}</span
+							>
+						</button>
+					{/if}
 				</div>
 			{/if}
 

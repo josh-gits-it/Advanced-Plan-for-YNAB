@@ -5,6 +5,7 @@ import {
 	calculateAutoAssignEngine,
 	ceilToCentFromDivision,
 	computeCellTargetStatusEngine,
+	computeRemainingRtaUpdates,
 	computeUnifiedTargetStatus,
 	countWeekdayOccurrencesInMonth,
 	getAvailablePillClass,
@@ -49,6 +50,76 @@ function makeBudgetMap(items: MonthlyBudget[]): Map<string, MonthlyBudget> {
 	}
 	return map;
 }
+
+describe('computeRemainingRtaUpdates', () => {
+	it('assigns positive RTA to a single category and splits evenly with remainder cents across multiple', () => {
+		const single = computeRemainingRtaUpdates(
+			[{ categoryId: 'c1', categoryName: 'Savings', currentAssigned: 25 }],
+			120.5
+		);
+		expect(single.totalDelta).toBe(120.5);
+		expect(single.updates).toEqual([
+			{ categoryId: 'c1', categoryName: 'Savings', newBudgeted: 145.5 }
+		]);
+
+		const split = computeRemainingRtaUpdates(
+			[
+				{ categoryId: 'c1', categoryName: 'A', currentAssigned: 0 },
+				{ categoryId: 'c2', categoryName: 'B', currentAssigned: 10 },
+				{ categoryId: 'c3', categoryName: 'C', currentAssigned: 5 }
+			],
+			10
+		);
+		expect(split.totalDelta).toBe(10);
+		expect(split.updates).toEqual([
+			{ categoryId: 'c1', categoryName: 'A', newBudgeted: 3.34 },
+			{ categoryId: 'c2', categoryName: 'B', newBudgeted: 13.33 },
+			{ categoryId: 'c3', categoryName: 'C', newBudgeted: 8.33 }
+		]);
+	});
+
+	it('deducts negative RTA clamping each category at 0 and returns exact clamped totalDelta', () => {
+		const clampedSingle = computeRemainingRtaUpdates(
+			[{ categoryId: 'c1', categoryName: 'Dining', currentAssigned: 50 }],
+			-80
+		);
+		expect(clampedSingle.totalDelta).toBe(-50);
+		expect(clampedSingle.updates).toEqual([
+			{ categoryId: 'c1', categoryName: 'Dining', newBudgeted: 0 }
+		]);
+
+		const alreadyZero = computeRemainingRtaUpdates(
+			[{ categoryId: 'c1', categoryName: 'Dining', currentAssigned: 0 }],
+			-80
+		);
+		expect(alreadyZero.totalDelta).toBe(0);
+		expect(alreadyZero.updates).toEqual([]);
+
+		const multiDeduct = computeRemainingRtaUpdates(
+			[
+				{ categoryId: 'c1', categoryName: 'A', currentAssigned: 0 },
+				{ categoryId: 'c2', categoryName: 'B', currentAssigned: 30 },
+				{ categoryId: 'c3', categoryName: 'C', currentAssigned: 100 }
+			],
+			-75
+		);
+		expect(multiDeduct.totalDelta).toBe(-75);
+		expect(multiDeduct.updates).toEqual([
+			{ categoryId: 'c2', categoryName: 'B', newBudgeted: 0 },
+			{ categoryId: 'c3', categoryName: 'C', newBudgeted: 55 }
+		]);
+	});
+
+	it('returns empty updates for zero or near-zero RTA or empty category list', () => {
+		expect(computeRemainingRtaUpdates([], 100)).toEqual({ updates: [], totalDelta: 0 });
+		expect(
+			computeRemainingRtaUpdates(
+				[{ categoryId: 'c1', categoryName: 'A', currentAssigned: 50 }],
+				0.002
+			)
+		).toEqual({ updates: [], totalDelta: 0 });
+	});
+});
 
 describe('roundToCent', () => {
 	it('rounds positive and negative half-cents symmetrically away from zero', () => {

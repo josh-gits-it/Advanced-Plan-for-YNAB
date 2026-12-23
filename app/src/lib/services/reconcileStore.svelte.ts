@@ -156,6 +156,41 @@ class ReconcileStore {
 	);
 	eligibleCount = $derived<number>(this.eligibleAccounts.length);
 
+	excludedDefaultIdSet = $derived.by(() => {
+		if (!this.budgetId) return new Set<string>();
+		return new Set(settingsService.getExcludedReconcileAccountIds(this.budgetId));
+	});
+
+	defaultSelectedAccountIds = $derived.by(() =>
+		this.eligibleAccounts
+			.filter((acc) => !this.excludedDefaultIdSet.has(acc.accountId))
+			.map((acc) => acc.accountId)
+	);
+
+	hasExcludedDefaultsInEligible = $derived.by(() =>
+		this.eligibleAccounts.some((acc) => this.excludedDefaultIdSet.has(acc.accountId))
+	);
+
+	configurableAccounts = $derived.by(() =>
+		this.accountList.filter(
+			(acc) =>
+				!acc.closed && !acc.isLoan && (acc.onBudget || settingsService.reconcileIncludeTracking)
+		)
+	);
+
+	isAccountExcludedByDefault(accountId: string): boolean {
+		return this.excludedDefaultIdSet.has(accountId);
+	}
+
+	async setAccountExcludedByDefault(accountId: string, excluded: boolean): Promise<void> {
+		if (!this.budgetId) return;
+		await settingsService.setAccountExcludedFromReconcileDefault(
+			this.budgetId,
+			accountId,
+			excluded
+		);
+	}
+
 	currentAccountId = $derived<string | null>(
 		this.currentIndex >= 0 && this.currentIndex < this.queue.length
 			? this.queue[this.currentIndex]
@@ -169,6 +204,9 @@ class ReconcileStore {
 	private unsubscribeBridge: (() => void) | null = null;
 	private onDeactivateAdvancedPlan: (() => void) | null = null;
 	private pendingOpenChecklist = false;
+	private lastSummaryRequestAt = 0;
+	private emptySummaryRetryCount = 0;
+	private emptySummaryRetryRoute = '';
 	private stepGeneration = 0;
 	private baseline: StepBaseline | null = null;
 	private navTimer: ReturnType<typeof setInterval> | null = null;
@@ -200,10 +238,33 @@ class ReconcileStore {
 
 	requestSummary() {
 		if (typeof window === 'undefined' || !window.location?.origin) return;
+		this.lastSummaryRequestAt = Date.now();
 		window.postMessage(
 			{ namespace: NAMESPACE, type: 'GET_RECONCILE_SUMMARY' },
 			window.location.origin
 		);
+	}
+
+	shouldRetryEmptySummary(routeKey = ''): boolean {
+		if (this.accountList.length > 0) return false;
+		if (routeKey !== this.emptySummaryRetryRoute) return true;
+		return this.emptySummaryRetryCount < 10 && Date.now() - this.lastSummaryRequestAt >= 1500;
+	}
+
+	/**
+	 * Retries summary hydration after fresh login or budget switch when page_script
+	 * responded before Ember's budgetViewModel finished loading.
+	 */
+	requestSummaryIfEmpty(routeKey = '') {
+		if (this.accountList.length > 0) return;
+		if (routeKey !== this.emptySummaryRetryRoute) {
+			this.emptySummaryRetryRoute = routeKey;
+			this.emptySummaryRetryCount = 0;
+		}
+		if (this.emptySummaryRetryCount >= 10) return;
+		if (Date.now() - this.lastSummaryRequestAt < 1500) return;
+		this.emptySummaryRetryCount++;
+		this.requestSummary();
 	}
 
 	private handleBridgeMessage(detail: BridgeMessageDetail) {
@@ -219,6 +280,8 @@ class ReconcileStore {
 			this.accountList = [];
 			this.accountsById = {};
 			this.pendingOpenChecklist = false;
+			this.emptySummaryRetryCount = 0;
+			this.lastSummaryRequestAt = 0;
 			return;
 		}
 		if (type === 'ACCOUNT_RECONCILE_SUMMARY') {
@@ -238,6 +301,9 @@ class ReconcileStore {
 			this.budgetId = incomingBudgetId;
 			this.accountList = nextList;
 			this.accountsById = nextMap;
+			if (nextList.length > 0) {
+				this.emptySummaryRetryCount = 0;
+			}
 
 			if (this.walkthroughStatus === 'awaiting_reconcile' || this.walkthroughStatus === 'paused') {
 				this.checkCurrentStepCompletion(this.stepGeneration);
@@ -350,11 +416,13 @@ class ReconcileStore {
 	}
 
 	skipCurrent() {
+		this.dismissNativeReconcileModal();
 		this.enterStep(this.currentIndex + 1);
 	}
 
 	goPrevious() {
 		if (this.currentIndex <= 0) return;
+		this.dismissNativeReconcileModal();
 		this.enterStep(this.currentIndex - 1);
 	}
 

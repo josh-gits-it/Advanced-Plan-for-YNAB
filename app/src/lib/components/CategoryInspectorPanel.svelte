@@ -138,6 +138,8 @@
 		onRunAutoAssign: (
 			option:
 				| 'underfunded'
+				| 'rta_remaining'
+				| 'rollover_rta_remaining'
 				| 'assigned_last'
 				| 'spent_last'
 				| 'avg_assigned'
@@ -201,6 +203,15 @@
 		onRunAutoAssign,
 		onSaveCategoryNote
 	}: Props = $props();
+
+	const showRtaRemaining = $derived(
+		(settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rta-only') &&
+			Math.abs(autoAssignOptionTotals.rta_remaining || 0) > 0.005
+	);
+	const showRolloverRemaining = $derived(
+		(settingsService.rtaDisplay === 'both' || settingsService.rtaDisplay === 'rollover-only') &&
+			Math.abs(autoAssignOptionTotals.rollover_rta_remaining || 0) > 0.005
+	);
 
 	const targetFrequencies: Array<'weekly' | 'monthly' | 'yearly' | 'custom'> = [
 		'weekly',
@@ -1554,6 +1565,59 @@
 										>
 									</div>
 								</button>
+							</div>
+						{/if}
+
+						{#if showRtaRemaining || showRolloverRemaining}
+							<div class="option-groups mb-3.5">
+								<div>
+									{#if showRtaRemaining}
+										{@const rtaVal = autoAssignOptionTotals.rta_remaining || 0}
+										<button
+											class="budget-inspector-button rta-remaining"
+											title={rtaVal > 0
+												? 'Assign remaining Ready to Assign to this category.'
+												: 'Deduct negative Ready to Assign from this category (clamped to 0).'}
+											type="button"
+											onclick={() => onRunAutoAssign('rta_remaining')}
+											disabled={isAssigningInProgress}
+										>
+											<div>Ready to Assign</div>
+											<div>
+												<strong class="user-data" title={formatCurrencyWithSymbol(rtaVal)}
+													><span
+														class="user-data currency tabular-nums {rtaVal > 0
+															? 'positive'
+															: 'negative'}">{formatCurrencyWithSymbol(rtaVal)}</span
+													></strong
+												>
+											</div>
+										</button>
+									{/if}
+									{#if showRolloverRemaining}
+										{@const rolloverVal = autoAssignOptionTotals.rollover_rta_remaining || 0}
+										<button
+											class="budget-inspector-button rollover-rta-remaining"
+											title={rolloverVal > 0
+												? 'Assign remaining Rollover RTA to this category.'
+												: 'Deduct negative Rollover RTA from this category (clamped to 0).'}
+											type="button"
+											onclick={() => onRunAutoAssign('rollover_rta_remaining')}
+											disabled={isAssigningInProgress}
+										>
+											<div>Rollover RTA</div>
+											<div>
+												<strong class="user-data" title={formatCurrencyWithSymbol(rolloverVal)}
+													><span
+														class="user-data currency tabular-nums {rolloverVal > 0
+															? 'positive'
+															: 'negative'}">{formatCurrencyWithSymbol(rolloverVal)}</span
+													></strong
+												>
+											</div>
+										</button>
+									{/if}
+								</div>
 							</div>
 						{/if}
 
