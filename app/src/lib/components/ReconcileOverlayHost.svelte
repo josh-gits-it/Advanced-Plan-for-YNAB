@@ -745,36 +745,38 @@
 			class="ap-rec-hud is-attached"
 			class:is-paused={reconcileStore.walkthroughStatus === 'paused'}
 			style={hudStyle}
-			role="status"
-			aria-live="polite"
+			role="region"
+			aria-label="Bulk reconcile progress"
 		>
 			<div class="ap-rec-hud-body">
 				<div class="ap-rec-hud-left">
-					<span class="ap-rec-hud-step">
-						{reconcileStore.currentIndex + 1} of {reconcileStore.queue.length}
-					</span>
-					{#if reconcileStore.currentAccount}
-						<span
-							class="ap-rec-dot"
-							data-status={reconcileStore.currentAccount.bankBalanceMatchesCleared
-								? 'matched'
-								: 'attention'}
-							aria-hidden="true"
-						></span>
-						<span class="ap-rec-hud-name" title={reconcileStore.currentAccount.name}>
-							{reconcileStore.currentAccount.name}
+					<div class="ap-rec-hud-status" role="status" aria-live="polite">
+						<span class="ap-rec-hud-step">
+							{reconcileStore.currentIndex + 1} of {reconcileStore.queue.length}
 						</span>
-						{#if reconcileStore.walkthroughStatus === 'navigating'}
-							<span class="ap-rec-hud-pill">Opening…</span>
-						{:else if reconcileStore.walkthroughStatus === 'paused'}
+						{#if reconcileStore.currentAccount}
 							<span
-								class="ap-rec-hud-pill ap-rec-hud-pill-paused"
-								title={reconcileStore.pauseReason || 'Paused'}
-							>
-								Paused
+								class="ap-rec-dot"
+								data-status={reconcileStore.currentAccount.bankBalanceMatchesCleared
+									? 'matched'
+									: 'attention'}
+								aria-hidden="true"
+							></span>
+							<span class="ap-rec-hud-name" title={reconcileStore.currentAccount.name}>
+								{reconcileStore.currentAccount.name}
 							</span>
+							{#if reconcileStore.walkthroughStatus === 'navigating'}
+								<span class="ap-rec-hud-pill">Opening…</span>
+							{:else if reconcileStore.walkthroughStatus === 'paused'}
+								<span
+									class="ap-rec-hud-pill ap-rec-hud-pill-paused"
+									title={reconcileStore.pauseReason || 'Paused'}
+								>
+									Paused
+								</span>
+							{/if}
 						{/if}
-					{/if}
+					</div>
 					<button
 						type="button"
 						class="ap-rec-hud-close ap-rec-hud-close-end"
@@ -910,17 +912,19 @@
 				data-ap-reconcile-hud="true"
 				class="ap-rec-hud is-attached ap-rec-hud-complete"
 				style="pointer-events: auto; z-index: 10005;"
-				role="status"
-				aria-live="polite"
+				role="region"
+				aria-label="Bulk reconcile summary"
 			>
 				<div class="ap-rec-hud-body">
 					<div class="ap-rec-hud-left">
-						<span class="ap-rec-complete-icon">
-							<CheckCircle2 size={15} />
-						</span>
-						<span class="ap-rec-hud-name">
-							0 of {reconcileStore.completionSummary.total} reconciled
-						</span>
+						<div class="ap-rec-hud-status" role="status" aria-live="polite">
+							<span class="ap-rec-complete-icon">
+								<CheckCircle2 size={15} />
+							</span>
+							<span class="ap-rec-hud-name">
+								0 of {reconcileStore.completionSummary.total} reconciled
+							</span>
+						</div>
 						<button
 							type="button"
 							class="ap-rec-hud-close ap-rec-hud-close-end"
@@ -1346,8 +1350,10 @@
 				transparent
 			);
 		box-shadow:
-			0 10px 28px color-mix(in srgb, var(--ynab-color-background) 45%, transparent),
-			0 2px 8px color-mix(in srgb, var(--ynab-color-background) 25%, transparent);
+			0 10px 28px
+				color-mix(in srgb, var(--backgroundPrimary, var(--ynab-color-background)) 45%, transparent),
+			0 2px 8px
+				color-mix(in srgb, var(--backgroundPrimary, var(--ynab-color-background)) 25%, transparent);
 		font-family: Figtree, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif;
 		overflow: hidden;
 		box-sizing: border-box;
@@ -1536,6 +1542,14 @@
 		gap: 7px;
 		min-width: 0;
 		flex: 1;
+	}
+
+	.ap-rec-hud-status {
+		display: flex;
+		align-items: center;
+		gap: inherit;
+		min-width: 0;
+		flex: 1 1 auto;
 	}
 
 	.ap-rec-hud-step {

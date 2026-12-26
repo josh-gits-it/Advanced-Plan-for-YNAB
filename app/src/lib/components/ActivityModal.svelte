@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import {
 		formatCurrencyWithSymbol,
 		formatMonthHeader,
@@ -47,26 +47,6 @@
 		onClose,
 		onTransactionClick
 	}: Props = $props();
-
-	let dialogRef = $state<HTMLDivElement | null>(null);
-
-	onMount(() => {
-		const previousFocus =
-			document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		void tick().then(() => {
-			dialogRef?.focus();
-		});
-		return () => {
-			const activeEl = document.activeElement;
-			if (
-				previousFocus &&
-				previousFocus.isConnected &&
-				(!activeEl || activeEl === document.body || dialogRef?.contains(activeEl))
-			) {
-				previousFocus.focus();
-			}
-		};
-	});
 </script>
 
 <!-- Fullscreen overlay to capture click-outside events -->
@@ -77,7 +57,7 @@
 >
 	<!-- YNAB Native-style Activity Modal Dialog Box -->
 	<div
-		bind:this={dialogRef}
+		use:dialogFocusTrap={{ trapTab: true, restoreFocus: true, autoFocus: true }}
 		class="modal"
 		role="dialog"
 		aria-modal="true"

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import { formatCurrencyWithSymbol, cleanPayeeName, formatDateDisplay } from '$lib/utils';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { handleModalTableWheel } from '$lib/components/modalWheel';
@@ -57,31 +57,6 @@
 		onLoadInflowTransactions,
 		onTransactionClick
 	}: Props = $props();
-
-	let dialogRef = $state<HTMLDivElement | null>(null);
-
-	$effect(() => {
-		if (!isOpen) return;
-		const previousFocus =
-			document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		let cancelled = false;
-		void tick().then(() => {
-			if (!cancelled) {
-				dialogRef?.focus();
-			}
-		});
-		return () => {
-			cancelled = true;
-			const activeEl = document.activeElement;
-			if (
-				previousFocus &&
-				previousFocus.isConnected &&
-				(!activeEl || activeEl === document.body || dialogRef?.contains(activeEl))
-			) {
-				previousFocus.focus();
-			}
-		};
-	});
 </script>
 
 <div class="relative flex w-full flex-col items-center px-2" data-rta-container>
@@ -184,9 +159,10 @@
 
 		{#if isOpen}
 			<div
-				bind:this={dialogRef}
+				use:dialogFocusTrap={{ trapTab: false, restoreFocus: true, autoFocus: true }}
 				id="rta-popup-{mDate}"
 				role="dialog"
+				aria-modal="false"
 				aria-label="Ready to Assign breakdown"
 				tabindex="-1"
 				onkeydown={(e) => {

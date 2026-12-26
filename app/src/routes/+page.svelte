@@ -59,6 +59,7 @@
 		computeGroupBudgetedRemainingRta,
 		type TargetStatusLike
 	} from '$lib/services/targetAndAutoAssignEngine';
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { fade } from 'svelte/transition';
@@ -5622,11 +5623,17 @@
 													{#if activeAssignModalMonth === mDate}
 														<div
 															id="assign-modal-{mDate}"
+															use:dialogFocusTrap={{
+																trapTab: false,
+																restoreFocus: true,
+																autoFocus: true
+															}}
 															transition:fade={{ duration: 100 }}
 															class="modal ynab-assign-modal centered-popover absolute top-full z-30 mt-3.5 w-80 text-left font-sans select-none"
 															role="dialog"
-															aria-modal="true"
+															aria-modal="false"
 															aria-label="Auto-Assign for {formatMonthHeader(mDate)}"
+															tabindex="-1"
 															style="display: block !important; position: absolute !important;"
 															onwheel={(e) => {
 																e.stopPropagation();
@@ -5910,11 +5917,17 @@
 													{#if activeNoteModalMonth === mDate}
 														<div
 															id="month-note-popup-{mDate}"
+															use:dialogFocusTrap={{
+																trapTab: false,
+																restoreFocus: true,
+																autoFocus: true
+															}}
 															transition:fade={{ duration: 100 }}
 															class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none"
 															role="dialog"
-															aria-modal="true"
+															aria-modal="false"
 															aria-label="Month note for {formatMonthHeader(mDate)}"
+															tabindex="-1"
 															style="display: block !important; position: absolute !important;"
 															onwheel={handleNotePopupWheel}
 														>
