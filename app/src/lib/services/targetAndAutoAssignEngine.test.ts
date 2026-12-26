@@ -5,6 +5,7 @@ import {
 	calculateAutoAssignEngine,
 	ceilToCentFromDivision,
 	computeCellTargetStatusEngine,
+	computeGroupBudgetedRemainingRta,
 	computeRemainingRtaUpdates,
 	computeUnifiedTargetStatus,
 	countWeekdayOccurrencesInMonth,
@@ -1270,5 +1271,48 @@ describe('rollover breakdown & group-target auto-assign suppression', () => {
 				noteMap
 			)
 		).toBe(0);
+	});
+});
+
+describe('computeGroupBudgetedRemainingRta', () => {
+	it('adds positive remaining RTA to positive, zero, or negative assigned totals', () => {
+		expect(computeGroupBudgetedRemainingRta(100, 50)).toEqual({
+			newTotalBudget: 150,
+			delta: 50
+		});
+		expect(computeGroupBudgetedRemainingRta(0, 75.25)).toEqual({
+			newTotalBudget: 75.25,
+			delta: 75.25
+		});
+		expect(computeGroupBudgetedRemainingRta(-50, 30)).toEqual({
+			newTotalBudget: -20,
+			delta: 30
+		});
+	});
+
+	it('deducts negative remaining RTA down to 0 when currentlyAssigned is positive', () => {
+		expect(computeGroupBudgetedRemainingRta(100, -40)).toEqual({
+			newTotalBudget: 60,
+			delta: -40
+		});
+		expect(computeGroupBudgetedRemainingRta(25, -40)).toEqual({
+			newTotalBudget: 0,
+			delta: -25
+		});
+	});
+
+	it('returns 0 delta and never adds money when RTA is negative and currentlyAssigned <= 0', () => {
+		expect(computeGroupBudgetedRemainingRta(0, -40)).toEqual({
+			newTotalBudget: 0,
+			delta: 0
+		});
+		expect(computeGroupBudgetedRemainingRta(-50, -20)).toEqual({
+			newTotalBudget: -50,
+			delta: 0
+		});
+		expect(computeGroupBudgetedRemainingRta(100, 0.001)).toEqual({
+			newTotalBudget: 100,
+			delta: 0
+		});
 	});
 });

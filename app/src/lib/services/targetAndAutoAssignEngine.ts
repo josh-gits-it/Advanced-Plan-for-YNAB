@@ -1354,3 +1354,29 @@ export function computeRemainingRtaUpdates(
 
 	return { updates, totalDelta };
 }
+
+/**
+ * Computes the new total budget and delta for a group-budgeted group when applying
+ * remaining RTA (or Rollover RTA). Negative RTA deducts down to 0, but never adds
+ * money when `currentlyAssigned <= 0`.
+ */
+export function computeGroupBudgetedRemainingRta(
+	currentlyAssigned: number,
+	rtaAmount: number
+): { newTotalBudget: number; delta: number } {
+	const assigned = roundToCent(safeNum(currentlyAssigned));
+	const rta = roundToCent(safeNum(rtaAmount));
+	if (Math.abs(rta) < 0.005) {
+		return { newTotalBudget: assigned, delta: 0 };
+	}
+	if (rta > 0) {
+		const newTotalBudget = roundToCent(assigned + rta);
+		return { newTotalBudget, delta: rta };
+	}
+	if (assigned <= 0) {
+		return { newTotalBudget: assigned, delta: 0 };
+	}
+	const newTotalBudget = Math.max(0, roundToCent(assigned + rta));
+	const delta = roundToCent(newTotalBudget - assigned);
+	return { newTotalBudget, delta };
+}

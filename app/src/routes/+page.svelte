@@ -56,6 +56,7 @@
 		computeInspectorTargetStatusEngine,
 		calculateAutoAssignEngine,
 		computeRemainingRtaUpdates,
+		computeGroupBudgetedRemainingRta,
 		type TargetStatusLike
 	} from '$lib/services/targetAndAutoAssignEngine';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
@@ -4531,22 +4532,14 @@
 			reduce_overfunding = groupTotals.reduce_overfunding;
 
 			if (isGroupBudgeted(selectedGroupId, month)) {
-				const rtaVal = roundToCent(breakdown?.total ?? 0);
-				const rolloverVal = roundToCent(breakdown?.rolloverRta ?? 0);
-				rta_remaining =
-					rtaVal >= 0
-						? rtaVal
-						: roundToCent(
-								Math.max(0, roundToCent(groupTotals.currentlyAssigned + rtaVal)) -
-									groupTotals.currentlyAssigned
-							);
-				rollover_rta_remaining =
-					rolloverVal >= 0
-						? rolloverVal
-						: roundToCent(
-								Math.max(0, roundToCent(groupTotals.currentlyAssigned + rolloverVal)) -
-									groupTotals.currentlyAssigned
-							);
+				rta_remaining = computeGroupBudgetedRemainingRta(
+					groupTotals.currentlyAssigned,
+					breakdown?.total ?? 0
+				).delta;
+				rollover_rta_remaining = computeGroupBudgetedRemainingRta(
+					groupTotals.currentlyAssigned,
+					breakdown?.rolloverRta ?? 0
+				).delta;
 			}
 		}
 
@@ -4884,8 +4877,11 @@
 							return sum + (b ? b.budgeted : 0);
 						}, 0)
 					);
-					const newTotalBudget = Math.max(0, roundToCent(currentlyAssigned + rtaAmount));
-					if (Math.abs(newTotalBudget - currentlyAssigned) < 0.005) return;
+					const { newTotalBudget, delta } = computeGroupBudgetedRemainingRta(
+						currentlyAssigned,
+						rtaAmount
+					);
+					if (Math.abs(delta) < 0.005) return;
 					const groupName = groups.find((g) => g.group_id === groupId)?.name || 'Group';
 					await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, groupName);
 					return;
