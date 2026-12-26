@@ -679,4 +679,35 @@ describe('per-account default batch reconcile selection', () => {
 			})
 		).toBeNull();
 	});
+
+	it('short-circuits setAccountExcludedByDefault when state is unchanged to avoid redundant storage writes', async () => {
+		const { reconcileStore } = await import('./reconcileStore.svelte');
+		const { settingsService } = await import('./settingsService.svelte');
+
+		const prevExcluded = settingsService.reconcileExcludedAccountIds;
+		const prevBudgetId = reconcileStore.budgetId;
+		const saveSpy = vi.spyOn(settingsService, 'setAccountExcludedFromReconcileDefault');
+
+		try {
+			await settingsService.saveSetting('reconcileExcludedAccountIds', {});
+			reconcileStore.budgetId = 'budget-noop';
+			saveSpy.mockClear();
+
+			// Already included (excluded = false) -> no-op
+			await reconcileStore.setAccountExcludedByDefault('acc-1', false);
+			expect(saveSpy).not.toHaveBeenCalled();
+
+			// Transition false -> true persists once
+			await reconcileStore.setAccountExcludedByDefault('acc-1', true);
+			expect(saveSpy).toHaveBeenCalledTimes(1);
+
+			// Duplicate true -> no-op
+			await reconcileStore.setAccountExcludedByDefault('acc-1', true);
+			expect(saveSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			saveSpy.mockRestore();
+			await settingsService.saveSetting('reconcileExcludedAccountIds', prevExcluded);
+			reconcileStore.budgetId = prevBudgetId;
+		}
+	});
 });

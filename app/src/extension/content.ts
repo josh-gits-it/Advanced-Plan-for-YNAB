@@ -31,6 +31,8 @@ const startedWithExtensionRuntime = typeof chrome !== 'undefined' && Boolean(chr
 let notifiedContextInvalidated = false;
 let navPollInterval: ReturnType<typeof setInterval> | null = null;
 let navListenersAttached = false;
+let stopReconcileDomSync: (() => void) | null = null;
+let bootObserver: MutationObserver | null = null;
 
 const handleVisibilityChange = () => {
 	if (!document.hidden) {
@@ -53,6 +55,16 @@ function cleanupExtensionLifecycle() {
 		bridgeListenerAttached = false;
 		window.removeEventListener('message', handleBridgeWindowMessage);
 	}
+	if (bootObserver) {
+		bootObserver.disconnect();
+		bootObserver = null;
+	}
+	if (stopReconcileDomSync) {
+		stopReconcileDomSync();
+		stopReconcileDomSync = null;
+	}
+	reconcileStore.destroy();
+	telemetryService.destroy();
 }
 
 function checkExtensionContextInvalidated(): boolean {
@@ -245,7 +257,9 @@ function injectContentContainer() {
 				}
 			}
 		});
-		startReconcileDomSync();
+		if (!stopReconcileDomSync) {
+			stopReconcileDomSync = startReconcileDomSync();
+		}
 	}
 }
 
@@ -771,12 +785,16 @@ function runInit() {
 	telemetryService.installExtensionErrorListeners();
 	attachBridgeListeners();
 	if (!initExtension()) {
-		const observer = new MutationObserver((_mutations, obs) => {
+		bootObserver?.disconnect();
+		bootObserver = new MutationObserver((_mutations, obs) => {
 			if (initExtension()) {
 				obs.disconnect();
+				if (bootObserver === obs) {
+					bootObserver = null;
+				}
 			}
 		});
-		observer.observe(document.documentElement, { childList: true, subtree: true });
+		bootObserver.observe(document.documentElement, { childList: true, subtree: true });
 	}
 }
 

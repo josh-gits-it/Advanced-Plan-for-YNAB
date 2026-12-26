@@ -272,4 +272,42 @@ describe('telemetryService & logger', () => {
 		});
 		expect(contentUrgent).not.toBeNull();
 	});
+
+	it('destroy() disconnects PerformanceObserver and detaches window error listeners cleanly', () => {
+		const origPO = (globalThis as { PerformanceObserver?: unknown }).PerformanceObserver;
+		const origWindow = (globalThis as { window?: unknown }).window;
+		const disconnectSpy = vi.fn();
+		const addEventListenerSpy = vi.fn();
+		const removeEventListenerSpy = vi.fn();
+
+		class FakePerformanceObserver {
+			static supportedEntryTypes = ['longtask'];
+			observe = vi.fn();
+			disconnect = disconnectSpy;
+		}
+
+		(globalThis as { PerformanceObserver?: unknown }).PerformanceObserver = FakePerformanceObserver;
+		(globalThis as { window?: unknown }).window = {
+			addEventListener: addEventListenerSpy,
+			removeEventListener: removeEventListenerSpy
+		};
+
+		try {
+			telemetryService.startLongTaskObserver();
+			telemetryService.installExtensionErrorListeners();
+			expect(addEventListenerSpy).toHaveBeenCalledTimes(2);
+
+			telemetryService.destroy();
+			expect(disconnectSpy).toHaveBeenCalledTimes(1);
+			expect(removeEventListenerSpy).toHaveBeenCalledTimes(2);
+
+			// Calling destroy again is idempotent
+			telemetryService.destroy();
+			expect(disconnectSpy).toHaveBeenCalledTimes(1);
+			expect(removeEventListenerSpy).toHaveBeenCalledTimes(2);
+		} finally {
+			(globalThis as { PerformanceObserver?: unknown }).PerformanceObserver = origPO;
+			(globalThis as { window?: unknown }).window = origWindow;
+		}
+	});
 });
