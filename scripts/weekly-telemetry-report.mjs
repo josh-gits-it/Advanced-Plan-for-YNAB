@@ -466,7 +466,7 @@ function main() {
 					const sortedTargetVals = [...targetVals].sort((a, b) => a - b);
 					const targetP95 = percentile(sortedTargetVals, 95);
 					status = targetP95 > spec.limit ? 'REGRESSION' : 'OK';
-					if (spec.filter) {
+					if (spec.deltaOnly) {
 						effectiveStat = sortedTargetVals;
 					}
 				}

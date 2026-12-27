@@ -56,8 +56,10 @@
 		computeInspectorTargetStatusEngine,
 		calculateAutoAssignEngine,
 		computeRemainingRtaUpdates,
+		computeGroupBudgetedRemainingRta,
 		type TargetStatusLike
 	} from '$lib/services/targetAndAutoAssignEngine';
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { fade } from 'svelte/transition';
@@ -4531,22 +4533,14 @@
 			reduce_overfunding = groupTotals.reduce_overfunding;
 
 			if (isGroupBudgeted(selectedGroupId, month)) {
-				const rtaVal = roundToCent(breakdown?.total ?? 0);
-				const rolloverVal = roundToCent(breakdown?.rolloverRta ?? 0);
-				rta_remaining =
-					rtaVal >= 0
-						? rtaVal
-						: roundToCent(
-								Math.max(0, roundToCent(groupTotals.currentlyAssigned + rtaVal)) -
-									groupTotals.currentlyAssigned
-							);
-				rollover_rta_remaining =
-					rolloverVal >= 0
-						? rolloverVal
-						: roundToCent(
-								Math.max(0, roundToCent(groupTotals.currentlyAssigned + rolloverVal)) -
-									groupTotals.currentlyAssigned
-							);
+				rta_remaining = computeGroupBudgetedRemainingRta(
+					groupTotals.currentlyAssigned,
+					breakdown?.total ?? 0
+				).delta;
+				rollover_rta_remaining = computeGroupBudgetedRemainingRta(
+					groupTotals.currentlyAssigned,
+					breakdown?.rolloverRta ?? 0
+				).delta;
 			}
 		}
 
@@ -4884,8 +4878,11 @@
 							return sum + (b ? b.budgeted : 0);
 						}, 0)
 					);
-					const newTotalBudget = Math.max(0, roundToCent(currentlyAssigned + rtaAmount));
-					if (Math.abs(newTotalBudget - currentlyAssigned) < 0.005) return;
+					const { newTotalBudget, delta } = computeGroupBudgetedRemainingRta(
+						currentlyAssigned,
+						rtaAmount
+					);
+					if (Math.abs(delta) < 0.005) return;
 					const groupName = groups.find((g) => g.group_id === groupId)?.name || 'Group';
 					await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, groupName);
 					return;
@@ -5626,11 +5623,17 @@
 													{#if activeAssignModalMonth === mDate}
 														<div
 															id="assign-modal-{mDate}"
+															use:dialogFocusTrap={{
+																trapTab: false,
+																restoreFocus: true,
+																autoFocus: true
+															}}
 															transition:fade={{ duration: 100 }}
 															class="modal ynab-assign-modal centered-popover absolute top-full z-30 mt-3.5 w-80 text-left font-sans select-none"
 															role="dialog"
-															aria-modal="true"
+															aria-modal="false"
 															aria-label="Auto-Assign for {formatMonthHeader(mDate)}"
+															tabindex="-1"
 															style="display: block !important; position: absolute !important;"
 															onwheel={(e) => {
 																e.stopPropagation();
@@ -5914,11 +5917,17 @@
 													{#if activeNoteModalMonth === mDate}
 														<div
 															id="month-note-popup-{mDate}"
+															use:dialogFocusTrap={{
+																trapTab: false,
+																restoreFocus: true,
+																autoFocus: true
+															}}
 															transition:fade={{ duration: 100 }}
 															class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none"
 															role="dialog"
-															aria-modal="true"
+															aria-modal="false"
 															aria-label="Month note for {formatMonthHeader(mDate)}"
+															tabindex="-1"
 															style="display: block !important; position: absolute !important;"
 															onwheel={handleNotePopupWheel}
 														>

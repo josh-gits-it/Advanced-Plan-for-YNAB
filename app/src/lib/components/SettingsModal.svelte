@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount } from 'svelte';
+	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
 	import { settingsService } from '$lib/services/settingsService.svelte';
 	import { budgetRepository } from '$lib/services/budgetRepository.svelte';
 	import { reconcileStore } from '$lib/services/reconcileStore.svelte';
@@ -24,27 +25,11 @@
 	let telemetryStatus = $state<TelemetryStatus | null>(null);
 	let busyAction = $state<'flush' | 'export' | 'clear' | null>(null);
 	let actionNote = $state<string>('');
-	let dialogRef = $state<HTMLDivElement | null>(null);
 
 	onMount(() => {
 		if (reconcileStore.accountList.length === 0) {
 			reconcileStore.requestSummary();
 		}
-		const previousFocus =
-			document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		void tick().then(() => {
-			dialogRef?.focus();
-		});
-		return () => {
-			const activeEl = document.activeElement;
-			if (
-				previousFocus &&
-				previousFocus.isConnected &&
-				(!activeEl || activeEl === document.body || dialogRef?.contains(activeEl))
-			) {
-				previousFocus.focus();
-			}
-		};
 	});
 
 	async function refreshTelemetryStatus() {
@@ -145,7 +130,7 @@
 
 <div class="settings-modal-overlay" role="presentation" onclick={onClose}>
 	<div
-		bind:this={dialogRef}
+		use:dialogFocusTrap={{ trapTab: true, restoreFocus: true, autoFocus: true }}
 		class="settings-modal-card flex max-h-[85vh] w-full max-w-[420px] flex-col gap-5 overflow-y-auto rounded-2xl p-6"
 		role="dialog"
 		aria-modal="true"
@@ -426,19 +411,24 @@
 						>
 							{#each reconcileStore.configurableAccounts as acc (acc.accountId)}
 								{@const included = !reconcileStore.isAccountExcludedByDefault(acc.accountId)}
+								{@const canPersistDefault = Boolean(reconcileStore.budgetId)}
 								<label
-									class="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-xs transition hover:bg-[var(--ynab-color-background)]"
+									class="flex items-center justify-between gap-2 rounded px-1.5 py-1 text-xs transition hover:bg-[var(--ynab-color-background)]"
+									class:cursor-pointer={canPersistDefault}
+									class:cursor-not-allowed={!canPersistDefault}
+									class:opacity-60={!canPersistDefault}
 								>
 									<span class="flex min-w-0 items-center gap-2">
 										<input
 											type="checkbox"
 											checked={included}
+											disabled={!canPersistDefault}
 											onchange={(e) =>
 												reconcileStore.setAccountExcludedByDefault(
 													acc.accountId,
 													!e.currentTarget.checked
 												)}
-											class="cursor-pointer accent-[var(--ynab-color-accent)]"
+											class="cursor-pointer accent-[var(--ynab-color-accent)] disabled:cursor-not-allowed"
 										/>
 										<span
 											class="truncate font-medium"

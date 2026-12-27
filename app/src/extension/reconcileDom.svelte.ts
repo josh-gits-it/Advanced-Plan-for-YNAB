@@ -793,8 +793,17 @@ function syncEditAccountModal(): void {
 	actionsEl.parentElement.insertBefore(section, actionsEl);
 	log.debug('edit_account_modal.injected', { accountId });
 
+	let lastPersistedExcluded: boolean | null = null;
+	let lastPersistedAt = 0;
 	const persistChoice = () => {
-		void reconcileStore.setAccountExcludedByDefault(accountId, !checkbox.checked);
+		const excluded = !checkbox.checked;
+		const now = Date.now();
+		if (lastPersistedExcluded === excluded && now - lastPersistedAt < 250) {
+			return;
+		}
+		lastPersistedExcluded = excluded;
+		lastPersistedAt = now;
+		void reconcileStore.setAccountExcludedByDefault(accountId, excluded);
 	};
 
 	const onSaveClick = () => {
@@ -999,7 +1008,9 @@ function attachDomObservers(): void {
 	}
 	if (!modalObserver && document.body) {
 		modalObserver = new MutationObserver((mutations) => {
+			const apContainer = document.getElementById('ynab-advanced-plan-container');
 			for (const mutation of mutations) {
+				if (apContainer && apContainer.contains(mutation.target)) continue;
 				if (isExtensionManagedReconcileNode(mutation.target)) continue;
 				if (mutation.type === 'attributes') {
 					if (
@@ -1018,7 +1029,10 @@ function attachDomObservers(): void {
 					];
 					if (
 						changedNodes.some(
-							(n) => !isExtensionManagedReconcileNode(n) && nodeInvolvesModalOverlay(n)
+							(n) =>
+								(!apContainer || !apContainer.contains(n)) &&
+								!isExtensionManagedReconcileNode(n) &&
+								nodeInvolvesModalOverlay(n)
 						)
 					) {
 						scheduleDomSync();

@@ -184,6 +184,7 @@ class ReconcileStore {
 
 	async setAccountExcludedByDefault(accountId: string, excluded: boolean): Promise<void> {
 		if (!this.budgetId) return;
+		if (this.isAccountExcludedByDefault(accountId) === excluded) return;
 		await settingsService.setAccountExcludedFromReconcileDefault(
 			this.budgetId,
 			accountId,

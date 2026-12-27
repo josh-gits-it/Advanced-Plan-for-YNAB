@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
 	Category,
 	CategoryGroup,
@@ -16,6 +16,8 @@ const mockState = vi.hoisted(() => ({
 	monthlyMetadata: new Map<string, MonthlyMetadata>(),
 	transactions: new Map<string, Transaction>(),
 	subtransactions: new Map<string, Subtransaction>(),
+	scheduledTransactions: new Map<string, Transaction>(),
+	scheduledSubtransactions: new Map<string, Subtransaction>(),
 	syncQueue: [] as SyncQueueItem[],
 	repoSyncQueue: [] as SyncQueueItem[],
 	allMonths: ['2026-11-01', '2026-12-01'] as string[],
@@ -249,11 +251,53 @@ vi.mock('../db', () => {
 			},
 			scheduled_transactions: {
 				...makeTable('scheduled_transactions'),
-				bulkGet: vi.fn(async () => [])
+				where: vi.fn(() => ({
+					equals: vi.fn((budgetId: string) => ({
+						toArray: vi.fn(async () =>
+							Array.from(mockState.scheduledTransactions.values()).filter(
+								(st) => !st.budget_id || st.budget_id === budgetId
+							)
+						),
+						delete: vi.fn(async () => {
+							let deleted = 0;
+							for (const [id, row] of Array.from(mockState.scheduledTransactions.entries())) {
+								if (row.budget_id === budgetId) {
+									mockState.scheduledTransactions.delete(id);
+									deleted++;
+								}
+							}
+							return deleted;
+						})
+					}))
+				})),
+				bulkGet: vi.fn(async (ids: string[]) =>
+					ids.map((id) => mockState.scheduledTransactions.get(id))
+				)
 			},
 			scheduled_subtransactions: {
 				...makeTable('scheduled_subtransactions'),
-				bulkGet: vi.fn(async () => [])
+				where: vi.fn(() => ({
+					equals: vi.fn((budgetId: string) => ({
+						toArray: vi.fn(async () =>
+							Array.from(mockState.scheduledSubtransactions.values()).filter(
+								(sst) => !sst.budget_id || sst.budget_id === budgetId
+							)
+						),
+						delete: vi.fn(async () => {
+							let deleted = 0;
+							for (const [id, row] of Array.from(mockState.scheduledSubtransactions.entries())) {
+								if (row.budget_id === budgetId) {
+									mockState.scheduledSubtransactions.delete(id);
+									deleted++;
+								}
+							}
+							return deleted;
+						})
+					}))
+				})),
+				bulkGet: vi.fn(async (ids: string[]) =>
+					ids.map((id) => mockState.scheduledSubtransactions.get(id))
+				)
 			}
 		},
 		isBudgetAssignmentItem: (item: SyncQueueItem) =>
@@ -298,6 +342,8 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		mockState.monthlyMetadata.clear();
 		mockState.transactions.clear();
 		mockState.subtransactions.clear();
+		mockState.scheduledTransactions.clear();
+		mockState.scheduledSubtransactions.clear();
 		mockState.syncQueue = [];
 		mockState.repoSyncQueue = [];
 		mockState.allMonths = ['2026-11-01', '2026-12-01'];
@@ -1363,11 +1409,11 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 		expect(rwTxs[0].tables).not.toContain('sync_queue');
 	});
 
-	it('uses bounded [budget_id+date] scan for >500-tx ember_soc_reconcile chunks and handles date-moved txs & tombstones', async () => {
+	it('uses batched primary-key bulkGet (1000/batch) for <=3500-tx chunks without [budget_id+date] scans and handles date-moved txs & tombstones', async () => {
 		const { db } = await import('../db');
-		// Seed 505 transactions in 2025-06 + 1 date-moved tx stored in 2024-01 + 1 tombstone stored in 2023-05
+		// Seed 1,205 transactions (>1000 to verify multi-batch bulkGet) + 1 date-moved tx + 1 tombstone
 		const incomingTxs: Array<Record<string, unknown>> = [];
-		for (let i = 0; i < 505; i++) {
+		for (let i = 0; i < 1205; i++) {
 			const day = String((i % 28) + 1).padStart(2, '0');
 			const date = `2025-06-${day}`;
 			const id = `tx-${i}`;
@@ -1465,6 +1511,7 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			});
 		}
 
+		vi.mocked(db.transactions.bulkGet).mockClear();
 		vi.mocked(db.subtransactions.where).mockClear();
 		vi.mocked(db.subtransactions.bulkGet).mockClear();
 		mockState.txBetweenCalls = [];
@@ -1473,19 +1520,17 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 			mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
 		).ingestCatalogData({
 			budgetVersionId: '11111111-1111-4111-8111-111111111111',
-			syncType: 'delta',
+			syncType: 'soc_reconcile',
 			source: 'ember_soc_reconcile',
 			transactions: incomingTxs,
 			subtransactions: incomingSubTxs
 		});
 
-		// Tight [minDate, maxDate] range used instead of ['', '~'] full-table scan
-		expect(mockState.txBetweenCalls).toEqual([
-			{
-				lower: ['11111111-1111-4111-8111-111111111111', '2025-06-01'],
-				upper: ['11111111-1111-4111-8111-111111111111', '2025-06-28']
-			}
-		]);
+		// Batched primary-key bulkGet (1000 + 207) used instead of any [budget_id+date] range scan
+		expect(mockState.txBetweenCalls).toEqual([]);
+		expect(db.transactions.bulkGet).toHaveBeenCalledTimes(2);
+		expect(vi.mocked(db.transactions.bulkGet).mock.calls[0]?.[0]).toHaveLength(1000);
+		expect(vi.mocked(db.transactions.bulkGet).mock.calls[1]?.[0]).toHaveLength(207);
 		// Date-moved transaction updated to new date & tombstone deleted
 		expect(mockState.transactions.get('tx-moved')?.date).toBe('2025-06-15');
 		expect(mockState.transactions.has('tx-deleted')).toBe(false);
@@ -2118,5 +2163,718 @@ describe('EmberSyncManager race, shield, and stale delta protections', () => {
 				(globalThis as { localStorage?: unknown }).localStorage = origLocalStorage;
 			}
 		}
+	});
+
+	it('coalesces intermediate isBackfillChunk ynab-db-mutated dispatches and emits delta patch for <=50-row soc_reconcile & undo writes', async () => {
+		const bId = '11111111-1111-4111-8111-111111111111';
+		const dispatched: Array<{
+			scopes?: Record<string, boolean>;
+			immediate?: boolean;
+			delta?: { budgetId: string; budgetsPut: MonthlyBudget[]; txsPut?: Transaction[] };
+			txPatch?: { budgetId: string; txsPut: Transaction[] };
+		}> = [];
+		const origWindow = (globalThis as { window?: unknown }).window;
+		const origCustomEvent = (globalThis as { CustomEvent?: unknown }).CustomEvent;
+		if (typeof origCustomEvent === 'undefined') {
+			(globalThis as { CustomEvent?: unknown }).CustomEvent = class MockCustomEvent {
+				type: string;
+				detail: unknown;
+				constructor(type: string, init?: { detail?: unknown }) {
+					this.type = type;
+					this.detail = init?.detail;
+				}
+			};
+		}
+		(globalThis as { window?: unknown }).window = {
+			location: { origin: 'https://app.ynab.com', pathname: `/${bId}/budget` },
+			postMessage: () => {},
+			dispatchEvent: (ev: { type?: string; detail?: (typeof dispatched)[number] }) => {
+				if (ev?.type === 'ynab-db-mutated' && ev.detail) {
+					dispatched.push(ev.detail);
+				}
+				return true;
+			}
+		};
+
+		try {
+			const ingest = (
+				mgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+			).ingestCatalogData.bind(mgr);
+
+			// Chunk 1 (isBackfillChunk: true): modifies budgets -> suppressed
+			await ingest({
+				budgetVersionId: bId,
+				syncType: 'backfill',
+				isBackfillChunk: true,
+				source: 'ember_soc_reconcile',
+				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 250000 }],
+				mcbcs: [{ id: 'mcbc/2026-12/cat-1', balance: 250000 }]
+			});
+			expect(dispatched).toHaveLength(0);
+
+			// Chunk 2 (isBackfillChunk: true): modifies transactions -> suppressed
+			await ingest({
+				budgetVersionId: bId,
+				syncType: 'backfill',
+				isBackfillChunk: true,
+				source: 'ember_soc_reconcile',
+				transactions: [
+					{
+						id: 'tx-chunk-2',
+						date: '2026-12-03',
+						amount: -15000,
+						entities_subcategory_id: 'cat-1'
+					}
+				]
+			});
+			expect(dispatched).toHaveLength(0);
+
+			// Chunk 3 (final empty slice carrying watermark): flushes merged scopes once + saves watermark
+			await ingest({
+				budgetVersionId: bId,
+				syncType: 'backfill',
+				isBackfillChunk: false,
+				source: 'ember_soc_reconcile',
+				serverKnowledge: 777,
+				backfillWatermarkMeta: {
+					serverKnowledge: 777,
+					txCount: 1,
+					subTxCount: 0,
+					mcbCount: 1
+				},
+				transactions: [],
+				subtransactions: []
+			});
+			expect(dispatched).toHaveLength(1);
+			expect(dispatched[0]?.scopes).toMatchObject({
+				budgets: true,
+				transactions: true
+			});
+			expect(mgr.getBackfillWatermark(bId)?.serverKnowledge).toBe(777);
+
+			// Small (<= 50-row) soc_reconcile emits zero-IDB delta patch + txPatch
+			dispatched.length = 0;
+			await ingest({
+				budgetVersionId: bId,
+				syncType: 'soc_reconcile',
+				source: 'ember_soc_reconcile',
+				mcbs: [{ id: 'mcb/2026-12/cat-1', budgeted: 300000 }],
+				mcbcs: [{ id: 'mcbc/2026-12/cat-1', balance: 285000 }],
+				transactions: [
+					{
+						id: 'tx-small-soc',
+						date: '2026-12-04',
+						amount: -20000,
+						entities_subcategory_id: 'cat-1'
+					}
+				]
+			});
+			expect(dispatched).toHaveLength(1);
+			expect(dispatched[0]?.delta?.budgetId).toBe(bId);
+			expect(dispatched[0]?.delta?.budgetsPut).toHaveLength(1);
+			expect(dispatched[0]?.delta?.txsPut).toHaveLength(1);
+			expect(dispatched[0]?.txPatch?.txsPut).toHaveLength(1);
+		} finally {
+			if (origCustomEvent === undefined) {
+				delete (globalThis as { CustomEvent?: unknown }).CustomEvent;
+			}
+			if (origWindow === undefined) {
+				delete (globalThis as { window?: unknown }).window;
+			} else {
+				(globalThis as { window?: unknown }).window = origWindow;
+			}
+		}
+	});
+
+	it('evicts sibling chrome.storage.local watermarks + scheduled tables on Fresh Start bootstrap and validates APPLY_NATIVE_BATCH_WRITE_ERROR payloads', async () => {
+		const budgetA = '11111111-1111-4111-8111-111111111111';
+		const budgetB = '22222222-2222-4222-8222-222222222222';
+		const chromeStore: Record<string, unknown> = {
+			[`ynab_backfill_watermark_${budgetA}`]: { serverKnowledge: 900 },
+			[`ynab_knowledge_${budgetA}`]: 900,
+			[`ynab_device_knowledge_${budgetA}`]: 42
+		};
+		const removeSpy = vi.fn(async (keys: string | string[]) => {
+			const list = Array.isArray(keys) ? keys : [keys];
+			for (const k of list) delete chromeStore[k];
+		});
+		(globalThis as { chrome?: unknown }).chrome = {
+			runtime: { id: 'ext-id-123' },
+			storage: {
+				local: {
+					get: vi.fn(async () => ({ ...chromeStore })),
+					set: vi.fn(async (obj: Record<string, unknown>) => {
+						Object.assign(chromeStore, obj);
+					}),
+					remove: removeSpy
+				}
+			}
+		};
+
+		const localMap = new Map<string, string>([
+			[`ynab_backfill_watermark_${budgetA}`, '{"serverKnowledge":900}'],
+			[`ynab_knowledge_${budgetA}`, '900'],
+			[`ynab_device_knowledge_${budgetA}`, '42']
+		]);
+		const origLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+		(globalThis as { localStorage?: unknown }).localStorage = {
+			getItem: (k: string) => localMap.get(k) ?? null,
+			setItem: (k: string, v: string) => {
+				localMap.set(k, v);
+			},
+			removeItem: (k: string) => {
+				localMap.delete(k);
+			}
+		};
+
+		try {
+			// Seed sibling Budget A rows including scheduled_transactions and scheduled_subtransactions
+			mockState.categoryGroups.set('grp-shared', {
+				group_id: 'grp-shared',
+				budget_id: budgetA,
+				name: 'Bills',
+				hidden: false,
+				deleted: false
+			});
+			mockState.categories.set('cat-shared', {
+				category_id: 'cat-shared',
+				budget_id: budgetA,
+				group_id: 'grp-shared',
+				name: 'Rent',
+				hidden: false,
+				deleted: false
+			});
+			mockState.scheduledTransactions.set('sched-a1', {
+				id: 'sched-a1',
+				budget_id: budgetA,
+				category_id: 'cat-shared',
+				date: '2026-12-28',
+				amount: -1200,
+				payee: 'Landlord',
+				memo: '',
+				deleted: false
+			});
+			mockState.scheduledSubtransactions.set('sched-sub-a1', {
+				id: 'sched-sub-a1',
+				budget_id: budgetA,
+				transaction_id: 'sched-a1',
+				category_id: 'cat-shared',
+				amount: -1200,
+				memo: '',
+				deleted: false
+			});
+
+			const freshStartMgr = new EmberSyncManager();
+			(freshStartMgr as unknown as { _activeBudgetId: string })._activeBudgetId = budgetB;
+
+			await (
+				freshStartMgr as unknown as { ingestCatalogData: (p: unknown) => Promise<void> }
+			).ingestCatalogData({
+				budgetVersionId: budgetB,
+				syncType: 'bootstrap',
+				source: 'xhr_intercept',
+				masterCategories: [{ id: 'grp-shared', name: 'Bills', sortable_index: 1 }],
+				subcategories: [
+					{ id: 'cat-shared', name: 'Rent', entities_master_category_id: 'grp-shared' }
+				],
+				mcbs: [{ id: 'mcb/2026-12/cat-shared', budgeted: 800000 }]
+			});
+
+			expect(removeSpy).toHaveBeenCalledWith([
+				`ynab_backfill_watermark_${budgetA}`,
+				`ynab_knowledge_${budgetA}`,
+				`ynab_device_knowledge_${budgetA}`
+			]);
+			expect(chromeStore[`ynab_backfill_watermark_${budgetA}`]).toBeUndefined();
+			expect(chromeStore[`ynab_knowledge_${budgetA}`]).toBeUndefined();
+			expect(chromeStore[`ynab_device_knowledge_${budgetA}`]).toBeUndefined();
+			expect(localMap.has(`ynab_backfill_watermark_${budgetA}`)).toBe(false);
+			expect(localMap.has(`ynab_knowledge_${budgetA}`)).toBe(false);
+			expect(localMap.has(`ynab_device_knowledge_${budgetA}`)).toBe(false);
+			expect(mockState.scheduledTransactions.has('sched-a1')).toBe(false);
+			expect(mockState.scheduledSubtransactions.has('sched-sub-a1')).toBe(false);
+
+			// C-05: APPLY_NATIVE_BATCH_WRITE_ERROR rejects invalid batchId & caps error string at 500 chars
+			const ackSpy = vi.fn();
+			freshStartMgr.onBatchAcknowledged = ackSpy;
+			(freshStartMgr as unknown as { initPromise: Promise<void> }).initPromise = Promise.resolve();
+			const handleMsg = (
+				freshStartMgr as unknown as { handleExtensionMessage: (d: unknown) => Promise<void> }
+			).handleExtensionMessage.bind(freshStartMgr);
+
+			await handleMsg({
+				type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+				payload: { batchId: '   ', error: 'ignored' }
+			});
+			await handleMsg({
+				type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+				payload: { batchId: 42, error: 'ignored' }
+			});
+			expect(ackSpy).not.toHaveBeenCalled();
+
+			const longError = 'E'.repeat(650);
+			await handleMsg({
+				type: 'APPLY_NATIVE_BATCH_WRITE_ERROR',
+				payload: { batchId: ' batch-err-1 ', error: longError, retryable: false }
+			});
+			expect(ackSpy).toHaveBeenCalledTimes(1);
+			expect(ackSpy).toHaveBeenCalledWith(
+				'batch-err-1',
+				false,
+				'E'.repeat(500),
+				undefined,
+				undefined,
+				false
+			);
+		} finally {
+			if (origLocalStorage === undefined) {
+				delete (globalThis as { localStorage?: unknown }).localStorage;
+			} else {
+				(globalThis as { localStorage?: unknown }).localStorage = origLocalStorage;
+			}
+		}
+	});
+});
+
+interface PostedBridgeMessage {
+	namespace?: string;
+	type?: string;
+	payload?: Record<string, unknown>;
+}
+
+describe('page_script bridge security, auth header normalization, and SOC live-entity filtering', () => {
+	const PAGE_BUDGET_ID = '11111111-1111-4111-8111-111111111111';
+	const origWindow = (globalThis as { window?: unknown }).window;
+	const origDocument = (globalThis as { document?: unknown }).document;
+	const origFetch = (globalThis as { fetch?: unknown }).fetch;
+	const origXHR = (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+
+	const postedMessages: PostedBridgeMessage[] = [];
+	const messageListeners: Array<
+		(event: { source: unknown; origin: string; data: unknown }) => void
+	> = [];
+	const fetchCalls: Array<{ input: unknown; init?: RequestInit }> = [];
+	const xhrOpenCalls: Array<{ method: string; url: unknown }> = [];
+
+	let mockEmberOwner: { lookup: (name: string) => unknown } | null = null;
+	let mockWindowRef: Record<string, unknown>;
+
+	function dispatchToPageScript(type: string, payload?: unknown) {
+		for (const listener of messageListeners) {
+			listener({
+				source: mockWindowRef,
+				origin: 'https://app.ynab.com',
+				data: {
+					namespace: 'YNAB_EXT_DELTA_SYNC',
+					type,
+					payload
+				}
+			});
+		}
+	}
+
+	beforeAll(async () => {
+		vi.useFakeTimers();
+
+		class BaseMockXHR {
+			readyState = 4;
+			status = 200;
+			responseText = '{}';
+			responseType = '';
+			open(method: string, url: unknown) {
+				xhrOpenCalls.push({ method, url });
+			}
+			setRequestHeader(_name: string, _value: string) {}
+			addEventListener(_event: string, _cb: () => void) {}
+			send(_body?: unknown) {}
+		}
+
+		const mockFetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+			fetchCalls.push({ input, init });
+			return {
+				ok: true,
+				status: 200,
+				clone: () => ({
+					text: async () => '{"data":{}}'
+				}),
+				json: async () => ({ data: {} })
+			} as unknown as Response;
+		});
+
+		mockWindowRef = {
+			location: {
+				origin: 'https://app.ynab.com',
+				href: `https://app.ynab.com/${PAGE_BUDGET_ID}/budget`,
+				pathname: `/${PAGE_BUDGET_ID}/budget`,
+				hash: ''
+			},
+			XMLHttpRequest: BaseMockXHR,
+			fetch: mockFetch,
+			postMessage: (msg: PostedBridgeMessage) => {
+				postedMessages.push(msg);
+			},
+			addEventListener: (
+				event: string,
+				cb: (ev: { source: unknown; origin: string; data: unknown }) => void
+			) => {
+				if (event === 'message') {
+					messageListeners.push(cb);
+				}
+			},
+			removeEventListener: () => {},
+			YNAB: {
+				NAMESPACES: [
+					{
+						__container__: {
+							lookup: (serviceName: string) => mockEmberOwner?.lookup(serviceName) ?? null
+						}
+					}
+				]
+			}
+		};
+
+		(globalThis as { window?: unknown }).window = mockWindowRef;
+		(globalThis as { document?: unknown }).document = {
+			getElementById: () => null,
+			querySelector: () => null,
+			querySelectorAll: () => [],
+			activeElement: null
+		};
+		(globalThis as { fetch?: unknown }).fetch = mockFetch;
+		(globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = BaseMockXHR;
+
+		await import('../../extension/page_script');
+		vi.clearAllTimers();
+	});
+
+	beforeEach(() => {
+		postedMessages.length = 0;
+		fetchCalls.length = 0;
+		xhrOpenCalls.length = 0;
+		mockEmberOwner = null;
+		(mockWindowRef.location as { href: string; pathname: string }).href =
+			`https://app.ynab.com/${PAGE_BUDGET_ID}/budget`;
+		(mockWindowRef.location as { href: string; pathname: string }).pathname =
+			`/${PAGE_BUDGET_ID}/budget`;
+	});
+
+	afterAll(() => {
+		vi.clearAllTimers();
+		vi.useRealTimers();
+		if (origWindow === undefined) {
+			delete (globalThis as { window?: unknown }).window;
+		} else {
+			(globalThis as { window?: unknown }).window = origWindow;
+		}
+		if (origDocument === undefined) {
+			delete (globalThis as { document?: unknown }).document;
+		} else {
+			(globalThis as { document?: unknown }).document = origDocument;
+		}
+		if (origFetch === undefined) {
+			delete (globalThis as { fetch?: unknown }).fetch;
+		} else {
+			(globalThis as { fetch?: unknown }).fetch = origFetch;
+		}
+		if (origXHR === undefined) {
+			delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+		} else {
+			(globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = origXHR;
+		}
+	});
+
+	it('C-04: normalizes URL instances in XMLHttpRequest.open and triggers backfill with Authorization-only headers', () => {
+		const PatchedXHR = mockWindowRef.XMLHttpRequest as new () => {
+			open: (method: string, url: string | URL) => void;
+			setRequestHeader: (name: string, value: string) => void;
+			send: (body?: string) => void;
+		};
+
+		const xhr = new PatchedXHR();
+		const urlObj = new URL('https://app.ynab.com/api/v1/users');
+		expect(() => xhr.open('GET', urlObj)).not.toThrow();
+		xhr.setRequestHeader('Authorization', 'Bearer oauth-jwt-token');
+		xhr.send();
+
+		dispatchToPageScript('FETCH_BUDGET', {
+			budgetId: PAGE_BUDGET_ID,
+			backfillWatermark: null
+		});
+
+		expect(fetchCalls.length).toBeGreaterThanOrEqual(1);
+		const backfillCall = fetchCalls.find((c) =>
+			String(c.input).includes('/api/v1/catalog?operation_name=syncBudgetData')
+		);
+		expect(backfillCall).toBeDefined();
+		const sentHeaders = backfillCall?.init?.headers as Headers;
+		expect(sentHeaders.get('authorization')).toBe('Bearer oauth-jwt-token');
+	});
+
+	it('C-01 + F1: yields >1500 live-entity tx scrape asynchronously on fetch_budget_soc_ready and filters DateWithoutTime live models BEFORE .toServerObject()', () => {
+		const SOC_BUDGET_ID = '22222222-2222-4222-8222-222222222222';
+		(mockWindowRef.location as { href: string; pathname: string }).href =
+			`https://app.ynab.com/${SOC_BUDGET_ID}/budget`;
+		(mockWindowRef.location as { href: string; pathname: string }).pathname =
+			`/${SOC_BUDGET_ID}/budget`;
+		const now = new Date();
+		const recentYear = now.getFullYear();
+		const recentMonth = String(now.getMonth() + 1).padStart(2, '0');
+		const recentIso = `${recentYear}-${recentMonth}-10T00:00:00.000Z`;
+
+		const liveTxs: Record<string, unknown> = {};
+		const oldSerializeSpy = vi.fn(() => ({
+			id: 'tx-old',
+			date: '2018-04-10',
+			amount: -10000
+		}));
+
+		for (let i = 0; i < 1550; i++) {
+			const id = `tx-hist-${i}`;
+			liveTxs[id] = {
+				entityId: id,
+				date: { toISOString: () => '2018-04-10T00:00:00.000Z' },
+				isTombstone: false,
+				serverKnowledge: 80,
+				toServerObject: oldSerializeSpy
+			};
+		}
+
+		const editedHistSerializeSpy = vi.fn(() => ({
+			id: 'tx-hist-edited',
+			date: '2019-02-01',
+			amount: -25000,
+			server_knowledge: 140
+		}));
+		liveTxs['tx-hist-edited'] = {
+			entityId: 'tx-hist-edited',
+			date: { toISOString: () => '2019-02-01T00:00:00.000Z' },
+			isTombstone: false,
+			serverKnowledge: 140,
+			toServerObject: editedHistSerializeSpy
+		};
+
+		const recentSerializeSpy = vi.fn((id: string) => ({
+			id,
+			date: `${recentYear}-${recentMonth}-10`,
+			amount: -50000
+		}));
+		for (let i = 0; i < 3; i++) {
+			const id = `tx-recent-${i}`;
+			liveTxs[id] = {
+				entityId: id,
+				date: { toISOString: () => recentIso },
+				isTombstone: false,
+				serverKnowledge: 130,
+				toServerObject: () => recentSerializeSpy(id)
+			};
+		}
+
+		const ignoredSubSerializeSpy = vi.fn(() => ({
+			id: 'sub-old',
+			entities_transaction_id: 'tx-hist-0',
+			amount: -5000
+		}));
+		const keptSubSerializeSpy = vi.fn(() => ({
+			id: 'sub-recent',
+			entities_transaction_id: 'tx-recent-0',
+			amount: -20000
+		}));
+		const liveSubTxs: Record<string, unknown> = {
+			'sub-old': {
+				entityId: 'sub-old',
+				entitiesTransactionId: 'tx-hist-0',
+				isTombstone: false,
+				serverKnowledge: 80,
+				toServerObject: ignoredSubSerializeSpy
+			},
+			'sub-recent': {
+				entityId: 'sub-recent',
+				entitiesTransactionId: 'tx-recent-0',
+				isTombstone: false,
+				serverKnowledge: 130,
+				toServerObject: keptSubSerializeSpy
+			}
+		};
+
+		const mcbSocDict: Record<string, unknown> = {
+			[`mcb/${recentYear}-${recentMonth}/cat-1`]: {
+				id: `mcb/${recentYear}-${recentMonth}/cat-1`,
+				budgeted: 100000
+			},
+			'mcb/2018-04/cat-1': {
+				id: 'mcb/2018-04/cat-1',
+				budgeted: 50000
+			}
+		};
+
+		const collectionsMap: Record<string, unknown> = {
+			monthlySubCategoryBudgetsCollection: {
+				serverObjectCollection: { collectionById: { dictionaryObj: mcbSocDict } },
+				collectionByEntityId: { dictionaryObj: {} }
+			},
+			masterCategoriesCollection: {
+				serverObjectCollection: {
+					collectionById: { dictionaryObj: { 'grp-1': { id: 'grp-1', name: 'Bills' } } }
+				},
+				collectionByEntityId: { dictionaryObj: {} }
+			},
+			subCategoriesCollection: {
+				serverObjectCollection: {
+					collectionById: {
+						dictionaryObj: {
+							'cat-1': { id: 'cat-1', name: 'Rent', entities_master_category_id: 'grp-1' }
+						}
+					}
+				},
+				collectionByEntityId: { dictionaryObj: {} }
+			},
+			transactionsCollection: {
+				serverObjectCollection: { collectionById: { dictionaryObj: {} } },
+				collectionByEntityId: { dictionaryObj: liveTxs }
+			},
+			subTransactionsCollection: {
+				serverObjectCollection: { collectionById: { dictionaryObj: {} } },
+				collectionByEntityId: { dictionaryObj: liveSubTxs }
+			}
+		};
+
+		const mockEm = {
+			budgetSourceCollections: { map: collectionsMap },
+			budgetCalcCollections: { map: {} },
+			_sharedLibInstance: {
+				store: {
+					_budgetKnowledge: {
+						_deviceKnowledgeOfServer: 150,
+						_currentDeviceKnowledge: 12
+					}
+				}
+			}
+		};
+
+		mockEmberOwner = {
+			lookup: (name: string) =>
+				name === 'service:budget'
+					? {
+							budgetViewModel: {
+								budgetVersionId: SOC_BUDGET_ID,
+								getEntityManager: () => mockEm
+							}
+						}
+					: null
+		};
+
+		dispatchToPageScript('FETCH_BUDGET', {
+			budgetId: SOC_BUDGET_ID,
+			backfillWatermark: {
+				budgetId: SOC_BUDGET_ID,
+				serverKnowledge: 100,
+				txCount: 1550,
+				subTxCount: 2,
+				mcbCount: 2,
+				localTxCount: 1550,
+				localMcbCount: 2
+			}
+		});
+
+		const phase1Responses = postedMessages.filter((m) => m.type === 'BUDGET_DATA_RESPONSE');
+		expect(phase1Responses).toHaveLength(1);
+		expect(phase1Responses[0]?.payload?.transactions).toEqual([]);
+		expect(oldSerializeSpy).not.toHaveBeenCalled();
+
+		vi.runAllTimers();
+
+		expect(oldSerializeSpy).not.toHaveBeenCalled();
+		expect(ignoredSubSerializeSpy).not.toHaveBeenCalled();
+		expect(editedHistSerializeSpy).toHaveBeenCalledTimes(1);
+		expect(recentSerializeSpy).toHaveBeenCalledTimes(3);
+		expect(keptSubSerializeSpy).toHaveBeenCalledTimes(1);
+
+		const allResponses = postedMessages.filter((m) => m.type === 'BUDGET_DATA_RESPONSE');
+		const allSentTxIds = allResponses.flatMap((r) =>
+			((r.payload?.transactions as Array<{ id: string }>) || []).map((t) => t.id)
+		);
+		expect(allSentTxIds.sort()).toEqual([
+			'tx-hist-edited',
+			'tx-recent-0',
+			'tx-recent-1',
+			'tx-recent-2'
+		]);
+
+		const allSentSubIds = allResponses.flatMap((r) =>
+			((r.payload?.subtransactions as Array<{ id: string }>) || []).map((s) => s.id)
+		);
+		expect(allSentSubIds).toEqual(['sub-recent']);
+
+		const finalResponse = allResponses[allResponses.length - 1];
+		expect(finalResponse?.payload?.isBackfillChunk).toBeUndefined();
+		expect(
+			(finalResponse?.payload?.backfillWatermarkMeta as { txCount?: number } | undefined)?.txCount
+		).toBe(1554);
+	});
+
+	it('C-05: enforces string type and max length bounds on note, month_note, create_category, rename_category, and rename_master_category', () => {
+		const mockCat = { entityId: 'cat-1', name: 'Groceries', note: null as string | null };
+		const mockGroup = { entityId: 'grp-1', name: 'Everyday' };
+		const mockMb = { entityId: `mb/2026-12/${PAGE_BUDGET_ID}`, note: null as string | null };
+
+		const mockEm = {
+			budgetSourceCollections: { map: {} },
+			budgetCalcCollections: { map: {} },
+			performAsSingleChangeSet: (fn: () => void) => fn(),
+			getSubCategoryById: (id: string) => (id === 'cat-1' ? mockCat : null),
+			getMasterCategoryById: (id: string) => (id === 'grp-1' ? mockGroup : null),
+			getMonthlyBudgetById: (id: string) => (id === mockMb.entityId ? mockMb : null),
+			_sharedLibInstance: {
+				store: {
+					_budgetKnowledge: {
+						_deviceKnowledgeOfServer: 200,
+						_currentDeviceKnowledge: 15
+					}
+				}
+			}
+		};
+
+		mockEmberOwner = {
+			lookup: (name: string) =>
+				name === 'service:budget'
+					? {
+							createCategory: (_grp: unknown, createdName: string) => ({
+								entityId: 'cat-created-1',
+								name: createdName
+							}),
+							budgetViewModel: {
+								budgetVersionId: PAGE_BUDGET_ID,
+								getEntityManager: () => mockEm
+							}
+						}
+					: null
+		};
+
+		dispatchToPageScript('APPLY_NATIVE_BATCH_WRITE', {
+			batchId: 'batch-validate-1',
+			items: [
+				{ type: 'note', categoryId: 'cat-1', note: { evil: true } },
+				{ type: 'note', categoryId: 'cat-1', note: 'x'.repeat(50_001) },
+				{ type: 'month_note', month: '2026-12-01', note: 'y'.repeat(50_001) },
+				{ type: 'create_category', groupId: 'grp-1', name: '   ' },
+				{ type: 'create_category', groupId: 'grp-1', name: 'n'.repeat(501) },
+				{ type: 'rename_category', categoryId: 'cat-1', name: 12345 },
+				{ type: 'rename_category', categoryId: 'cat-1', name: 'r'.repeat(501) },
+				{ type: 'rename_master_category', categoryId: 'grp-1', name: '' },
+				{ type: 'rename_master_category', categoryId: 'grp-1', name: 'g'.repeat(501) },
+				{ type: 'note', categoryId: 'cat-1', note: 'Valid note' },
+				{ type: 'rename_category', categoryId: 'cat-1', name: 'Fresh Groceries' },
+				{ type: 'rename_master_category', categoryId: 'grp-1', name: 'Core Expenses' }
+			]
+		});
+
+		const ackMsg = postedMessages.find((m) => m.type === 'APPLY_NATIVE_BATCH_WRITE_SUCCESS');
+		expect(ackMsg).toBeDefined();
+		const failedItems =
+			(ackMsg?.payload?.failedItems as Array<{ index: number; error: string }>) || [];
+		expect(failedItems.map((f) => f.index)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+		expect(mockCat.note).toBe('Valid note');
+		expect(mockCat.name).toBe('Fresh Groceries');
+		expect(mockGroup.name).toBe('Core Expenses');
 	});
 });

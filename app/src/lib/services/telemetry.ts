@@ -197,6 +197,45 @@ export class TelemetryService {
 	private longTaskWindowTs: number[] = [];
 	private errorListenersInstalled = false;
 	private visibilityListenerInstalled = false;
+	private readonly boundHandleVisibilityChange = () => {
+		if (typeof document !== 'undefined' && document.hidden && this.pendingQueue.length > 0) {
+			void this.flushPendingToBackground();
+		}
+	};
+	private readonly boundHandleWindowError = (event: ErrorEvent) => {
+		const filename = typeof event.filename === 'string' ? event.filename : '';
+		const stack =
+			event.error instanceof Error && typeof event.error.stack === 'string'
+				? event.error.stack
+				: '';
+		if (!filename.includes('chrome-extension://') && !stack.includes('chrome-extension://')) {
+			return;
+		}
+		this.record({
+			world: 'content',
+			kind: 'error',
+			scope: 'runtime',
+			name: 'runtime.uncaught_error',
+			error: sanitizeTelemetryError(event.error || event.message),
+			meta: {
+				lineno: typeof event.lineno === 'number' ? event.lineno : 0
+			}
+		});
+	};
+	private readonly boundHandleUnhandledRejection = (event: PromiseRejectionEvent) => {
+		const reason = event.reason;
+		const stack = reason instanceof Error && typeof reason.stack === 'string' ? reason.stack : '';
+		if (!stack.includes('chrome-extension://')) {
+			return;
+		}
+		this.record({
+			world: 'content',
+			kind: 'error',
+			scope: 'runtime',
+			name: 'runtime.unhandled_rejection',
+			error: sanitizeTelemetryError(reason)
+		});
+	};
 
 	constructor() {
 		this.sessionId = generateUUID();
@@ -425,11 +464,7 @@ export class TelemetryService {
 	private ensureVisibilityFlushListener(): void {
 		if (this.visibilityListenerInstalled || typeof document === 'undefined') return;
 		this.visibilityListenerInstalled = true;
-		document.addEventListener('visibilitychange', () => {
-			if (document.hidden && this.pendingQueue.length > 0) {
-				void this.flushPendingToBackground();
-			}
-		});
+		document.addEventListener('visibilitychange', this.boundHandleVisibilityChange);
 	}
 
 	private async flushPendingToBackground(): Promise<void> {
@@ -506,41 +541,25 @@ export class TelemetryService {
 		if (this.errorListenersInstalled || typeof window === 'undefined') return;
 		this.errorListenersInstalled = true;
 
-		window.addEventListener('error', (event) => {
-			const filename = typeof event.filename === 'string' ? event.filename : '';
-			const stack =
-				event.error instanceof Error && typeof event.error.stack === 'string'
-					? event.error.stack
-					: '';
-			if (!filename.includes('chrome-extension://') && !stack.includes('chrome-extension://')) {
-				return;
-			}
-			this.record({
-				world: 'content',
-				kind: 'error',
-				scope: 'runtime',
-				name: 'runtime.uncaught_error',
-				error: sanitizeTelemetryError(event.error || event.message),
-				meta: {
-					lineno: typeof event.lineno === 'number' ? event.lineno : 0
-				}
-			});
-		});
+		window.addEventListener('error', this.boundHandleWindowError);
+		window.addEventListener('unhandledrejection', this.boundHandleUnhandledRejection);
+	}
 
-		window.addEventListener('unhandledrejection', (event) => {
-			const reason = event.reason;
-			const stack = reason instanceof Error && typeof reason.stack === 'string' ? reason.stack : '';
-			if (!stack.includes('chrome-extension://')) {
-				return;
-			}
-			this.record({
-				world: 'content',
-				kind: 'error',
-				scope: 'runtime',
-				name: 'runtime.unhandled_rejection',
-				error: sanitizeTelemetryError(reason)
-			});
-		});
+	destroy(): void {
+		this.stopLongTaskObserver();
+		if (this.flushTimer !== null) {
+			clearTimeout(this.flushTimer);
+			this.flushTimer = null;
+		}
+		if (this.visibilityListenerInstalled && typeof document !== 'undefined') {
+			this.visibilityListenerInstalled = false;
+			document.removeEventListener('visibilitychange', this.boundHandleVisibilityChange);
+		}
+		if (this.errorListenersInstalled && typeof window !== 'undefined') {
+			this.errorListenersInstalled = false;
+			window.removeEventListener('error', this.boundHandleWindowError);
+			window.removeEventListener('unhandledrejection', this.boundHandleUnhandledRejection);
+		}
 	}
 
 	async getStatus(): Promise<TelemetryStatus> {

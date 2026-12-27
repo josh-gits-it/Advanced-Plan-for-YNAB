@@ -101,6 +101,7 @@
 	--ynab-color-negative: var(--currencyNegative, #fb7185);
 	--ynab-color-warning: var(--currencyCaution, #fbbf24);
 	--ynab-color-scheduled: #38bdf8;
+	--ynab-shadow-color: var(--shadowColor, var(--slate-950));
 
 	/* Dark mode theme variables */
 	/* Dark mode theme variables - We use YNAB vars primarily and fallback to these */
@@ -233,8 +234,9 @@
 		inset 0 2px 0 0 var(--ynab-color-accent) !important;
 }
 
-/* Mirror canonical theme tokens onto the Reconcile overlay host (mounted as a sibling of #ynab-advanced-plan-container) */
-#ynab-ap-reconcile-overlay {
+/* Mirror canonical theme tokens onto the Reconcile overlay host and portaled HUD nodes */
+#ynab-ap-reconcile-overlay,
+[data-ap-reconcile-hud='true'] {
 	--ynab-color-background: var(--backgroundPrimary, #0b0f19);
 	--ynab-color-surface: var(--backgroundSecondary, #0f172a);
 	--ynab-color-text-primary: var(--labelPrimary, #f1f5f9);
@@ -247,7 +249,9 @@
 }
 
 body.theme-light #ynab-ap-reconcile-overlay,
-body.theme-classic #ynab-ap-reconcile-overlay {
+body.theme-classic #ynab-ap-reconcile-overlay,
+body.theme-light [data-ap-reconcile-hud='true'],
+body.theme-classic [data-ap-reconcile-hud='true'] {
 	--ynab-color-background: var(--backgroundPrimary, #f4f5f7);
 	--ynab-color-surface: var(--backgroundSecondary, #ffffff);
 	--ynab-color-text-primary: var(--labelPrimary, #0e1e38);
@@ -273,6 +277,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) {
 	--ynab-color-negative: var(--currencyNegative, #c5221f);
 	--ynab-color-warning: var(--currencyCaution, #b06000);
 	--ynab-color-scheduled: #0284c7;
+	--ynab-shadow-color: var(--shadowColor, var(--ynab-color-text-primary));
 
 	/* Light mode theme variables */
 	--bg-app-bg: var(--ynab-bg-primary, #f4f5f7);
@@ -396,7 +401,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) {
 	max-height: 38px !important;
 	flex: 1 !important;
 	min-width: 0 !important;
-	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1) !important;
+	box-shadow: 0 1px 2px color-mix(in srgb, var(--ynab-shadow-color) 10%, transparent) !important;
 	box-sizing: border-box !important;
 	border: none !important;
 	position: relative !important;
@@ -479,7 +484,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) {
 	border: 1px solid var(--ynab-border-default) !important;
 	background-color: color-mix(in srgb, var(--ynab-color-text-primary) 10%, transparent) !important;
 	color: var(--ynab-color-text-primary) !important;
-	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2) !important;
+	box-shadow: 0 1px 2px color-mix(in srgb, var(--ynab-shadow-color) 20%, transparent) !important;
 	transition: all 0.15s ease !important;
 	width: auto !important;
 }
@@ -639,7 +644,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	height: 16px;
 	width: 16px;
 	border-radius: 50%;
-	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+	box-shadow: 0 1px 3px color-mix(in srgb, var(--ynab-shadow-color) 30%, transparent);
 	transition:
 		transform 0.1s ease,
 		background-color 0.1s ease;
@@ -654,7 +659,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	height: 16px;
 	width: 16px;
 	border-radius: 50%;
-	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+	box-shadow: 0 1px 3px color-mix(in srgb, var(--ynab-shadow-color) 30%, transparent);
 	transition:
 		transform 0.1s ease,
 		background-color 0.1s ease;
@@ -683,8 +688,8 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	border: 1px solid var(--separatorStrong, var(--ynab-border-default));
 	border-radius: 8px;
 	box-shadow:
-		0 10px 30px rgba(0, 0, 0, 0.15),
-		0 1px 3px rgba(0, 0, 0, 0.05);
+		0 10px 30px color-mix(in srgb, var(--ynab-shadow-color) 15%, transparent),
+		0 1px 3px color-mix(in srgb, var(--ynab-shadow-color) 5%, transparent);
 	color: var(--ynab-color-text-primary);
 	font-family: var(--font-sans), sans-serif;
 	z-index: 1001;
@@ -790,7 +795,10 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 
 .ynab-advanced-plan-root .modal-budget-activity tr.budget-activity.ynab-table-row:hover td,
 .ynab-advanced-plan-root .ynab-multimonth-note-popover tr.budget-activity.ynab-table-row:hover td {
-	background-color: var(--backgroundTableRowHover, rgba(0, 0, 0, 0.02));
+	background-color: var(
+		--backgroundTableRowHover,
+		color-mix(in srgb, var(--ynab-color-text-primary) 4%, transparent)
+	);
 }
 
 .ynab-advanced-plan-root .modal-budget-activity td.ynab-table-col.amount-column,
@@ -825,7 +833,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 
 /* YNAB native-style Move Money Modal styles */
 .ynab-advanced-plan-root .modal-budget-move-money {
-	background-color: var(--scrimInvisible, rgba(0, 0, 0, 0)) !important;
+	background-color: var(--scrimInvisible, transparent) !important;
 	position: fixed;
 	inset: 0;
 	z-index: 10001;
@@ -838,8 +846,8 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	border-radius: 0.4rem; /* 6.4px */
 	border: 1px solid var(--separatorStrong, var(--ynab-border-default));
 	box-shadow:
-		rgba(0, 0, 0, 0.2) 0px 16px 64px,
-		rgba(0, 0, 0, 0.12) 0px 4px 18px;
+		color-mix(in srgb, var(--ynab-shadow-color) 20%, transparent) 0px 16px 64px,
+		color-mix(in srgb, var(--ynab-shadow-color) 12%, transparent) 0px 4px 18px;
 	color: var(--ynab-color-text-primary);
 	font-family:
 		Figtree,
@@ -902,7 +910,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 .ynab-advanced-plan-root .modal-budget-move-money .move-direction-toggle .direction-btn.is-active {
 	background-color: var(--backgroundPrimaryElevated, var(--ynab-color-background));
 	color: var(--ynab-color-accent);
-	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+	box-shadow: 0 1px 2px color-mix(in srgb, var(--ynab-shadow-color) 10%, transparent);
 }
 
 .ynab-advanced-plan-root .modal-budget-move-money label {
@@ -1036,8 +1044,8 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	border-radius: 0.25rem; /* 4px */
 	border: 1px solid var(--separatorStrong, var(--ynab-border-default));
 	box-shadow:
-		rgba(0, 0, 0, 0.15) 0px 10px 20px,
-		rgba(0, 0, 0, 0.1) 0px 3px 6px;
+		color-mix(in srgb, var(--ynab-shadow-color) 15%, transparent) 0px 10px 20px,
+		color-mix(in srgb, var(--ynab-shadow-color) 10%, transparent) 0px 3px 6px;
 	display: flex;
 	flex-direction: column;
 	font-size: 0.8rem;
@@ -1324,7 +1332,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .ynab-assign-button-standal
 	border: 1px solid var(--ynab-border-default) !important;
 	border-radius: 12px !important;
 	padding: 16px !important;
-	box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25) !important;
+	box-shadow: 0 10px 30px color-mix(in srgb, var(--ynab-shadow-color) 25%, transparent) !important;
 	transition: width 0.25s ease-in-out !important;
 	max-height: none !important;
 	overflow: visible !important;
@@ -1541,7 +1549,10 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .header-icon-button:hover {
 	left: 0 !important;
 	right: 0 !important;
 	bottom: 0 !important;
-	background-color: var(--scrimDefault, rgba(2, 6, 23, 0.4)) !important;
+	background-color: var(
+		--scrimDefault,
+		color-mix(in srgb, var(--ynab-shadow-color) 40%, transparent)
+	) !important;
 	backdrop-filter: blur(4px) !important;
 	z-index: 2000 !important;
 	display: flex !important;
@@ -1555,7 +1566,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .header-icon-button:hover {
 	background-color: var(--bg-modal, var(--ynab-color-background)) !important;
 	border: 1px solid var(--ynab-border-default) !important;
 	border-radius: 16px !important;
-	box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5) !important;
+	box-shadow: 0 25px 50px -12px color-mix(in srgb, var(--ynab-shadow-color) 50%, transparent) !important;
 	padding: 24px !important;
 	display: flex !important;
 	flex-direction: column !important;
@@ -1570,8 +1581,8 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .settings-modal-card {
 	background-color: var(--ynab-color-surface) !important;
 	border-color: var(--ynab-border-default) !important;
 	box-shadow:
-		0 20px 25px -5px rgba(0, 0, 0, 0.1),
-		0 10px 10px -5px rgba(0, 0, 0, 0.04) !important;
+		0 20px 25px -5px color-mix(in srgb, var(--ynab-shadow-color) 10%, transparent),
+		0 10px 10px -5px color-mix(in srgb, var(--ynab-shadow-color) 4%, transparent) !important;
 	color: var(--ynab-color-text-primary) !important;
 }
 
@@ -1612,7 +1623,7 @@ body.theme-light .ynab-advanced-plan-root:not(.dark) .settings-modal-card {
 	background-color: var(--buttonPrimaryLabel, var(--ynab-color-surface)) !important;
 	transition: 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
 	border-radius: 50% !important;
-	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15) !important;
+	box-shadow: 0 1px 3px color-mix(in srgb, var(--ynab-shadow-color) 15%, transparent) !important;
 }
 
 .ynab-advanced-plan-root .toggle-switch input:checked + .toggle-slider {
@@ -1864,7 +1875,7 @@ body.theme-light
 	.segmented-control-button.selected {
 	background-color: var(--backgroundPrimaryElevated, var(--ynab-color-background));
 	color: var(--ynab-color-text-primary);
-	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+	box-shadow: 0 1px 3px color-mix(in srgb, var(--ynab-shadow-color) 20%, transparent);
 }
 
 .ynab-advanced-plan-root.light .target-inspector-card .segmented-control,
@@ -1892,7 +1903,7 @@ body.theme-light
 	.segmented-control-button.selected {
 	background-color: var(--ynab-color-surface);
 	color: var(--ynab-color-text-primary);
-	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+	box-shadow: 0 1px 2px color-mix(in srgb, var(--ynab-shadow-color) 10%, transparent);
 }
 
 .ynab-advanced-plan-root .target-inspector-card .ynab-new-inspector-goals-edit-goal dl {
