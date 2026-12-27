@@ -22,7 +22,7 @@ import { createLogger } from './logger';
 import { settingsService } from './settingsService.svelte';
 import { roundToCent } from './targetAndAutoAssignEngine';
 import { bucketCount } from './telemetry';
-import { checkBudgetInvariants } from './ynabInvariantMonitor';
+import { checkBudgetInvariants, emitUndoRtaCheckTelemetry } from './ynabInvariantMonitor';
 
 export { adjustOptimisticGoalUnderFunded, computeCashOverspending, isGhostSyntheticBudgetRow };
 
@@ -1255,6 +1255,35 @@ class BudgetRepository {
 			metadataPut: delta.metadataPut.length,
 			txsPut: txsPut.length
 		});
+		const lastUndoTs =
+			typeof emberSync.getLastUndoRedoTs === 'function' ? emberSync.getLastUndoRedoTs() : 0;
+		if (
+			lastUndoTs > 0 &&
+			Date.now() - lastUndoTs < 5_000 &&
+			(delta.metadataPut.length > 0 || delta.budgetsPut.length > 0)
+		) {
+			const today = new Date();
+			const curMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
+			const recentEditsCount =
+				typeof emberSync.getActiveRecentEdits === 'function'
+					? emberSync.getActiveRecentEdits(delta.budgetId).length
+					: 0;
+			const queuedCount = this._syncQueue.filter(
+				(qi) =>
+					(!qi.budget_id || qi.budget_id === delta.budgetId) &&
+					(qi.status === 'pending' || qi.status === 'syncing')
+			).length;
+			emitUndoRtaCheckTelemetry({
+				phase: 'delta_patch',
+				currentMonthStr: curMonth,
+				metadataList: nextMetadata,
+				budgetedTotals: nextBudgetedTotals,
+				overspendingTotals: nextOverspendingTotals,
+				recentEdits: recentEditsCount,
+				queuedItems: queuedCount,
+				needMeta: delta.metadataPut.length > 0
+			});
+		}
 		return true;
 	}
 
@@ -2590,6 +2619,21 @@ class BudgetRepository {
 					budgetedTotals,
 					ignoredCategoryIds,
 					skipOrphanCheck
+				});
+			}
+
+			const lastUndoRefreshTs =
+				typeof emberSync.getLastUndoRedoTs === 'function' ? emberSync.getLastUndoRedoTs() : 0;
+			if (lastUndoRefreshTs > 0 && Date.now() - lastUndoRefreshTs < 5_000) {
+				emitUndoRtaCheckTelemetry({
+					phase: 'refresh',
+					currentMonthStr,
+					metadataList,
+					budgetedTotals,
+					overspendingTotals,
+					recentEdits: activeRecentEdits.length,
+					queuedItems: activeQueueItems.length,
+					needMeta: needMetadata
 				});
 			}
 		} catch (err) {

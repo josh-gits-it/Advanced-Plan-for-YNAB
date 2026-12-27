@@ -393,10 +393,10 @@
 				>
 					<div class="flex flex-col gap-0.5">
 						<span class="text-xs font-bold text-[var(--ynab-color-text-primary)]"
-							>Default Batch Accounts</span
+							>Include in Bulk Reconcile</span
 						>
 						<span class="text-[11px] text-[var(--ynab-color-text-secondary)]"
-							>Uncheck accounts you prefer to reconcile manually (e.g. Cash)</span
+							>Uncheck accounts you reconcile manually (e.g. Cash)</span
 						>
 					</div>
 					{#if reconcileStore.configurableAccounts.length === 0}
@@ -407,7 +407,7 @@
 						<div
 							class="flex max-h-40 flex-col gap-1 overflow-y-auto pr-1"
 							role="group"
-							aria-label="Default batch reconcile accounts"
+							aria-label="Accounts included in bulk reconcile"
 						>
 							{#each reconcileStore.configurableAccounts as acc (acc.accountId)}
 								{@const included = !reconcileStore.isAccountExcludedByDefault(acc.accountId)}

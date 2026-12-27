@@ -4842,6 +4842,14 @@ function handleApplyNativeBatchWrite(payload) {
 							realCategoryId = matchingSub?.entityId || matchingSub?.__entityId || matchingSub?.id || null;
 						}
 						if (!realCategoryId) throw new Error(`Failed to resolve created category ID (entity=category, tempCategoryId=${rawCategoryId || "none"})`);
+						const rawNote = payload.note;
+						if (rawNote !== void 0 && rawNote !== null && (typeof rawNote !== "string" || rawNote.length > 5e4)) throw new Error("Invalid note payload for create_category");
+						if (typeof rawNote === "string" && rawNote.length > 0) {
+							const createdSub = em.getSubCategoryById?.(realCategoryId);
+							if (createdSub) if (typeof createdSub.setNote === "function") createdSub.setNote(rawNote);
+							else if (typeof createdSub.set === "function") createdSub.set("note", rawNote);
+							else createdSub.note = rawNote;
+						}
 						if (rawCategoryId) {
 							createdCategories.push({
 								tempCategoryId: rawCategoryId,

@@ -16,9 +16,11 @@
 		parseCategoryNote,
 		formatCategoryNote,
 		getCustomTargetSignature,
+		getGroupBudgetEvents,
 		getGroupBudgetStatus,
 		getGroupCompanionSettings,
-		type CompanionSettings,
+		snapshotCategoryTarget,
+		stripGroupTargetSettings,
 		type GroupCompanionSettings,
 		evaluateMathExpression,
 		getTodayDateStr,
@@ -57,6 +59,11 @@
 		calculateAutoAssignEngine,
 		computeRemainingRtaUpdates,
 		computeGroupBudgetedRemainingRta,
+		buildGroupAggregateBudgetMap,
+		computeGroupUnifiedTargetStatus,
+		computeGroupRebalanceUpdates,
+		applyDeficitCoverToProjectedAssignments,
+		type GroupTargetStatus,
 		type TargetStatusLike
 	} from '$lib/services/targetAndAutoAssignEngine';
 	import { dialogFocusTrap } from '$lib/actions/dialogFocusTrap';
@@ -75,11 +82,19 @@
 
 	function handleWindowMousedownCapture(e: MouseEvent) {
 		if (!isAdvancedPlanActive()) return;
-		if (!isEditingNote) return;
+		if (!isEditingNote && !isEditingGroupNote) return;
 		const target = e.target as HTMLElement;
 		if (!target.closest('.inspector-notes')) {
-			saveCategoryNote();
-			isEditingNote = false;
+			if (isEditingNote) {
+				saveCategoryNote();
+				isEditingNote = false;
+			}
+			if (isEditingGroupNote) {
+				if (inspectorGroupId) {
+					void saveGroupSettings(inspectorGroupId, { note: groupNoteText });
+				}
+				isEditingGroupNote = false;
+			}
 		}
 	}
 	import {
@@ -89,8 +104,7 @@
 		Search,
 		X,
 		FileText,
-		Link,
-		Unlink,
+		Layers,
 		Zap
 	} from '@lucide/svelte';
 
@@ -548,6 +562,7 @@
 
 	// 1.7 Interactive calculator and keyboard math state
 	let activeEditingCell = $state<{ categoryId: string; month: string } | null>(null);
+	let activeEditingGroupCell = $state<{ groupId: string; month: string } | null>(null);
 	let currentExpression = $state('');
 
 	// 1.8 Auto-Assign selection and calculation states
@@ -1053,9 +1068,11 @@
 
 	let upcomingCount = $derived(upcomingTransactionsForCategory.length);
 
-	function openEditTargetMode(status?: TargetStatusLike | null) {
-		const targetStatus = status || selectedTargetStatus;
-		const category = targetStatus?.category || selectedCategory;
+	function openEditTargetMode(status?: TargetStatusLike | null, isGroup: boolean = false) {
+		const targetStatus = status || (isGroup ? inspectorGroupTargetStatus : selectedTargetStatus);
+		const category = isGroup
+			? targetStatus?.category
+			: targetStatus?.category || selectedCategory;
 
 		const hasTarget = targetStatus ? targetStatus.hasTarget : !!(category && category.goal_type);
 
@@ -1212,20 +1229,28 @@
 				}
 			}
 		}
-		isTargetEditMode = true;
+		if (isGroup) {
+			editingGroupTarget = true;
+		} else {
+			isTargetEditMode = true;
+		}
 	}
 
 	function setTargetFrequency(freq: 'weekly' | 'monthly' | 'yearly' | 'custom') {
 		targetFrequency = freq;
+		const activeTargetStatus = inspectorGroupId ? inspectorGroupTargetStatus : selectedTargetStatus;
+		const activeTargetCategory = inspectorGroupId
+			? activeTargetStatus?.category
+			: selectedCategory;
 		if ((freq === 'yearly' || freq === 'custom') && targetFormBehavior === 'capped_set_aside') {
 			targetFormBehavior = 'set_aside';
 		}
 		if (freq === 'yearly') {
 			if (!targetFormDate) {
 				const existingDate = normalizeDateToYMD(
-					selectedTargetStatus?.raw_goal_target_month ||
-						selectedCategory?.goal_target_month ||
-						selectedTargetStatus?.goal_target_month
+					activeTargetStatus?.raw_goal_target_month ||
+						activeTargetCategory?.goal_target_month ||
+						activeTargetStatus?.goal_target_month
 				);
 				if (existingDate) {
 					targetFormDate = existingDate;
@@ -1240,9 +1265,9 @@
 		} else if (freq === 'custom') {
 			if (!targetFormDate) {
 				const existingDate = normalizeDateToYMD(
-					selectedTargetStatus?.raw_goal_target_month ||
-						selectedCategory?.goal_target_month ||
-						selectedTargetStatus?.goal_target_month
+					activeTargetStatus?.raw_goal_target_month ||
+						activeTargetCategory?.goal_target_month ||
+						activeTargetStatus?.goal_target_month
 				);
 				if (existingDate) {
 					targetFormDate = existingDate;
@@ -1256,14 +1281,14 @@
 			}
 		} else if (freq === 'weekly') {
 			if (targetFormDayOfWeek === undefined || targetFormDayOfWeek === null) {
-				targetFormDayOfWeek = selectedCategory?.goal_day ?? 6;
+				targetFormDayOfWeek = activeTargetCategory?.goal_day ?? 6;
 			}
 			if (targetFormBehavior === 'balance') {
 				targetFormBehavior = 'refill';
 			}
 		} else if (freq === 'monthly') {
 			if (targetFormDayOfMonth === undefined) {
-				targetFormDayOfMonth = selectedCategory?.goal_day ?? null;
+				targetFormDayOfMonth = activeTargetCategory?.goal_day ?? null;
 			}
 		}
 	}
@@ -1373,8 +1398,40 @@
 			const nextNote = formatCategoryNote(parsedNote.userNote, parsedNote.settings).trim() || null;
 			const noteChanged = nextNote !== (category.note ?? null);
 			const shouldClearNativeTarget = Boolean(category.goal_type);
+			const groupCats = categories.filter(
+				(c) => c.group_id === category.group_id && !c.hidden && !c.deleted
+			);
+			const parentHasGroupTarget = !!getGroupCompanionSettings(groupCats).groupTargetType;
 
-			if (noteChanged || shouldClearNativeTarget) {
+			if (parentHasGroupTarget) {
+				stripGroupTargetSettings(parsedNote.settings);
+				delete parsedNote.settings.savedTargetBeforeGroup;
+				const updatedEditedNote =
+					formatCategoryNote(parsedNote.userNote, parsedNote.settings).trim() || null;
+				const siblingRestores = buildRestoreGroupTargetsBatch(category.group_id, categoryId);
+				await syncManager.bulkUpdateTargetsAndNotes([
+					...siblingRestores,
+					{
+						categoryId,
+						categoryName: category.name,
+						note: { value: updatedEditedNote },
+						...(shouldClearNativeTarget
+							? {
+									target: {
+										goalType: null,
+										goalTarget: null,
+										goalTargetMonth: null,
+										goalNeedsWholeAmount: null,
+										goalCadence: null,
+										goalCadenceFrequency: null,
+										goalDay: null,
+										goalCreatedOn: null
+									}
+								}
+							: {})
+					}
+				]);
+			} else if (noteChanged || shouldClearNativeTarget) {
 				await syncManager.updateTargetAndNote({
 					categoryId,
 					categoryName: category.name,
@@ -1500,21 +1557,52 @@
 			}
 		}
 
-		await syncManager.updateTargetAndNote({
-			categoryId,
-			categoryName: category.name,
-			target: {
-				goalType,
-				goalTarget: amount,
-				goalTargetMonth,
-				goalNeedsWholeAmount,
-				goalCadence,
-				goalCadenceFrequency,
-				goalDay,
-				goalCreatedOn: createdOn
-			},
-			...(cleanedNoteUpdate ? { note: cleanedNoteUpdate } : {})
-		});
+		const groupCats = categories.filter(
+			(c) => c.group_id === category.group_id && !c.hidden && !c.deleted
+		);
+		const parentHasGroupTarget = !!getGroupCompanionSettings(groupCats).groupTargetType;
+
+		if (parentHasGroupTarget) {
+			stripGroupTargetSettings(parsedNote.settings);
+			delete parsedNote.settings.savedTargetBeforeGroup;
+			const updatedEditedNote =
+				formatCategoryNote(parsedNote.userNote, parsedNote.settings).trim() || null;
+			const siblingRestores = buildRestoreGroupTargetsBatch(category.group_id, categoryId);
+			await syncManager.bulkUpdateTargetsAndNotes([
+				...siblingRestores,
+				{
+					categoryId,
+					categoryName: category.name,
+					target: {
+						goalType,
+						goalTarget: amount,
+						goalTargetMonth,
+						goalNeedsWholeAmount,
+						goalCadence,
+						goalCadenceFrequency,
+						goalDay,
+						goalCreatedOn: createdOn
+					},
+					note: { value: updatedEditedNote }
+				}
+			]);
+		} else {
+			await syncManager.updateTargetAndNote({
+				categoryId,
+				categoryName: category.name,
+				target: {
+					goalType,
+					goalTarget: amount,
+					goalTargetMonth,
+					goalNeedsWholeAmount,
+					goalCadence,
+					goalCadenceFrequency,
+					goalDay,
+					goalCreatedOn: createdOn
+				},
+				...(cleanedNoteUpdate ? { note: cleanedNoteUpdate } : {})
+			});
+		}
 
 		isTargetEditMode = false;
 	}
@@ -2166,7 +2254,7 @@
 		}
 
 		// Prevent browser-triggered auto-scroll jumps when typing inside the notes textarea
-		if (isEditingNote && container.scrollLeft !== lastKnownScrollLeft) {
+		if ((isEditingNote || isEditingGroupNote) && container.scrollLeft !== lastKnownScrollLeft) {
 			container.scrollLeft = lastKnownScrollLeft;
 			return;
 		}
@@ -2447,10 +2535,27 @@
 				balance: number;
 				hasSchedActivity: boolean;
 				hasSchedAvailable: boolean;
+				targetStatus: GroupTargetStatus | null;
 			}
 		>();
 		const schedEnabled = settingsService.enableScheduledInActivity;
 		for (const group of gridData) {
+			const groupId = group.group.group_id;
+			const activeGroupCats = group.summaryRows
+				.map((r) => r.category)
+				.filter((c) => !c.hidden && !c.deleted);
+			const groupSettings = getGroupCompanionSettings(activeGroupCats);
+			const hasGroupTarget = !!groupSettings.groupTargetType;
+			const groupBudgetMap = hasGroupTarget
+				? buildGroupAggregateBudgetMap(
+						groupId,
+						activeGroupCats,
+						allMonths.length > 0 ? allMonths : visibleMonths,
+						budgetLookupMap,
+						groupSettings.groupTargetSnoozedMonths
+					)
+				: undefined;
+
 			for (const mStr of visibleMonths) {
 				let budgeted = 0;
 				let activity = 0;
@@ -2477,12 +2582,25 @@
 						}
 					}
 				}
-				map.set(`${group.group.group_id}_${mStr}`, {
+				const targetStatus = hasGroupTarget
+					? computeGroupUnifiedTargetStatus(
+							groupId,
+							group.group.name,
+							activeGroupCats,
+							groupSettings,
+							mStr,
+							budgetLookupMap,
+							groupBudgetMap,
+							allMonths
+						)
+					: null;
+				map.set(`${groupId}_${mStr}`, {
 					budgeted,
 					activity,
 					balance,
 					hasSchedActivity,
-					hasSchedAvailable
+					hasSchedAvailable,
+					targetStatus
 				});
 			}
 		}
@@ -3153,17 +3271,11 @@
 		if (cached !== undefined) {
 			return cached;
 		}
-		const settingsList = groupParsedSettingsMap.get(groupId);
-		if (!settingsList || settingsList.length === 0) {
+		const events = groupEventsMap.get(groupId);
+		if (!events || events.length === 0) {
 			return { active: false, amount: null };
 		}
-		for (const settings of settingsList) {
-			const status = getGroupBudgetStatus(settings, month);
-			if (status.active) {
-				return status;
-			}
-		}
-		return { active: false, amount: null };
+		return getGroupBudgetStatus({ events }, month);
 	}
 
 	function isGroupBudgeted(groupId: string, month: string): boolean {
@@ -3239,18 +3351,25 @@
 			`Group-level budgeting deactivated for "${groupName}" in ${formatMonthHeader(month)}.`,
 			'success'
 		);
-
-		await syncManager.redistributeAllActiveGroupBudgets();
 	}
 
-	async function applyGroupBudgetAndDistribute(
+	function computeGroupBudgetPlan(
 		groupId: string,
 		month: string,
-		totalGroupBudget: number,
-		groupName: string
-	) {
+		totalGroupBudget: number
+	): {
+		noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }>;
+		budgetUpdates: Array<{
+			categoryId: string;
+			month: string;
+			newBudgeted: number;
+			categoryName: string;
+		}>;
+	} {
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
-		if (groupCats.length === 0) return;
+		if (groupCats.length === 0) {
+			return { noteUpdates: [], budgetUpdates: [] };
+		}
 
 		// Compute current assignments, balances, and trailing average spendings from in-memory maps
 		const oldAssignments: number[] = [];
@@ -3275,6 +3394,13 @@
 			// Normal case: default ratio-based distribution
 			assignments = syncManager.calculateRatioDistribution(totalGroupBudget, averageSpendings);
 		}
+		// Post-pass: cover any projected category deficits from the largest projected sibling surpluses
+		assignments = applyDeficitCoverToProjectedAssignments(
+			groupCats.map((c) => ({ categoryId: c.category_id, categoryName: c.name })),
+			oldAssignments,
+			balances,
+			assignments
+		);
 
 		const searchMonth = month.slice(0, 7); // YYYY-MM
 		const noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }> =
@@ -3293,10 +3419,6 @@
 					categoryName: cat.name
 				});
 			}
-		}
-
-		if (noteUpdates.length > 0) {
-			await syncManager.bulkUpdateNotes(noteUpdates);
 		}
 
 		const budgetUpdates: Array<{
@@ -3320,9 +3442,23 @@
 			}
 		}
 
-		if (budgetUpdates.length > 0) {
-			await syncManager.bulkUpdateBudgets(budgetUpdates);
-		}
+		return { noteUpdates, budgetUpdates };
+	}
+
+	async function applyGroupBudgetAndDistribute(
+		groupId: string,
+		month: string,
+		totalGroupBudget: number,
+		groupName: string
+	) {
+		const { noteUpdates, budgetUpdates } = computeGroupBudgetPlan(
+			groupId,
+			month,
+			totalGroupBudget
+		);
+		if (noteUpdates.length === 0 && budgetUpdates.length === 0) return;
+
+		await syncManager.bulkUpdateNotesAndBudgets(noteUpdates, budgetUpdates);
 
 		syncManager.addLog(
 			`Distributed group budget of $${totalGroupBudget.toFixed(2)} for "${groupName}" in ${formatMonthHeader(month)}.`,
@@ -3337,6 +3473,12 @@
 		oldValue: number,
 		groupName: string
 	) {
+		if (
+			activeEditingGroupCell?.groupId === groupId &&
+			activeEditingGroupCell?.month === month
+		) {
+			activeEditingGroupCell = null;
+		}
 		const input = event.currentTarget as HTMLInputElement;
 		const valStr = input.value.trim();
 
@@ -4163,37 +4305,29 @@
 	}
 
 	// 1.7.5 Row-level cell target status helper & memoization cache
-	const groupParsedSettingsMap = $derived.by(() => {
-		const map = new Map<string, CompanionSettings[]>();
+	const groupEventsMap = $derived.by(() => {
+		const byGroup = new Map<string, Category[]>();
 		for (const c of categories) {
 			if (c.hidden || c.deleted) continue;
-			const parsed = parseCategoryNote(c.note).settings;
-			let list = map.get(c.group_id);
+			let list = byGroup.get(c.group_id);
 			if (!list) {
 				list = [];
-				map.set(c.group_id, list);
+				byGroup.set(c.group_id, list);
 			}
-			list.push(parsed);
+			list.push(c);
 		}
-		return map;
+		const eventsMap = new Map<string, ReturnType<typeof getGroupBudgetEvents>>();
+		for (const [groupId, groupCats] of byGroup) {
+			eventsMap.set(groupId, getGroupBudgetEvents(groupCats));
+		}
+		return eventsMap;
 	});
 
 	const groupBudgetStatusMap = $derived.by(() => {
 		const statusMap = new Map<string, { active: boolean; amount: number | null }>();
-		for (const [groupId, settingsList] of groupParsedSettingsMap) {
+		for (const [groupId, events] of groupEventsMap) {
 			for (const mStr of visibleMonths) {
-				let resolved: { active: boolean; amount: number | null } = {
-					active: false,
-					amount: null
-				};
-				for (const settings of settingsList) {
-					const st = getGroupBudgetStatus(settings, mStr);
-					if (st.active) {
-						resolved = st;
-						break;
-					}
-				}
-				statusMap.set(`${groupId}_${mStr}`, resolved);
+				statusMap.set(`${groupId}_${mStr}`, getGroupBudgetStatus({ events }, mStr));
 			}
 		}
 		return statusMap;
@@ -4389,11 +4523,43 @@
 			};
 		}
 		const month = activeAssignModalMonth;
-		const activeCats = getVisibleCategories()
+		const visibleCats = getVisibleCategories();
+		const activeCats = visibleCats
 			.filter((c) => !isGroupBudgeted(c.group_id, month))
 			.map((c) => c.category_id);
+
+		// Compute underfunded cleanly: use collective group target for any group with groupTargetType
+		// (even if group-budgeted), and individual category targets for all other unlocked groups.
+		const catsByGroup = new Map<string, Category[]>();
+		for (const cat of visibleCats) {
+			let list = catsByGroup.get(cat.group_id);
+			if (!list) {
+				list = [];
+				catsByGroup.set(cat.group_id, list);
+			}
+			list.push(cat);
+		}
+		let underfunded = 0;
+		const nonTargetedCatIds: string[] = [];
+		for (const [groupId, groupCats] of catsByGroup) {
+			const groupSettings =
+				groupCompanionSettingsMap.get(groupId) ?? getGroupCompanionSettings(groupCats);
+			if (groupSettings.groupTargetType) {
+				underfunded = roundToCent(
+					underfunded + computeGroupTargetAutoAssign(groupCats, month, groupSettings).underfunded
+				);
+			} else if (!isGroupBudgeted(groupId, month)) {
+				for (const c of groupCats) nonTargetedCatIds.push(c.category_id);
+			}
+		}
+		if (nonTargetedCatIds.length > 0) {
+			underfunded = roundToCent(
+				underfunded + calculateBulkAutoAssignTotal(nonTargetedCatIds, month, 'underfunded')
+			);
+		}
+
 		return {
-			underfunded: calculateBulkAutoAssignTotal(activeCats, month, 'underfunded'),
+			underfunded,
 			assigned_last: calculateBulkAutoAssignTotal(activeCats, month, 'assigned_last'),
 			spent_last: calculateBulkAutoAssignTotal(activeCats, month, 'spent_last'),
 			avg_assigned: calculateBulkAutoAssignTotal(activeCats, month, 'avg_assigned'),
@@ -4415,49 +4581,53 @@
 		}
 
 		let currentlyAssigned = 0;
-		let totalBalance = 0;
 		let totalPositiveAvailable = 0;
-		let totalRollover = 0;
-
 		for (const cat of groupCats) {
 			const b = budgetLookupMap.get(`${cat.category_id}_${monthStr}`);
 			if (!b) continue;
 			currentlyAssigned += b.budgeted;
-			totalBalance += b.balance;
 			if (b.balance > 0) {
 				totalPositiveAvailable += b.balance;
 			}
-			const rollover = roundToCent(b.balance - b.budgeted - b.activity);
-			if (rollover > 0) {
-				totalRollover += rollover;
-			}
+		}
+		currentlyAssigned = roundToCent(currentlyAssigned);
+		totalPositiveAvailable = roundToCent(totalPositiveAvailable);
+
+		const groupId = groupCats[0]?.group_id ?? '';
+		const groupName = groups.find((g) => g.group_id === groupId)?.name ?? 'Group';
+		const status = computeGroupUnifiedTargetStatus(
+			groupId,
+			groupName,
+			groupCats,
+			groupSettings,
+			monthStr,
+			budgetLookupMap,
+			undefined,
+			allMonths
+		);
+
+		if (!status || !status.hasTarget || !status.appliesThisMonth || status.goal_snoozed_at) {
+			return { currentlyAssigned, underfunded: 0, reduce_overfunding: 0 };
 		}
 
-		currentlyAssigned = roundToCent(currentlyAssigned);
-		totalBalance = roundToCent(totalBalance);
-		totalPositiveAvailable = roundToCent(totalPositiveAvailable);
-		totalRollover = roundToCent(totalRollover);
-
-		const targetAmount = roundToCent(groupSettings.groupTargetAmount);
-
-		if (groupSettings.groupTargetType === 'TB' || groupSettings.groupTargetType === 'TBD') {
-			const underfunded = roundToCent(Math.max(0, targetAmount - totalBalance));
-			const rawOverfunding = roundToCent(Math.max(0, totalBalance - targetAmount));
-			const reduce_overfunding = roundToCent(
+		const underfunded = roundToCent(Math.max(0, status.monthlyNeedsMore));
+		let reduce_overfunding: number;
+		if (status.isCappedTarget) {
+			const capAmount = roundToCent(status.goal_balance_cap ?? status.goal_target);
+			const overallFunded = roundToCent(status.overallFunded ?? status.balance);
+			const rawOverfunding = roundToCent(Math.max(0, overallFunded - capAmount));
+			reduce_overfunding = roundToCent(
 				Math.min(rawOverfunding, Math.max(0, currentlyAssigned), totalPositiveAvailable)
 			);
-			return { currentlyAssigned, underfunded, reduce_overfunding };
+		} else if (status.isTrueBalanceGoal) {
+			const rawOverfunding = roundToCent(Math.max(0, status.balance - status.goal_target));
+			reduce_overfunding = roundToCent(
+				Math.min(rawOverfunding, Math.max(0, currentlyAssigned), totalPositiveAvailable)
+			);
+		} else {
+			const rawOverfunding = roundToCent(Math.max(0, currentlyAssigned - status.required));
+			reduce_overfunding = roundToCent(Math.min(rawOverfunding, totalPositiveAvailable));
 		}
-
-		const required =
-			groupSettings.groupTargetType === 'NEED' && !groupSettings.groupTargetNeedsWholeAmount
-				? roundToCent(Math.max(0, targetAmount - totalRollover))
-				: targetAmount;
-
-		const underfunded = roundToCent(Math.max(0, required - currentlyAssigned));
-		const reduce_overfunding = roundToCent(
-			Math.min(Math.max(0, roundToCent(currentlyAssigned - required)), totalPositiveAvailable)
-		);
 
 		return { currentlyAssigned, underfunded, reduce_overfunding };
 	}
@@ -4687,11 +4857,121 @@
 
 	// Group Inspector state
 	let groupNoteText = $state('');
+	let isEditingGroupNote = $state(false);
+	let isMouseOverGroupNotesCard = $state(false);
 	let activeDraftGroupId = $state('');
 	let editingGroupTarget = $state(false);
 	let isSavingTarget = $state(false);
-	let groupTargetTypeInput = $state<'TB' | 'TBD' | 'MF' | 'NEED' | 'none'>('none');
-	let groupTargetAmountInput = $state<string>('');
+
+	let inspectorGroupTargetStatus = $derived.by(() => {
+		if (!inspectorGroupId || !inspectorMonth) return null;
+		const groupCats = categories.filter(
+			(c) => c.group_id === inspectorGroupId && !c.hidden && !c.deleted
+		);
+		const groupSettings = getGroupCompanionSettings(groupCats);
+		if (!groupSettings.groupTargetType) return null;
+		const groupName = groups.find((g) => g.group_id === inspectorGroupId)?.name ?? 'Category Group';
+		return computeGroupUnifiedTargetStatus(
+			inspectorGroupId,
+			groupName,
+			groupCats,
+			groupSettings,
+			inspectorMonth,
+			budgetLookupMap,
+			undefined,
+			allMonths
+		);
+	});
+
+	let inspectorGroupRebalance = $derived.by(() => {
+		if (!inspectorGroupId || !inspectorMonth) return null;
+		const groupCats = categories.filter(
+			(c) => c.group_id === inspectorGroupId && !c.hidden && !c.deleted
+		);
+		if (groupCats.length < 2) return null;
+		const groupSettings = getGroupCompanionSettings(groupCats);
+		if (!groupSettings.groupTargetType) return null;
+		const items = groupCats.map((cat) => {
+			const b = budgetLookupMap.get(`${cat.category_id}_${inspectorMonth}`);
+			return {
+				categoryId: cat.category_id,
+				categoryName: cat.name,
+				currentBudgeted: b ? b.budgeted : 0,
+				currentBalance: b ? b.balance : 0
+			};
+		});
+		const result = computeGroupRebalanceUpdates(items);
+		return result.coverableAmount > 0.005 ? result : null;
+	});
+
+	let inspectorGroupStats = $derived.by(() => {
+		if (!inspectorGroupId || !inspectorMonth) {
+			return {
+				availableBalance: 0,
+				rollover: 0,
+				assigned: 0,
+				cashSpending: 0,
+				creditSpending: 0,
+				scheduledActivity: 0,
+				upcomingCount: 0,
+				upcomingTotal: 0
+			};
+		}
+		const groupCats = categories.filter(
+			(c) => c.group_id === inspectorGroupId && !c.hidden && !c.deleted
+		);
+		const groupCatIds = new Set(groupCats.map((c) => c.category_id));
+		let availableBalance = 0;
+		let rollover = 0;
+		let assigned = 0;
+		let cashSpending = 0;
+		let creditSpending = 0;
+		let scheduledActivity = 0;
+		const schedEnabled = settingsService.enableScheduledInActivity;
+
+		for (const cat of groupCats) {
+			const key = `${cat.category_id}_${inspectorMonth}`;
+			const b = budgetLookupMap.get(key);
+			if (b) {
+				availableBalance += b.balance;
+				assigned += b.budgeted;
+				rollover += Math.max(0, roundToCent(b.balance - b.budgeted - b.activity));
+				if (b.cash_outflows !== undefined && b.cash_outflows !== null) {
+					cashSpending += b.cash_outflows;
+				} else {
+					const rawBudget = rawMonthlyBudgetsMap.get(key);
+					cashSpending += rawBudget ? rawBudget.activity : 0;
+				}
+				if (b.credit_outflows !== undefined && b.credit_outflows !== null) {
+					creditSpending += b.credit_outflows;
+				}
+			}
+			if (schedEnabled) {
+				scheduledActivity += scheduledCategoryMonthSums.get(key) || 0;
+			}
+		}
+
+		const monthPrefix = inspectorMonth.slice(0, 7);
+		let upcomingCount = 0;
+		let upcomingTotal = 0;
+		for (const tx of budgetRepository.scheduledTransactions) {
+			if (!tx.deleted && groupCatIds.has(tx.category_id) && tx.date?.startsWith(monthPrefix)) {
+				upcomingCount++;
+				upcomingTotal += tx.amount || 0;
+			}
+		}
+
+		return {
+			availableBalance: roundToCent(availableBalance),
+			rollover: roundToCent(rollover),
+			assigned: roundToCent(assigned),
+			cashSpending: roundToCent(cashSpending),
+			creditSpending: roundToCent(creditSpending),
+			scheduledActivity: roundToCent(scheduledActivity),
+			upcomingCount,
+			upcomingTotal: roundToCent(upcomingTotal)
+		};
+	});
 
 	$effect(() => {
 		if (inspectorGroupId) {
@@ -4700,41 +4980,153 @@
 				const groupCats = categories.filter((c) => c.group_id === id && !c.hidden && !c.deleted);
 				const groupSettings = getGroupCompanionSettings(groupCats);
 				groupNoteText = groupSettings.groupNote || '';
+				isEditingGroupNote = false;
 				editingGroupTarget = false;
-				groupTargetTypeInput = groupSettings.groupTargetType || 'none';
-				groupTargetAmountInput =
-					groupSettings.groupTargetAmount !== null ? String(groupSettings.groupTargetAmount) : '';
 				activeDraftGroupId = id;
 			}
 		} else {
 			groupNoteText = '';
+			isEditingGroupNote = false;
 			activeDraftGroupId = '';
 			editingGroupTarget = false;
-			groupTargetTypeInput = 'none';
-			groupTargetAmountInput = '';
 		}
 	});
+
+	function buildRestoreGroupTargetsBatch(groupId: string, excludeCategoryId?: string) {
+		const groupCats = categories.filter(
+			(c) =>
+				c.group_id === groupId && !c.hidden && !c.deleted && c.category_id !== excludeCategoryId
+		);
+		const batch: Array<{
+			categoryId: string;
+			categoryName: string;
+			target?: {
+				goalType: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+				goalTarget: number | null;
+				goalTargetMonth?: string | null;
+				goalNeedsWholeAmount?: boolean | null;
+				goalCadence?: number | null;
+				goalCadenceFrequency?: number | null;
+				goalDay?: number | null;
+				goalCreatedOn?: string | null;
+			};
+			note?: { value: string | null };
+		}> = [];
+
+		for (const cat of groupCats) {
+			const parsed = parseCategoryNote(cat.note);
+			const oldNote = cat.note ?? null;
+			const saved = parsed.settings.savedTargetBeforeGroup ?? null;
+
+			stripGroupTargetSettings(parsed.settings);
+			delete parsed.settings.savedTargetBeforeGroup;
+
+			let targetUpdate:
+				| {
+						goalType: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+						goalTarget: number | null;
+						goalTargetMonth?: string | null;
+						goalNeedsWholeAmount?: boolean | null;
+						goalCadence?: number | null;
+						goalCadenceFrequency?: number | null;
+						goalDay?: number | null;
+						goalCreatedOn?: string | null;
+				  }
+				| undefined;
+
+			if (saved?.kind === 'native') {
+				targetUpdate = {
+					goalType: saved.goalType,
+					goalTarget: saved.goalTarget,
+					goalTargetMonth: saved.goalTargetMonth ?? null,
+					goalNeedsWholeAmount: !!saved.goalNeedsWholeAmount,
+					goalCadence: saved.goalCadence ?? null,
+					goalCadenceFrequency: saved.goalCadenceFrequency ?? null,
+					goalDay: saved.goalDay ?? null,
+					goalCreatedOn: saved.goalCreatedOn ?? null
+				};
+				delete parsed.settings.customTarget;
+			} else if (saved?.kind === 'custom') {
+				parsed.settings.customTarget = saved.customTarget;
+				if (cat.goal_type) {
+					targetUpdate = {
+						goalType: null,
+						goalTarget: null,
+						goalTargetMonth: null,
+						goalNeedsWholeAmount: null,
+						goalCadence: null,
+						goalCadenceFrequency: null,
+						goalDay: null,
+						goalCreatedOn: null
+					};
+				}
+			}
+
+			const finalNote = formatCategoryNote(parsed.userNote, parsed.settings).trim() || null;
+			if (targetUpdate || finalNote !== oldNote) {
+				batch.push({
+					categoryId: cat.category_id,
+					categoryName: cat.name,
+					...(targetUpdate ? { target: targetUpdate } : {}),
+					...(finalNote !== oldNote ? { note: { value: finalNote } } : {})
+				});
+			}
+		}
+
+		return batch;
+	}
 
 	// Sync logic for group settings
 	async function saveGroupSettings(
 		groupId: string,
 		updates: {
 			note?: string | null;
-			targetType?: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+			targetType?: 'TB' | 'TBD' | 'MF' | 'NEED' | 'CAPPED_MF' | null;
 			targetAmount?: number | null;
 			targetMonth?: string | null;
 			targetNeedsWhole?: boolean | null;
+			targetCadence?: number | null;
+			targetCadenceFrequency?: number | null;
+			targetDay?: number | null;
+			targetCreatedOn?: string | null;
+			targetCap?: number | null;
+			targetSnoozedMonths?: string[] | null;
 		}
 	) {
 		const groupCats = categories.filter((c) => c.group_id === groupId && !c.hidden && !c.deleted);
 		if (groupCats.length === 0) return;
 
+		if (updates.targetType === null) {
+			const restoreBatch = buildRestoreGroupTargetsBatch(groupId);
+			if (restoreBatch.length > 0) {
+				await syncManager.bulkUpdateTargetsAndNotes(restoreBatch);
+			}
+			return;
+		}
+
+		const isSettingGroupTarget = updates.targetType !== undefined && updates.targetType !== null;
+		const atomicBatch: Array<{
+			categoryId: string;
+			categoryName: string;
+			target?: {
+				goalType: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+				goalTarget: number | null;
+				goalTargetMonth?: string | null;
+				goalNeedsWholeAmount?: boolean | null;
+				goalCadence?: number | null;
+				goalCadenceFrequency?: number | null;
+				goalDay?: number | null;
+				goalCreatedOn?: string | null;
+			};
+			note?: { value: string | null };
+		}> = [];
 		const noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }> =
 			[];
 
 		for (const cat of groupCats) {
 			const parsed = parseCategoryNote(cat.note);
 			const oldNote = cat.note ?? null;
+			let clearNativeTarget = false;
 
 			if (updates.note !== undefined) {
 				if (updates.note === null || updates.note === '') {
@@ -4743,27 +5135,90 @@
 					parsed.settings.groupNote = updates.note;
 				}
 			}
-			if (updates.targetType !== undefined) {
-				if (updates.targetType === null) {
-					delete parsed.settings.groupTargetType;
-					delete parsed.settings.groupTargetAmount;
-					delete parsed.settings.groupTargetMonth;
-					delete parsed.settings.groupTargetNeedsWholeAmount;
+			if (isSettingGroupTarget && updates.targetType) {
+				// Snapshot existing live target once (never overwrite an existing backup on edit)
+				if (!parsed.settings.savedTargetBeforeGroup) {
+					const existingSnapshot = snapshotCategoryTarget(cat);
+					if (existingSnapshot) {
+						parsed.settings.savedTargetBeforeGroup = existingSnapshot;
+					}
+				}
+				if (parsed.settings.customTarget) {
+					delete parsed.settings.customTarget;
+				}
+				if (cat.goal_type) {
+					clearNativeTarget = true;
+				}
+
+				parsed.settings.groupTargetType = updates.targetType;
+				if (updates.targetAmount !== undefined) {
+					if (updates.targetAmount === null) delete parsed.settings.groupTargetAmount;
+					else parsed.settings.groupTargetAmount = updates.targetAmount;
+				}
+				if (updates.targetMonth !== undefined) {
+					if (updates.targetMonth === null) delete parsed.settings.groupTargetMonth;
+					else parsed.settings.groupTargetMonth = updates.targetMonth;
+				}
+				if (updates.targetNeedsWhole !== undefined) {
+					if (updates.targetNeedsWhole === null) delete parsed.settings.groupTargetNeedsWholeAmount;
+					else parsed.settings.groupTargetNeedsWholeAmount = updates.targetNeedsWhole;
+				}
+				if (updates.targetCadence !== undefined) {
+					if (updates.targetCadence === null) delete parsed.settings.groupTargetCadence;
+					else parsed.settings.groupTargetCadence = updates.targetCadence;
+				}
+				if (updates.targetCadenceFrequency !== undefined) {
+					if (updates.targetCadenceFrequency === null)
+						delete parsed.settings.groupTargetCadenceFrequency;
+					else parsed.settings.groupTargetCadenceFrequency = updates.targetCadenceFrequency;
+				}
+				if (updates.targetDay !== undefined) {
+					if (updates.targetDay === null) delete parsed.settings.groupTargetDay;
+					else parsed.settings.groupTargetDay = updates.targetDay;
+				}
+				if (updates.targetCreatedOn !== undefined) {
+					if (updates.targetCreatedOn === null) delete parsed.settings.groupTargetCreatedOn;
+					else parsed.settings.groupTargetCreatedOn = updates.targetCreatedOn;
+				}
+				if (updates.targetCap !== undefined) {
+					if (updates.targetCap === null) delete parsed.settings.groupTargetCap;
+					else parsed.settings.groupTargetCap = updates.targetCap;
+				}
+			}
+			if (updates.targetSnoozedMonths !== undefined) {
+				if (!updates.targetSnoozedMonths || updates.targetSnoozedMonths.length === 0) {
+					delete parsed.settings.groupTargetSnoozedMonths;
 				} else {
-					parsed.settings.groupTargetType = updates.targetType;
-					if (updates.targetAmount !== undefined)
-						parsed.settings.groupTargetAmount = updates.targetAmount;
-					if (updates.targetMonth !== undefined)
-						parsed.settings.groupTargetMonth = updates.targetMonth;
-					if (updates.targetNeedsWhole !== undefined)
-						parsed.settings.groupTargetNeedsWholeAmount = updates.targetNeedsWhole;
+					parsed.settings.groupTargetSnoozedMonths = updates.targetSnoozedMonths;
 				}
 			}
 
 			const newNote = formatCategoryNote(parsed.userNote, parsed.settings);
 			const finalNote = newNote || null;
 
-			if (finalNote !== oldNote) {
+			if (isSettingGroupTarget) {
+				if (clearNativeTarget || finalNote !== oldNote) {
+					atomicBatch.push({
+						categoryId: cat.category_id,
+						categoryName: cat.name,
+						...(clearNativeTarget
+							? {
+									target: {
+										goalType: null,
+										goalTarget: null,
+										goalTargetMonth: null,
+										goalNeedsWholeAmount: null,
+										goalCadence: null,
+										goalCadenceFrequency: null,
+										goalDay: null,
+										goalCreatedOn: null
+									}
+								}
+							: {}),
+						...(finalNote !== oldNote ? { note: { value: finalNote } } : {})
+					});
+				}
+			} else if (finalNote !== oldNote) {
 				noteUpdates.push({
 					categoryId: cat.category_id,
 					note: finalNote,
@@ -4772,8 +5227,228 @@
 			}
 		}
 
-		if (noteUpdates.length > 0) {
+		if (isSettingGroupTarget) {
+			if (atomicBatch.length > 0) {
+				await syncManager.bulkUpdateTargetsAndNotes(atomicBatch);
+			}
+		} else if (noteUpdates.length > 0) {
 			await syncManager.bulkUpdateNotes(noteUpdates);
+		}
+	}
+
+	async function saveGroupTarget() {
+		if (!inspectorGroupId || isSavingTarget) return;
+		const targetGroupId = inspectorGroupId;
+		const amount = roundToCent(parseTargetAmount(targetFormAmount));
+		if (isNaN(amount) || amount <= 0) return;
+
+		const groupCats = categories.filter(
+			(c) => c.group_id === targetGroupId && !c.hidden && !c.deleted
+		);
+		const groupSettings = getGroupCompanionSettings(groupCats);
+
+		const normalizedCurrentMonth =
+			currentMonthStr.length === 7 ? `${currentMonthStr}-01` : `${currentMonthStr.slice(0, 7)}-01`;
+		const effectiveMonth = inspectorMonth
+			? `${inspectorMonth.slice(0, 7)}-01`
+			: normalizedCurrentMonth;
+		const existingCreatedOn = groupSettings.groupTargetCreatedOn ?? null;
+		const normalizedFormCreationMonth = targetFormCreationMonth
+			? `${targetFormCreationMonth.slice(0, 7)}-01`
+			: null;
+		const normalizedOriginalCreationMonth = targetOriginalCreationMonth
+			? `${targetOriginalCreationMonth.slice(0, 7)}-01`
+			: null;
+
+		isSavingTarget = true;
+		try {
+			if (
+				(targetFrequency === 'monthly' || targetFrequency === 'weekly') &&
+				targetFormBehavior === 'capped_set_aside'
+			) {
+				const capAmount = roundToCent(parseTargetAmount(targetFormCapAmount));
+				if (isNaN(capAmount) || capAmount <= 0) return;
+
+				const createdOn =
+					normalizedFormCreationMonth &&
+					normalizedFormCreationMonth !== normalizedOriginalCreationMonth
+						? normalizedFormCreationMonth
+						: existingCreatedOn
+							? `${existingCreatedOn.slice(0, 7)}-01`
+							: effectiveMonth;
+
+				await saveGroupSettings(targetGroupId, {
+					targetType: 'CAPPED_MF',
+					targetAmount: amount,
+					targetCap: capAmount,
+					targetMonth: null,
+					targetNeedsWhole: true,
+					targetCadence: targetFrequency === 'weekly' ? 2 : 1,
+					targetCadenceFrequency: 1,
+					targetDay: targetFrequency === 'weekly' ? targetFormDayOfWeek : targetFormDayOfMonth,
+					targetCreatedOn: createdOn
+				});
+				if (inspectorGroupId === targetGroupId) editingGroupTarget = false;
+				return;
+			}
+
+			let targetType: 'TB' | 'TBD' | 'MF' | 'NEED' = 'NEED';
+			let targetMonth: string | null = null;
+			let targetNeedsWhole = false;
+			let targetCadence: number | null = null;
+			let targetCadenceFrequency: number | null = null;
+			let targetDay: number | null = null;
+			const normalizedTargetDate = targetFormDate ? normalizeDateToYMD(targetFormDate) : null;
+
+			if (targetFrequency === 'weekly') {
+				targetType = 'NEED';
+				targetCadence = 2;
+				targetCadenceFrequency = 1;
+				targetDay = targetFormDayOfWeek;
+				targetNeedsWhole = targetFormBehavior === 'set_aside';
+			} else if (targetFrequency === 'monthly') {
+				targetCadence = 1;
+				targetCadenceFrequency = 1;
+				targetDay = targetFormDayOfMonth;
+				if (targetFormBehavior === 'balance') {
+					targetType = 'TB';
+					targetNeedsWhole = false;
+				} else if (targetFormBehavior === 'set_aside') {
+					targetType = 'NEED';
+					targetNeedsWhole = true;
+				} else {
+					targetType = 'NEED';
+					targetNeedsWhole = false;
+				}
+			} else if (targetFrequency === 'yearly') {
+				targetCadence = 13;
+				targetCadenceFrequency = 1;
+				targetMonth = normalizedTargetDate;
+				if (targetFormBehavior === 'balance') {
+					targetType = 'TBD';
+					targetNeedsWhole = false;
+				} else if (targetFormBehavior === 'set_aside') {
+					targetType = 'NEED';
+					targetNeedsWhole = true;
+				} else {
+					targetType = 'NEED';
+					targetNeedsWhole = false;
+				}
+			} else if (targetFrequency === 'custom') {
+				targetMonth = normalizedTargetDate;
+				if (targetFormBehavior === 'balance') {
+					targetType = 'TBD';
+					targetNeedsWhole = false;
+				} else if (targetFormBehavior === 'set_aside') {
+					targetType = 'NEED';
+					targetNeedsWhole = true;
+				} else {
+					targetType = 'NEED';
+					targetNeedsWhole = false;
+				}
+				if (targetFormRepeat) {
+					targetCadence = targetFormCadenceUnit === 2 ? 13 : 1;
+					targetCadenceFrequency = Math.max(1, targetFormCadenceFreq);
+				} else {
+					targetCadence = 0;
+					targetCadenceFrequency = 1;
+				}
+			}
+
+			let createdOn: string;
+			const existingTargetMonth = normalizeDateToYMD(groupSettings.groupTargetMonth);
+			if (
+				normalizedFormCreationMonth &&
+				normalizedFormCreationMonth !== normalizedOriginalCreationMonth
+			) {
+				createdOn = normalizedFormCreationMonth;
+			} else if (!existingCreatedOn) {
+				createdOn = effectiveMonth;
+			} else if (
+				targetCadence === 0 &&
+				targetMonth &&
+				targetMonth !== existingTargetMonth &&
+				effectiveMonth.slice(0, 7).localeCompare(existingCreatedOn.slice(0, 7)) > 0
+			) {
+				createdOn = effectiveMonth;
+			} else {
+				createdOn = normalizedFormCreationMonth || `${existingCreatedOn.slice(0, 7)}-01`;
+			}
+
+			await saveGroupSettings(targetGroupId, {
+				targetType,
+				targetAmount: amount,
+				targetMonth,
+				targetNeedsWhole,
+				targetCadence,
+				targetCadenceFrequency,
+				targetDay,
+				targetCreatedOn: createdOn,
+				targetCap: null
+			});
+			if (inspectorGroupId === targetGroupId) editingGroupTarget = false;
+		} finally {
+			isSavingTarget = false;
+		}
+	}
+
+	async function deleteGroupTarget() {
+		if (!inspectorGroupId || isSavingTarget) return;
+		const targetGroupId = inspectorGroupId;
+		isSavingTarget = true;
+		try {
+			await saveGroupSettings(targetGroupId, { targetType: null });
+			if (inspectorGroupId === targetGroupId) editingGroupTarget = false;
+		} finally {
+			isSavingTarget = false;
+		}
+	}
+
+	async function toggleGroupSnooze(event?: Event) {
+		if (event) event.preventDefault();
+		if (!inspectorGroupId || !inspectorMonth) return;
+		const isCurrentMonth = inspectorMonth.slice(0, 7) === currentMonthStr.slice(0, 7);
+		if (!isCurrentMonth) return;
+
+		const groupCats = categories.filter(
+			(c) => c.group_id === inspectorGroupId && !c.hidden && !c.deleted
+		);
+		const groupSettings = getGroupCompanionSettings(groupCats);
+		if (!groupSettings.groupTargetType) return;
+
+		const monthYm = inspectorMonth.slice(0, 7);
+		const existing = groupSettings.groupTargetSnoozedMonths ?? [];
+		const nextSnoozed = existing.includes(monthYm)
+			? existing.filter((m) => m !== monthYm)
+			: [...existing, monthYm].sort((a, b) => a.localeCompare(b));
+
+		await saveGroupSettings(inspectorGroupId, { targetSnoozedMonths: nextSnoozed });
+	}
+
+	async function runCoverGroupOverspending() {
+		if (!inspectorGroupId || !inspectorMonth || isAssigningInProgress) return;
+		const rebalance = inspectorGroupRebalance;
+		if (!rebalance || rebalance.updates.length === 0) return;
+
+		isAssigningInProgress = true;
+		try {
+			const monthStr = inspectorMonth;
+			await syncManager.bulkUpdateBudgets(
+				rebalance.updates.map((u) => ({
+					categoryId: u.categoryId,
+					month: monthStr,
+					newBudgeted: u.newBudgeted,
+					categoryName: u.categoryName
+				}))
+			);
+			const groupName =
+				groups.find((g) => g.group_id === inspectorGroupId)?.name ?? 'Category Group';
+			syncManager.addLog(
+				`Covered ${formatCurrencyWithSymbol(rebalance.coverableAmount)} of overspending within "${groupName}" (${formatMonthHeader(monthStr)}).`,
+				'success'
+			);
+		} finally {
+			isAssigningInProgress = false;
 		}
 	}
 
@@ -5136,10 +5811,52 @@
 				'info'
 			);
 
+			const groupTargetedGroupIds = new Set<string>();
+			const groupNoteUpdates: Array<{
+				categoryId: string;
+				note: string | null;
+				categoryName: string;
+			}> = [];
+
+			if (option === 'underfunded') {
+				const catsByGroup = new Map<string, Category[]>();
+				for (const catId of catsToProcess) {
+					const cat = categoryByIdMap.get(catId);
+					if (!cat) continue;
+					let list = catsByGroup.get(cat.group_id);
+					if (!list) {
+						list = [];
+						catsByGroup.set(cat.group_id, list);
+					}
+					list.push(cat);
+				}
+
+				for (const [groupId, groupCats] of catsByGroup) {
+					const groupSettings =
+						groupCompanionSettingsMap.get(groupId) ?? getGroupCompanionSettings(groupCats);
+					if (!groupSettings.groupTargetType) continue;
+					groupTargetedGroupIds.add(groupId);
+					const { currentlyAssigned, underfunded: amountNeeded } = computeGroupTargetAutoAssign(
+						groupCats,
+						monthStr,
+						groupSettings
+					);
+					if (amountNeeded > 0) {
+						const newTotalBudget = roundToCent(currentlyAssigned + amountNeeded);
+						const plan = computeGroupBudgetPlan(groupId, monthStr, newTotalBudget);
+						groupNoteUpdates.push(...plan.noteUpdates);
+						updatesToApply.push(...plan.budgetUpdates);
+					}
+				}
+			}
+
 			for (const catId of catsToProcess) {
 				const category = categoryByIdMap.get(catId);
 				if (!category) continue;
 
+				if (groupTargetedGroupIds.has(category.group_id)) {
+					continue;
+				}
 				if (isGroupBudgeted(category.group_id, monthStr)) {
 					continue;
 				}
@@ -5165,8 +5882,11 @@
 				}
 			}
 
-			if (updatesToApply.length > 0) {
-				await syncManager.bulkUpdateBudgets(updatesToApply);
+			// Emit notes and budget assignments together before starting the sync worker so
+			// YNAB commits one ChangeSet and a single Undo reverts both individual categories
+			// and the group budget assignment field.
+			if (groupNoteUpdates.length > 0 || updatesToApply.length > 0) {
+				await syncManager.bulkUpdateNotesAndBudgets(groupNoteUpdates, updatesToApply);
 			}
 
 			syncManager.addLog(
@@ -5327,7 +6047,8 @@
 />
 
 <div
-	class="ynab-advanced-plan-root {targetThemeColor} absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-[var(--ynab-color-text-primary)] {isEditingNote
+	class="ynab-advanced-plan-root {targetThemeColor} absolute inset-0 overflow-hidden bg-ynab-bg-cards-container font-sans text-[var(--ynab-color-text-primary)] {isEditingNote ||
+	isEditingGroupNote
 		? 'is-editing-note'
 		: ''}"
 	data-theme={targetThemeColor}
@@ -6129,21 +6850,68 @@
 												<!-- State C: Group Inspector -->
 												<GroupInspectorPanel
 													{inspectorGroupId}
+													{inspectorMonth}
+													{currentMonthStr}
+													{allMonths}
+													{isTransitioningView}
 													{categories}
 													{groups}
+													isGroupBudgeted={!!inspectorMonth &&
+														isGroupBudgeted(inspectorGroupId, inspectorMonth)}
+													groupTargetStatus={inspectorGroupTargetStatus}
+													groupAvailableBalance={inspectorGroupStats.availableBalance}
+													groupRollover={inspectorGroupStats.rollover}
+													groupAssigned={inspectorGroupStats.assigned}
+													groupCashSpending={inspectorGroupStats.cashSpending}
+													groupCreditSpending={inspectorGroupStats.creditSpending}
+													groupScheduledActivity={inspectorGroupStats.scheduledActivity}
+													groupUpcomingCount={inspectorGroupStats.upcomingCount}
+													groupUpcomingTotal={inspectorGroupStats.upcomingTotal}
+													groupRebalance={inspectorGroupRebalance}
+													bind:isAvailableBalanceSectionOpen
 													bind:isTargetSectionOpen
 													bind:editingGroupTarget
-													bind:isSavingTarget
-													bind:groupTargetTypeInput
-													bind:groupTargetAmountInput
+													{isSavingTarget}
+													bind:targetFrequency
+													bind:targetFormAmount
+													bind:targetFormDayOfWeek
+													bind:targetFormDayOfMonth
+													bind:targetFormDate
+													bind:targetFormBehavior
+													bind:targetFormCapAmount
+													bind:targetFormRepeat
+													bind:targetFormCadenceFreq
+													bind:targetFormCadenceUnit
+													bind:targetFormCreationMonth
+													{targetOriginalCreationMonth}
 													bind:isAutoAssignSectionOpen
 													{isAssigningInProgress}
 													{autoAssignOptionTotals}
 													bind:groupNoteText
+													bind:isEditingGroupNote
+													bind:isMouseOverGroupNotesCard
 													onCancelSelection={handleCancelSelection}
 													onOpenEditCategoryModal={openEditCategoryModal}
-													onSaveGroupSettings={saveGroupSettings}
+													onOpenTransactionModal={openTransactionModal}
+													onSetTargetFrequency={setTargetFrequency}
+													onTargetAmountInput={handleTargetAmountInput}
+													onTargetAmountBlur={handleTargetAmountBlur}
+													onTargetAmountKeyDown={handleTargetAmountKeyDown}
+													onTargetCapAmountInput={handleTargetCapAmountInput}
+													onTargetCapAmountBlur={handleTargetCapAmountBlur}
+													onTargetCapAmountKeyDown={handleTargetCapAmountKeyDown}
+													onSaveGroupTarget={saveGroupTarget}
+													onDeleteGroupTarget={deleteGroupTarget}
+													onOpenEditGroupTargetMode={(s) => openEditTargetMode(s, true)}
+													onNavigateToMonth={(matchMonth) => {
+														anchorMonthStr = matchMonth;
+														selectedMonth = matchMonth;
+														inspectorMonth = matchMonth;
+														scrollToMonth(matchMonth, 'smooth');
+													}}
+													onToggleGroupSnooze={toggleGroupSnooze}
 													onRunGroupAutoAssign={runGroupAutoAssign}
+													onCoverGroupOverspending={runCoverGroupOverspending}
 													onGroupNoteKeyDown={handleGroupNoteKeyDown}
 												/>
 											{:else if inspectorCategoryIds.size === 1}
@@ -6181,6 +6949,16 @@
 													bind:isEditingNote
 													bind:isMouseOverNotesCard
 													bind:editingNoteValue
+													parentGroupTargetName={selectedCategory &&
+													groupCompanionSettingsMap.get(selectedCategory.group_id)?.groupTargetType
+														? (groups.find((g) => g.group_id === selectedCategory?.group_id)
+																?.name ?? 'Category Group')
+														: null}
+													onViewGroupTarget={() => {
+														if (selectedCategory && inspectorMonth) {
+															handleSelectGroupInspector(selectedCategory.group_id, inspectorMonth);
+														}
+													}}
 													onCancelSelection={handleCancelSelection}
 													onOpenEditCategoryModal={openEditCategoryModal}
 													onOpenMoveMoneyModal={openMoveMoneyModal}
@@ -6463,12 +7241,13 @@
 										activity: 0,
 										balance: 0,
 										hasSchedActivity: false,
-										hasSchedAvailable: false
+										hasSchedAvailable: false,
+										targetStatus: null
 									}}
 
 									<!-- Group Assigned Sum -->
 									<td
-										class="border-standard-b px-1.5 py-1.5 align-middle {bgClass} {hoverClass} cursor-pointer transition-colors duration-150"
+										class="group/cell border-standard-b relative px-1.5 py-1.5 align-middle {bgClass} {hoverClass} cursor-pointer transition-colors duration-150 has-[.group\/tbar:hover]:z-50"
 										onclick={(e) => {
 											handleSelectGroupInspector(group.group.group_id, mStr);
 											if (isGroupBudgeted(group.group.group_id, mStr)) {
@@ -6524,34 +7303,43 @@
 												</button>
 											</div>
 											{#if isGroupBudgeted(group.group.group_id, mStr)}
-												<!-- Locked mode: Active Group Budgeting -->
+												<!-- Active Group Budgeting -->
 												<button
 													type="button"
 													onclick={(e) => {
 														e.stopPropagation();
 														handleUnlockGroup(group.group.group_id, mStr, group.group.name);
 													}}
-													class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-warning)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:opacity-85"
-													title="Deactivate group budget (unlink category edits)"
+													class="flex-shrink-0 cursor-pointer rounded border border-[color-mix(in_srgb,var(--ynab-color-warning)_40%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-warning)_12%,transparent)] p-1 text-[var(--ynab-color-warning)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-warning)_22%,transparent)] focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
+													title="Group budgeting active — click to edit categories individually"
+													aria-label="Deactivate group budgeting for {group.group
+														.name} in {formatMonthHeader(mStr)}"
 												>
-													<Link class="h-3.5 w-3.5" />
+													<Layers class="h-3.5 w-3.5" />
 												</button>
-												<div class="min-w-0 flex-1 pr-1 pl-1.5">
-													<div class="ynab-new-currency-input is-editing w-full">
-														<div class="input-wrapper">
+												{@const groupBudgetVal = getGroupBudgetAmount(group.group.group_id, mStr)}
+												{@const displayGroupBudget = groupBudgetVal ?? 0}
+												{@const isEditingGroupCell =
+													activeEditingGroupCell?.groupId === group.group.group_id &&
+													activeEditingGroupCell?.month === mStr}
+												<div class="budget-table-cell-budgeted min-w-0 flex-1 pr-1 pl-1.5">
+													<div class="ynab-new-currency-input w-full">
+														<div
+															class="input-wrapper relative w-full rounded focus-within:bg-[var(--inputBackground,var(--ynab-color-surface))] hover:bg-[var(--inputBackground,var(--ynab-color-surface))] {isEditingGroupCell
+																? 'bg-[var(--inputBackground,var(--ynab-color-surface))]'
+																: ''}"
+														>
 															<input
 																type="text"
-																value={getGroupBudgetAmount(group.group.group_id, mStr) === null
+																value={groupBudgetVal === null
 																	? ''
-																	: formatCurrency(
-																			getGroupBudgetAmount(group.group.group_id, mStr)
-																		)}
+																	: formatCurrency(groupBudgetVal)}
 																onblur={(e) =>
 																	handleGroupBudgetBlur(
 																		e,
 																		group.group.group_id,
 																		mStr,
-																		getGroupBudgetAmount(group.group.group_id, mStr) || 0,
+																		groupBudgetVal || 0,
 																		group.group.name
 																	)}
 																onkeydown={(e) =>
@@ -6559,7 +7347,7 @@
 																		e,
 																		group.group.group_id,
 																		mStr,
-																		getGroupBudgetAmount(group.group.group_id, mStr) || 0,
+																		groupBudgetVal || 0,
 																		group.group.name
 																	)}
 																onclick={(e) => {
@@ -6567,19 +7355,42 @@
 																	handleSelectGroupInspector(group.group.group_id, mStr);
 																}}
 																onfocus={(e) => {
+																	activeEditingGroupCell = {
+																		groupId: group.group.group_id,
+																		month: mStr
+																	};
 																	handleSelectGroupInspector(group.group.group_id, mStr);
 																	e.currentTarget.select();
 																}}
-																class="ember-text-field ember-view is-editing w-full tabular-nums"
+																class="ember-text-field ember-view h-full w-full tabular-nums {isEditingGroupCell
+																	? 'is-editing'
+																	: ''}"
 																aria-label="Group budget for {group.group
 																	.name} in {formatMonthHeader(mStr)}"
-																style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important;"
+																style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important; {!isEditingGroupCell
+																	? 'opacity: 0; display: block;'
+																	: 'opacity: 1; display: block;'}"
 															/>
+															<button
+																type="button"
+																tabindex="-1"
+																style="text-align: right !important; padding-right: 8px !important; padding-left: 8px !important; {isEditingGroupCell
+																	? 'display: none !important; pointer-events: none !important;'
+																	: 'pointer-events: none;'}"
+																class="ynab-multimonth-display-val user-data currency font-bold text-[color:var(--labelHeading)] tabular-nums {displayGroupBudget ===
+																0
+																	? 'zero'
+																	: displayGroupBudget < 0
+																		? 'negative'
+																		: ''} absolute inset-0 h-full w-full border-none bg-transparent select-none"
+															>
+																{formatCurrencyWithSymbol(displayGroupBudget)}
+															</button>
 														</div>
 													</div>
 												</div>
 											{:else}
-												<!-- Unlocked mode: Regular display with a lock toggle -->
+												<!-- Inactive mode: Hover-reveal toggle to switch to group budgeting -->
 												<button
 													type="button"
 													onclick={(e) => {
@@ -6592,10 +7403,12 @@
 														);
 														handleSelectGroupInspector(group.group.group_id, mStr);
 													}}
-													class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-text-secondary)] transition-colors hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:text-[var(--ynab-color-accent)]"
-													title="Activate group-level budgeting (link category edits)"
+													class="flex-shrink-0 cursor-pointer rounded p-1 text-[var(--ynab-color-text-secondary)] opacity-0 transition-opacity duration-150 group-focus-within/cell:opacity-100 group-hover/cell:opacity-100 hover:bg-[color-mix(in_srgb,var(--ynab-color-text-secondary)_15%,transparent)] hover:text-[var(--ynab-color-accent)] focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-[var(--ynab-color-accent)]"
+													title="Switch to group budgeting"
+													aria-label="Switch to group budgeting for {group.group
+														.name} in {formatMonthHeader(mStr)}"
 												>
-													<Unlink class="h-3.5 w-3.5" />
+													<Layers class="h-3.5 w-3.5" />
 												</button>
 												<div class="flex-grow text-right">
 													<span
@@ -6607,6 +7420,18 @@
 												</div>
 											{/if}
 										</div>
+										{#if groupTotals.targetStatus && groupTotals.targetStatus.hasTarget && groupTotals.targetStatus.appliesThisMonth}
+											<GoalProgressBar
+												tStatus={groupTotals.targetStatus}
+												budget={{
+													budgeted: groupTotals.budgeted,
+													activity: groupTotals.activity,
+													balance: groupTotals.balance
+												}}
+												isSnoozed={!!groupTotals.targetStatus.goal_snoozed_at}
+												isGroup={true}
+											/>
+										{/if}
 									</td>
 
 									<!-- Group Activity Sum -->
@@ -6663,29 +7488,104 @@
 									</td>
 
 									<!-- Group Available Sum -->
+									{@const gt = groupTotals.targetStatus}
+									{@const gtActive = !!(gt && gt.hasTarget && gt.appliesThisMonth)}
+									{@const gtSnoozed = !!(gtActive && gt?.goal_snoozed_at)}
+									{@const groupAvailableTitle = [
+										gtActive && gt
+											? gtSnoozed
+												? 'Group target snoozed for this month'
+												: gt.isMet
+													? `Group target met (${formatCurrencyWithSymbol(
+															gt.isCappedTarget
+																? (gt.goal_balance_cap ?? gt.goal_target)
+																: gt.isTrueBalanceGoal
+																	? gt.balance
+																	: gt.isDateBasedNeed
+																		? (gt.overallFunded ?? gt.balance)
+																		: gt.assigned
+														)} of ${formatCurrencyWithSymbol(
+															gt.isCappedTarget
+																? (gt.goal_balance_cap ?? gt.goal_target)
+																: gt.isBalanceGoal
+																	? gt.goal_target
+																	: gt.required
+														)})`
+													: gt.isOnTrack
+														? 'On track to meet group target'
+														: `Group target: need ${formatCurrencyWithSymbol(gt.monthlyNeedsMore)} more this month`
+											: '',
+										groupTotals.hasSchedAvailable
+											? 'Includes scheduled transactions (planning)'
+											: ''
+									]
+										.filter(Boolean)
+										.join(' • ')}
 									<td
 										class="border-standard-b border-standard-r relative px-1.5 py-1.5 text-right align-middle {bgClass} {hoverClass} cursor-pointer transition-colors duration-150"
 										onclick={(e) => {
 											e.stopPropagation();
 											handleSelectGroupInspector(group.group.group_id, mStr);
 										}}
-										title={groupTotals.hasSchedAvailable
-											? 'Includes scheduled transactions (planning)'
-											: ''}
+										title={groupAvailableTitle}
 									>
 										{#if groupTotals.hasSchedAvailable}
 											<span class="scheduled-indicator-dot"></span>
 										{/if}
 										<div class="flex w-full items-center justify-end pr-1 text-right">
 											<div
-												class="ynab-new-budget-available-number user-data max-w-fit tabular-nums transition duration-150 select-none {groupTotals.balance >
-												0
-													? 'positive'
-													: groupTotals.balance < 0
-														? 'negative'
-														: 'zero'} font-bold"
+												class="ynab-new-budget-available-number user-data inline-flex max-w-fit items-center font-bold tabular-nums transition duration-150 select-none {getAvailablePillClass(
+													groupTotals.balance,
+													gt,
+													gtSnoozed
+												)}"
 											>
-												{formatCurrencyWithSymbol(groupTotals.balance)}
+												{#if gtActive && gt}
+													{#if !gtSnoozed && groupTotals.balance >= -0.005 && (gt.isMet || gt.percent >= 100)}
+														<svg
+															width="12"
+															height="12"
+															viewBox="-1 -1 2 2"
+															class="icon-circle-progress complete"
+															xmlns="http://www.w3.org/2000/svg"
+														>
+															<circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"
+															></circle>
+															<circle
+																r=".65"
+																cx="0"
+																cy="0"
+																class="inner"
+																clip-path="url(#ap-goal-check-clip)"
+															></circle>
+														</svg>
+													{:else if gtSnoozed}
+														<svg width="12" height="12" class="icon-snooze" viewBox="0 0 48 47">
+															<path
+																d="M22.5 14h-20c-1.5 0-2 1.5-2 2.5S1 19 2.5 19h14L.7 41l-.1.2A3 3 0 0 0 0 43v2.5c0 1 .7 1.6 2 1.5h20.5c1.5 0 2-1.5 2-2.5s-.5-2.5-2-2.5h-14s12.7-17.6 15.4-22l.1-.1c.4-.6.5-1.2.5-1.9v-2.5c0-1.1-.6-1.5-2-1.5M46 0H31c-1.1 0-1.5 1.1-1.5 1.9s.4 1.9 1.5 1.9h10.6l-12 16.7v.1c-.3.4-.5.9-.5 1.4v1.9c0 .7.6 1.2 1.5 1H46c1.2 0 1.6-1 1.6-1.8s-.4-1.9-1.6-1.9H35.4S45.1 7.9 47.1 4.5c.3-.5.5-1 .5-1.5V1.1C47.6.3 47 0 46 0"
+															></path>
+														</svg>
+													{:else}
+														<svg
+															width="12"
+															height="12"
+															viewBox="-1 -1 2 2"
+															class="icon-circle-progress"
+															xmlns="http://www.w3.org/2000/svg"
+														>
+															<circle r=".9" cx="0" cy="0" stroke-width=".2" class="outer"
+															></circle>
+															{#if gt.percent > 0}
+																<path
+																	class="inner"
+																	d={getProgressPiePath(gt.percent)}
+																	transform="scale(0.65)"
+																></path>
+															{/if}
+														</svg>
+													{/if}
+												{/if}
+												<span>{formatCurrencyWithSymbol(groupTotals.balance)}</span>
 											</div>
 										</div>
 									</td>

@@ -15,9 +15,10 @@
 		isSnoozed: boolean;
 		width?: number;
 		category?: Category | null;
+		isGroup?: boolean;
 	}
 
-	let { tStatus, budget, isSnoozed, width, category }: Props = $props();
+	let { tStatus, budget, isSnoozed, width, category, isGroup = false }: Props = $props();
 
 	const effectiveGoalType = $derived(isSnoozed ? 'NONE' : tStatus.goal_type);
 	const shouldShowTooltip = $derived(
@@ -197,7 +198,11 @@
 <div
 	bind:this={barElement}
 	tabindex={shouldShowTooltip ? 0 : undefined}
-	aria-label={shouldShowTooltip ? 'Category target progress' : undefined}
+	aria-label={shouldShowTooltip
+		? isGroup
+			? 'Group target progress'
+			: 'Category target progress'
+		: undefined}
 	onmouseenter={showTooltip}
 	onmouseleave={() => (isHovered = false)}
 	onfocusin={showTooltip}
@@ -232,7 +237,7 @@
 			<div
 				class="flex items-center justify-between text-[9px] font-extrabold tracking-widest text-[var(--ynab-color-text-secondary)] uppercase"
 			>
-				<span>Category Status</span>
+				<span>{isGroup ? 'Group Status' : 'Category Status'}</span>
 				{#if effectiveGoalType !== 'NONE'}
 					<span
 						class="{(tStatus.isOnTrack ?? tStatus.isMet)

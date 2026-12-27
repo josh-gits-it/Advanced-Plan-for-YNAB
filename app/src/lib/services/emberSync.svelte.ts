@@ -20,10 +20,16 @@ import {
 } from './budgetRepository.svelte';
 import { roundToCent } from '$lib/services/targetAndAutoAssignEngine';
 import { SvelteMap } from 'svelte/reactivity';
-import { cleanPayeeName, getPreviousMonthStr } from '../utils';
+import { cleanPayeeName, getGroupBudgetEvents, getPreviousMonthStr } from '../utils';
+import {
+	buildGroupTransitionReconcileMutations,
+	type CategoryReconcileMutation,
+	type GroupCategoryTransitionBatch
+} from '../utils/groupCompanionLifecycle';
 import { isGhostSyntheticBudgetRow, propagateBudgetEditsToRows } from '../utils/budgetHorizon';
 import { createLogger } from './logger';
 import { bucketCount, telemetryService } from './telemetry';
+import { monthOffsetFrom } from './ynabInvariantMonitor';
 
 const log = createLogger('emberSync');
 
@@ -158,11 +164,16 @@ export class EmberSyncManager {
 	private backfillWatermarkVersion = 0;
 	private pendingBackfillScopesByBudget = new Map<string, DbMutationScopes>();
 	private lastSavedSessionSig = '';
+	private lastUndoRedoTs = 0;
 	private accountsVersion = 0;
 	private payeesVersion = 0;
 	private startedWithExtensionRuntime =
 		typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
 	private boundCheckExtensionContext: (() => void) | null = null;
+
+	public getLastUndoRedoTs(): number {
+		return this.lastUndoRedoTs;
+	}
 
 	public get isBridgeReady(): boolean {
 		return this.bridgeReady;
@@ -324,6 +335,8 @@ export class EmberSyncManager {
 
 	// Synchronous callback fired when native undo/redo clears sync_queue so in-flight worker batches bump epoch
 	onQueueClearedByUndo?: (budgetId: string) => void;
+	// Callback fired after native YNAB delta sync commits structural category transitions (create/move/hide/unhide/delete)
+	onGroupCompanionReconcile?: (mutations: CategoryReconcileMutation[]) => Promise<void> | void;
 
 	// In-memory anti-revert TTL shield for recently edited budgets
 	private recentlyEditedBudgets = new SvelteMap<
@@ -3470,6 +3483,20 @@ export class EmberSyncManager {
 		let wroteBudgetsCount = 0;
 		let committedBudgetsDelta: MonthlyBudget[] = [];
 		let committedMetadataDelta: MonthlyMetadata[] = [];
+		const shouldTrackNativeGroupTransitions =
+			source === 'xhr_intercept' &&
+			isPureDelta &&
+			!isUndoRedoSource &&
+			!isBudgetSwitch &&
+			!isFullSnapshot &&
+			subcategories.length > 0;
+		const nativeGroupTransitions: GroupCategoryTransitionBatch = {
+			createdIds: [],
+			moved: [],
+			hidden: [],
+			unhidden: [],
+			deleted: []
+		};
 		let dbTxWaitMs = 0;
 		const dbTxStart = performance.now();
 		await db.transaction('rw', transactionTables, async () => {
@@ -3822,6 +3849,20 @@ export class EmberSyncManager {
 					internalSet.delete(cat.id);
 					tombstonedSet.add(cat.id);
 					tombstonedCatIds.push(cat.id);
+					if (shouldTrackNativeGroupTransitions) {
+						const prevTombCat = existingCategoriesMap.get(cat.id);
+						if (
+							prevTombCat &&
+							!prevTombCat.hidden &&
+							!prevTombCat.deleted &&
+							prevTombCat.group_id
+						) {
+							nativeGroupTransitions.deleted.push({
+								categoryId: cat.id,
+								groupId: prevTombCat.group_id
+							});
+						}
+					}
 					continue;
 				}
 				tombstonedSet.delete(cat.id);
@@ -3923,6 +3964,37 @@ export class EmberSyncManager {
 
 				categoriesToPut.push(catRecord);
 				const prevCat = existingCategoriesMap.get(cat.id);
+				if (shouldTrackNativeGroupTransitions) {
+					if (!prevCat) {
+						if (!catRecord.hidden && !catRecord.deleted && catRecord.group_id) {
+							nativeGroupTransitions.createdIds.push(catRecord.category_id);
+						}
+					} else if (!prevCat.deleted && !catRecord.deleted) {
+						if (prevCat.group_id !== catRecord.group_id) {
+							nativeGroupTransitions.moved.push({
+								categoryId: catRecord.category_id,
+								oldGroupId: prevCat.group_id,
+								newGroupId: catRecord.group_id
+							});
+							if (!prevCat.hidden && catRecord.hidden) {
+								nativeGroupTransitions.hidden.push({
+									categoryId: catRecord.category_id,
+									groupId: prevCat.group_id
+								});
+							}
+						} else if (!prevCat.hidden && catRecord.hidden) {
+							nativeGroupTransitions.hidden.push({
+								categoryId: catRecord.category_id,
+								groupId: catRecord.group_id
+							});
+						} else if (prevCat.hidden && !catRecord.hidden) {
+							nativeGroupTransitions.unhidden.push({
+								categoryId: catRecord.category_id,
+								groupId: catRecord.group_id
+							});
+						}
+					}
+				}
 				const targetFieldsChanged =
 					!prevCat ||
 					(prevCat.goal_type ?? null) !== (catRecord.goal_type ?? null) ||
@@ -4657,6 +4729,66 @@ export class EmberSyncManager {
 			});
 		}
 
+		const nowMs = Date.now();
+		if (isUndoRedoSource) {
+			this.lastUndoRedoTs = nowMs;
+		}
+		const isPostUndoXhr =
+			source === 'xhr_intercept' &&
+			this.lastUndoRedoTs > 0 &&
+			nowMs - this.lastUndoRedoTs < 5_000 &&
+			(mcbs.length > 0 ||
+				mcbcs.length > 0 ||
+				monthlyBudgets.length > 0 ||
+				monthlyBudgetCalculations.length > 0);
+		if (isUndoRedoSource || isPostUndoXhr) {
+			const today = new Date();
+			const curMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
+			let minOffset: number | null = null;
+			let maxOffset: number | null = null;
+			const offsetSource =
+				committedMetadataDelta.length > 0 ? committedMetadataDelta : committedBudgetsDelta;
+			for (let i = 0; i < offsetSource.length; i++) {
+				const mStr = offsetSource[i].month;
+				if (!mStr) continue;
+				const off = monthOffsetFrom(mStr, curMonth);
+				if (minOffset === null || off < minOffset) minOffset = off;
+				if (maxOffset === null || off > maxOffset) maxOffset = off;
+			}
+			telemetryService.record({
+				world: 'content',
+				kind: 'event',
+				scope: 'emberSync',
+				name: 'sync.undo_redo_meta_trace',
+				meta: {
+					source: String(source || 'unknown'),
+					scopedUndo: isScopedUndoBudgetPropagation,
+					mcbs: mcbs.length,
+					mcbcs: mcbcs.length,
+					mb: monthlyBudgets.length,
+					mbcal: monthlyBudgetCalculations.length,
+					metaPut: committedMetadataDelta.length,
+					minOffset,
+					maxOffset,
+					shielded: shieldedCellCount,
+					rtaPreserved: rtaPreservedMonths
+				}
+			});
+		}
+
+		const hasNativeGroupTransitions =
+			shouldTrackNativeGroupTransitions &&
+			(nativeGroupTransitions.createdIds.length > 0 ||
+				nativeGroupTransitions.moved.length > 0 ||
+				nativeGroupTransitions.hidden.length > 0 ||
+				nativeGroupTransitions.unhidden.length > 0 ||
+				nativeGroupTransitions.deleted.length > 0);
+		if (hasNativeGroupTransitions && this.onGroupCompanionReconcile && incomingId) {
+			void this.reconcileNativeGroupTransitions(incomingId, nativeGroupTransitions).catch((err) => {
+				log.warn('ingest.group_companion_reconcile_failed', { reason: String(err) });
+			});
+		}
+
 		if (isBackfillChunk) {
 			if (hasDBChanges) {
 				this.mergePendingBackfillScopes(incomingId, changedScopes);
@@ -4813,6 +4945,128 @@ export class EmberSyncManager {
 		this.saveSessionState(incomingId);
 
 		// status is managed in handleExtensionMessage based on syncType
+	}
+
+	private async reconcileNativeGroupTransitions(
+		budgetId: string,
+		transitions: GroupCategoryTransitionBatch
+	): Promise<void> {
+		if (!this.onGroupCompanionReconcile) return;
+
+		const touchedGroupIds = new Set<string>();
+		for (const m of transitions.moved) {
+			if (m.oldGroupId) touchedGroupIds.add(m.oldGroupId);
+			if (m.newGroupId) touchedGroupIds.add(m.newGroupId);
+		}
+		for (const h of transitions.hidden) {
+			if (h.groupId) touchedGroupIds.add(h.groupId);
+		}
+		for (const u of transitions.unhidden) {
+			if (u.groupId) touchedGroupIds.add(u.groupId);
+		}
+		for (const d of transitions.deleted) {
+			if (d.groupId) touchedGroupIds.add(d.groupId);
+		}
+		const transitionCatIds = new Set<string>([
+			...transitions.createdIds,
+			...transitions.moved.map((m) => m.categoryId),
+			...transitions.hidden.map((h) => h.categoryId),
+			...transitions.unhidden.map((u) => u.categoryId)
+		]);
+		const tombstonedIds = this.tombstonedCatIdsByBudget.get(budgetId);
+		const today = new Date();
+		const currentMonthPrefix = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
+
+		const { allCats, budgetedMap } = await db.transaction(
+			'r',
+			[db.categories, db.monthly_budgets],
+			async () => {
+				if (transitions.createdIds.length > 0) {
+					const createdRows = await db.categories.bulkGet(transitions.createdIds);
+					for (const r of createdRows) {
+						if (r && r.group_id && (!r.budget_id || r.budget_id === budgetId)) {
+							touchedGroupIds.add(r.group_id);
+						}
+					}
+				}
+				const fetchedById = new Map<string, Category>();
+				if (touchedGroupIds.size > 0) {
+					const groupCatLists = await Promise.all(
+						Array.from(touchedGroupIds).map((gid) =>
+							db.categories.where('group_id').equals(gid).toArray()
+						)
+					);
+					for (const list of groupCatLists) {
+						for (const c of list) {
+							if (c.budget_id && c.budget_id !== budgetId) continue;
+							if (tombstonedIds?.has(c.category_id)) continue;
+							fetchedById.set(c.category_id, c);
+						}
+					}
+				}
+				const missingCatIds = Array.from(transitionCatIds).filter((id) => !fetchedById.has(id));
+				if (missingCatIds.length > 0) {
+					const extra = await db.categories.bulkGet(missingCatIds);
+					for (const c of extra) {
+						if (
+							c &&
+							(!c.budget_id || c.budget_id === budgetId) &&
+							!tombstonedIds?.has(c.category_id)
+						) {
+							fetchedById.set(c.category_id, c);
+						}
+					}
+				}
+
+				const cats = Array.from(fetchedById.values());
+				const eventMonthsToRead = new Set<string>();
+				const activeByGroup = new Map<string, Category[]>();
+				for (const c of cats) {
+					if (c.hidden || c.deleted || !c.group_id) continue;
+					let list = activeByGroup.get(c.group_id);
+					if (!list) {
+						list = [];
+						activeByGroup.set(c.group_id, list);
+					}
+					list.push(c);
+				}
+				for (const groupCats of activeByGroup.values()) {
+					for (const ev of getGroupBudgetEvents(groupCats)) {
+						if (ev.type === 'active' && ev.amount !== undefined && ev.month >= currentMonthPrefix) {
+							eventMonthsToRead.add(`${ev.month}-01`);
+						}
+					}
+				}
+
+				const bMap = new Map<string, number>();
+				if (eventMonthsToRead.size > 0 && cats.length > 0) {
+					const keys: [string, string][] = [];
+					for (const c of cats) {
+						for (const mStr of eventMonthsToRead) {
+							keys.push([c.category_id, mStr]);
+						}
+					}
+					const bRows = await db.monthly_budgets.bulkGet(keys);
+					for (const row of bRows) {
+						if (row && (!row.budget_id || row.budget_id === budgetId)) {
+							bMap.set(`${row.category_id}_${row.month}`, row.budgeted || 0);
+						}
+					}
+				}
+
+				return { allCats: cats, budgetedMap: bMap };
+			}
+		);
+
+		const mutations = buildGroupTransitionReconcileMutations(
+			transitions,
+			allCats,
+			currentMonthPrefix,
+			(catId, monthDbStr) => budgetedMap.get(`${catId}_${monthDbStr}`) ?? 0
+		);
+		if (mutations.length > 0) {
+			await this.onGroupCompanionReconcile(mutations);
+		}
 	}
 }
 

@@ -1,8 +1,10 @@
 import type { Category, MonthlyBudget } from '$lib/db';
 import {
 	evaluateMathExpression,
+	formatCategoryNote,
 	formatCurrencyWithSymbol,
 	formatMonthHeader,
+	generateContinuousMonths,
 	getGroupCompanionSettings,
 	getPreviousMonthStr,
 	getTrailing12Months,
@@ -1379,4 +1381,319 @@ export function computeGroupBudgetedRemainingRta(
 	const newTotalBudget = Math.max(0, roundToCent(assigned + rta));
 	const delta = roundToCent(newTotalBudget - assigned);
 	return { newTotalBudget, delta };
+}
+
+export type GroupTargetStatus = ReturnType<typeof computeUnifiedTargetStatus>;
+
+/**
+ * Builds an aggregated `MonthlyBudget` map for a category group keyed by
+ * `__group_${groupId}__${monthStr}` across the supplied months.
+ */
+export function buildGroupAggregateBudgetMap(
+	groupId: string,
+	groupCats: Category[],
+	months: Iterable<string>,
+	budgetLookupMap: Map<string, MonthlyBudget>,
+	snoozedMonths?: string[]
+): Map<string, MonthlyBudget> {
+	const virtualCategoryId = `__group_${groupId}__`;
+	const activeCats = groupCats.filter((c) => !c.hidden && !c.deleted);
+	const snoozedSet = snoozedMonths?.length ? new Set(snoozedMonths) : null;
+	const map = new Map<string, MonthlyBudget>();
+
+	for (const rawMonth of months) {
+		const mStr = normalizeMonthStart(rawMonth) || rawMonth;
+		const key = `${virtualCategoryId}_${mStr}`;
+		if (map.has(key)) continue;
+
+		let budgeted = 0;
+		let activity = 0;
+		let balance = 0;
+
+		for (const cat of activeCats) {
+			const b = budgetLookupMap.get(`${cat.category_id}_${mStr}`);
+			if (!b) continue;
+			budgeted += safeNum(b.budgeted);
+			activity += safeNum(b.activity);
+			balance += safeNum(b.balance);
+		}
+
+		const isSnoozed = snoozedSet ? snoozedSet.has(mStr.slice(0, 7)) : false;
+		map.set(key, {
+			category_id: virtualCategoryId,
+			month: mStr,
+			budgeted: roundToCent(budgeted),
+			activity: roundToCent(activity),
+			balance: roundToCent(balance),
+			...(isSnoozed ? { goal_snoozed_at: `${mStr.slice(0, 7)}-01T00:00:00Z` } : {})
+		});
+	}
+
+	return map;
+}
+
+/**
+ * Computes the unified target status for a category group by constructing a
+ * virtual aggregate Category + MonthlyBudget map and delegating directly to
+ * `computeUnifiedTargetStatus`, guaranteeing 100% parity with category targets.
+ */
+export function computeGroupUnifiedTargetStatus(
+	groupId: string,
+	groupName: string,
+	groupCats: Category[],
+	groupSettings: GroupCompanionSettings,
+	monthStr: string,
+	budgetLookupMap: Map<string, MonthlyBudget>,
+	prebuiltGroupBudgetMap?: Map<string, MonthlyBudget>,
+	allMonths?: string[]
+): GroupTargetStatus | null {
+	const goalType = groupSettings.groupTargetType;
+	const rawAmount = groupSettings.groupTargetAmount;
+	if (!goalType || rawAmount === null || !Number.isFinite(rawAmount) || rawAmount <= 0) {
+		return null;
+	}
+
+	const normalizedMonth = normalizeMonthStart(monthStr) || monthStr;
+	const virtualCategoryId = `__group_${groupId}__`;
+	const createdOn = normalizeMonthStart(groupSettings.groupTargetCreatedOn ?? null);
+	const targetMonth = normalizeDateToYMD(groupSettings.groupTargetMonth ?? null) || null;
+	const snoozedMonths = groupSettings.groupTargetSnoozedMonths ?? [];
+
+	let virtualCategory: Category;
+	if (goalType === 'CAPPED_MF') {
+		const capAmount = groupSettings.groupTargetCap;
+		if (capAmount === null || capAmount === undefined || !Number.isFinite(capAmount) || capAmount <= 0) {
+			return null;
+		}
+		const cadence: 'monthly' | 'weekly' = groupSettings.groupTargetCadence === 2 ? 'weekly' : 'monthly';
+		const virtualNote = formatCategoryNote('', {
+			events: [],
+			customTarget: {
+				type: 'CAPPED_MF',
+				cadence,
+				amount: roundToCent(rawAmount),
+				cap: roundToCent(capAmount),
+				...(createdOn ? { startMonth: createdOn.slice(0, 7) } : {}),
+				...(groupSettings.groupTargetDay !== null && groupSettings.groupTargetDay !== undefined
+					? { day: groupSettings.groupTargetDay }
+					: {}),
+				...(snoozedMonths.length > 0 ? { snoozedMonths } : {})
+			}
+		});
+		virtualCategory = {
+			category_id: virtualCategoryId,
+			group_id: groupId,
+			name: groupName,
+			hidden: false,
+			deleted: false,
+			goal_type: null,
+			goal_target: null,
+			note: virtualNote
+		};
+	} else {
+		virtualCategory = {
+			category_id: virtualCategoryId,
+			group_id: groupId,
+			name: groupName,
+			hidden: false,
+			deleted: false,
+			goal_type: goalType,
+			goal_target: roundToCent(rawAmount),
+			goal_creation_month: createdOn,
+			goal_created_on: createdOn,
+			goal_target_month: targetMonth,
+			goal_needs_whole_amount: !!groupSettings.groupTargetNeedsWholeAmount,
+			goal_cadence:
+				groupSettings.groupTargetCadence !== undefined ? groupSettings.groupTargetCadence : null,
+			goal_cadence_frequency:
+				groupSettings.groupTargetCadenceFrequency !== undefined
+					? groupSettings.groupTargetCadenceFrequency
+					: null,
+			goal_day: groupSettings.groupTargetDay !== undefined ? groupSettings.groupTargetDay : null
+		};
+	}
+
+	let groupBudgetMap = prebuiltGroupBudgetMap;
+	if (!groupBudgetMap) {
+		const monthsToAggregate = new Set<string>();
+		monthsToAggregate.add(normalizedMonth);
+		monthsToAggregate.add(getPreviousMonthStr(normalizedMonth));
+		if (allMonths && allMonths.length > 0) {
+			for (const m of allMonths) {
+				if (m <= normalizedMonth) monthsToAggregate.add(m);
+			}
+		} else {
+			// Fallback window covers multi-month/yearly cycles in standalone calls
+			const startBound = createdOn && createdOn < normalizedMonth ? createdOn : null;
+			const targetBound =
+				targetMonth && normalizeMonthStart(targetMonth)
+					? normalizeMonthStart(targetMonth)!
+					: null;
+			const cadenceMonths = getCadenceMonths(
+				groupSettings.groupTargetCadence ?? 1,
+				groupSettings.groupTargetCadenceFrequency ?? 1
+			);
+			const cycleStart =
+				targetBound && cadenceMonths > 0
+					? getCycleStartMonth(targetBound, cadenceMonths)
+					: null;
+			let earliest = getPreviousMonthStr(normalizedMonth);
+			if (startBound && startBound < earliest) earliest = startBound;
+			if (cycleStart && cycleStart < earliest) earliest = cycleStart;
+			const generated = generateContinuousMonths(earliest, normalizedMonth);
+			for (const m of generated) {
+				monthsToAggregate.add(m);
+			}
+		}
+		groupBudgetMap = buildGroupAggregateBudgetMap(
+			groupId,
+			groupCats,
+			monthsToAggregate,
+			budgetLookupMap,
+			snoozedMonths
+		);
+	}
+
+	const unified = computeUnifiedTargetStatus(virtualCategory, normalizedMonth, groupBudgetMap);
+	return {
+		...unified,
+		isGroupTarget: true
+	};
+}
+
+export interface GroupRebalanceItem {
+	categoryId: string;
+	categoryName: string;
+	currentBudgeted: number;
+	currentBalance: number;
+}
+
+export interface GroupRebalanceUpdate {
+	categoryId: string;
+	categoryName: string;
+	newBudgeted: number;
+	delta: number;
+	role: 'deficit' | 'donor';
+}
+
+export interface GroupRebalanceResult {
+	totalDeficit: number;
+	totalSurplus: number;
+	coverableAmount: number;
+	remainingDeficit: number;
+	updates: GroupRebalanceUpdate[];
+}
+
+/**
+ * Computes zero-sum `budgeted` updates that cover negative category balances
+ * inside a group using the largest positive sibling balances first.
+ * Never reduces any donor below $0.00 available and always preserves sum(budgeted).
+ */
+export function computeGroupRebalanceUpdates(items: GroupRebalanceItem[]): GroupRebalanceResult {
+	const deficits = items
+		.map((item) => ({
+			...item,
+			currentBudgeted: roundToCent(safeNum(item.currentBudgeted)),
+			currentBalance: roundToCent(safeNum(item.currentBalance))
+		}))
+		.filter((item) => item.currentBalance < -0.005)
+		.sort((a, b) => a.currentBalance - b.currentBalance || a.categoryId.localeCompare(b.categoryId));
+
+	const surpluses = items
+		.map((item) => ({
+			...item,
+			currentBudgeted: roundToCent(safeNum(item.currentBudgeted)),
+			currentBalance: roundToCent(safeNum(item.currentBalance))
+		}))
+		.filter((item) => item.currentBalance > 0.005)
+		.sort((a, b) => b.currentBalance - a.currentBalance || a.categoryId.localeCompare(b.categoryId));
+
+	const totalDeficit = roundToCent(deficits.reduce((sum, d) => sum + -d.currentBalance, 0));
+	const totalSurplus = roundToCent(surpluses.reduce((sum, s) => sum + s.currentBalance, 0));
+	const coverableAmount = roundToCent(Math.min(totalDeficit, totalSurplus));
+	const remainingDeficit = roundToCent(Math.max(0, totalDeficit - coverableAmount));
+
+	if (coverableAmount <= 0.005) {
+		return {
+			totalDeficit,
+			totalSurplus,
+			coverableAmount: 0,
+			remainingDeficit: totalDeficit,
+			updates: []
+		};
+	}
+
+	const updates: GroupRebalanceUpdate[] = [];
+	let remainingToCover = coverableAmount;
+	for (const d of deficits) {
+		if (remainingToCover <= 0.005) break;
+		const add = roundToCent(Math.min(-d.currentBalance, remainingToCover));
+		if (add <= 0.005) continue;
+		updates.push({
+			categoryId: d.categoryId,
+			categoryName: d.categoryName,
+			newBudgeted: roundToCent(d.currentBudgeted + add),
+			delta: add,
+			role: 'deficit'
+		});
+		remainingToCover = roundToCent(remainingToCover - add);
+	}
+
+	let remainingToTake = coverableAmount;
+	for (const s of surpluses) {
+		if (remainingToTake <= 0.005) break;
+		const take = roundToCent(Math.min(s.currentBalance, remainingToTake));
+		if (take <= 0.005) continue;
+		updates.push({
+			categoryId: s.categoryId,
+			categoryName: s.categoryName,
+			newBudgeted: roundToCent(s.currentBudgeted - take),
+			delta: -take,
+			role: 'donor'
+		});
+		remainingToTake = roundToCent(remainingToTake - take);
+	}
+
+	return {
+		totalDeficit,
+		totalSurplus,
+		coverableAmount,
+		remainingDeficit,
+		updates
+	};
+}
+
+/**
+ * Post-pass for group-budget distribution: shifts projected sibling surpluses
+ * (largest first) to cover any projected negative category balances while
+ * keeping the total group assignment unchanged.
+ */
+export function applyDeficitCoverToProjectedAssignments(
+	groupCats: Array<{ categoryId: string; categoryName: string }>,
+	oldAssignments: number[],
+	oldBalances: number[],
+	projectedAssignments: number[]
+): number[] {
+	if (groupCats.length === 0) return [...projectedAssignments];
+	const items: GroupRebalanceItem[] = groupCats.map((cat, idx) => {
+		const oldBudgeted = roundToCent(safeNum(oldAssignments[idx]));
+		const oldBalance = roundToCent(safeNum(oldBalances[idx]));
+		const projectedBudgeted = roundToCent(safeNum(projectedAssignments[idx]));
+		return {
+			categoryId: cat.categoryId,
+			categoryName: cat.categoryName,
+			currentBudgeted: projectedBudgeted,
+			currentBalance: roundToCent(oldBalance - oldBudgeted + projectedBudgeted)
+		};
+	});
+
+	const result = computeGroupRebalanceUpdates(items);
+	if (result.updates.length === 0) {
+		return [...projectedAssignments];
+	}
+
+	const adjustedById = new Map(result.updates.map((u) => [u.categoryId, u.newBudgeted]));
+	return groupCats.map((cat, idx) =>
+		adjustedById.has(cat.categoryId) ? adjustedById.get(cat.categoryId)! : projectedAssignments[idx]
+	);
 }

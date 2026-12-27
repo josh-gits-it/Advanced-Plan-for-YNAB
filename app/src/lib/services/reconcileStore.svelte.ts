@@ -183,7 +183,10 @@ class ReconcileStore {
 	}
 
 	async setAccountExcludedByDefault(accountId: string, excluded: boolean): Promise<void> {
-		if (!this.budgetId) return;
+		if (!this.budgetId) {
+			log.warn('reconcile_store.excluded_save_skipped_no_budget', { accountId, excluded });
+			return;
+		}
 		if (this.isAccountExcludedByDefault(accountId) === excluded) return;
 		await settingsService.setAccountExcludedFromReconcileDefault(
 			this.budgetId,

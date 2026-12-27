@@ -3,8 +3,9 @@
 // Emits privacy-safe warnings (no category names, payees, dollar amounts, or UUIDs).
 
 import type { Category, MonthlyBudget, MonthlyMetadata } from '../db';
+import { adjustMonthStr } from '../utils';
 import { createLogger } from './logger';
-import { bucketCount } from './telemetry';
+import { bucketCount, telemetryService } from './telemetry';
 
 const log = createLogger('invariant');
 
@@ -169,4 +170,93 @@ export function checkBudgetInvariants(params: BudgetInvariantParams): void {
 			activeRows: bucketCount(activeCurrentRows, [5, 25, 100])
 		});
 	}
+}
+
+export interface UndoRtaCheckParams {
+	phase: 'refresh' | 'delta_patch';
+	currentMonthStr: string;
+	metadataList: MonthlyMetadata[];
+	budgetedTotals: Record<string, number>;
+	overspendingTotals: Record<string, number>;
+	recentEdits: number;
+	queuedItems: number;
+	needMeta: boolean;
+}
+
+function classifyNumberState(val: number | undefined | null): 'missing' | 'zero' | 'pos' | 'neg' {
+	if (val === undefined || val === null || !Number.isFinite(val)) return 'missing';
+	if (Math.abs(val) < 0.005) return 'zero';
+	return val > 0 ? 'pos' : 'neg';
+}
+
+function classifySign(val: number): '-' | '0' | '+' {
+	if (!Number.isFinite(val) || Math.abs(val) < 0.005) return '0';
+	return val > 0 ? '+' : '-';
+}
+
+function bucketDiffOrZero(val: number): string {
+	const abs = Math.abs(val);
+	if (!Number.isFinite(abs) || abs < 0.005) return '0';
+	return bucketDollarDelta(abs);
+}
+
+/**
+ * Emits a privacy-safe telemetry snapshot after undo/redo and follow-up delta syncs
+ * so Rollover RTA drift can be isolated (no dollar amounts, UUIDs, names, or exact dates).
+ */
+export function emitUndoRtaCheckTelemetry(params: UndoRtaCheckParams): void {
+	const {
+		phase,
+		currentMonthStr,
+		metadataList,
+		budgetedTotals,
+		overspendingTotals,
+		recentEdits,
+		queuedItems,
+		needMeta
+	} = params;
+
+	const prevMonthStr = adjustMonthStr(currentMonthStr, -1);
+	let currMeta: MonthlyMetadata | undefined;
+	let prevMeta: MonthlyMetadata | undefined;
+	for (let i = 0; i < metadataList.length; i++) {
+		const m = metadataList[i];
+		if (m.month === currentMonthStr) currMeta = m;
+		else if (m.month === prevMonthStr) prevMeta = m;
+		if (currMeta && prevMeta) break;
+	}
+
+	const leftover = prevMeta ? (prevMeta.available_to_budget ?? prevMeta.to_be_budgeted ?? 0) : 0;
+	const overspendingPrev =
+		prevMeta && prevMeta.over_spent !== undefined
+			? Math.abs(prevMeta.over_spent)
+			: overspendingTotals[prevMonthStr] || 0;
+	const currSum = budgetedTotals[currentMonthStr] || 0;
+	const assignedThis = currMeta?.budgeted !== undefined ? currMeta.budgeted : currSum;
+	const rolloverRta = leftover - overspendingPrev - assignedThis;
+
+	const currDiff = currMeta?.budgeted !== undefined ? currMeta.budgeted - currSum : 0;
+	const prevSum = budgetedTotals[prevMonthStr] || 0;
+	const prevDiff = prevMeta?.budgeted !== undefined ? prevMeta.budgeted - prevSum : 0;
+
+	telemetryService.record({
+		world: 'content',
+		kind: 'event',
+		scope: 'budgetRepository',
+		name: 'sync.undo_rta_check',
+		meta: {
+			phase,
+			recentEdits,
+			queuedItems,
+			needMeta,
+			prevHasMeta: Boolean(prevMeta),
+			prevAtbState: classifyNumberState(prevMeta?.available_to_budget),
+			prevOverZero: Math.abs(prevMeta?.over_spent ?? 0) < 0.005,
+			currBudgetedState: classifyNumberState(currMeta?.budgeted),
+			currSumDiff: bucketDiffOrZero(currDiff),
+			currSumSign: classifySign(currDiff),
+			prevSumDiff: bucketDiffOrZero(prevDiff),
+			rolloverSign: classifySign(rolloverRta)
+		}
+	});
 }

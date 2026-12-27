@@ -15,8 +15,9 @@
   - [Multi-Month Spreadsheet Grid & Inline Math](#multi-month-spreadsheet-grid--inline-math)
   - [Ready to Assign (RTA) & Rollover RTA](#ready-to-assign-rta--rollover-rta)
   - [Targets, Progress Bars & Auto-Assign](#targets-progress-bars--auto-assign)
+  - [Group Budgeting & Group Targets](#group-budgeting--group-targets)
   - [Scheduled Transaction Projections](#scheduled-transaction-projections)
-  - [Category & Group Inspector](#category--group-inspector)
+  - [Category, Group & Bulk Inspector](#category-group--bulk-inspector)
   - [Recent Moves & Activity Modals](#recent-moves--activity-modals)
   - [Account Reconciliation & Bulk Reconcile Walkthrough](#account-reconciliation--bulk-reconcile-walkthrough)
   - [Settings Reference](#settings-reference)
@@ -35,6 +36,7 @@
 - **Instant `0ms` Rollovers:** Editing an assigned amount in any month immediately recalculates future category balances, overspending clamping, Underfunded totals, and Ready to Assign across all visible months.
 - **Exact Native YNAB Target Math:** Full parity with YNAB's target types (`Set Aside Another`, `Refill Up To`, `Have a Balance of`, Weekly, Monthly, Yearly, and Custom cadences), including ceiling-cent division, snoozed targets, and 1-click Auto-Assign.
 - **Capped Monthly & Weekly Custom Targets (`$X/mo` or `$X/week` up to `$Y`):** Set aside a fixed monthly or weekly amount until a category reaches your chosen balance cap, stored seamlessly in YNAB category notes with full Auto-Assign, snooze, and multi-month rollover support.
+- **Group Budgeting & Group Targets:** Budget an entire category group from a single cell (hover-reveal `Layers` toggle) with automatic distribution and largest-surplus-first overspending cover, or set a collective group target (with full native & `CAPPED_MF` parity, header progress bar, and automatic `Saved Target` backup/restore of individual category targets).
 - **Scheduled Transaction Projections:** Optionally include upcoming and recurring scheduled transactions in category Activity columns and future-month target calculations across a configurable projection horizon (1 to 12+ months).
 - **Native YNAB Sync & Undo/Redo:** All edits write directly through YNAB's in-page `EntityManager` change sets, supporting native Undo/Redo and multi-budget switching.
 - **Account Reconciliation & Bulk Reconcile Walkthrough:** Spot accounts with cleared, unreconciled transactions right from YNAB's left sidebar via green/amber status dots, click the **All Accounts** count badge or **Reconcile All** button to pick accounts, and step through YNAB's native Reconcile dialogs sequentially with a guided HUD.
@@ -95,6 +97,30 @@ Each month header can display two RTA perspectives (configurable in Settings):
   - **Behavior:** Requires `$X` each month (or `$X × weekday occurrences` for weekly) until the category reaches `$Y`, automatically computes partial top-off months and `$0` once capped, and previews the ramp-up and cap across future months in the multi-month grid. Mid-month spending keeps the current month green and resumes `$X` contributions the next month. Integrates with **Auto-Assign** (**Underfunded** & **Reduce Overfunding**) and per-month target **Snooze**.
   - **YNAB Sync & Mobile Coexistence:** Saved inside YNAB's native category note (`--- YNAB Advanced Plan Settings ---` block, hidden from the Notes editor) while clearing the native YNAB target so mobile does not show false underfunded alerts once capped. If you later create a native YNAB target on desktop or mobile, the native target automatically takes precedence and clears the custom target metadata from the note.
 
+### Group Budgeting & Group Targets
+
+Manage a related set of categories as one combined pool right from the group header row:
+
+- **Group Budgeting Toggle (`Layers`):** Hover or focus a group's `Assigned` cell to reveal the subtle `Layers` button and switch that group to a single editable group `Assigned` amount (amber `Layers` badge when active). Just like regular `Assigned` cells, the input stays borderless until hovered or focused.
+  - Editing the group total distributes funds across active sub-categories and runs a largest-surplus-first post-pass to cover projected category deficits.
+  - Click the amber `Layers` badge again to switch back to editing individual categories in that month.
+- **Collective Group Targets:** Click a group header to open the **Group Inspector** and set a target for the entire group with full parity to individual targets (`Weekly`, `Monthly`, `Yearly`, `Custom`, Repeat, `CAPPED_MF` balance cap, future start month, and per-month **Snooze**).
+  - Progress renders consistently across the group's `Available` pill (YNAB's native pie/check/snooze circle), the **Group Inspector**, and a `Group Status` progress bar along the bottom of the group header row (stays visible even when collapsed).
+  - Month-level **Auto-Assign → Underfunded** includes group-targeted groups and commits notes and assignments together in a single undo step.
+- **Overspending in Group:** On group-targeted groups, if a sub-category goes negative while siblings still have surplus funds, the **Group Inspector** displays an **Overspending in Group** banner with a one-click **Cover Overspending** button (moving money largest-surplus-first without touching Ready to Assign).
+- **Mutual Exclusivity & `Saved Target` Backup/Restore:**
+  - Setting a group target saves each active sub-category's existing native or `CAPPED_MF` target into a compact `Saved Target:` line in its own note and clears the live target atomically so native YNAB/mobile and Advanced Plan never conflict.
+  - Deleting the group target — or intentionally saving an individual target on a category inside it — strips the group target and restores sibling backups automatically. Sub-categories inside a group-targeted group show a **Managed by Group Target** notice with a **View Group Target** button.
+- **Add, Move, Hide, Unhide & Delete Sync:** Works across both Advanced Plan and native YNAB changes:
+  - **Add:** New categories in a grouped or group-targeted group inherit the group's note, events, and target starting at `$0` assigned (in one undo step when created from Advanced Plan).
+  - **Move (native YNAB):** Moving a category out to a plain or empty group strips old group settings and restores its `Saved Target`; moving into a group-targeted group snapshots & clears any live target; explicit current/future group `Assigned` header amounts sync to match each group's true sum without moving money or touching RTA.
+  - **Hide / Unhide:** Hiding one category strips its group metadata and restores its `Saved Target` (hiding an entire group or its last active category preserves settings for unhiding); unhiding re-syncs to the group's *current* state so stale targets or disabled budgeting aren't resurrected.
+  - **Delete:** Remaining active categories keep the group settings and update explicit current/future `Assigned` header amounts to match the remaining sum.
+
+![Group Budgeting Across Multiple Months](docs/screenshots/group-budgeting.png)
+
+![Group Target Progress Bar and Group Inspector](docs/screenshots/group-target-inspector.png)
+
 ### Scheduled Transaction Projections
 
 When **Scheduled Transactions** are enabled in Settings:
@@ -103,13 +129,14 @@ When **Scheduled Transactions** are enabled in Settings:
 
 ![Scheduled Transactions Projected in Activity](docs/screenshots/scheduled-activity.png)
 
-### Category & Group Inspector
+### Category, Group & Bulk Inspector
 
-Selecting one or more categories (or a category group) opens the right-hand **Inspector Panel**, where you can:
+Selecting one category, a category group, or multiple categories opens the right-hand **Inspector Panel** (all styled to match YNAB's native card layout):
 - View a detailed breakdown of the selected month's **Available Balance** (`Cash Left Over From Last Month`, `Assigned This Month`, `Cash Spending`, `Credit Spending`, and upcoming scheduled transactions).
-- Create, edit, or snooze a category's **Target** for the selected month.
-- Edit **Category Notes** or **Month Notes**.
-- Perform bulk Auto-Assign actions when multiple categories are selected.
+- Create, edit, or snooze a category target or collective **Group Target** (with a **Managed by Group Target** banner on sub-categories of a group-targeted group).
+- Use the one-click **Cover Overspending** banner on group-targeted groups when a sub-category is overspent.
+- Edit **Category Notes**, **Group Notes**, or **Month Notes**.
+- Perform bulk **Auto-Assign** actions when multiple categories are selected (**Bulk Inspector**).
 
 ### Recent Moves & Activity Modals
 
@@ -128,7 +155,7 @@ Selecting one or more categories (or a category group) opens the right-hand **In
   - Lists eligible accounts grouped under **Cash & Credit** and (when enabled) **Tracking**, showing cleared transaction count, bank-match status, and time since last reconciliation.
   - Includes quick-select actions (**All**, **None**, **Defaults** when any account is excluded by default, **Bank Matched**), an inline **Tracking** toggle, per-account **Manual** / skip-by-default toggles (persisted per budget), and **Start Walkthrough (`N`)**.
 - **Per-Account Default Selection:**
-  - Toggle whether any active non-loan account is pre-selected in Bulk Reconcile from three places: the inline toggle / **Manual** pill in the checklist popover, the **Default Batch Accounts** list in **Advanced Plan Settings**, or the **Include in Bulk Reconcile** switch inside YNAB's native **Edit Account** modal (saved when clicking **Save**).
+  - Toggle whether any active non-loan account is pre-selected in Bulk Reconcile from three places: the inline toggle / **Manual** pill in the checklist popover, the **Include in Bulk Reconcile** list in **Advanced Plan Settings**, or the **Include in Bulk Reconcile** switch inside YNAB's native **Edit Account** modal (saved when clicking **Save** or pressing `Enter`).
   - Excluded-by-default accounts (e.g., cash wallet) still show sidebar status dots and remain selectable manually for one-off walkthroughs.
 - **Guided Sequential Walkthrough HUD:**
   - Automatically navigates through your selected accounts one at a time and opens YNAB's native **Reconcile** dialog for each account.
@@ -149,7 +176,7 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
 | **Sidebar Reconcile Indicators** | `On` (default) / `Off` | Show green/amber dot for cleared, unreconciled accounts in YNAB's left sidebar. |
 | **Bulk Reconcile Walkthrough** | `On` (default) / `Off` | Add the **All Accounts** count badge, **Reconcile All** button, checklist popover, and sequential walkthrough HUD. |
 | **Include Tracking Accounts** | `On` / `Off` (default) | Show reconcile indicators and include tracking accounts in Bulk Reconcile. |
-| **Default Batch Accounts** | Per-account checkboxes | Choose which active accounts are pre-selected by default in Bulk Reconcile (persisted per budget; also configurable in the checklist and YNAB's **Edit Account** modal). |
+| **Include in Bulk Reconcile** | Per-account checkboxes | Choose which active accounts are pre-selected by default in Bulk Reconcile (persisted per budget; synced with the checklist and YNAB's **Edit Account** modal). |
 | **Verbose Debug Logging** | `On` / `Off` (default) | Print detailed diagnostic logs to the browser DevTools console. |
 | **Developer Diagnostics (Local Only)** | `On` / `Off` (default) | Opt-in local buffering of sanitized errors and performance metrics, with **Flush Now** (to `http://127.0.0.1:47321`), **Export JSON**, and **Clear** controls. |
 
@@ -204,7 +231,7 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
    - Single source of truth (`computeUnifiedTargetStatus`) shared across grid cells (`computeCellTargetStatusEngine`), the category inspector (`computeInspectorTargetStatusEngine`), and 1-click Auto-Assign (`calculateAutoAssignEngine`).
    - Implements YNAB's exact **ceiling-cent division** (`Math.ceil(Math.round(amount * 100) / divisor) / 100`) for multi-month (`TBD`, date-based `NEED`, custom `3..14` cadences) and weekly (`cadence === 2`, UTC weekday counting) targets, eliminating penny-rounding underfunding discrepancies.
    - Supports all YNAB goal types (`TB`, `TBD`, `MF`, `NEED`), `goal_needs_whole_amount` ("Set aside another" vs "Refill up to"), `cadence === 0` one-time targets, cycle-start clamping to `goal_creation_month`, snoozed-month exclusions, and simulated scheduled transaction projections.
-   - Supports note-backed `CAPPED_MF` capped monthly and weekly custom targets (`$X/mo` or `$X/week` up to `$Y`), persisted atomically via `syncQueue.updateTargetAndNote` in a single `EntityManager` ChangeSet with automatic native-target-wins note cleanup.
+   - Supports note-backed `CAPPED_MF` capped monthly and weekly custom targets (`$X/mo` or `$X/week` up to `$Y`) and collective group targets (`computeGroupUnifiedTargetStatus` via shared `TargetEditorForm.svelte`), persisted atomically via `syncQueue.updateTargetAndNote`, `bulkUpdateTargetsAndNotes`, and `bulkUpdateNotesAndBudgets` in a single `EntityManager` ChangeSet with automatic backup/restore (`Saved Target:`) and lifecycle reconciliation (`app/src/lib/utils/groupCompanionLifecycle.ts`).
 
 4. **`0ms` Optimistic Budget Sync Pipeline**
    - Single-cell edits, Move Money transfers, and bulk Auto-Assign updates propagate YNAB rollover-clamped (`Math.max(0, prevBalance)`) category balances, overspending totals, optimistic `goal_under_funded` adjustments, and `Ready to Assign` (`available_to_budget` / `to_be_budgeted`) across all months `m >= editedMonth` in `0ms` both in memory (`budgetRepository`) and atomically in IndexedDB (`syncQueue`).
@@ -222,7 +249,8 @@ Click the **gear icon** in the top toolbar to open **Advanced Plan Settings**:
 │   │   │   ├── components/            # Modular Svelte 5 Runes UI (Grid, Toolbar, Inspector, Modals)
 │   │   │   ├── services/              # Dexie sync, write queue, repository, and target engine
 │   │   │   ├── db.ts                  # Dexie IndexedDB schema definitions
-│   │   │   └── utils.ts               # Currency, math expression, and date utilities
+│   │   │   ├── utils.ts               # Currency, math expression, note/group voting, and date utilities
+│   │   │   └── utils/                 # Horizon propagation, progress bar, and group lifecycle helpers
 │   │   └── routes/                    # Multi-month spreadsheet grid & standalone dev harness
 ├── extension/                         # Compiled MV3 extension bundle (manifest.json, content.js, page_script.js)
 ├── scripts/

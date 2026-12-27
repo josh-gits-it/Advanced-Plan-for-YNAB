@@ -719,7 +719,7 @@ function syncEditAccountModal(): void {
 		return;
 	}
 
-	const { modal, nicknameInput, actionsEl, saveBtn } = found;
+	const { modal, nicknameInput, actionsEl } = found;
 	const accountId = resolveEditAccountId({
 		accountList: reconcileStore.accountList,
 		clickedAccountId: lastEditedAccountId,
@@ -795,7 +795,7 @@ function syncEditAccountModal(): void {
 
 	let lastPersistedExcluded: boolean | null = null;
 	let lastPersistedAt = 0;
-	const persistChoice = () => {
+	const persistChoice = (trigger: string) => {
 		const excluded = !checkbox.checked;
 		const now = Date.now();
 		if (lastPersistedExcluded === excluded && now - lastPersistedAt < 250) {
@@ -803,32 +803,76 @@ function syncEditAccountModal(): void {
 		}
 		lastPersistedExcluded = excluded;
 		lastPersistedAt = now;
+		log.debug('edit_account_modal.persist', { accountId, excluded, trigger });
 		void reconcileStore.setAccountExcludedByDefault(accountId, excluded);
 	};
 
-	const onSaveClick = () => {
-		if (saveBtn.disabled || saveBtn.getAttribute('aria-disabled') === 'true') {
-			return;
+	const onModalClick = (e: MouseEvent) => {
+		const target =
+			e.target instanceof Element
+				? e.target
+				: e.target instanceof Node
+					? e.target.parentElement
+					: null;
+		const btn = target?.closest<HTMLElement>('button, [role="button"]');
+		if (!btn || !modal.contains(btn)) return;
+		if (btn instanceof HTMLButtonElement && btn.disabled) return;
+		const txt = (btn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+		if (
+			txt === 'save' ||
+			txt === 'saving...' ||
+			(btn instanceof HTMLButtonElement && btn.type === 'submit' && txt !== 'cancel')
+		) {
+			persistChoice('click');
 		}
-		persistChoice();
-	};
-	const form =
-		modal.querySelector<HTMLFormElement>('form') ?? modal.closest<HTMLFormElement>('form');
-	const onFormSubmit = () => {
-		if (saveBtn.disabled || saveBtn.getAttribute('aria-disabled') === 'true') {
-			return;
-		}
-		persistChoice();
 	};
 
-	saveBtn.addEventListener('click', onSaveClick, true);
-	form?.addEventListener('submit', onFormSubmit, true);
+	const outerForm = modal.closest<HTMLFormElement>('form');
+	const onModalSubmit = (e: Event) => {
+		const target = e.target;
+		if (target instanceof Node && !modal.contains(target) && target !== outerForm) return;
+		persistChoice('submit');
+	};
+
+	const onModalKeyDown = (e: KeyboardEvent) => {
+		if (e.key !== 'Enter' || e.isComposing || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) {
+			return;
+		}
+		const target = e.target instanceof Element ? e.target : null;
+		if (!target) return;
+		if (target.matches('textarea, [data-ap-edit-account-reconcile-toggle]')) return;
+		const btn = target.closest('button, [role="button"]');
+		if (btn) {
+			const txt = (btn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+			if (
+				txt !== 'save' &&
+				txt !== 'saving...' &&
+				!(btn instanceof HTMLButtonElement && btn.type === 'submit' && txt !== 'cancel')
+			) {
+				return;
+			}
+		}
+		persistChoice('enter');
+	};
+
+	// Delegate on modal (not the initial saveBtn instance) so Ember re-renders replacing the button,
+	// aria-disabled styling on Save, and Enter-key submits without a <form> all persist reliably.
+	modal.addEventListener('click', onModalClick, true);
+	modal.addEventListener('submit', onModalSubmit, true);
+	modal.addEventListener('keydown', onModalKeyDown, true);
+	if (outerForm && outerForm !== modal) {
+		outerForm.addEventListener('submit', onModalSubmit, true);
+	}
 
 	activeEditModalEl = modal;
 	activeEditModalAccountId = accountId;
 	detachEditModalListeners = () => {
-		saveBtn.removeEventListener('click', onSaveClick, true);
-		form?.removeEventListener('submit', onFormSubmit, true);
+		modal.removeEventListener('click', onModalClick, true);
+		modal.removeEventListener('submit', onModalSubmit, true);
+		modal.removeEventListener('keydown', onModalKeyDown, true);
+		if (outerForm && outerForm !== modal) {
+			outerForm.removeEventListener('submit', onModalSubmit, true);
+		}
 	};
 }
 

@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { Category, MonthlyBudget } from '$lib/db';
 import { formatCategoryNote, type GroupCompanionSettings } from '$lib/utils';
 import {
+	applyDeficitCoverToProjectedAssignments,
 	calculateAutoAssignEngine,
 	ceilToCentFromDivision,
 	computeCellTargetStatusEngine,
 	computeGroupBudgetedRemainingRta,
+	computeGroupRebalanceUpdates,
+	computeGroupUnifiedTargetStatus,
 	computeRemainingRtaUpdates,
 	computeUnifiedTargetStatus,
 	countWeekdayOccurrencesInMonth,
@@ -1314,5 +1317,267 @@ describe('computeGroupBudgetedRemainingRta', () => {
 			newTotalBudget: 100,
 			delta: 0
 		});
+	});
+});
+
+describe('computeGroupUnifiedTargetStatus', () => {
+	const baseSettings: GroupCompanionSettings = {
+		groupNote: '',
+		groupTargetType: null,
+		groupTargetAmount: null,
+		groupTargetMonth: null,
+		groupTargetNeedsWholeAmount: null
+	};
+
+	const groupCats = [
+		makeCategory({ category_id: 'g-1', group_id: 'grp-1', name: 'Dining' }),
+		makeCategory({ category_id: 'g-2', group_id: 'grp-1', name: 'Coffee' })
+	];
+
+	it('returns null when no target type or non-positive amount is set', () => {
+		const bMap = makeBudgetMap([]);
+		expect(
+			computeGroupUnifiedTargetStatus('grp-1', 'Food', groupCats, baseSettings, '2026-03-01', bMap)
+		).toBeNull();
+		expect(
+			computeGroupUnifiedTargetStatus(
+				'grp-1',
+				'Food',
+				groupCats,
+				{ ...baseSettings, groupTargetType: 'MF', groupTargetAmount: 0 },
+				'2026-03-01',
+				bMap
+			)
+		).toBeNull();
+	});
+
+	it('computes NEED progress across group categories accounting for rollover and needsWhole', () => {
+		const bMap = makeBudgetMap([
+			makeBudget('g-1', '2026-03-01', { budgeted: 60, activity: 0, balance: 160 }),
+			makeBudget('g-2', '2026-03-01', { budgeted: 40, activity: 0, balance: 90 })
+		]);
+		const status = computeGroupUnifiedTargetStatus(
+			'grp-1',
+			'Food',
+			groupCats,
+			{ ...baseSettings, groupTargetType: 'NEED', groupTargetAmount: 500, groupTargetCadence: 1, groupTargetCadenceFrequency: 1 },
+			'2026-03-01',
+			bMap
+		);
+		expect(status).not.toBeNull();
+		expect(status!.isGroupTarget).toBe(true);
+		expect(status!.required).toBe(350);
+		expect(status!.assigned).toBe(100);
+		expect(status!.monthlyNeedsMore).toBe(250);
+		expect(status!.isMet).toBe(false);
+
+		const wholeStatus = computeGroupUnifiedTargetStatus(
+			'grp-1',
+			'Food',
+			groupCats,
+			{
+				...baseSettings,
+				groupTargetType: 'NEED',
+				groupTargetAmount: 500,
+				groupTargetCadence: 1,
+				groupTargetCadenceFrequency: 1,
+				groupTargetNeedsWholeAmount: true
+			},
+			'2026-03-01',
+			makeBudgetMap([
+				makeBudget('g-1', '2026-03-01', { budgeted: 300, activity: 0, balance: 400 }),
+				makeBudget('g-2', '2026-03-01', { budgeted: 200, activity: 0, balance: 250 })
+			])
+		);
+		expect(wholeStatus!.required).toBe(500);
+		expect(wholeStatus!.isMet).toBe(true);
+		expect(wholeStatus!.percent).toBe(100);
+	});
+
+	it('supports weekly, TB balance, CAPPED_MF, future start month, and snoozing', () => {
+		const bMap = makeBudgetMap([
+			makeBudget('g-1', '2026-03-01', { budgeted: 100, activity: 0, balance: 400 }),
+			makeBudget('g-2', '2026-03-01', { budgeted: 100, activity: 0, balance: 350 })
+		]);
+
+		const tbStatus = computeGroupUnifiedTargetStatus(
+			'grp-1',
+			'Food',
+			groupCats,
+			{ ...baseSettings, groupTargetType: 'TB', groupTargetAmount: 1000 },
+			'2026-03-01',
+			bMap
+		);
+		expect(tbStatus!.isTrueBalanceGoal).toBe(true);
+		expect(tbStatus!.balance).toBe(750);
+		expect(tbStatus!.needsMore).toBe(250);
+		expect(tbStatus!.percent).toBe(75);
+
+		// Weekly: 4 Fridays in March 2026 (6, 13, 20, 27) * 50 = 200
+		const weeklyStatus = computeGroupUnifiedTargetStatus(
+			'grp-1',
+			'Food',
+			groupCats,
+			{
+				...baseSettings,
+				groupTargetType: 'NEED',
+				groupTargetAmount: 50,
+				groupTargetCadence: 2,
+				groupTargetCadenceFrequency: 1,
+				groupTargetDay: 5,
+				groupTargetNeedsWholeAmount: true,
+				groupTargetCreatedOn: '2026-03-01'
+			},
+			'2026-03-01',
+			bMap
+		);
+		expect(weeklyStatus!.isMet).toBe(true);
+		expect(weeklyStatus!.required).toBe(200);
+
+		const cappedStatus = computeGroupUnifiedTargetStatus(
+			'grp-1',
+			'Food',
+			groupCats,
+			{
+				...baseSettings,
+				groupTargetType: 'CAPPED_MF',
+				groupTargetAmount: 100,
+				groupTargetCap: 1000,
+				groupTargetCadence: 1,
+				groupTargetCreatedOn: '2026-01-01'
+			},
+			'2026-03-01',
+			bMap
+		);
+		expect(cappedStatus!.isCappedTarget).toBe(true);
+		expect(cappedStatus!.goal_balance_cap).toBe(1000);
+		expect(cappedStatus!.required).toBe(100);
+		expect(cappedStatus!.isMet).toBe(false);
+
+		const futureStatus = computeGroupUnifiedTargetStatus(
+			'grp-1',
+			'Food',
+			groupCats,
+			{
+				...baseSettings,
+				groupTargetType: 'MF',
+				groupTargetAmount: 200,
+				groupTargetCreatedOn: '2026-06-01'
+			},
+			'2026-03-01',
+			bMap
+		);
+		expect(futureStatus!.hasTarget).toBe(true);
+		expect(futureStatus!.appliesThisMonth).toBe(false);
+
+		const snoozedStatus = computeGroupUnifiedTargetStatus(
+			'grp-1',
+			'Food',
+			groupCats,
+			{
+				...baseSettings,
+				groupTargetType: 'TB',
+				groupTargetAmount: 1000,
+				groupTargetSnoozedMonths: ['2026-03']
+			},
+			'2026-03-01',
+			bMap
+		);
+		expect(snoozedStatus!.goal_snoozed_at).toBeTruthy();
+		expect(snoozedStatus!.monthlyNeedsMore).toBe(250);
+		expect(getAvailablePillClass(750, snoozedStatus, !!snoozedStatus!.goal_snoozed_at)).toBe(
+			'positive goal'
+		);
+	});
+});
+
+describe('computeGroupRebalanceUpdates & applyDeficitCoverToProjectedAssignments', () => {
+	it('covers deficit using largest positive sibling first and preserves sum(budgeted)', () => {
+		const res = computeGroupRebalanceUpdates([
+			{ categoryId: 'dining', categoryName: 'Dining', currentBudgeted: 100, currentBalance: -40 },
+			{ categoryId: 'coffee', categoryName: 'Coffee', currentBudgeted: 100, currentBalance: 100 },
+			{ categoryId: 'delivery', categoryName: 'Delivery', currentBudgeted: 20, currentBalance: 20 }
+		]);
+		expect(res.totalDeficit).toBe(40);
+		expect(res.totalSurplus).toBe(120);
+		expect(res.coverableAmount).toBe(40);
+		expect(res.remainingDeficit).toBe(0);
+		expect(res.updates).toEqual([
+			{
+				categoryId: 'dining',
+				categoryName: 'Dining',
+				newBudgeted: 140,
+				delta: 40,
+				role: 'deficit'
+			},
+			{
+				categoryId: 'coffee',
+				categoryName: 'Coffee',
+				newBudgeted: 60,
+				delta: -40,
+				role: 'donor'
+			}
+		]);
+		expect(res.updates.reduce((sum, u) => sum + u.delta, 0)).toBe(0);
+	});
+
+	it('cascades across multiple donors and allows negative budgeted from rollover surplus', () => {
+		const res = computeGroupRebalanceUpdates([
+			{ categoryId: 'a', categoryName: 'A', currentBudgeted: 0, currentBalance: -80 },
+			{ categoryId: 'b', categoryName: 'B', currentBudgeted: 0, currentBalance: 50 },
+			{ categoryId: 'c', categoryName: 'C', currentBudgeted: 20, currentBalance: 45 }
+		]);
+		expect(res.coverableAmount).toBe(80);
+		expect(res.remainingDeficit).toBe(0);
+		expect(res.updates).toEqual([
+			{ categoryId: 'a', categoryName: 'A', newBudgeted: 80, delta: 80, role: 'deficit' },
+			{ categoryId: 'b', categoryName: 'B', newBudgeted: -50, delta: -50, role: 'donor' },
+			{ categoryId: 'c', categoryName: 'C', newBudgeted: -10, delta: -30, role: 'donor' }
+		]);
+	});
+
+	it('caps cover at available surplus when the group as a whole is overspent', () => {
+		const res = computeGroupRebalanceUpdates([
+			{ categoryId: 'a', categoryName: 'A', currentBudgeted: 0, currentBalance: -100 },
+			{ categoryId: 'b', categoryName: 'B', currentBudgeted: 50, currentBalance: 35 }
+		]);
+		expect(res.coverableAmount).toBe(35);
+		expect(res.remainingDeficit).toBe(65);
+		expect(res.updates).toEqual([
+			{ categoryId: 'a', categoryName: 'A', newBudgeted: 35, delta: 35, role: 'deficit' },
+			{ categoryId: 'b', categoryName: 'B', newBudgeted: 15, delta: -35, role: 'donor' }
+		]);
+	});
+
+	it('returns no updates when all balances are non-negative or all non-positive', () => {
+		expect(
+			computeGroupRebalanceUpdates([
+				{ categoryId: 'a', categoryName: 'A', currentBudgeted: 50, currentBalance: 50 },
+				{ categoryId: 'b', categoryName: 'B', currentBudgeted: 20, currentBalance: 0 }
+			]).updates
+		).toEqual([]);
+		expect(
+			computeGroupRebalanceUpdates([
+				{ categoryId: 'a', categoryName: 'A', currentBudgeted: 0, currentBalance: -20 },
+				{ categoryId: 'b', categoryName: 'B', currentBudgeted: 0, currentBalance: 0 }
+			]).updates
+		).toEqual([]);
+	});
+
+	it('shifts projected surplus to cover projected deficits while keeping total group assignment exact', () => {
+		const groupCats = [
+			{ categoryId: 'dining', categoryName: 'Dining' },
+			{ categoryId: 'coffee', categoryName: 'Coffee' }
+		];
+		// Dining spent $140 (oldBudgeted 100, oldBalance -40); Coffee spent $0 (oldBudgeted 100, oldBalance 100)
+		// Ratio split puts 100 on each -> projected balances: Dining -40, Coffee +100
+		const adjusted = applyDeficitCoverToProjectedAssignments(
+			groupCats,
+			[100, 100],
+			[-40, 100],
+			[100, 100]
+		);
+		expect(adjusted).toEqual([140, 60]);
+		expect(adjusted[0] + adjusted[1]).toBe(200);
 	});
 });

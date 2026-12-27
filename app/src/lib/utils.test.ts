@@ -15,8 +15,12 @@ import {
 	getPreviousMonthStr,
 	getTrailing12Months,
 	parseCategoryNote,
+	parseSavedTargetSnapshot,
 	safeEvaluate,
+	serializeSavedTargetSnapshot,
 	setCurrencyFormat,
+	snapshotCategoryTarget,
+	stripGroupTargetSettings,
 	type YnabCurrencyFormat
 } from './utils';
 
@@ -236,10 +240,16 @@ describe('group note settings parse, format, and status', () => {
 				{ type: 'active', month: '2026-02', amount: 450.5 }
 			],
 			groupNote: 'Line 1\nLine 2 with \\ backslash',
-			groupTargetType: 'NEED',
+			groupTargetType: 'CAPPED_MF',
 			groupTargetAmount: 1200,
 			groupTargetMonth: '2026-12-01',
-			groupTargetNeedsWholeAmount: true
+			groupTargetNeedsWholeAmount: true,
+			groupTargetCadence: 2,
+			groupTargetCadenceFrequency: 1,
+			groupTargetDay: 5,
+			groupTargetCreatedOn: '2026-03-01',
+			groupTargetCap: 3000,
+			groupTargetSnoozedMonths: ['2026-04', '2026-03', '2026-03']
 		});
 
 		const parsed = parseCategoryNote(formatted);
@@ -249,10 +259,74 @@ describe('group note settings parse, format, and status', () => {
 			{ type: 'disabled', month: '2026-06' }
 		]);
 		expect(parsed.settings.groupNote).toBe('Line 1\nLine 2 with \\ backslash');
-		expect(parsed.settings.groupTargetType).toBe('NEED');
+		expect(parsed.settings.groupTargetType).toBe('CAPPED_MF');
 		expect(parsed.settings.groupTargetAmount).toBe(1200);
 		expect(parsed.settings.groupTargetMonth).toBe('2026-12-01');
 		expect(parsed.settings.groupTargetNeedsWholeAmount).toBe(true);
+		expect(parsed.settings.groupTargetCadence).toBe(2);
+		expect(parsed.settings.groupTargetCadenceFrequency).toBe(1);
+		expect(parsed.settings.groupTargetDay).toBe(5);
+		expect(parsed.settings.groupTargetCreatedOn).toBe('2026-03-01');
+		expect(parsed.settings.groupTargetCap).toBe(3000);
+		expect(parsed.settings.groupTargetSnoozedMonths).toEqual(['2026-03', '2026-04']);
+
+		const agg = getGroupCompanionSettings([{ note: formatted }]);
+		expect(agg.groupTargetType).toBe('CAPPED_MF');
+		expect(agg.groupTargetCap).toBe(3000);
+		expect(agg.groupTargetSnoozedMonths).toEqual(['2026-03', '2026-04']);
+	});
+
+	it('round-trips savedTargetBeforeGroup for native and custom targets and strips group target fields', () => {
+		const nativeSnapshot = snapshotCategoryTarget({
+			goal_type: 'NEED',
+			goal_target: 500,
+			goal_cadence: 1,
+			goal_cadence_frequency: 1,
+			goal_day: 15,
+			goal_target_month: '2026-12-01',
+			goal_created_on: '2026-01-01',
+			goal_needs_whole_amount: true
+		});
+		expect(nativeSnapshot).not.toBeNull();
+		expect(parseSavedTargetSnapshot(serializeSavedTargetSnapshot(nativeSnapshot!))).toEqual(
+			nativeSnapshot
+		);
+
+		const noteWithNativeBackup = formatCategoryNote('My note', {
+			events: [],
+			groupTargetType: 'MF',
+			groupTargetAmount: 800,
+			groupTargetCap: null,
+			savedTargetBeforeGroup: nativeSnapshot
+		});
+		const parsedNative = parseCategoryNote(noteWithNativeBackup);
+		expect(parsedNative.settings.savedTargetBeforeGroup).toEqual(nativeSnapshot);
+		stripGroupTargetSettings(parsedNative.settings);
+		expect(parsedNative.settings.groupTargetType).toBeUndefined();
+		expect(parsedNative.settings.groupTargetAmount).toBeUndefined();
+		expect(parsedNative.settings.savedTargetBeforeGroup).toEqual(nativeSnapshot);
+
+		const customNote = formatCategoryNote('', {
+			events: [],
+			customTarget: {
+				type: 'CAPPED_MF',
+				cadence: 'weekly',
+				amount: 50,
+				cap: 400,
+				startMonth: '2026-02',
+				day: 5,
+				snoozedMonths: ['2026-03']
+			}
+		});
+		const customSnapshot = snapshotCategoryTarget({ goal_type: null, note: customNote });
+		expect(customSnapshot).not.toBeNull();
+		const noteWithCustomBackup = formatCategoryNote('', {
+			events: [],
+			savedTargetBeforeGroup: customSnapshot
+		});
+		expect(parseCategoryNote(noteWithCustomBackup).settings.savedTargetBeforeGroup).toEqual(
+			customSnapshot
+		);
 	});
 
 	it('parses legacy companion settings marker and omits block when settings are empty', () => {

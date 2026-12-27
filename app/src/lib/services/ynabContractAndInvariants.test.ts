@@ -11,7 +11,11 @@ import {
 import type { Category, MonthlyBudget, MonthlyMetadata } from '../db';
 import { setDebugLogging } from './logger';
 import { telemetryService } from './telemetry';
-import { checkBudgetInvariants, resetInvariantMonitorForTests } from './ynabInvariantMonitor';
+import {
+	checkBudgetInvariants,
+	emitUndoRtaCheckTelemetry,
+	resetInvariantMonitorForTests
+} from './ynabInvariantMonitor';
 
 function getPostedTelemetry(postMessageSpy: ReturnType<typeof vi.fn>) {
 	return postMessageSpy.mock.calls
@@ -379,5 +383,52 @@ describe('YNAB budget math invariant monitor', () => {
 		const names = telemetryService.getRecentEvents().map((e) => e.name);
 		expect(names).not.toContain('invariant.orphan_category_budgets');
 		expect(names).toContain('invariant.budgeted_sum_mismatch');
+	});
+
+	it('emits privacy-safe sync.undo_rta_check without raw dollar amounts or exact dates', () => {
+		emitUndoRtaCheckTelemetry({
+			phase: 'refresh',
+			currentMonthStr: '2026-12-01',
+			metadataList: [
+				{
+					month: '2026-11-01',
+					income: 5000,
+					to_be_budgeted: 5000,
+					available_to_budget: 0,
+					budgeted: 1000,
+					over_spent: 0
+				},
+				{
+					month: '2026-12-01',
+					income: 0,
+					to_be_budgeted: -5000,
+					available_to_budget: -5000,
+					budgeted: 5000,
+					over_spent: 0
+				}
+			],
+			budgetedTotals: { '2026-11-01': 1000, '2026-12-01': 2500 },
+			overspendingTotals: {},
+			recentEdits: 2,
+			queuedItems: 0,
+			needMeta: true
+		});
+
+		const event = telemetryService.getRecentEvents().find((e) => e.name === 'sync.undo_rta_check');
+		expect(event).toBeDefined();
+		expect(event?.meta).toEqual({
+			phase: 'refresh',
+			recentEdits: 2,
+			queuedItems: 0,
+			needMeta: true,
+			prevHasMeta: true,
+			prevAtbState: 'zero',
+			prevOverZero: true,
+			currBudgetedState: 'pos',
+			currSumDiff: '$50+',
+			currSumSign: '+',
+			prevSumDiff: '0',
+			rolloverSign: '-'
+		});
 	});
 });

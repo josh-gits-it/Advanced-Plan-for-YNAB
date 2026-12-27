@@ -11,11 +11,18 @@ import {
 export { isBudgetAssignmentItem };
 import {
 	generateUUID,
+	getGroupBudgetEvents,
 	getGroupBudgetStatus,
 	getPreviousMonthStr,
-	getTrailing12Months,
-	parseCategoryNote
+	getTrailing12Months
 } from '../utils';
+import {
+	buildCategoryJoinGroupMutation,
+	buildCategoryLeaveGroupMutation,
+	buildGroupActiveEventAmountSyncMutations,
+	buildInheritedGroupNoteForNewCategory,
+	type CategoryReconcileMutation
+} from '../utils/groupCompanionLifecycle';
 import { budgetRepository } from './budgetRepository.svelte';
 import { isGhostSyntheticBudgetRow, propagateBudgetEditsToRows } from '../utils/budgetHorizon';
 import { emberSync } from './emberSync.svelte';
@@ -164,6 +171,12 @@ class SyncManager {
 
 			emberSync.onQueueClearedByUndo = (budgetId: string) => {
 				this.bumpQueueEpoch(budgetId);
+			};
+
+			emberSync.onGroupCompanionReconcile = async (mutations: CategoryReconcileMutation[]) => {
+				if (mutations.length > 0) {
+					await this.bulkUpdateTargetsAndNotes(mutations);
+				}
 			};
 
 			// Automatically tag newly created queue items with the active budget ID
@@ -631,7 +644,8 @@ class SyncManager {
 	}
 
 	async bulkUpdateBudgets(
-		updates: { categoryId: string; month: string; newBudgeted: number; categoryName: string }[]
+		updates: { categoryId: string; month: string; newBudgeted: number; categoryName: string }[],
+		startWorker: boolean = true
 	): Promise<void> {
 		if (updates.length === 0) return;
 
@@ -655,6 +669,33 @@ class SyncManager {
 		await this.persistBudgetUpdatesToDexie(normalizedUpdates, currentBudgetId, false);
 
 		// Trigger background sync
+		if (startWorker && this._isOnline) {
+			this.startSyncWorker();
+		}
+	}
+
+	/**
+	 * Queues category note updates and budget assignment updates together before starting the
+	 * sync worker so they commit as a single YNAB EntityManager ChangeSet (and single Undo step).
+	 */
+	async bulkUpdateNotesAndBudgets(
+		noteUpdates: Array<{ categoryId: string; note: string | null; categoryName: string }>,
+		budgetUpdates: Array<{
+			categoryId: string;
+			month: string;
+			newBudgeted: number;
+			categoryName: string;
+		}>
+	): Promise<void> {
+		if (noteUpdates.length === 0 && budgetUpdates.length === 0) return;
+
+		if (noteUpdates.length > 0) {
+			await this.bulkUpdateNotes(noteUpdates, false);
+		}
+		if (budgetUpdates.length > 0) {
+			await this.bulkUpdateBudgets(budgetUpdates, false);
+		}
+
 		if (this._isOnline) {
 			this.startSyncWorker();
 		}
@@ -697,23 +738,26 @@ class SyncManager {
 	 * and sync worker batch so switching between native and note-backed targets commits as a single
 	 * YNAB EntityManager ChangeSet (and single Undo step).
 	 */
-	async updateTargetAndNote(params: {
-		categoryId: string;
-		categoryName?: string;
-		target?: {
-			goalType: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
-			goalTarget: number | null;
-			goalTargetMonth?: string | null;
-			goalNeedsWholeAmount?: boolean | null;
-			goalCadence?: number | null;
-			goalCadenceFrequency?: number | null;
-			goalDay?: number | null;
-			goalCreatedOn?: string | null;
-		};
-		note?: {
-			value: string | null;
-		};
-	}): Promise<void> {
+	async updateTargetAndNote(
+		params: {
+			categoryId: string;
+			categoryName?: string;
+			target?: {
+				goalType: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+				goalTarget: number | null;
+				goalTargetMonth?: string | null;
+				goalNeedsWholeAmount?: boolean | null;
+				goalCadence?: number | null;
+				goalCadenceFrequency?: number | null;
+				goalDay?: number | null;
+				goalCreatedOn?: string | null;
+			};
+			note?: {
+				value: string | null;
+			};
+		},
+		startWorker: boolean = true
+	): Promise<void> {
 		const { categoryId, categoryName, target, note } = params;
 		if (!target && !note) return;
 
@@ -905,9 +949,93 @@ class SyncManager {
 		await this.updateQueueLength();
 
 		// Trigger background sync once for the combined atomic batch
-		if (this._isOnline) {
+		if (startWorker && this._isOnline) {
 			this.startSyncWorker();
 		}
+	}
+
+	/**
+	 * Queues multiple category target and/or note updates before starting the sync worker so
+	 * group target enable/delete/override operations commit as one single YNAB ChangeSet
+	 * (and one single Undo step).
+	 */
+	async bulkUpdateTargetsAndNotes(
+		items: Array<{
+			categoryId: string;
+			categoryName?: string;
+			target?: {
+				goalType: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+				goalTarget: number | null;
+				goalTargetMonth?: string | null;
+				goalNeedsWholeAmount?: boolean | null;
+				goalCadence?: number | null;
+				goalCadenceFrequency?: number | null;
+				goalDay?: number | null;
+				goalCreatedOn?: string | null;
+			};
+			note?: {
+				value: string | null;
+			};
+		}>,
+		startWorker: boolean = true
+	): Promise<void> {
+		const validItems = items.filter((i) => i.target || i.note);
+		if (validItems.length === 0) return;
+
+		for (const item of validItems) {
+			await this.updateTargetAndNote(item, false);
+		}
+
+		if (startWorker && this._isOnline) {
+			this.startSyncWorker();
+		}
+	}
+
+	private getCurrentMonthPrefix(): string {
+		const today = new Date();
+		return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
+	}
+
+	private createBudgetedLookup(): (categoryId: string, monthDbStr: string) => number {
+		const map = new Map<string, number>();
+		const budgets = budgetRepository.monthlyBudgets ?? [];
+		for (let i = 0; i < budgets.length; i++) {
+			const b = budgets[i];
+			map.set(`${b.category_id}_${b.month}`, b.budgeted || 0);
+		}
+		return (categoryId: string, monthDbStr: string) => map.get(`${categoryId}_${monthDbStr}`) ?? 0;
+	}
+
+	private async readScopedGroupCategories(
+		groupId: string,
+		currentBudgetId?: string
+	): Promise<Category[]> {
+		if (!groupId || typeof db.categories.where !== 'function') return [];
+		const rows = await db.categories.where('group_id').equals(groupId).toArray();
+		return rows.filter((c) => !currentBudgetId || !c.budget_id || c.budget_id === currentBudgetId);
+	}
+
+	private mergeReconcileMutations(
+		...lists: Array<CategoryReconcileMutation | CategoryReconcileMutation[] | null | undefined>
+	): CategoryReconcileMutation[] {
+		const byId = new Map<string, CategoryReconcileMutation>();
+		for (const entry of lists) {
+			if (!entry) continue;
+			const items = Array.isArray(entry) ? entry : [entry];
+			for (const mut of items) {
+				const existing = byId.get(mut.categoryId);
+				if (!existing) {
+					byId.set(mut.categoryId, mut);
+				} else {
+					byId.set(mut.categoryId, {
+						...existing,
+						...(mut.note ? { note: mut.note } : {}),
+						...(mut.target ? { target: mut.target } : {})
+					});
+				}
+			}
+		}
+		return Array.from(byId.values());
 	}
 
 	/**
@@ -1066,7 +1194,8 @@ class SyncManager {
 	 * and sync queue pass to avoid N+1 transactions during group operations.
 	 */
 	async bulkUpdateNotes(
-		updates: Array<{ categoryId: string; note: string | null; categoryName: string }>
+		updates: Array<{ categoryId: string; note: string | null; categoryName: string }>,
+		startWorker: boolean = true
 	): Promise<void> {
 		if (updates.length === 0) return;
 
@@ -1117,7 +1246,7 @@ class SyncManager {
 
 		await this.updateQueueLength();
 
-		if (this._isOnline) {
+		if (startWorker && this._isOnline) {
 			this.startSyncWorker();
 		}
 	}
@@ -1312,6 +1441,29 @@ class SyncManager {
 	async hideCategory(categoryId: string): Promise<void> {
 		this.addLog(`Local write: Hiding category ${categoryId}`, 'info');
 		const currentBudgetId = emberSync.activeBudgetId || undefined;
+		let reconcileMutations: CategoryReconcileMutation[] = [];
+		const preHideCat = await db.categories.get(categoryId);
+		if (
+			preHideCat &&
+			!preHideCat.hidden &&
+			!preHideCat.deleted &&
+			(!currentBudgetId || !preHideCat.budget_id || preHideCat.budget_id === currentBudgetId)
+		) {
+			const groupCats = await this.readScopedGroupCategories(preHideCat.group_id, currentBudgetId);
+			const remainingActive = groupCats.filter(
+				(c) => c.category_id !== categoryId && !c.hidden && !c.deleted
+			);
+			const leaveMut = buildCategoryLeaveGroupMutation(preHideCat, remainingActive);
+			const syncMuts =
+				remainingActive.length > 0
+					? buildGroupActiveEventAmountSyncMutations(
+							remainingActive,
+							this.getCurrentMonthPrefix(),
+							this.createBudgetedLookup()
+						)
+					: [];
+			reconcileMutations = this.mergeReconcileMutations(leaveMut, syncMuts);
+		}
 
 		// 1. Optimistic in-memory update
 		budgetRepository.optimisticHideCategory(categoryId);
@@ -1337,6 +1489,10 @@ class SyncManager {
 			);
 		});
 
+		if (reconcileMutations.length > 0) {
+			await this.bulkUpdateTargetsAndNotes(reconcileMutations, false);
+		}
+
 		await this.updateQueueLength();
 
 		if (this._isOnline) {
@@ -1350,6 +1506,36 @@ class SyncManager {
 	async unhideCategory(categoryId: string): Promise<void> {
 		this.addLog(`Local write: Unhiding category ${categoryId}`, 'info');
 		const currentBudgetId = emberSync.activeBudgetId || undefined;
+		let reconcileMutations: CategoryReconcileMutation[] = [];
+		const preUnhideCat = await db.categories.get(categoryId);
+		if (
+			preUnhideCat &&
+			preUnhideCat.hidden &&
+			!preUnhideCat.deleted &&
+			(!currentBudgetId || !preUnhideCat.budget_id || preUnhideCat.budget_id === currentBudgetId)
+		) {
+			const groupCats = await this.readScopedGroupCategories(
+				preUnhideCat.group_id,
+				currentBudgetId
+			);
+			const otherActive = groupCats.filter(
+				(c) => c.category_id !== categoryId && !c.hidden && !c.deleted
+			);
+			const joinMut = buildCategoryJoinGroupMutation(preUnhideCat, otherActive, {
+				stripPreviousGroup: true
+			});
+			const virtualUnhidden: Category = {
+				...preUnhideCat,
+				hidden: false,
+				...(joinMut?.note ? { note: joinMut.note.value } : {})
+			};
+			const syncMuts = buildGroupActiveEventAmountSyncMutations(
+				[...otherActive, virtualUnhidden],
+				this.getCurrentMonthPrefix(),
+				this.createBudgetedLookup()
+			);
+			reconcileMutations = this.mergeReconcileMutations(joinMut, syncMuts);
+		}
 
 		// 1. Optimistic in-memory update
 		budgetRepository.optimisticUnhideCategory(categoryId);
@@ -1375,6 +1561,10 @@ class SyncManager {
 			);
 		});
 
+		if (reconcileMutations.length > 0) {
+			await this.bulkUpdateTargetsAndNotes(reconcileMutations, false);
+		}
+
 		await this.updateQueueLength();
 
 		if (this._isOnline) {
@@ -1388,6 +1578,29 @@ class SyncManager {
 	async deleteCategory(categoryId: string): Promise<void> {
 		this.addLog(`Local write: Deleting category ${categoryId}`, 'info');
 		const currentBudgetId = emberSync.activeBudgetId || undefined;
+		let eventSyncMutations: CategoryReconcileMutation[] = [];
+		const preDeleteCat = await db.categories.get(categoryId);
+		if (
+			preDeleteCat &&
+			!preDeleteCat.hidden &&
+			!preDeleteCat.deleted &&
+			(!currentBudgetId || !preDeleteCat.budget_id || preDeleteCat.budget_id === currentBudgetId)
+		) {
+			const groupCats = await this.readScopedGroupCategories(
+				preDeleteCat.group_id,
+				currentBudgetId
+			);
+			const remainingActive = groupCats.filter(
+				(c) => c.category_id !== categoryId && !c.hidden && !c.deleted
+			);
+			if (remainingActive.length > 0) {
+				eventSyncMutations = buildGroupActiveEventAmountSyncMutations(
+					remainingActive,
+					this.getCurrentMonthPrefix(),
+					this.createBudgetedLookup()
+				);
+			}
+		}
 
 		// 1. Optimistic in-memory update for instant 0ms UI reactivity
 		budgetRepository.optimisticDeleteCategory(categoryId);
@@ -1481,6 +1694,10 @@ class SyncManager {
 			}
 		});
 
+		if (eventSyncMutations.length > 0) {
+			await this.bulkUpdateTargetsAndNotes(eventSyncMutations, false);
+		}
+
 		await this.updateQueueLength();
 
 		if (this._isOnline) {
@@ -1510,6 +1727,7 @@ class SyncManager {
 		const maxSort = existingCategories.reduce((max, c) => Math.max(max, c.sort_order ?? 0), 0);
 
 		const currentBudgetId = emberSync.activeBudgetId || '';
+		const inheritedNote = buildInheritedGroupNoteForNewCategory(existingCategories);
 
 		const newCategory: Category = {
 			category_id: categoryId,
@@ -1518,7 +1736,8 @@ class SyncManager {
 			name: trimmedName,
 			hidden: false,
 			deleted: false,
-			sort_order: maxSort + 1000
+			sort_order: maxSort + 1000,
+			...(inheritedNote ? { note: inheritedNote } : {})
 		};
 
 		// 2. Optimistic in-memory update (instant 0ms UI reactivity)
@@ -1565,6 +1784,7 @@ class SyncManager {
 					category_id: categoryId,
 					category_group_id: groupId,
 					category_name: trimmedName,
+					...(inheritedNote ? { note: inheritedNote } : {}),
 					month: 'create_category',
 					operation_type: 'create_category',
 					status: 'pending',
@@ -2124,7 +2344,8 @@ class SyncManager {
 							type: 'create_category',
 							categoryId: item.category_id,
 							groupId: item.category_group_id,
-							name: item.category_name || 'New Category'
+							name: item.category_name || 'New Category',
+							...(item.note ? { note: item.note } : {})
 						};
 					} else if (item.operation_type === 'snooze' || item.month.endsWith('_snooze')) {
 						const realMonth = item.month.replace('_snooze', '');
@@ -2780,24 +3001,14 @@ class SyncManager {
 			);
 			if (groupCats.length === 0) continue;
 
-			const parsedNotes = groupCats.map((cat) => parseCategoryNote(cat.note));
+			const groupEvents = getGroupBudgetEvents(groupCats);
+			if (groupEvents.length === 0) continue;
 
 			for (const month of months) {
-				let active = false;
-				let totalGroupBudget: number | null = null;
+				const status = getGroupBudgetStatus({ events: groupEvents }, month);
+				if (!status.active || status.amount === null) continue;
 
-				for (const parsed of parsedNotes) {
-					const status = getGroupBudgetStatus(parsed.settings, month);
-					if (status.active) {
-						active = true;
-						totalGroupBudget = status.amount;
-						break;
-					}
-				}
-
-				if (!active) continue;
-
-				const targetGroupBudget = totalGroupBudget ?? 0;
+				const targetGroupBudget = status.amount;
 
 				const currentBudgets: MonthlyBudget[] = [];
 

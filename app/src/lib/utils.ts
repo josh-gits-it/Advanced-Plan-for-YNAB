@@ -386,14 +386,309 @@ export interface CustomTargetSettings {
 	snoozedMonths?: string[]; // sorted unique YYYY-MM
 }
 
+export type SavedTargetSnapshot =
+	| {
+			kind: 'native';
+			goalType: 'TB' | 'TBD' | 'MF' | 'NEED';
+			goalTarget: number;
+			goalCadence?: number | null;
+			goalCadenceFrequency?: number | null;
+			goalDay?: number | null;
+			goalTargetMonth?: string | null;
+			goalCreatedOn?: string | null;
+			goalNeedsWholeAmount?: boolean | null;
+	  }
+	| {
+			kind: 'custom';
+			customTarget: CustomTargetSettings;
+	  };
+
 export interface CompanionSettings {
 	events: GroupBudgetEvent[];
 	groupNote?: string;
-	groupTargetType?: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+	groupTargetType?: 'TB' | 'TBD' | 'MF' | 'NEED' | 'CAPPED_MF' | null;
 	groupTargetAmount?: number | null;
 	groupTargetMonth?: string | null;
 	groupTargetNeedsWholeAmount?: boolean | null;
+	groupTargetCadence?: number | null;
+	groupTargetCadenceFrequency?: number | null;
+	groupTargetDay?: number | null;
+	groupTargetCreatedOn?: string | null;
+	groupTargetCap?: number | null;
+	groupTargetSnoozedMonths?: string[];
 	customTarget?: CustomTargetSettings | null;
+	savedTargetBeforeGroup?: SavedTargetSnapshot | null;
+}
+
+export function serializeSavedTargetSnapshot(snapshot: SavedTargetSnapshot): string {
+	if (snapshot.kind === 'native') {
+		return [
+			'native',
+			snapshot.goalType,
+			snapshot.goalTarget.toFixed(2),
+			snapshot.goalCadence ?? '',
+			snapshot.goalCadenceFrequency ?? '',
+			snapshot.goalDay ?? '',
+			snapshot.goalTargetMonth ?? '',
+			snapshot.goalCreatedOn ?? '',
+			snapshot.goalNeedsWholeAmount ? 'true' : 'false'
+		].join('|');
+	}
+	const ct = snapshot.customTarget;
+	const snoozed = ct.snoozedMonths?.length ? ct.snoozedMonths.join(',') : '';
+	return [
+		'custom',
+		ct.type,
+		ct.cadence === 'weekly' ? 'weekly' : 'monthly',
+		ct.amount.toFixed(2),
+		ct.cap.toFixed(2),
+		ct.startMonth ?? '',
+		ct.day !== null && ct.day !== undefined ? String(ct.day) : '',
+		snoozed
+	].join('|');
+}
+
+export function parseSavedTargetSnapshot(raw: string): SavedTargetSnapshot | null {
+	const parts = raw.trim().split('|');
+	if (parts[0] === 'native' && parts.length >= 3) {
+		const goalType = parts[1].trim().toUpperCase();
+		const goalTarget = parseFloat(parts[2]);
+		if (
+			(goalType !== 'TB' && goalType !== 'TBD' && goalType !== 'MF' && goalType !== 'NEED') ||
+			!Number.isFinite(goalTarget) ||
+			goalTarget <= 0
+		) {
+			return null;
+		}
+		const cadence = parts[3] !== undefined && parts[3] !== '' ? parseInt(parts[3], 10) : null;
+		const cadenceFreq = parts[4] !== undefined && parts[4] !== '' ? parseInt(parts[4], 10) : null;
+		const day = parts[5] !== undefined && parts[5] !== '' ? parseInt(parts[5], 10) : null;
+		const targetMonth = parts[6] ? parts[6].trim() : null;
+		const createdOn = parts[7] ? parts[7].trim() : null;
+		const needsWhole = parts[8] ? parts[8].toLowerCase() === 'true' : false;
+		return {
+			kind: 'native',
+			goalType,
+			goalTarget,
+			goalCadence: cadence !== null && Number.isInteger(cadence) ? cadence : null,
+			goalCadenceFrequency:
+				cadenceFreq !== null && Number.isInteger(cadenceFreq) ? cadenceFreq : null,
+			goalDay: day !== null && Number.isInteger(day) ? day : null,
+			goalTargetMonth: targetMonth || null,
+			goalCreatedOn: createdOn || null,
+			goalNeedsWholeAmount: needsWhole
+		};
+	}
+	if (parts[0] === 'custom' && parts.length >= 5) {
+		const type = parts[1].trim().toUpperCase();
+		const cadence: 'monthly' | 'weekly' =
+			parts[2].trim().toLowerCase() === 'weekly' ? 'weekly' : 'monthly';
+		const amount = parseFloat(parts[3]);
+		const cap = parseFloat(parts[4]);
+		if (
+			type !== 'CAPPED_MF' ||
+			!Number.isFinite(amount) ||
+			amount <= 0 ||
+			!Number.isFinite(cap) ||
+			cap <= 0
+		) {
+			return null;
+		}
+		const startMonth =
+			parts[5] && /^\d{4}-\d{2}/.test(parts[5].trim()) ? parts[5].trim().slice(0, 7) : null;
+		const parsedDay = parts[6] !== undefined && parts[6] !== '' ? parseInt(parts[6], 10) : null;
+		const day =
+			parsedDay !== null && Number.isInteger(parsedDay)
+				? cadence === 'weekly'
+					? parsedDay >= 0 && parsedDay <= 6
+						? parsedDay
+						: 6
+					: parsedDay >= 1 && parsedDay <= 31
+						? parsedDay
+						: null
+				: null;
+		const snoozedMonths = parts[7]
+			? Array.from(
+					new Set(
+						parts[7]
+							.split(',')
+							.map((m) => m.trim().slice(0, 7))
+							.filter((m) => /^\d{4}-\d{2}$/.test(m))
+					)
+				).sort((a, b) => a.localeCompare(b))
+			: [];
+		return {
+			kind: 'custom',
+			customTarget: {
+				type: 'CAPPED_MF',
+				cadence,
+				amount,
+				cap,
+				...(startMonth ? { startMonth } : {}),
+				...(day !== null ? { day } : {}),
+				...(snoozedMonths.length > 0 ? { snoozedMonths } : {})
+			}
+		};
+	}
+	return null;
+}
+
+export function stripGroupTargetSettings(settings: CompanionSettings): void {
+	delete settings.groupTargetType;
+	delete settings.groupTargetAmount;
+	delete settings.groupTargetMonth;
+	delete settings.groupTargetNeedsWholeAmount;
+	delete settings.groupTargetCadence;
+	delete settings.groupTargetCadenceFrequency;
+	delete settings.groupTargetDay;
+	delete settings.groupTargetCreatedOn;
+	delete settings.groupTargetCap;
+	delete settings.groupTargetSnoozedMonths;
+}
+
+export function stripGroupCompanionSettings(settings: CompanionSettings): void {
+	stripGroupTargetSettings(settings);
+	delete settings.groupNote;
+	settings.events = [];
+}
+
+export function serializeGroupEvents(events: readonly GroupBudgetEvent[]): string {
+	if (!events || events.length === 0) return '';
+	return [...events]
+		.sort((a, b) => a.month.localeCompare(b.month) || a.type.localeCompare(b.type))
+		.map((e) => `${e.month}:${e.type}:${e.amount ?? ''}`)
+		.join('|');
+}
+
+export function serializeGroupTargetSettings(settings: CompanionSettings): string {
+	if (!settings.groupTargetType) return 'NONE';
+	const snoozed = settings.groupTargetSnoozedMonths?.length
+		? [...settings.groupTargetSnoozedMonths].sort((a, b) => a.localeCompare(b)).join(',')
+		: '';
+	return [
+		settings.groupTargetType,
+		settings.groupTargetAmount ?? '',
+		settings.groupTargetMonth ?? '',
+		settings.groupTargetNeedsWholeAmount === undefined
+			? ''
+			: settings.groupTargetNeedsWholeAmount
+				? '1'
+				: '0',
+		settings.groupTargetCadence ?? '',
+		settings.groupTargetCadenceFrequency ?? '',
+		settings.groupTargetDay ?? '',
+		settings.groupTargetCreatedOn ?? '',
+		settings.groupTargetCap ?? '',
+		snoozed
+	].join('|');
+}
+
+/**
+ * Resolves the authoritative group budget events timeline across active categories in a group.
+ * Uses majority vote over canonical serialized timelines; on ties between non-empty and empty,
+ * non-empty wins so adding a blank category to a 1-category grouped budget preserves the group.
+ * Conversely, a strict majority of empty timelines defeats a single stale/moved-in outlier.
+ */
+export function getGroupBudgetEvents(
+	groupCategories: Array<{ note?: string | null }>
+): GroupBudgetEvent[] {
+	const counts = new Map<string, { count: number; events: GroupBudgetEvent[]; firstIdx: number }>();
+	for (let i = 0; i < groupCategories.length; i++) {
+		const events = parseCategoryNote(groupCategories[i].note).settings.events;
+		const key = serializeGroupEvents(events);
+		const existing = counts.get(key);
+		if (existing) {
+			existing.count++;
+		} else {
+			counts.set(key, {
+				count: 1,
+				events: events.map((e) => ({ ...e })),
+				firstIdx: i
+			});
+		}
+	}
+
+	let bestKey = '';
+	let bestEntry: { count: number; events: GroupBudgetEvent[]; firstIdx: number } | null = null;
+	for (const [key, entry] of counts.entries()) {
+		if (!bestEntry) {
+			bestKey = key;
+			bestEntry = entry;
+			continue;
+		}
+		if (entry.count > bestEntry.count) {
+			bestKey = key;
+			bestEntry = entry;
+		} else if (entry.count === bestEntry.count) {
+			const entryNonEmpty = key !== '';
+			const bestNonEmpty = bestKey !== '';
+			if (entryNonEmpty && !bestNonEmpty) {
+				bestKey = key;
+				bestEntry = entry;
+			} else if (entryNonEmpty === bestNonEmpty && entry.firstIdx < bestEntry.firstIdx) {
+				bestKey = key;
+				bestEntry = entry;
+			}
+		}
+	}
+
+	return bestEntry ? bestEntry.events.map((e) => ({ ...e })) : [];
+}
+
+export function snapshotCategoryTarget(cat: {
+	goal_type?: string | null;
+	goal_target?: number | string | null;
+	goal_cadence?: number | null;
+	goal_cadence_frequency?: number | null;
+	goal_day?: number | null;
+	goal_target_month?: string | null;
+	goal_created_on?: string | null;
+	goal_creation_month?: string | null;
+	goal_needs_whole_amount?: boolean | null;
+	note?: string | null;
+}): SavedTargetSnapshot | null {
+	const rawType = typeof cat.goal_type === 'string' ? cat.goal_type.trim().toUpperCase() : '';
+	const rawTarget =
+		cat.goal_target !== null && cat.goal_target !== undefined
+			? typeof cat.goal_target === 'number'
+				? cat.goal_target
+				: parseFloat(String(cat.goal_target))
+			: NaN;
+	if (
+		(rawType === 'TB' || rawType === 'TBD' || rawType === 'MF' || rawType === 'NEED') &&
+		Number.isFinite(rawTarget) &&
+		rawTarget > 0
+	) {
+		return {
+			kind: 'native',
+			goalType: rawType,
+			goalTarget: rawTarget,
+			goalCadence: cat.goal_cadence ?? null,
+			goalCadenceFrequency: cat.goal_cadence_frequency ?? null,
+			goalDay: cat.goal_day ?? null,
+			goalTargetMonth: cat.goal_target_month ?? null,
+			goalCreatedOn: cat.goal_created_on ?? cat.goal_creation_month ?? null,
+			goalNeedsWholeAmount: !!cat.goal_needs_whole_amount
+		};
+	}
+	const customTarget = parseCategoryNote(cat.note).settings.customTarget;
+	if (
+		customTarget &&
+		customTarget.type === 'CAPPED_MF' &&
+		Number.isFinite(customTarget.amount) &&
+		customTarget.amount > 0 &&
+		Number.isFinite(customTarget.cap) &&
+		customTarget.cap > 0
+	) {
+		return {
+			kind: 'custom',
+			customTarget: {
+				...customTarget,
+				...(customTarget.snoozedMonths ? { snoozedMonths: [...customTarget.snoozedMonths] } : {})
+			}
+		};
+	}
+	return null;
 }
 
 export const START_MARKER = '--- YNAB Advanced Plan Settings ---';
@@ -411,13 +706,30 @@ function cloneParsedCategoryNote(entry: ParsedCategoryNote): ParsedCategoryNote 
 	const s = entry.settings;
 	const settings: CompanionSettings = {
 		...s,
-		events: s.events.map((e) => ({ ...e }))
+		events: s.events.map((e) => ({ ...e })),
+		...(s.groupTargetSnoozedMonths
+			? { groupTargetSnoozedMonths: [...s.groupTargetSnoozedMonths] }
+			: {})
 	};
 	if (s.customTarget) {
 		settings.customTarget = {
 			...s.customTarget,
 			...(s.customTarget.snoozedMonths ? { snoozedMonths: [...s.customTarget.snoozedMonths] } : {})
 		};
+	}
+	if (s.savedTargetBeforeGroup) {
+		settings.savedTargetBeforeGroup =
+			s.savedTargetBeforeGroup.kind === 'custom'
+				? {
+						kind: 'custom',
+						customTarget: {
+							...s.savedTargetBeforeGroup.customTarget,
+							...(s.savedTargetBeforeGroup.customTarget.snoozedMonths
+								? { snoozedMonths: [...s.savedTargetBeforeGroup.customTarget.snoozedMonths] }
+								: {})
+						}
+					}
+				: { ...s.savedTargetBeforeGroup };
 	}
 	return { userNote: entry.userNote, settings };
 }
@@ -488,6 +800,7 @@ export function parseCategoryNote(fullNote: string | null | undefined): ParsedCa
 		let customStartMonth: string | null = null;
 		let customDay: number | null | undefined = undefined;
 		const customSnoozedMonths: string[] = [];
+		const groupSnoozedMonths: string[] = [];
 
 		const lines = settingsBlock.split(/\r?\n/);
 		lines.forEach((line) => {
@@ -518,12 +831,16 @@ export function parseCategoryNote(fullNote: string | null | undefined): ParsedCa
 
 			const groupTargetTypeMatch = line.match(/^\s*Group Target Type\s*:\s*(.*)\s*$/i);
 			if (groupTargetTypeMatch) {
-				settings.groupTargetType = groupTargetTypeMatch[1].trim() as
-					| 'TB'
-					| 'TBD'
-					| 'MF'
-					| 'NEED'
-					| null;
+				const rawType = groupTargetTypeMatch[1].trim().toUpperCase();
+				if (
+					rawType === 'TB' ||
+					rawType === 'TBD' ||
+					rawType === 'MF' ||
+					rawType === 'NEED' ||
+					rawType === 'CAPPED_MF'
+				) {
+					settings.groupTargetType = rawType;
+				}
 				return;
 			}
 
@@ -545,6 +862,76 @@ export function parseCategoryNote(fullNote: string | null | undefined): ParsedCa
 			if (groupTargetNeedsWholeAmountMatch) {
 				settings.groupTargetNeedsWholeAmount =
 					groupTargetNeedsWholeAmountMatch[1].toLowerCase() === 'true';
+				return;
+			}
+
+			const groupTargetCadenceMatch = line.match(/^\s*Group Target Cadence\s*:\s*(-?\d+)\s*$/i);
+			if (groupTargetCadenceMatch) {
+				const parsed = parseInt(groupTargetCadenceMatch[1], 10);
+				if (Number.isInteger(parsed) && parsed >= 0) {
+					settings.groupTargetCadence = parsed;
+				}
+				return;
+			}
+
+			const groupTargetCadenceFreqMatch = line.match(
+				/^\s*Group Target Cadence Frequency\s*:\s*(-?\d+)\s*$/i
+			);
+			if (groupTargetCadenceFreqMatch) {
+				const parsed = parseInt(groupTargetCadenceFreqMatch[1], 10);
+				if (Number.isInteger(parsed) && parsed >= 1) {
+					settings.groupTargetCadenceFrequency = parsed;
+				}
+				return;
+			}
+
+			const groupTargetDayMatch = line.match(/^\s*Group Target Day\s*:\s*(-?\d+)\s*$/i);
+			if (groupTargetDayMatch) {
+				const parsed = parseInt(groupTargetDayMatch[1], 10);
+				if (Number.isInteger(parsed)) {
+					settings.groupTargetDay = parsed;
+				}
+				return;
+			}
+
+			const groupTargetCreatedOnMatch = line.match(
+				/^\s*Group Target Created On\s*:\s*(\d{4}-\d{2}(?:-\d{2})?)\s*$/i
+			);
+			if (groupTargetCreatedOnMatch) {
+				const raw = groupTargetCreatedOnMatch[1].trim();
+				settings.groupTargetCreatedOn = raw.length === 7 ? `${raw}-01` : raw;
+				return;
+			}
+
+			const groupTargetCapMatch = line.match(
+				/^\s*Group Target Cap\s*:\s*([+-]?\d+(?:\.\d+)?)\s*$/i
+			);
+			if (groupTargetCapMatch) {
+				const parsed = parseFloat(groupTargetCapMatch[1]);
+				if (Number.isFinite(parsed) && parsed > 0) {
+					settings.groupTargetCap = parsed;
+				}
+				return;
+			}
+
+			const groupTargetSnoozedMatch = line.match(/^\s*Group Target Snoozed\s*:\s*(.*)\s*$/i);
+			if (groupTargetSnoozedMatch) {
+				const parts = groupTargetSnoozedMatch[1].split(',');
+				for (const part of parts) {
+					const ym = part.trim().slice(0, 7);
+					if (/^\d{4}-\d{2}$/.test(ym)) {
+						groupSnoozedMonths.push(ym);
+					}
+				}
+				return;
+			}
+
+			const savedTargetMatch = line.match(/^\s*Saved Target\s*:\s*(.*)\s*$/i);
+			if (savedTargetMatch) {
+				const parsedSaved = parseSavedTargetSnapshot(savedTargetMatch[1]);
+				if (parsedSaved) {
+					settings.savedTargetBeforeGroup = parsedSaved;
+				}
 				return;
 			}
 
@@ -642,6 +1029,12 @@ export function parseCategoryNote(fullNote: string | null | undefined): ParsedCa
 			};
 		}
 
+		if (groupSnoozedMonths.length > 0) {
+			settings.groupTargetSnoozedMonths = Array.from(new Set(groupSnoozedMonths)).sort((a, b) =>
+				a.localeCompare(b)
+			);
+		}
+
 		settings.events.sort((a, b) => a.month.localeCompare(b.month));
 		return cacheParsedCategoryNote(fullNote, { userNote, settings });
 	}
@@ -668,7 +1061,8 @@ export function formatCategoryNote(userNote: string, settings: CompanionSettings
 		settings.groupTargetAmount == null &&
 		!settings.groupTargetMonth &&
 		settings.groupTargetNeedsWholeAmount == null &&
-		!hasValidCustomTarget
+		!hasValidCustomTarget &&
+		!settings.savedTargetBeforeGroup
 	) {
 		return trimmedUser;
 	}
@@ -702,6 +1096,40 @@ export function formatCategoryNote(userNote: string, settings: CompanionSettings
 	if (settings.groupTargetNeedsWholeAmount != null) {
 		settingsLines.push(`Group Target Needs Whole Amount: ${settings.groupTargetNeedsWholeAmount}`);
 	}
+	if (settings.groupTargetCadence != null && Number.isInteger(settings.groupTargetCadence)) {
+		settingsLines.push(`Group Target Cadence: ${settings.groupTargetCadence}`);
+	}
+	if (
+		settings.groupTargetCadenceFrequency != null &&
+		Number.isInteger(settings.groupTargetCadenceFrequency)
+	) {
+		settingsLines.push(`Group Target Cadence Frequency: ${settings.groupTargetCadenceFrequency}`);
+	}
+	if (settings.groupTargetDay != null && Number.isInteger(settings.groupTargetDay)) {
+		settingsLines.push(`Group Target Day: ${settings.groupTargetDay}`);
+	}
+	if (settings.groupTargetCreatedOn) {
+		settingsLines.push(`Group Target Created On: ${settings.groupTargetCreatedOn}`);
+	}
+	if (
+		settings.groupTargetCap != null &&
+		Number.isFinite(settings.groupTargetCap) &&
+		settings.groupTargetCap > 0
+	) {
+		settingsLines.push(`Group Target Cap: ${settings.groupTargetCap.toFixed(2)}`);
+	}
+	if (settings.groupTargetSnoozedMonths && settings.groupTargetSnoozedMonths.length > 0) {
+		const uniqueSnoozed = Array.from(
+			new Set(
+				settings.groupTargetSnoozedMonths
+					.map((m) => m.trim().slice(0, 7))
+					.filter((m) => /^\d{4}-\d{2}$/.test(m))
+			)
+		).sort((a, b) => a.localeCompare(b));
+		if (uniqueSnoozed.length > 0) {
+			settingsLines.push(`Group Target Snoozed: ${uniqueSnoozed.join(', ')}`);
+		}
+	}
 	if (hasValidCustomTarget && ct) {
 		const cadence: 'monthly' | 'weekly' = ct.cadence === 'weekly' ? 'weekly' : 'monthly';
 		settingsLines.push(`Custom Target Type: ${ct.type}`);
@@ -728,6 +1156,11 @@ export function formatCategoryNote(userNote: string, settings: CompanionSettings
 				settingsLines.push(`Custom Target Snoozed: ${uniqueSnoozed.join(', ')}`);
 			}
 		}
+	}
+	if (settings.savedTargetBeforeGroup) {
+		settingsLines.push(
+			`Saved Target: ${serializeSavedTargetSnapshot(settings.savedTargetBeforeGroup)}`
+		);
 	}
 
 	if (settingsLines.length === 0) {
@@ -780,52 +1213,115 @@ export function getGroupBudgetStatus(
 
 export interface GroupCompanionSettings {
 	groupNote: string;
-	groupTargetType: 'TB' | 'TBD' | 'MF' | 'NEED' | null;
+	groupTargetType: 'TB' | 'TBD' | 'MF' | 'NEED' | 'CAPPED_MF' | null;
 	groupTargetAmount: number | null;
 	groupTargetMonth: string | null;
 	groupTargetNeedsWholeAmount: boolean | null;
+	groupTargetCadence?: number | null;
+	groupTargetCadenceFrequency?: number | null;
+	groupTargetDay?: number | null;
+	groupTargetCreatedOn?: string | null;
+	groupTargetCap?: number | null;
+	groupTargetSnoozedMonths?: string[];
 }
 
 export function getGroupCompanionSettings(
 	groupCategories: Array<{ note?: string | null }>
 ): GroupCompanionSettings {
-	let groupNote = '';
-	let groupTargetType: 'TB' | 'TBD' | 'MF' | 'NEED' | null = null;
-	let groupTargetAmount: number | null = null;
-	let groupTargetMonth: string | null = null;
-	let groupTargetNeedsWholeAmount: boolean | null = null;
+	const noteCounts = new Map<string, { count: number; firstIdx: number }>();
+	const targetCounts = new Map<
+		string,
+		{ count: number; firstIdx: number; settings: CompanionSettings }
+	>();
 
-	for (const cat of groupCategories) {
-		const parsed = parseCategoryNote(cat.note);
-		if (parsed.settings.groupNote) {
-			groupNote = parsed.settings.groupNote;
-		}
-		if (parsed.settings.groupTargetType) {
-			groupTargetType = parsed.settings.groupTargetType;
-		}
-		if (
-			parsed.settings.groupTargetAmount !== undefined &&
-			parsed.settings.groupTargetAmount !== null
-		) {
-			groupTargetAmount = parsed.settings.groupTargetAmount;
-		}
-		if (parsed.settings.groupTargetMonth) {
-			groupTargetMonth = parsed.settings.groupTargetMonth;
-		}
-		if (
-			parsed.settings.groupTargetNeedsWholeAmount !== undefined &&
-			parsed.settings.groupTargetNeedsWholeAmount !== null
-		) {
-			groupTargetNeedsWholeAmount = parsed.settings.groupTargetNeedsWholeAmount;
+	for (let i = 0; i < groupCategories.length; i++) {
+		const parsed = parseCategoryNote(groupCategories[i].note).settings;
+
+		const noteVal = parsed.groupNote || '';
+		const existingNote = noteCounts.get(noteVal);
+		if (existingNote) existingNote.count++;
+		else noteCounts.set(noteVal, { count: 1, firstIdx: i });
+
+		const targetKey = serializeGroupTargetSettings(parsed);
+		const existingTarget = targetCounts.get(targetKey);
+		if (existingTarget) existingTarget.count++;
+		else targetCounts.set(targetKey, { count: 1, firstIdx: i, settings: parsed });
+	}
+
+	// Majority vote for group note; non-empty wins ties against empty, strict majority empty wins
+	let groupNote = '';
+	let bestNoteCount = -1;
+	let bestNoteFirstIdx = Number.MAX_SAFE_INTEGER;
+	for (const [noteVal, entry] of noteCounts.entries()) {
+		const isBetter =
+			entry.count > bestNoteCount ||
+			(entry.count === bestNoteCount &&
+				((noteVal !== '' && groupNote === '') ||
+					(Boolean(noteVal) === Boolean(groupNote) && entry.firstIdx < bestNoteFirstIdx)));
+		if (isBetter) {
+			groupNote = noteVal;
+			bestNoteCount = entry.count;
+			bestNoteFirstIdx = entry.firstIdx;
 		}
 	}
 
+	// Atomic majority vote for group target tuple (prevents frankentargets and single-outlier hijacks)
+	let bestTargetKey = 'NONE';
+	let bestTargetEntry: { count: number; firstIdx: number; settings: CompanionSettings } | null =
+		null;
+	for (const [targetKey, entry] of targetCounts.entries()) {
+		if (!bestTargetEntry) {
+			bestTargetKey = targetKey;
+			bestTargetEntry = entry;
+			continue;
+		}
+		if (entry.count > bestTargetEntry.count) {
+			bestTargetKey = targetKey;
+			bestTargetEntry = entry;
+		} else if (entry.count === bestTargetEntry.count) {
+			const entryActive = targetKey !== 'NONE';
+			const bestActive = bestTargetKey !== 'NONE';
+			if (entryActive && !bestActive) {
+				bestTargetKey = targetKey;
+				bestTargetEntry = entry;
+			} else if (entryActive === bestActive && entry.firstIdx < bestTargetEntry.firstIdx) {
+				bestTargetKey = targetKey;
+				bestTargetEntry = entry;
+			}
+		}
+	}
+
+	const win = bestTargetKey !== 'NONE' && bestTargetEntry ? bestTargetEntry.settings : null;
+	const snoozedSorted = win?.groupTargetSnoozedMonths?.length
+		? Array.from(new Set(win.groupTargetSnoozedMonths)).sort((a, b) => a.localeCompare(b))
+		: [];
+
 	return {
 		groupNote,
-		groupTargetType,
-		groupTargetAmount,
-		groupTargetMonth,
-		groupTargetNeedsWholeAmount
+		groupTargetType: win?.groupTargetType ?? null,
+		groupTargetAmount:
+			win?.groupTargetAmount !== undefined && win.groupTargetAmount !== null
+				? win.groupTargetAmount
+				: null,
+		groupTargetMonth: win?.groupTargetMonth ?? null,
+		groupTargetNeedsWholeAmount:
+			win?.groupTargetNeedsWholeAmount !== undefined && win.groupTargetNeedsWholeAmount !== null
+				? win.groupTargetNeedsWholeAmount
+				: null,
+		...(win?.groupTargetCadence !== undefined && win.groupTargetCadence !== null
+			? { groupTargetCadence: win.groupTargetCadence }
+			: {}),
+		...(win?.groupTargetCadenceFrequency !== undefined && win.groupTargetCadenceFrequency !== null
+			? { groupTargetCadenceFrequency: win.groupTargetCadenceFrequency }
+			: {}),
+		...(win?.groupTargetDay !== undefined && win.groupTargetDay !== null
+			? { groupTargetDay: win.groupTargetDay }
+			: {}),
+		...(win?.groupTargetCreatedOn ? { groupTargetCreatedOn: win.groupTargetCreatedOn } : {}),
+		...(win?.groupTargetCap !== undefined && win.groupTargetCap !== null
+			? { groupTargetCap: win.groupTargetCap }
+			: {}),
+		...(snoozedSorted.length > 0 ? { groupTargetSnoozedMonths: snoozedSorted } : {})
 	};
 }
 

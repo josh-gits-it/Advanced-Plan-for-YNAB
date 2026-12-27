@@ -952,4 +952,102 @@ describe('syncManager Fresh Start scoping, snooze rollover seeding, and startup 
 		expect(mockState.syncQueue).toHaveLength(0);
 		expect(mockState.recentEditCalls).toHaveLength(0);
 	});
+
+	it('redistributeAllActiveGroupBudgets skips inherited active months with amount=null instead of wiping to $0', async () => {
+		mockState.activeBudgetId = 'budget-a';
+		mockState.categoryGroups.set('grp-inherit', {
+			group_id: 'grp-inherit',
+			budget_id: 'budget-a',
+			name: 'Utilities',
+			hidden: false,
+			deleted: false
+		});
+		const { formatCategoryNote } = await import('../utils');
+		const note = formatCategoryNote('', {
+			events: [{ type: 'active', month: '2026-10', amount: 500 }]
+		});
+		mockState.categories.set('cat-u1', {
+			category_id: 'cat-u1',
+			budget_id: 'budget-a',
+			group_id: 'grp-inherit',
+			name: 'Electric',
+			hidden: false,
+			deleted: false,
+			note
+		});
+		mockState.categories.set('cat-u2', {
+			category_id: 'cat-u2',
+			budget_id: 'budget-a',
+			group_id: 'grp-inherit',
+			name: 'Water',
+			hidden: false,
+			deleted: false,
+			note
+		});
+		mockState.monthlyBudgets = [
+			{
+				category_id: 'cat-u1',
+				budget_id: 'budget-a',
+				month: '2026-10-01',
+				budgeted: 300,
+				activity: -300,
+				balance: 0
+			},
+			{
+				category_id: 'cat-u2',
+				budget_id: 'budget-a',
+				month: '2026-10-01',
+				budgeted: 200,
+				activity: -200,
+				balance: 0
+			},
+			{
+				category_id: 'cat-u1',
+				budget_id: 'budget-a',
+				month: '2026-11-01',
+				budgeted: 310,
+				activity: 0,
+				balance: 310
+			},
+			{
+				category_id: 'cat-u2',
+				budget_id: 'budget-a',
+				month: '2026-11-01',
+				budgeted: 210,
+				activity: 0,
+				balance: 210
+			}
+		];
+		mockState.syncQueue = [];
+		syncManager._isOnline = false;
+
+		const { db } = await import('../db');
+		const origCatWhere = vi.mocked(db.categories.where).getMockImplementation();
+		const origGroupWhere = (db.category_groups as { where?: unknown }).where;
+		vi.mocked(db.categories.where).mockImplementation(((index: unknown) => ({
+			equals: vi.fn((val: string) => ({
+				toArray: vi.fn(async () =>
+					index === 'budget_id'
+						? Array.from(mockState.categories.values()).filter((c) => c.budget_id === val)
+						: Array.from(mockState.categories.values()).filter((c) => c.group_id === val)
+				)
+			}))
+		})) as unknown as typeof db.categories.where);
+		(db.category_groups as { where?: unknown }).where = vi.fn(() => ({
+			equals: vi.fn((val: string) => ({
+				toArray: vi.fn(async () =>
+					Array.from(mockState.categoryGroups.values()).filter((g) => g.budget_id === val)
+				)
+			}))
+		}));
+
+		try {
+			await syncManager.redistributeAllActiveGroupBudgets();
+			// Inherited month 2026-11-01 (amount: null) MUST NOT be wiped to $0!
+			expect(mockState.syncQueue.filter((q) => q.month === '2026-11-01')).toHaveLength(0);
+		} finally {
+			if (origCatWhere) vi.mocked(db.categories.where).mockImplementation(origCatWhere);
+			(db.category_groups as { where?: unknown }).where = origGroupWhere;
+		}
+	});
 });
