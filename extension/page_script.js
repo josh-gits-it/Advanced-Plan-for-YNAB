@@ -1929,9 +1929,10 @@ window.XMLHttpRequest = function() {
 	let reqSyncType = "delta";
 	const originalOpen = xhr.open.bind(xhr);
 	xhr.open = function(method, url, ...rest) {
-		requestUrl = url;
-		isSameOriginApiRequest = isSameOriginApiUrl(url);
-		isCatalogRequest = isSameOriginApiRequest && url.includes("/api/v1/catalog");
+		const normalizedUrl = url instanceof URL ? url.href : typeof url === "string" ? url : String(url ?? "");
+		requestUrl = normalizedUrl;
+		isSameOriginApiRequest = isSameOriginApiUrl(normalizedUrl);
+		isCatalogRequest = isSameOriginApiRequest && normalizedUrl.includes("/api/v1/catalog");
 		return originalOpen(method, url, ...rest);
 	};
 	const originalSetRequestHeader = xhr.setRequestHeader.bind(xhr);
@@ -2951,10 +2952,53 @@ function hasNewerNumericKnowledge(item, minKnowledge) {
 		item.serverKnowledge,
 		item.knowledge,
 		item.entity_version,
-		item.entityVersion
+		item.entityVersion,
+		getPropertyValue(item, "serverKnowledge"),
+		getPropertyValue(item, "knowledge"),
+		getPropertyValue(item, "entityVersion")
 	];
 	for (const c of candidates) if (typeof c === "number" && Number.isFinite(c) && c > minKnowledge) return true;
 	return false;
+}
+function normalizeSocEntityDate(d) {
+	if (!d) return "";
+	if (typeof d === "string") return d;
+	if (typeof d === "object") {
+		const dateObj = d;
+		if (typeof dateObj.toISOString === "function") try {
+			const iso = dateObj.toISOString();
+			if (typeof iso === "string" && iso) return iso;
+		} catch {}
+		if (typeof dateObj.toUTCMidnightISOString === "function") try {
+			const iso = dateObj.toUTCMidnightISOString();
+			if (typeof iso === "string" && iso) return iso;
+		} catch {}
+		if (typeof dateObj.format === "function") try {
+			const formatted = dateObj.format("YYYY-MM-DD");
+			if (typeof formatted === "string" && formatted) return formatted;
+		} catch {}
+	}
+	const str = String(d ?? "");
+	return str === "[object Object]" ? "" : str;
+}
+function shouldIncludeSocTxEntity(dictKey, val, txCutoffDate, minEntityKnowledge, includedTxIds) {
+	if (!val || typeof val !== "object") return false;
+	if (!txCutoffDate) return true;
+	const txDate = normalizeSocEntityDate(val.date !== void 0 ? val.date : getPropertyValue(val, "date"));
+	const isTomb = val.is_tombstone === true || val.isTombstone === true || getPropertyValue(val, "isTombstone") === true;
+	const keep = !txDate || txDate >= txCutoffDate || isTomb || hasNewerNumericKnowledge(val, minEntityKnowledge);
+	if (keep && includedTxIds) {
+		const id = val.id || val.entity_id || val.entityId || getPropertyValue(val, "entityId") || dictKey;
+		if (typeof id === "string" && id) includedTxIds.add(id);
+	}
+	return keep;
+}
+function shouldIncludeSocSubTxEntity(val, minEntityKnowledge, includedTxIds) {
+	if (!val || typeof val !== "object") return false;
+	if (!includedTxIds) return true;
+	const parentId = val.entities_transaction_id || val.entitiesTransactionId || val.transaction_id || val.transactionId || getPropertyValue(val, "entitiesTransactionId") || getPropertyValue(val, "transactionId") || "";
+	const isTomb = val.is_tombstone === true || val.isTombstone === true || getPropertyValue(val, "isTombstone") === true;
+	return typeof parentId === "string" && includedTxIds.has(parentId) || isTomb || hasNewerNumericKnowledge(val, minEntityKnowledge);
 }
 function extractMcbMonthPrefixFromId(rawId) {
 	if (typeof rawId !== "string" || !rawId) return "";
@@ -3007,15 +3051,22 @@ function scrapeServerObjectCollections(em, optionsOrIncludeTxs = true) {
 					mergedDict[dictKey] = val;
 				}
 			}
-			let rawLive = Object.values(coll?.collectionByEntityId?.dictionaryObj || {});
-			if (minCutoff && !shouldIncludeSocItem && rawLive.length > 0) rawLive = rawLive.filter((item) => {
+			const liveDict = coll?.collectionByEntityId?.dictionaryObj || {};
+			let rawLive;
+			if (shouldIncludeSocItem) {
+				rawLive = [];
+				for (const [liveKey, item] of Object.entries(liveDict)) if (shouldIncludeSocItem(liveKey, item)) rawLive.push(item);
+			} else if (minCutoff) rawLive = Object.values(liveDict).filter((item) => {
 				return !isHistoricalMcbId(item?.entityId || item?.id || item?.entity_id, minCutoff) || hasNewerNumericKnowledge(item, minEntityKnowledge);
 			});
+			else rawLive = Object.values(liveDict);
 			const liveItems = convertSnake ? convertObjectKeysToSnakeCase(serializeEntities(rawLive)) : rawLive.map((item) => item?.toServerObject ? item.toServerObject() : item);
 			for (const item of liveItems) {
 				const key = item?.id || item?.entity_id || item?.entityId;
 				if (key && typeof item === "object") {
-					if (minCutoff && !shouldIncludeSocItem && isHistoricalMcbId(key, minCutoff) && !hasNewerNumericKnowledge(item, minEntityKnowledge)) continue;
+					if (shouldIncludeSocItem) {
+						if (!shouldIncludeSocItem(key, item)) continue;
+					} else if (minCutoff && isHistoricalMcbId(key, minCutoff) && !hasNewerNumericKnowledge(item, minEntityKnowledge)) continue;
 					mergedDict[key] = mergeDefinedFields(mergedDict[key], item);
 				}
 			}
@@ -3029,25 +3080,12 @@ function scrapeServerObjectCollections(em, optionsOrIncludeTxs = true) {
 		const masterCategories = onlyTransactions ? [] : mergeSocAndLiveCollection(groupColl, true);
 		const subcategories = onlyTransactions ? [] : mergeSocAndLiveCollection(catColl, true);
 		const includedTxIds = txCutoffDate ? /* @__PURE__ */ new Set() : null;
-		const transactions = includeTransactions ? mergeSocAndLiveCollection(txColl, false, "", txCutoffDate ? (dictKey, val) => {
-			if (!val || typeof val !== "object") return false;
-			const txDate = typeof val.date === "string" ? val.date : "";
-			const keep = !txDate || txDate >= txCutoffDate || val.is_tombstone === true || val.isTombstone === true || hasNewerNumericKnowledge(val, minEntityKnowledge);
-			if (keep && includedTxIds) {
-				const id = val.id || val.entity_id || val.entityId || dictKey;
-				if (typeof id === "string" && id) includedTxIds.add(id);
-			}
-			return keep;
-		} : void 0) : [];
+		const transactions = includeTransactions ? mergeSocAndLiveCollection(txColl, false, "", txCutoffDate ? (dictKey, val) => shouldIncludeSocTxEntity(dictKey, val, txCutoffDate, minEntityKnowledge, includedTxIds) : void 0) : [];
 		if (includedTxIds) for (const t of transactions) {
 			const id = t?.id || t?.entity_id || t?.entityId;
 			if (typeof id === "string" && id) includedTxIds.add(id);
 		}
-		const subtransactions = includeTransactions ? mergeSocAndLiveCollection(subTxColl, false, "", includedTxIds ? (_dictKey, val) => {
-			if (!val || typeof val !== "object") return false;
-			const parentId = val.entities_transaction_id || val.entitiesTransactionId || val.transaction_id || val.transactionId || "";
-			return typeof parentId === "string" && includedTxIds.has(parentId) || val.is_tombstone === true || val.isTombstone === true || hasNewerNumericKnowledge(val, minEntityKnowledge);
-		} : void 0) : [];
+		const subtransactions = includeTransactions ? mergeSocAndLiveCollection(subTxColl, false, "", includedTxIds ? (_dictKey, val) => shouldIncludeSocSubTxEntity(val, minEntityKnowledge, includedTxIds) : void 0) : [];
 		const payees = onlyTransactions ? [] : mergeSocAndLiveCollection(payeeColl, false);
 		const accounts = onlyTransactions ? [] : mergeSocAndLiveCollection(accColl, false);
 		const liveSched = onlyTransactions ? null : getScheduledEntitiesFromEmber(em);
@@ -3268,13 +3306,17 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 				return;
 			}
 		}
-		const txColl = em.budgetSourceCollections?.map?.["transactionsCollection"];
-		const txSocCount = Object.keys(txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length;
-		const subTxColl = em.budgetSourceCollections?.map?.["subTransactionsCollection"];
-		const subTxSocCount = Object.keys(subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length;
+		const txColl = getCollectionByName(em, "transactionsCollection");
+		const txSocLen = Object.keys(txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length;
+		const txLiveLen = Object.keys(txColl?.collectionByEntityId?.dictionaryObj || {}).length;
+		const txTotalCount = Math.max(txSocLen, txLiveLen);
+		const subTxColl = getCollectionByName(em, "subTransactionsCollection");
+		const subTxSocLen = Object.keys(subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {}).length;
+		const subTxLiveLen = Object.keys(subTxColl?.collectionByEntityId?.dictionaryObj || {}).length;
+		const subTxTotalCount = Math.max(subTxSocLen, subTxLiveLen);
 		const serverKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._deviceKnowledgeOfServer || 0;
 		const deviceKnowledge = em._sharedLibInstance?.store?._budgetKnowledge?._currentDeviceKnowledge || 0;
-		const txFingerprint = `${currentBudget}:${txSocCount}:${subTxSocCount}`;
+		const txFingerprint = `${currentBudget}:${txTotalCount}:${subTxTotalCount}`;
 		const socFingerprint = reason === "periodic_watchdog" ? `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}` : `${socCount}:${catCount}:${txFingerprint}:${serverKnowledge}:${deviceKnowledge}`;
 		socRetryCount = 0;
 		if (lastSocReconciledBudget === currentBudget && lastSocReconciledFingerprint === socFingerprint && (reason === "periodic_watchdog" || Date.now() - lastSocReconciledTimestamp < 5e3)) return;
@@ -3282,15 +3324,15 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		const wmExactKnowledge = wmMatchesBudget && clientBackfillWatermark.serverKnowledge === serverKnowledge;
 		const wmSkipTxs = wmExactKnowledge;
 		const wmSkipHistMcbs = wmMatchesBudget;
-		const includeTransactions = !wmSkipTxs && (wmMatchesBudget || socReconciledTxsBudget !== currentBudget || txSocCount - socReconciledTxCount > 100);
+		const includeTransactions = !wmSkipTxs && (wmMatchesBudget || socReconciledTxsBudget !== currentBudget || txTotalCount - socReconciledTxCount > 100);
 		const activeCutoffMonth = wmExactKnowledge ? getActiveCutoffMonthPrefix() : getActive24mCutoffMonthPrefix();
 		const txCutoffDate = wmMatchesBudget && !wmExactKnowledge ? `${activeCutoffMonth}-01` : "";
 		const minEntityKnowledge = wmMatchesBudget ? clientBackfillWatermark.serverKnowledge : 0;
 		const isBackfillSnapshot = reason === "backfill_xhr_completion" || reason === "backfill_fetch_completion" || socCount > liveMcbCount && socCount > 0 || Boolean(currentBudget) && nativeBackfillCompletedBudget === currentBudget;
-		const shouldYieldColdTxScrape = includeTransactions && !wmMatchesBudget && txSocCount > 3e3;
+		const shouldYieldTxScrape = includeTransactions && txTotalCount > 1500;
 		const scrapeStart = performance.now();
 		const payload = scrapeServerObjectCollections(em, {
-			includeTransactions: shouldYieldColdTxScrape ? false : includeTransactions,
+			includeTransactions: shouldYieldTxScrape ? false : includeTransactions,
 			skipHistoricalMcbs: wmSkipHistMcbs,
 			activeCutoffMonth,
 			txCutoffDate,
@@ -3300,11 +3342,11 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		const scrapeMs = performance.now() - scrapeStart;
 		const watermarkMeta = isBackfillSnapshot && serverKnowledge > 0 ? {
 			serverKnowledge,
-			txCount: txSocCount,
-			subTxCount: subTxSocCount,
+			txCount: txTotalCount,
+			subTxCount: subTxTotalCount,
 			mcbCount: socCount
 		} : void 0;
-		if (watermarkMeta && !shouldYieldColdTxScrape) payload.backfillWatermarkMeta = watermarkMeta;
+		if (watermarkMeta && !shouldYieldTxScrape) payload.backfillWatermarkMeta = watermarkMeta;
 		lastSocReconciledBudget = currentBudget;
 		lastSocReconciledFingerprint = socFingerprint;
 		lastSocReconciledTimestamp = Date.now();
@@ -3315,7 +3357,7 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 		}
 		if ((includeTransactions || wmSkipTxs) && currentBudget) {
 			socReconciledTxsBudget = currentBudget;
-			socReconciledTxCount = txSocCount;
+			socReconciledTxCount = txTotalCount;
 		}
 		bridgeLog.debug("soc_reconcile_dispatched", {
 			mcbs: payload.mcbs.length,
@@ -3324,18 +3366,18 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			txs: payload.transactions.length,
 			wmSkipTxs,
 			wmSkipHistMcbs,
-			yieldedTxs: shouldYieldColdTxScrape,
+			yieldedTxs: shouldYieldTxScrape,
 			reason
 		});
 		const expectedBudget = currentBudget;
 		const scheduleYieldedTxScrape = () => {
 			const TX_SLICE_SIZE = 1500;
-			const txColl = getCollectionByName(em, "transactionsCollection");
-			const subTxColl = getCollectionByName(em, "subTransactionsCollection");
-			const txSocDict = txColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
-			const txLiveDict = txColl?.collectionByEntityId?.dictionaryObj || {};
-			const subSocDict = subTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
-			const subLiveDict = subTxColl?.collectionByEntityId?.dictionaryObj || {};
+			const sliceTxColl = getCollectionByName(em, "transactionsCollection");
+			const sliceSubTxColl = getCollectionByName(em, "subTransactionsCollection");
+			const txSocDict = sliceTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			const txLiveDict = sliceTxColl?.collectionByEntityId?.dictionaryObj || {};
+			const subSocDict = sliceSubTxColl?.serverObjectCollection?.collectionById?.dictionaryObj || {};
+			const subLiveDict = sliceSubTxColl?.collectionByEntityId?.dictionaryObj || {};
 			const txKeySet = new Set(Object.keys(txSocDict));
 			for (const k of Object.keys(txLiveDict)) txKeySet.add(k);
 			const txKeys = Array.from(txKeySet);
@@ -3351,25 +3393,41 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 				source: "ember_soc_reconcile"
 			};
 			const sliceSyncType = isBackfillSnapshot ? "backfill" : "soc_reconcile";
-			const materializeSlice = (keys, start, end, socDict, liveDict) => {
+			const includedTxIds = txCutoffDate ? /* @__PURE__ */ new Set() : null;
+			const materializeSlice = (keys, start, end, socDict, liveDict, kind) => {
 				const out = [];
 				for (let i = start; i < end; i++) {
 					const k = keys[i];
 					const socVal = socDict[k];
 					const liveRaw = liveDict[k];
+					if (txCutoffDate) {
+						const liveKeep = liveRaw !== void 0 && (kind === "tx" ? shouldIncludeSocTxEntity(k, liveRaw, txCutoffDate, minEntityKnowledge, includedTxIds) : shouldIncludeSocSubTxEntity(liveRaw, minEntityKnowledge, includedTxIds));
+						const socKeep = !liveKeep && socVal !== void 0 && (kind === "tx" ? shouldIncludeSocTxEntity(k, socVal, txCutoffDate, minEntityKnowledge, includedTxIds) : shouldIncludeSocSubTxEntity(socVal, minEntityKnowledge, includedTxIds));
+						if (!liveKeep && !socKeep) continue;
+					}
 					if (liveRaw) {
 						const liveVal = typeof liveRaw.toServerObject === "function" ? liveRaw.toServerObject() : liveRaw;
 						if (liveVal && typeof liveVal === "object") {
-							if (!socVal || typeof socVal !== "object") out.push(liveVal);
-							else {
+							const candidate = !socVal || typeof socVal !== "object" ? liveVal : (() => {
 								const merged = { ...socVal };
 								for (const [fieldKey, fieldVal] of Object.entries(liveVal)) if (fieldVal !== void 0) merged[fieldKey] = fieldVal;
-								out.push(merged);
+								return merged;
+							})();
+							if (includedTxIds && kind === "tx") {
+								const id = candidate.id || candidate.entity_id || candidate.entityId || k;
+								if (typeof id === "string" && id) includedTxIds.add(id);
 							}
+							out.push(candidate);
 							continue;
 						}
 					}
-					if (socVal && typeof socVal === "object") out.push(socVal);
+					if (socVal && typeof socVal === "object") {
+						if (includedTxIds && kind === "tx") {
+							const id = socVal.id || socVal.entity_id || socVal.entityId || k;
+							if (typeof id === "string" && id) includedTxIds.add(id);
+						}
+						out.push(socVal);
+					}
 				}
 				return out;
 			};
@@ -3387,12 +3445,12 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 				let batchSubs = [];
 				if (txCursor < txKeys.length) {
 					const nextEnd = Math.min(txCursor + TX_SLICE_SIZE, txKeys.length);
-					batchTxs = materializeSlice(txKeys, txCursor, nextEnd, txSocDict, txLiveDict);
+					batchTxs = materializeSlice(txKeys, txCursor, nextEnd, txSocDict, txLiveDict, "tx");
 					txCursor = nextEnd;
 					totalTxSent += batchTxs.length;
 				} else if (subCursor < subKeys.length) {
 					const nextEnd = Math.min(subCursor + TX_SLICE_SIZE, subKeys.length);
-					batchSubs = materializeSlice(subKeys, subCursor, nextEnd, subSocDict, subLiveDict);
+					batchSubs = materializeSlice(subKeys, subCursor, nextEnd, subSocDict, subLiveDict, "subtx");
 					subCursor = nextEnd;
 				}
 				const isFinalSlice = txCursor >= txKeys.length && subCursor >= subKeys.length;
@@ -3405,7 +3463,7 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 						transactions: batchTxs,
 						subtransactions: batchSubs,
 						syncType: sliceSyncType,
-						...isBackfillSnapshot && !isFinalSlice ? { isBackfillChunk: true } : {},
+						...!isFinalSlice ? { isBackfillChunk: true } : {},
 						...isBackfillSnapshot && isFinalSlice && watermarkMeta ? { backfillWatermarkMeta: watermarkMeta } : {}
 					});
 					totalPostMs += performance.now() - pStart;
@@ -3419,7 +3477,7 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 						reason: `${reason}_tx_yielded`,
 						includeTxs: true,
 						wmSkipTxs: false,
-						wmSkipHistMcbs: true,
+						wmSkipHistMcbs,
 						sliced: true,
 						chunks: chunksSent,
 						postMs: Math.round(totalPostMs * 10) / 10,
@@ -3430,16 +3488,16 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 					scheduleReconcileSummaryBroadcast(`soc_${reason}`);
 				}
 			};
-			const deferredTimer = setTimeout(pumpNextSlice, 50);
+			const deferredTimer = setTimeout(pumpNextSlice, reason === "fetch_budget_soc_ready" ? 0 : 50);
 			chunkDispatchTimers.push(deferredTimer);
 		};
-		const postMs = dispatchSocPayload(payload, isBackfillSnapshot, wmSkipHistMcbs, shouldYieldColdTxScrape ? {
+		const postMs = dispatchSocPayload(payload, isBackfillSnapshot, wmSkipHistMcbs, shouldYieldTxScrape ? {
 			hasTrailingBackfillBatch: isBackfillSnapshot,
 			onDrained: scheduleYieldedTxScrape
 		} : void 0);
 		bridgeLog.metric("bridge.soc_scrape_ms", scrapeMs, {
 			reason,
-			includeTxs: includeTransactions && !shouldYieldColdTxScrape,
+			includeTxs: includeTransactions && !shouldYieldTxScrape,
 			wmSkipTxs,
 			wmSkipHistMcbs,
 			postMs,
@@ -3447,7 +3505,7 @@ function triggerSocReconciliation(reason = "backfill_complete") {
 			txs: payload.transactions.length,
 			cats: payload.subcategories.length
 		});
-		if (!shouldYieldColdTxScrape && (includeTransactions || isBackfillSnapshot)) scheduleReconcileSummaryBroadcast(`soc_${reason}`);
+		if (!shouldYieldTxScrape && (includeTransactions || isBackfillSnapshot)) scheduleReconcileSummaryBroadcast(`soc_${reason}`);
 	} catch (e) {
 		bridgeLog.warn("soc_reconcile_error", { reason: getErrorMessage(e) });
 	}
@@ -3554,7 +3612,7 @@ function handleFetchBudget(requestedBudgetId, backfillWatermark) {
 	if (!hasNativeBootstrap && !hasHistoricalSoc) {
 		bridgeLog.debug("fetch_budget_trigger_manual_backfill");
 		pendingBackfill = true;
-		if (hasCapturedAuthHeaders && capturedHeaders["x-session-token"]) {
+		if (hasCapturedAuthHeaders && hasValidAuthHeaders(capturedHeaders)) {
 			pendingBackfill = false;
 			triggerBackfill();
 		} else bridgeLog.warn("bridge.auth_headers_missing", { op: "handleFetchBudget" });
@@ -4610,6 +4668,7 @@ function handleApplyNativeBatchWrite(payload) {
 						else target.budgeted = targetBudgetedMilliunits;
 						appliedCount++;
 					} else if (type === "note") {
+						if (note !== void 0 && note !== null && (typeof note !== "string" || note.length > 5e4)) throw new Error("Invalid note payload: expected string <= 50000 chars or null");
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (!cat) throw new Error(`Category not found for note update: ${categoryId}`);
 						const currentNote = cat.note || null;
@@ -4620,6 +4679,7 @@ function handleApplyNativeBatchWrite(payload) {
 						hasNoteChange = true;
 						appliedCount++;
 					} else if (type === "month_note") {
+						if (note !== void 0 && note !== null && (typeof note !== "string" || note.length > 5e4)) throw new Error("Invalid month_note payload: expected string <= 50000 chars or null");
 						if (!isIsoMonthStr(month)) throw new Error(`Invalid month format for month_note: ${String(month)}`);
 						const monthPrefix = month.slice(0, 7);
 						const mbId = `mb/${monthPrefix}/${activeBudgetVersionId}`;
@@ -4742,7 +4802,9 @@ function handleApplyNativeBatchWrite(payload) {
 						} else throw new Error(`Target MCB not found for snooze: ${mcbId}`);
 					} else if (type === "create_category") {
 						const groupId = payload.groupId || payload.categoryGroupId || categoryId;
-						const name = payload.name || payload.categoryName || "New Category";
+						const rawName = payload.name !== void 0 ? payload.name : payload.categoryName;
+						if (rawName !== void 0 && rawName !== null && (typeof rawName !== "string" || rawName.trim().length === 0 || rawName.length > 500)) throw new Error("Invalid category name for create_category");
+						const name = typeof rawName === "string" ? rawName : "New Category";
 						if (!isSafeEntityId(groupId)) throw new Error(`Invalid groupId for category creation: ${String(groupId)}`);
 						const group = em.getMasterCategoryById?.(groupId) || em.getCategoryGroupById?.(groupId);
 						if (!group) throw new Error(`Master category group not found for creation: ${groupId}`);
@@ -4793,10 +4855,11 @@ function handleApplyNativeBatchWrite(payload) {
 						appliedCount++;
 						bridgeLog.debug("category_created");
 					} else if (type === "rename_category") {
+						const targetName = payload.name;
+						if (typeof targetName !== "string" || targetName.trim().length === 0 || targetName.length > 500) throw new Error("Invalid category name for rename_category");
 						const cat = em.getSubCategoryById?.(categoryId);
 						if (!cat) throw new Error(`Category not found for rename: ${categoryId}`);
-						const targetName = payload.name;
-						if (targetName && cat.name !== targetName) {
+						if (cat.name !== targetName) {
 							if (typeof cat.setName === "function") cat.setName(targetName);
 							else if (typeof cat.set === "function") cat.set("name", targetName);
 							else cat.name = targetName;
@@ -4863,10 +4926,11 @@ function handleApplyNativeBatchWrite(payload) {
 							bridgeLog.debug("category_delete_idempotent");
 						}
 					} else if (type === "rename_master_category") {
+						const targetName = payload.name;
+						if (typeof targetName !== "string" || targetName.trim().length === 0 || targetName.length > 500) throw new Error("Invalid group name for rename_master_category");
 						const group = em.getMasterCategoryById?.(categoryId) || em.getCategoryGroupById?.(categoryId);
 						if (!group) throw new Error(`Category group not found for rename: ${categoryId}`);
-						const targetName = payload.name;
-						if (targetName && group.name !== targetName) {
+						if (group.name !== targetName) {
 							if (typeof group.setName === "function") group.setName(targetName);
 							else if (typeof group.set === "function") group.set("name", targetName);
 							else group.name = targetName;

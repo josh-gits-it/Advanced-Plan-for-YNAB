@@ -6911,9 +6911,36 @@ var TelemetryService = class {
 	longTaskWindowTs = [];
 	errorListenersInstalled = false;
 	visibilityListenerInstalled = false;
+	boundHandleVisibilityChange = () => {
+		if (typeof document !== "undefined" && document.hidden && this.pendingQueue.length > 0) this.flushPendingToBackground();
+	};
+	boundHandleWindowError = (event) => {
+		const filename = typeof event.filename === "string" ? event.filename : "";
+		const stack = event.error instanceof Error && typeof event.error.stack === "string" ? event.error.stack : "";
+		if (!filename.includes("chrome-extension://") && !stack.includes("chrome-extension://")) return;
+		this.record({
+			world: "content",
+			kind: "error",
+			scope: "runtime",
+			name: "runtime.uncaught_error",
+			error: sanitizeTelemetryError(event.error || event.message),
+			meta: { lineno: typeof event.lineno === "number" ? event.lineno : 0 }
+		});
+	};
+	boundHandleUnhandledRejection = (event) => {
+		const reason = event.reason;
+		if (!(reason instanceof Error && typeof reason.stack === "string" ? reason.stack : "").includes("chrome-extension://")) return;
+		this.record({
+			world: "content",
+			kind: "error",
+			scope: "runtime",
+			name: "runtime.unhandled_rejection",
+			error: sanitizeTelemetryError(reason)
+		});
+	};
 	constructor() {
 		this.sessionId = generateUUID();
-		this.extVersion = "1.3.0";
+		this.extVersion = "1.3.1";
 	}
 	setEnabled(enabled) {
 		this.enabled = Boolean(enabled);
@@ -7046,9 +7073,7 @@ var TelemetryService = class {
 	ensureVisibilityFlushListener() {
 		if (this.visibilityListenerInstalled || typeof document === "undefined") return;
 		this.visibilityListenerInstalled = true;
-		document.addEventListener("visibilitychange", () => {
-			if (document.hidden && this.pendingQueue.length > 0) this.flushPendingToBackground();
-		});
+		document.addEventListener("visibilitychange", this.boundHandleVisibilityChange);
 	}
 	async flushPendingToBackground() {
 		if (this.flushTimer !== null) {
@@ -7110,30 +7135,24 @@ var TelemetryService = class {
 	installExtensionErrorListeners() {
 		if (this.errorListenersInstalled || typeof window === "undefined") return;
 		this.errorListenersInstalled = true;
-		window.addEventListener("error", (event) => {
-			const filename = typeof event.filename === "string" ? event.filename : "";
-			const stack = event.error instanceof Error && typeof event.error.stack === "string" ? event.error.stack : "";
-			if (!filename.includes("chrome-extension://") && !stack.includes("chrome-extension://")) return;
-			this.record({
-				world: "content",
-				kind: "error",
-				scope: "runtime",
-				name: "runtime.uncaught_error",
-				error: sanitizeTelemetryError(event.error || event.message),
-				meta: { lineno: typeof event.lineno === "number" ? event.lineno : 0 }
-			});
-		});
-		window.addEventListener("unhandledrejection", (event) => {
-			const reason = event.reason;
-			if (!(reason instanceof Error && typeof reason.stack === "string" ? reason.stack : "").includes("chrome-extension://")) return;
-			this.record({
-				world: "content",
-				kind: "error",
-				scope: "runtime",
-				name: "runtime.unhandled_rejection",
-				error: sanitizeTelemetryError(reason)
-			});
-		});
+		window.addEventListener("error", this.boundHandleWindowError);
+		window.addEventListener("unhandledrejection", this.boundHandleUnhandledRejection);
+	}
+	destroy() {
+		this.stopLongTaskObserver();
+		if (this.flushTimer !== null) {
+			clearTimeout(this.flushTimer);
+			this.flushTimer = null;
+		}
+		if (this.visibilityListenerInstalled && typeof document !== "undefined") {
+			this.visibilityListenerInstalled = false;
+			document.removeEventListener("visibilitychange", this.boundHandleVisibilityChange);
+		}
+		if (this.errorListenersInstalled && typeof window !== "undefined") {
+			this.errorListenersInstalled = false;
+			window.removeEventListener("error", this.boundHandleWindowError);
+			window.removeEventListener("unhandledrejection", this.boundHandleUnhandledRejection);
+		}
 	}
 	async getStatus() {
 		if (!hasExtensionRuntime()) return {
@@ -7760,6 +7779,7 @@ var ReconcileStore = class {
 	}
 	async setAccountExcludedByDefault(accountId, excluded) {
 		if (!this.budgetId) return;
+		if (this.isAccountExcludedByDefault(accountId) === excluded) return;
 		await settingsService.setAccountExcludedFromReconcileDefault(this.budgetId, accountId, excluded);
 	}
 	#currentAccountId = /* @__PURE__ */ user_derived(() => this.currentIndex >= 0 && this.currentIndex < this.queue.length ? this.queue[this.currentIndex] : null);
@@ -8880,9 +8900,9 @@ var root_17$3 = /* @__PURE__ */ from_html(`<span class="ap-rec-hud-pill svelte-1
 var root_18$4 = /* @__PURE__ */ from_html(`<span class="ap-rec-hud-pill ap-rec-hud-pill-paused svelte-19t1rxa">Paused</span>`);
 var root_16$5 = /* @__PURE__ */ from_html(`<span class="ap-rec-dot svelte-19t1rxa" aria-hidden="true"></span> <span class="ap-rec-hud-name svelte-19t1rxa"> </span> <!>`, 1);
 var root_19$4 = /* @__PURE__ */ from_html(`<button type="button" class="ap-rec-hud-btn ap-rec-hud-btn-primary svelte-19t1rxa"><!> <span>Reconcile</span></button>`);
-var root_15$4 = /* @__PURE__ */ from_html(`<div data-ap-reconcile-hud="true" role="status" aria-live="polite"><div class="ap-rec-hud-body svelte-19t1rxa"><div class="ap-rec-hud-left svelte-19t1rxa"><span class="ap-rec-hud-step svelte-19t1rxa"> </span> <!> <button type="button" class="ap-rec-hud-close ap-rec-hud-close-end svelte-19t1rxa" title="Stop bulk reconcile" aria-label="Stop bulk reconcile"><!></button></div> <span class="ap-rec-hud-divider svelte-19t1rxa" aria-hidden="true"></span> <div class="ap-rec-hud-actions svelte-19t1rxa"><button type="button" class="ap-rec-hud-btn svelte-19t1rxa" title="Previous account"><!> <span>Prev</span></button> <!> <button type="button" class="ap-rec-hud-btn svelte-19t1rxa" title="Skip to next account"><span>Skip</span> <!></button></div></div> <div class="ap-rec-hud-progress-track svelte-19t1rxa" aria-hidden="true"><div class="ap-rec-hud-progress-fill svelte-19t1rxa"></div></div></div>`);
+var root_15$4 = /* @__PURE__ */ from_html(`<div data-ap-reconcile-hud="true" role="region" aria-label="Bulk reconcile progress"><div class="ap-rec-hud-body svelte-19t1rxa"><div class="ap-rec-hud-left svelte-19t1rxa"><div class="ap-rec-hud-status svelte-19t1rxa" role="status" aria-live="polite"><span class="ap-rec-hud-step svelte-19t1rxa"> </span> <!></div> <button type="button" class="ap-rec-hud-close ap-rec-hud-close-end svelte-19t1rxa" title="Stop bulk reconcile" aria-label="Stop bulk reconcile"><!></button></div> <span class="ap-rec-hud-divider svelte-19t1rxa" aria-hidden="true"></span> <div class="ap-rec-hud-actions svelte-19t1rxa"><button type="button" class="ap-rec-hud-btn svelte-19t1rxa" title="Previous account"><!> <span>Prev</span></button> <!> <button type="button" class="ap-rec-hud-btn svelte-19t1rxa" title="Skip to next account"><span>Skip</span> <!></button></div></div> <div class="ap-rec-hud-progress-track svelte-19t1rxa" aria-hidden="true"><div class="ap-rec-hud-progress-fill svelte-19t1rxa"></div></div></div>`);
 var root_21$2 = /* @__PURE__ */ from_html(`<div data-ap-reconcile-celebration="true" class="ap-rec-celebrate svelte-19t1rxa" style="pointer-events: auto; z-index: 10005;" role="status" aria-live="polite"><button type="button" class="ap-rec-celebrate-close svelte-19t1rxa" aria-label="Dismiss"><!></button> <svg class="ap-rec-celebrate-art svelte-19t1rxa" viewBox="0 0 96 88" width="84" height="77" fill="none" aria-hidden="true"><g stroke="var(--statusPositive, var(--ynab-color-positive))" stroke-width="2" stroke-linecap="round"><line x1="20" y1="14" x2="20" y2="22"></line><line x1="16" y1="18" x2="24" y2="18"></line><line x1="17" y1="15" x2="23" y2="21"></line><line x1="23" y1="15" x2="17" y2="21"></line><line x1="75" y1="22" x2="75" y2="28"></line><line x1="72" y1="25" x2="78" y2="25"></line><line x1="15" y1="36" x2="15" y2="42"></line><line x1="12" y1="39" x2="18" y2="39"></line></g><path d="M35 37V25a13 13 0 0 1 26 0v12" stroke="var(--actionPrimary, var(--ynab-color-accent))" stroke-width="4.5" stroke-linecap="round"></path><rect x="27" y="36" width="42" height="38" rx="7" fill="var(--actionPrimary, var(--ynab-color-accent))"></rect><circle cx="48" cy="55" r="12" fill="var(--statusPositive, var(--ynab-color-positive))" stroke="var(--backgroundPrimary, var(--ynab-color-background))" stroke-width="2"></circle><path d="M42.5 55.2l3.7 3.8 7.3-7.5" stroke="var(--backgroundPrimary, var(--ynab-color-background))" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"></path></svg> <div class="ap-rec-celebrate-title svelte-19t1rxa"> </div> <div class="ap-rec-celebrate-sub svelte-19t1rxa">Time for the reconciliation dance!</div></div>`);
-var root_22$2 = /* @__PURE__ */ from_html(`<div data-ap-reconcile-hud="true" class="ap-rec-hud is-attached ap-rec-hud-complete svelte-19t1rxa" style="pointer-events: auto; z-index: 10005;" role="status" aria-live="polite"><div class="ap-rec-hud-body svelte-19t1rxa"><div class="ap-rec-hud-left svelte-19t1rxa"><span class="ap-rec-complete-icon svelte-19t1rxa"><!></span> <span class="ap-rec-hud-name svelte-19t1rxa"> </span> <button type="button" class="ap-rec-hud-close ap-rec-hud-close-end svelte-19t1rxa" aria-label="Dismiss" title="Dismiss"><!></button></div> <span class="ap-rec-hud-divider svelte-19t1rxa" aria-hidden="true"></span> <div class="ap-rec-hud-actions svelte-19t1rxa"><button type="button" class="ap-rec-hud-btn svelte-19t1rxa">All Accounts</button></div></div></div>`);
+var root_22$2 = /* @__PURE__ */ from_html(`<div data-ap-reconcile-hud="true" class="ap-rec-hud is-attached ap-rec-hud-complete svelte-19t1rxa" style="pointer-events: auto; z-index: 10005;" role="region" aria-label="Bulk reconcile summary"><div class="ap-rec-hud-body svelte-19t1rxa"><div class="ap-rec-hud-left svelte-19t1rxa"><div class="ap-rec-hud-status svelte-19t1rxa" role="status" aria-live="polite"><span class="ap-rec-complete-icon svelte-19t1rxa"><!></span> <span class="ap-rec-hud-name svelte-19t1rxa"> </span></div> <button type="button" class="ap-rec-hud-close ap-rec-hud-close-end svelte-19t1rxa" aria-label="Dismiss" title="Dismiss"><!></button></div> <span class="ap-rec-hud-divider svelte-19t1rxa" aria-hidden="true"></span> <div class="ap-rec-hud-actions svelte-19t1rxa"><button type="button" class="ap-rec-hud-btn svelte-19t1rxa">All Accounts</button></div></div></div>`);
 var root_1$18 = /* @__PURE__ */ from_html(`<!> <!>`, 1);
 function ReconcileOverlayHost($$anchor, $$props) {
 	push($$props, true);
@@ -9452,7 +9472,8 @@ function ReconcileOverlayHost($$anchor, $$props) {
 			let classes_1;
 			var div_10 = child(div_9);
 			var div_11 = child(div_10);
-			var span_8 = child(div_11);
+			var div_12 = child(div_11);
+			var span_8 = child(div_12);
 			var text_5 = child(span_8);
 			reset(span_8);
 			var node_15 = sibling(span_8, 2);
@@ -9485,13 +9506,14 @@ function ReconcileOverlayHost($$anchor, $$props) {
 			if_block(node_15, ($$render) => {
 				if (reconcileStore.currentAccount) $$render(consequent_10);
 			});
-			var button_7 = sibling(node_15, 2);
+			reset(div_12);
+			var button_7 = sibling(div_12, 2);
 			X(child(button_7), { size: 14 });
 			reset(button_7);
 			action(button_7, ($$node, $$action_arg) => directClick?.($$node, $$action_arg), () => () => reconcileStore.stopWalkthrough());
 			reset(div_11);
-			var div_12 = sibling(div_11, 4);
-			var button_8 = child(div_12);
+			var div_13 = sibling(div_11, 4);
+			var button_8 = child(div_13);
 			Chevron_left(child(button_8), { size: 14 });
 			next(2);
 			reset(button_8);
@@ -9512,11 +9534,11 @@ function ReconcileOverlayHost($$anchor, $$props) {
 			Skip_forward(sibling(child(button_10), 2), { size: 13 });
 			reset(button_10);
 			action(button_10, ($$node, $$action_arg) => directClick?.($$node, $$action_arg), () => () => reconcileStore.skipCurrent());
-			reset(div_12);
-			reset(div_10);
-			var div_13 = sibling(div_10, 2);
-			var div_14 = child(div_13);
 			reset(div_13);
+			reset(div_10);
+			var div_14 = sibling(div_10, 2);
+			var div_15 = child(div_14);
+			reset(div_14);
 			reset(div_9);
 			bind_this(div_9, ($$value) => set(hudEl, $$value), () => get(hudEl));
 			action(div_9, ($$node) => portalToBody?.($$node));
@@ -9526,7 +9548,7 @@ function ReconcileOverlayHost($$anchor, $$props) {
 				set_style(div_9, get(hudStyle));
 				set_text(text_5, `${reconcileStore.currentIndex + 1} of ${reconcileStore.queue.length ?? ""}`);
 				button_8.disabled = reconcileStore.currentIndex === 0;
-				set_style(div_14, `width: ${get(progressPct) ?? ""}%`);
+				set_style(div_15, `width: ${get(progressPct) ?? ""}%`);
 			});
 			append($$anchor, div_9);
 		};
@@ -9534,45 +9556,47 @@ function ReconcileOverlayHost($$anchor, $$props) {
 			var fragment_12 = comment();
 			var node_22 = first_child(fragment_12);
 			var consequent_13 = ($$anchor) => {
-				var div_15 = root_21$2();
-				var button_11 = child(div_15);
+				var div_16 = root_21$2();
+				var button_11 = child(div_16);
 				X(child(button_11), { size: 14 });
 				reset(button_11);
-				var div_16 = sibling(button_11, 4);
-				var text_7 = child(div_16, true);
-				reset(div_16);
+				var div_17 = sibling(button_11, 4);
+				var text_7 = child(div_17, true);
+				reset(div_17);
 				next(2);
-				reset(div_15);
+				reset(div_16);
 				template_effect(($0) => set_text(text_7, $0), [() => completionHeading(reconcileStore.completionSummary.reconciled, reconcileStore.completionSummary.total)]);
 				delegated("click", button_11, () => reconcileStore.dismissCompletion());
-				append($$anchor, div_15);
+				append($$anchor, div_16);
 			};
 			var alternate_2 = ($$anchor) => {
-				var div_17 = root_22$2();
-				var div_18 = child(div_17);
+				var div_18 = root_22$2();
 				var div_19 = child(div_18);
-				var span_13 = child(div_19);
+				var div_20 = child(div_19);
+				var div_21 = child(div_20);
+				var span_13 = child(div_21);
 				Circle_check(child(span_13), { size: 15 });
 				reset(span_13);
 				var span_14 = sibling(span_13, 2);
 				var text_8 = child(span_14);
 				reset(span_14);
-				var button_12 = sibling(span_14, 2);
+				reset(div_21);
+				var button_12 = sibling(div_21, 2);
 				X(child(button_12), { size: 14 });
 				reset(button_12);
-				reset(div_19);
-				var div_20 = sibling(div_19, 4);
-				var button_13 = child(div_20);
 				reset(div_20);
+				var div_22 = sibling(div_20, 4);
+				var button_13 = child(div_22);
+				reset(div_22);
+				reset(div_19);
 				reset(div_18);
-				reset(div_17);
 				template_effect(() => set_text(text_8, `0 of ${reconcileStore.completionSummary.total ?? ""} reconciled`));
 				delegated("click", button_12, () => reconcileStore.dismissCompletion());
 				delegated("click", button_13, () => {
 					reconcileStore.navigateToAllAccountsPage();
 					reconcileStore.dismissCompletion();
 				});
-				append($$anchor, div_17);
+				append($$anchor, div_18);
 			};
 			if_block(node_22, ($$render) => {
 				if (reconcileStore.completionSummary.reconciled > 0) $$render(consequent_13);
@@ -14706,6 +14730,32 @@ function computeRemainingRtaUpdates(catItems, rtaAmount) {
 		totalDelta
 	};
 }
+/**
+* Computes the new total budget and delta for a group-budgeted group when applying
+* remaining RTA (or Rollover RTA). Negative RTA deducts down to 0, but never adds
+* money when `currentlyAssigned <= 0`.
+*/
+function computeGroupBudgetedRemainingRta(currentlyAssigned, rtaAmount) {
+	const assigned = roundToCent(safeNum(currentlyAssigned));
+	const rta = roundToCent(safeNum(rtaAmount));
+	if (Math.abs(rta) < .005) return {
+		newTotalBudget: assigned,
+		delta: 0
+	};
+	if (rta > 0) return {
+		newTotalBudget: roundToCent(assigned + rta),
+		delta: rta
+	};
+	if (assigned <= 0) return {
+		newTotalBudget: assigned,
+		delta: 0
+	};
+	const newTotalBudget = Math.max(0, roundToCent(assigned + rta));
+	return {
+		newTotalBudget,
+		delta: roundToCent(newTotalBudget - assigned)
+	};
+}
 //#endregion
 //#region src/lib/services/emberSync.svelte.ts
 var log$5 = createLogger("emberSync");
@@ -14797,6 +14847,7 @@ var EmberSyncManager = class {
 	bridgeReadyWaiters = /* @__PURE__ */ new Set();
 	backfillWatermarkByBudget = /* @__PURE__ */ new Map();
 	backfillWatermarkVersion = 0;
+	pendingBackfillScopesByBudget = /* @__PURE__ */ new Map();
 	lastSavedSessionSig = "";
 	accountsVersion = 0;
 	payeesVersion = 0;
@@ -15065,6 +15116,7 @@ var EmberSyncManager = class {
 		this.untrackedBudgetedByBudget.delete(targetId);
 		this.backfillWatermarkByBudget.delete(targetId);
 		this.backfillWatermarkVersion++;
+		this.pendingBackfillScopesByBudget.delete(targetId);
 		this.pendingOrphanPruneBudgetId = targetId;
 		if (this.backfillTimeout) {
 			clearTimeout(this.backfillTimeout);
@@ -15081,7 +15133,7 @@ var EmberSyncManager = class {
 				this.saveSessionState(targetId);
 				if (setLoadingStatus) this.setStatus("loading");
 				budgetRepository.clearInMemoryState();
-				await budgetRepository.refreshAllFromDB();
+				if (typeof budgetRepository.isCompanionViewActive === "function" ? budgetRepository.isCompanionViewActive() : true) await budgetRepository.refreshAllFromDB();
 				if (this._activeBudgetId !== targetId) return false;
 				this.onBudgetSwitched?.();
 				if (requestFreshData) this.requestBudget(targetId, { skipWatermark: true });
@@ -15184,6 +15236,54 @@ var EmberSyncManager = class {
 		} catch (e) {
 			log$5.warn("ember_sync.save_session_localstorage_failed", { reason: e instanceof Error ? e.message : String(e) });
 		}
+	}
+	removeChromeStorageKeys(keys) {
+		if (keys.length === 0) return;
+		if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+			if (this.checkExtensionContext()) return;
+			try {
+				const maybePromise = chrome.storage.local.remove(keys);
+				if (maybePromise && typeof maybePromise.catch === "function") maybePromise.catch((err) => {
+					if (this.isContextInvalidatedError(err)) this.extensionUpdateRequired = true;
+					else log$5.warn("ember_sync.remove_session_chrome_failed", { reason: err instanceof Error ? err.message : String(err) });
+				});
+			} catch (err) {
+				if (this.isContextInvalidatedError(err)) this.extensionUpdateRequired = true;
+				else log$5.warn("ember_sync.remove_session_chrome_failed", { reason: err instanceof Error ? err.message : String(err) });
+			}
+		}
+	}
+	mergePendingBackfillScopes(budgetId, scopes) {
+		if (!budgetId) return;
+		const existing = this.pendingBackfillScopesByBudget.get(budgetId) || {};
+		if (scopes.full || existing.full) {
+			this.pendingBackfillScopesByBudget.set(budgetId, { full: true });
+			return;
+		}
+		this.pendingBackfillScopesByBudget.set(budgetId, {
+			categories: Boolean(existing.categories || scopes.categories),
+			groups: Boolean(existing.groups || scopes.groups),
+			budgets: Boolean(existing.budgets || scopes.budgets),
+			metadata: Boolean(existing.metadata || scopes.metadata),
+			transactions: Boolean(existing.transactions || scopes.transactions),
+			scheduled: Boolean(existing.scheduled || scopes.scheduled)
+		});
+	}
+	consumeMergedBackfillScopes(budgetId, currentScopes) {
+		const pending = budgetId ? this.pendingBackfillScopesByBudget.get(budgetId) : void 0;
+		if (pending && budgetId) this.pendingBackfillScopesByBudget.delete(budgetId);
+		if (!pending && !currentScopes) return null;
+		if (!pending) return currentScopes || null;
+		if (!currentScopes) return pending;
+		if (pending.full || currentScopes.full) return { full: true };
+		return {
+			categories: Boolean(pending.categories || currentScopes.categories),
+			groups: Boolean(pending.groups || currentScopes.groups),
+			budgets: Boolean(pending.budgets || currentScopes.budgets),
+			metadata: Boolean(pending.metadata || currentScopes.metadata),
+			transactions: Boolean(pending.transactions || currentScopes.transactions),
+			scheduled: Boolean(pending.scheduled || currentScopes.scheduled)
+		};
 	}
 	parsePersistedWatermark(raw, expectedBudgetId) {
 		if (!raw || typeof raw !== "object") return null;
@@ -15553,7 +15653,7 @@ var EmberSyncManager = class {
 						}, 6e3);
 					} else this.setStatus("ready");
 				} else if (syncType === "backfill") {
-					if (payload.mcbs?.length > 0 || payload.mcbcs?.length > 0 || (payload.serverKnowledge || 0) > 0) {
+					if ((payload.mcbs?.length > 0 || payload.mcbcs?.length > 0 || (payload.serverKnowledge || 0) > 0) && !payload.isBackfillChunk) {
 						if (this.backfillTimeout) clearTimeout(this.backfillTimeout);
 						this.setStatus("ready");
 					}
@@ -15585,7 +15685,11 @@ var EmberSyncManager = class {
 				if (typeof batchId === "string" && batchId.trim() && this.onBatchAcknowledged) this.onBatchAcknowledged(batchId.trim(), true, void 0, safeCreatedCategories, safeFailedItems);
 			} else if (type === "APPLY_NATIVE_BATCH_WRITE_ERROR") {
 				const { batchId, error: batchError, retryable } = payload || {};
-				if (batchId && this.onBatchAcknowledged) this.onBatchAcknowledged(batchId, false, batchError, void 0, void 0, Boolean(retryable));
+				const trimmedBatchId = typeof batchId === "string" ? batchId.trim() : "";
+				if (trimmedBatchId.length > 0 && this.onBatchAcknowledged) {
+					const safeError = typeof batchError === "string" ? batchError.slice(0, 500) : void 0;
+					this.onBatchAcknowledged(trimmedBatchId, false, safeError, void 0, void 0, Boolean(retryable));
+				}
 			}
 		} catch (err) {
 			if (this.isContextInvalidatedError(err)) {
@@ -15921,6 +16025,14 @@ var EmberSyncManager = class {
 		}
 		const isFullScheduledSnapshot = Boolean(payload.isFullScheduledSnapshot);
 		if (!(masterCategories.length > 0 || subcategories.length > 0 || mcbs.length > 0 || mcbcs.length > 0 || monthlyBudgets.length > 0 || monthlyBudgetCalculations.length > 0 || transactions.length > 0 || subtransactions.length > 0 || payees.length > 0 || accounts.length > 0 || scheduledTransactions.length > 0 || scheduledSubtransactions.length > 0 || isFullScheduledSnapshot)) {
+			if (!isBackfillChunk) {
+				const flushedScopes = this.consumeMergedBackfillScopes(incomingId);
+				if (flushedScopes && typeof window !== "undefined") window.dispatchEvent(new CustomEvent("ynab-db-mutated", { detail: {
+					scopes: flushedScopes,
+					immediate: false
+				} }));
+				await this.persistBackfillWatermarkIfReady(incomingId, syncType, payload.backfillWatermarkMeta);
+			}
 			log$5.debug("ingest.skip_empty_entities");
 			return;
 		}
@@ -16053,49 +16165,23 @@ var EmberSyncManager = class {
 		const siblingBudgetIdsDetected = /* @__PURE__ */ new Set();
 		if (preReadTables.length > 0) await db.transaction("r", preReadTables, async () => {
 			const reads = [];
-			if (incomingTxIds.length > 500 && source === "ember_soc_reconcile") {
-				let minDate = "";
-				let maxDate = "";
-				const fallbackIds = [];
-				for (const t of transactions) {
-					if (!t?.id) continue;
-					const isPending = t.source === "Pending";
-					const d = typeof t.date === "string" && t.date.length >= 10 ? t.date : "";
-					if (t.is_tombstone || isPending || !d) fallbackIds.push(t.id);
-					else {
-						if (!minDate || d < minDate) minDate = d;
-						if (!maxDate || d > maxDate) maxDate = d;
-					}
+			if (incomingTxIds.length > 0 && incomingTxIds.length <= 3500) reads.push((async () => {
+				for (let i = 0; i < incomingTxIds.length; i += 1e3) {
+					const rows = await db.transactions.bulkGet(incomingTxIds.slice(i, i + 1e3));
+					for (const et of rows) if (et && (!et.budget_id || et.budget_id === incomingId)) existingTxsMap.set(et.id, et);
 				}
-				if (minDate && maxDate) reads.push(db.transactions.where("[budget_id+date]").between([incomingId, minDate], [incomingId, maxDate], true, true).toArray().then((rows) => {
-					for (const et of rows) existingTxsMap.set(et.id, et);
-				}));
-				if (fallbackIds.length > 0) {
-					const uniqueFallbackIds = Array.from(new Set(fallbackIds));
-					reads.push((async () => {
-						for (let i = 0; i < uniqueFallbackIds.length; i += 1e3) {
-							const rows = await db.transactions.bulkGet(uniqueFallbackIds.slice(i, i + 1e3));
-							for (const et of rows) if (et && (!et.budget_id || et.budget_id === incomingId)) existingTxsMap.set(et.id, et);
-						}
-					})());
-				}
-			} else if (incomingTxIds.length > 500) reads.push(db.transactions.where("[budget_id+date]").between([incomingId, ""], [incomingId, "~"], true, true).toArray().then((rows) => {
+			})());
+			else if (incomingTxIds.length > 3500) reads.push(db.transactions.where("[budget_id+date]").between([incomingId, ""], [incomingId, "~"], true, true).toArray().then((rows) => {
 				for (const et of rows) existingTxsMap.set(et.id, et);
 			}));
-			else if (incomingTxIds.length > 0) reads.push(db.transactions.bulkGet(incomingTxIds).then((rows) => {
-				for (const et of rows) if (et && (!et.budget_id || et.budget_id === incomingId)) existingTxsMap.set(et.id, et);
-			}));
-			if (incomingSubTxIds.length > 500 && source === "ember_soc_reconcile" && incomingSubTxIds.length <= 3500) reads.push((async () => {
+			if (incomingSubTxIds.length > 0 && incomingSubTxIds.length <= 3500) reads.push((async () => {
 				for (let i = 0; i < incomingSubTxIds.length; i += 1e3) {
 					const rows = await db.subtransactions.bulkGet(incomingSubTxIds.slice(i, i + 1e3));
 					for (const est of rows) if (est && (!est.budget_id || est.budget_id === incomingId)) existingSubTxsMap.set(est.id, est);
 				}
 			})());
-			else if (incomingSubTxIds.length > 500) reads.push(db.subtransactions.where("budget_id").equals(incomingId).toArray().then((rows) => {
+			else if (incomingSubTxIds.length > 3500) reads.push(db.subtransactions.where("budget_id").equals(incomingId).toArray().then((rows) => {
 				for (const est of rows) existingSubTxsMap.set(est.id, est);
-			}));
-			else if (incomingSubTxIds.length > 0) reads.push(db.subtransactions.bulkGet(incomingSubTxIds).then((rows) => {
-				for (const est of rows) if (est && (!est.budget_id || est.budget_id === incomingId)) existingSubTxsMap.set(est.id, est);
 			}));
 			if (shouldScanAllSchedTxs) reads.push(db.scheduled_transactions.where("budget_id").equals(incomingId).toArray().then((rows) => {
 				for (const est of rows) existingSchedTxsMap.set(est.id, est);
@@ -16544,33 +16630,52 @@ var EmberSyncManager = class {
 			addTable(db.subtransactions);
 		}
 		if (schedSubTxsToPut.length > 0 || schedSubTxsToDelete.length > 0) addTable(db.scheduled_subtransactions);
+		const removeSiblingPersistedKeys = (sibId) => {
+			const siblingStorageKeys = [
+				`ynab_backfill_watermark_${sibId}`,
+				`ynab_knowledge_${sibId}`,
+				`ynab_device_knowledge_${sibId}`
+			];
+			this.removeChromeStorageKeys(siblingStorageKeys);
+			if (typeof localStorage !== "undefined") for (const storageKey of siblingStorageKeys) try {
+				localStorage.removeItem(storageKey);
+			} catch {}
+		};
 		const evictSiblingBudgetRows = async (siblingIds) => {
 			for (const sibId of siblingIds) {
 				if (!sibId || sibId === incomingId) continue;
-				if (typeof localStorage !== "undefined") try {
-					localStorage.removeItem(`ynab_backfill_watermark_${sibId}`);
-				} catch {}
+				removeSiblingPersistedKeys(sibId);
 				try {
 					const tablesToClean = [];
-					if (typeof db.category_groups?.where === "function") tablesToClean.push(db.category_groups);
-					if (typeof db.categories?.where === "function") tablesToClean.push(db.categories);
-					if (typeof db.monthly_budgets?.where === "function") tablesToClean.push(db.monthly_budgets);
-					if (typeof db.monthly_metadata?.where === "function") tablesToClean.push(db.monthly_metadata);
+					const hasGroups = typeof db.category_groups?.where === "function";
+					const hasCats = typeof db.categories?.where === "function";
+					const hasBudgets = typeof db.monthly_budgets?.where === "function";
+					const hasMeta = typeof db.monthly_metadata?.where === "function";
+					const hasSchedTxs = typeof db.scheduled_transactions?.where === "function";
+					const hasSchedSubTxs = typeof db.scheduled_subtransactions?.where === "function";
+					if (hasGroups) tablesToClean.push(db.category_groups);
+					if (hasCats) tablesToClean.push(db.categories);
+					if (hasBudgets) tablesToClean.push(db.monthly_budgets);
+					if (hasMeta) tablesToClean.push(db.monthly_metadata);
+					if (hasSchedTxs) tablesToClean.push(db.scheduled_transactions);
+					if (hasSchedSubTxs) tablesToClean.push(db.scheduled_subtransactions);
 					if (tablesToClean.length === 0) continue;
 					await db.transaction("rw", tablesToClean, async () => {
-						await Promise.all([
-							db.category_groups.where("budget_id").equals(sibId).delete(),
-							db.categories.where("budget_id").equals(sibId).delete(),
-							db.monthly_budgets.where("[budget_id+month]").between([sibId, ""], [sibId, "~"], true, true).delete(),
-							db.monthly_metadata.where("[budget_id+month]").between([sibId, ""], [sibId, "~"], true, true).delete()
-						]);
+						const deletes = [];
+						if (hasGroups) deletes.push(db.category_groups.where("budget_id").equals(sibId).delete());
+						if (hasCats) deletes.push(db.categories.where("budget_id").equals(sibId).delete());
+						if (hasBudgets) deletes.push(db.monthly_budgets.where("[budget_id+month]").between([sibId, ""], [sibId, "~"], true, true).delete());
+						if (hasMeta) deletes.push(db.monthly_metadata.where("[budget_id+month]").between([sibId, ""], [sibId, "~"], true, true).delete());
+						if (hasSchedTxs) deletes.push(db.scheduled_transactions.where("budget_id").equals(sibId).delete());
+						if (hasSchedSubTxs) deletes.push(db.scheduled_subtransactions.where("budget_id").equals(sibId).delete());
+						await Promise.all(deletes);
 					});
 				} catch (evictErr) {
 					log$5.warn("ingest.sibling_evict_failed", { reason: evictErr instanceof Error ? evictErr.message : String(evictErr) });
 				}
 			}
 		};
-		const handleSiblingCollision = () => {
+		const handleSiblingCollision = async () => {
 			if (!isDelta || isFullSnapshot) this.collisionRehydrateInFlight.delete(incomingId);
 			if (siblingBudgetIdsDetected.size === 0) return;
 			let deletedAnyWm = false;
@@ -16578,15 +16683,17 @@ var EmberSyncManager = class {
 			for (const sibId of siblingBudgetIdsDetected) {
 				siblingsToEvict.push(sibId);
 				if (this.backfillWatermarkByBudget.delete(sibId)) deletedAnyWm = true;
-				if (typeof localStorage !== "undefined") try {
-					localStorage.removeItem(`ynab_backfill_watermark_${sibId}`);
-				} catch {}
+				removeSiblingPersistedKeys(sibId);
 			}
 			if (isDelta && !isFullSnapshot) {
 				if (this.backfillWatermarkByBudget.delete(incomingId)) deletedAnyWm = true;
+				this.removeChromeStorageKeys([`ynab_backfill_watermark_${incomingId}`]);
+				if (typeof localStorage !== "undefined") try {
+					localStorage.removeItem(`ynab_backfill_watermark_${incomingId}`);
+				} catch {}
 			}
 			if (deletedAnyWm) this.backfillWatermarkVersion++;
-			if (siblingsToEvict.length > 0 && (isBudgetSwitch || source === "ember_soc_reconcile")) evictSiblingBudgetRows(siblingsToEvict);
+			if (siblingsToEvict.length > 0 && !isPureDelta) await evictSiblingBudgetRows(siblingsToEvict);
 			if (isDelta && !isFullSnapshot && !this.collisionRehydrateInFlight.has(incomingId) && typeof window !== "undefined") {
 				this.collisionRehydrateInFlight.add(incomingId);
 				log$5.info("ingest.fresh_start_collision_rehydrate", {
@@ -16616,7 +16723,14 @@ var EmberSyncManager = class {
 			else if (syncType === "soc_reconcile") {
 				if (preTxMs >= 50 || queueWaitMs >= 50) log$5.metric("perf.soc_reconcile_ms", preTxMs, scaleMeta);
 			} else if (preTxMs >= 50 || queueWaitMs >= 50) log$5.metric("perf.delta_sync_ms", preTxMs, scaleMeta);
-			handleSiblingCollision();
+			if (!isBackfillChunk) {
+				const flushedScopes = this.consumeMergedBackfillScopes(incomingId);
+				if (flushedScopes && typeof window !== "undefined") window.dispatchEvent(new CustomEvent("ynab-db-mutated", { detail: {
+					scopes: flushedScopes,
+					immediate: false
+				} }));
+			}
+			await handleSiblingCollision();
 			this.hasIngestedRealData = true;
 			await this.persistBackfillWatermarkIfReady(incomingId, syncType, payload.backfillWatermarkMeta);
 			this.saveSessionState(incomingId);
@@ -16742,9 +16856,19 @@ var EmberSyncManager = class {
 						if (!c.budget_id || c.budget_id === incomingId) existingCategoriesMap.set(c.category_id, c);
 						else siblingBudgetIdsDetected.add(c.budget_id);
 					}
-				}) : db.categories.where("budget_id").equals(incomingId).toArray().then((rows) => {
+				}) : (async () => {
+					const catIdsForProbe = subcategories.slice(0, 50).map((c) => c?.id).filter((id) => typeof id === "string" && id.length > 0);
+					if (catIdsForProbe.length > 0 && typeof db.categories.bulkGet === "function") {
+						const probed = await db.categories.bulkGet(catIdsForProbe);
+						for (const c of probed) {
+							if (!c) continue;
+							if (!c.budget_id || c.budget_id === incomingId) existingCategoriesMap.set(c.category_id, c);
+							else siblingBudgetIdsDetected.add(c.budget_id);
+						}
+					}
+					const rows = await db.categories.where("budget_id").equals(incomingId).toArray();
 					for (const c of rows) existingCategoriesMap.set(c.category_id, c);
-				}) : Promise.resolve()
+				})() : Promise.resolve()
 			]);
 			const isUndoRedo = source === "undo" || source === "redo";
 			if (isUndoRedo) if (incomingId) {
@@ -17326,42 +17450,61 @@ var EmberSyncManager = class {
 				preservedMonths: rtaPreservedMonths
 			}
 		});
-		if (hasDBChanges) {
-			log$5.debug("ingest.db_transaction_complete", { syncType });
-			if (typeof window !== "undefined") {
-				const canEmitDeltaPatch = isPureDelta && !isBudgetSwitch && !isFullSnapshot && !changedScopes.groups && !changedScopes.categories && !changedScopes.scheduled && txsToDelete.length <= 20 && subTxsToPut.length <= 20 && subTxsToDelete.length === 0 && convertedSchedTxIds.length === 0 && txsToPut.length <= 20 && committedBudgetsDelta.length <= 200 && committedMetadataDelta.length <= 36 && (committedBudgetsDelta.length > 0 || committedMetadataDelta.length > 0 || txsToPut.length > 0 || txsToDelete.length > 0 || subTxsToPut.length > 0);
-				const txsDeletedDelta = canEmitDeltaPatch && txsToDelete.length > 0 ? txsToDelete.map((id) => {
-					const prev = existingTxsMap.get(id);
-					return {
-						id,
-						category_id: prev?.category_id ?? null,
-						date: prev?.date
-					};
-				}) : void 0;
-				const subTxsPutDelta = canEmitDeltaPatch && subTxsToPut.length > 0 ? subTxsToPut.map((st) => {
-					const parent = txsToPut.find((t) => t.id === st.transaction_id) || existingTxsMap.get(st.transaction_id);
-					return {
-						id: st.id,
-						transaction_id: st.transaction_id,
-						category_id: st.category_id,
-						deleted: st.deleted,
-						date: parent?.date
-					};
-				}) : void 0;
-				window.dispatchEvent(new CustomEvent("ynab-db-mutated", { detail: {
-					scopes: changedScopes,
-					immediate: source === "native_write_ack" || isUndoRedoSource,
-					...canEmitDeltaPatch ? { delta: {
-						budgetId: incomingId,
-						budgetsPut: committedBudgetsDelta,
-						metadataPut: committedMetadataDelta,
-						txsPut: txsToPut,
-						...txsDeletedDelta ? { txsDeleted: txsDeletedDelta } : {},
-						...subTxsPutDelta ? { subTxsPut: subTxsPutDelta } : {}
-					} } : {}
-				} }));
+		if (isBackfillChunk) {
+			if (hasDBChanges) {
+				this.mergePendingBackfillScopes(incomingId, changedScopes);
+				log$5.debug("ingest.backfill_chunk_coalesced", { syncType });
 			}
-		} else log$5.debug("ingest.db_transaction_no_changes", { syncType });
+		} else {
+			const hadPendingBackfillScopes = this.pendingBackfillScopesByBudget.has(incomingId);
+			const effectiveScopes = this.consumeMergedBackfillScopes(incomingId, hasDBChanges ? changedScopes : void 0);
+			if (effectiveScopes) {
+				log$5.debug("ingest.db_transaction_complete", { syncType });
+				if (typeof window !== "undefined") {
+					const totalDeltaRows = committedBudgetsDelta.length + committedMetadataDelta.length + txsToPut.length + txsToDelete.length + subTxsToPut.length;
+					const canEmitDeltaPatch = hasDBChanges && !hadPendingBackfillScopes && (isPureDelta || syncType === "soc_reconcile" || isUndoRedoSource) && !isBudgetSwitch && !isFullSnapshot && !effectiveScopes.groups && !effectiveScopes.categories && !effectiveScopes.scheduled && txsToDelete.length <= 50 && subTxsToPut.length <= 50 && subTxsToDelete.length === 0 && convertedSchedTxIds.length === 0 && txsToPut.length <= 50 && (syncType === "soc_reconcile" ? totalDeltaRows <= 50 : committedBudgetsDelta.length <= 200 && committedMetadataDelta.length <= 36) && totalDeltaRows > 0;
+					const txsDeletedDelta = canEmitDeltaPatch && txsToDelete.length > 0 ? txsToDelete.map((id) => {
+						const prev = existingTxsMap.get(id);
+						return {
+							id,
+							category_id: prev?.category_id ?? null,
+							date: prev?.date
+						};
+					}) : void 0;
+					const subTxsPutDelta = canEmitDeltaPatch && subTxsToPut.length > 0 ? subTxsToPut.map((st) => {
+						const parent = txsToPut.find((t) => t.id === st.transaction_id) || existingTxsMap.get(st.transaction_id);
+						return {
+							id: st.id,
+							transaction_id: st.transaction_id,
+							category_id: st.category_id,
+							deleted: st.deleted,
+							date: parent?.date
+						};
+					}) : void 0;
+					const totalTxPatchRows = txsToPut.length + txsToDelete.length + convertedSchedTxIds.length + subTxsToPut.length + subTxsToDelete.length;
+					const txPatch = hasDBChanges && !hadPendingBackfillScopes && !isBudgetSwitch && !isFullSnapshot && totalTxPatchRows > 0 && totalTxPatchRows <= 250 ? {
+						budgetId: incomingId,
+						txsPut: txsToPut,
+						txsDeletedIds: convertedSchedTxIds.length > 0 ? [...txsToDelete, ...convertedSchedTxIds] : txsToDelete,
+						subTxsPut: subTxsToPut,
+						subTxsDeletedIds: subTxsToDelete
+					} : void 0;
+					window.dispatchEvent(new CustomEvent("ynab-db-mutated", { detail: {
+						scopes: effectiveScopes,
+						immediate: source === "native_write_ack" || isUndoRedoSource,
+						...canEmitDeltaPatch ? { delta: {
+							budgetId: incomingId,
+							budgetsPut: committedBudgetsDelta,
+							metadataPut: committedMetadataDelta,
+							txsPut: txsToPut,
+							...txsDeletedDelta ? { txsDeleted: txsDeletedDelta } : {},
+							...subTxsPutDelta ? { subTxsPut: subTxsPutDelta } : {}
+						} } : {},
+						...txPatch ? { txPatch } : {}
+					} }));
+				}
+			} else log$5.debug("ingest.db_transaction_no_changes", { syncType });
+		}
 		const ingestMs = performance.now() - ingestStart;
 		const scaleMeta = {
 			syncType: String(syncType),
@@ -17381,7 +17524,7 @@ var EmberSyncManager = class {
 		else log$5.metric("perf.delta_sync_ms", ingestMs, scaleMeta);
 		if (clearedUndoQueueItems) (this.onQueueChanged ?? this.onBudgetSwitched)?.();
 		else if (isBudgetSwitch) this.onBudgetSwitched?.();
-		handleSiblingCollision();
+		await handleSiblingCollision();
 		this.hasIngestedRealData = true;
 		await this.persistBackfillWatermarkIfReady(incomingId, syncType, payload.backfillWatermarkMeta);
 		this.saveSessionState(incomingId);
@@ -17998,6 +18141,41 @@ var BudgetRepository = class {
 	_historicalBudgetsCache = [];
 	_historicalBudgetedTotals = {};
 	_historicalOverspendingTotals = {};
+	_companionActivated = false;
+	_deferredWhileInactive = false;
+	_deferredTxHydrationTimer = null;
+	_activeWindowTxsById = /* @__PURE__ */ new Map();
+	_activeWindowSubtxsById = /* @__PURE__ */ new Map();
+	_txCacheBudgetId = null;
+	_txCacheCutoff = null;
+	_txCachePatchedPendingRefresh = false;
+	isCompanionViewActive() {
+		if (!this.isEmberSyncMode) return true;
+		if (typeof document !== "undefined") {
+			const container = document.getElementById("ynab-advanced-plan-container");
+			if (container) return container.style.visibility === "visible";
+		}
+		if (this._companionActivated) return true;
+		if (typeof window !== "undefined" && window.location?.hash?.includes("advanced")) return true;
+		return false;
+	}
+	applyTxPatchToMemoryCache(patch) {
+		if (!patch || !patch.budgetId || this._txCacheBudgetId !== patch.budgetId || !this._txCacheCutoff) return false;
+		const cutoff = this._txCacheCutoff;
+		for (const id of patch.txsDeletedIds) this._activeWindowTxsById.delete(id);
+		for (const tx of patch.txsPut) {
+			if (!tx?.id) continue;
+			if (tx.deleted || tx.date && tx.date < cutoff) this._activeWindowTxsById.delete(tx.id);
+			else this._activeWindowTxsById.set(tx.id, tx);
+		}
+		for (const subId of patch.subTxsDeletedIds) this._activeWindowSubtxsById.delete(subId);
+		for (const st of patch.subTxsPut) {
+			if (!st?.id) continue;
+			if (st.deleted) this._activeWindowSubtxsById.delete(st.id);
+			else this._activeWindowSubtxsById.set(st.id, st);
+		}
+		return true;
+	}
 	refreshBudgetsByKeyView() {
 		this._monthlyBudgetsByKeyView = new ReadonlyMapView(this._budgetsByKey);
 	}
@@ -18034,6 +18212,10 @@ var BudgetRepository = class {
 			clearTimeout(this._hydrationTimer);
 			this._hydrationTimer = null;
 		}
+		if (this._deferredTxHydrationTimer) {
+			clearTimeout(this._deferredTxHydrationTimer);
+			this._deferredTxHydrationTimer = null;
+		}
 		this._isHydratingHistory = false;
 		this._hasHydratedHistoryForBudget = null;
 		this._loadedHistoricalMonths.clear();
@@ -18042,6 +18224,11 @@ var BudgetRepository = class {
 		this._historicalBudgetsCache = [];
 		this._historicalBudgetedTotals = {};
 		this._historicalOverspendingTotals = {};
+		this._activeWindowTxsById.clear();
+		this._activeWindowSubtxsById.clear();
+		this._txCacheBudgetId = null;
+		this._txCacheCutoff = null;
+		this._txCachePatchedPendingRefresh = false;
 		this._budgetIdxByKey.clear();
 		this._budgetsByKey.clear();
 		this.refreshBudgetsByKeyView();
@@ -18071,7 +18258,21 @@ var BudgetRepository = class {
 		log$3.debug("repository.db_mutated_event");
 		this._dbVersion++;
 		const detail = e.detail;
-		if (detail?.delta && this.applyCommittedDelta(detail.delta)) return;
+		if (!this.isCompanionViewActive()) {
+			this._txCachePatchedPendingRefresh = false;
+			if (detail?.scopes) this.mergeRefreshScopes(detail.scopes);
+			else this._pendingRefreshScopes.full = true;
+			this._deferredWhileInactive = true;
+			return;
+		}
+		if (detail?.delta && this.applyCommittedDelta(detail.delta)) {
+			if (detail.txPatch) this.applyTxPatchToMemoryCache(detail.txPatch);
+			return;
+		}
+		const hadPendingUnpatchedTxScope = Boolean(this._pendingRefreshScopes.full || this._pendingRefreshScopes.transactions && !this._txCachePatchedPendingRefresh);
+		if (detail?.txPatch && !hadPendingUnpatchedTxScope && !detail?.scopes?.full) if (this.applyTxPatchToMemoryCache(detail.txPatch)) this._txCachePatchedPendingRefresh = true;
+		else this._txCachePatchedPendingRefresh = false;
+		else if (!detail?.scopes || detail.scopes.full || detail.scopes.transactions) this._txCachePatchedPendingRefresh = false;
 		if (detail?.scopes) this.mergeRefreshScopes(detail.scopes);
 		else this._pendingRefreshScopes.full = true;
 		this.scheduleRefresh(detail?.immediate ? 10 : 60);
@@ -18079,6 +18280,12 @@ var BudgetRepository = class {
 	constructor() {
 		log$3.debug("repository.constructor");
 		if (browser) {
+			subscribeBridgeMessage((detail) => {
+				if (detail?.type === "ACTIVATED") {
+					this._companionActivated = true;
+					if (this._loading || this._deferredWhileInactive) this.activateCompanionHydration();
+				}
+			});
 			this.initialize();
 			window.addEventListener("ynab-db-mutated", this.handleDbMutated);
 		}
@@ -18100,6 +18307,7 @@ var BudgetRepository = class {
 	applyCommittedDelta(delta) {
 		if (!delta || !delta.budgetId) return false;
 		if (this._loading || this._isRefreshing || this._refreshTimeout !== null || !this._loadedBudgetId || delta.budgetId !== this._loadedBudgetId || !this._loadedActiveCutoff) return false;
+		if (this._deferredTxHydrationTimer !== null && ((delta.txsPut?.length ?? 0) > 0 || (delta.txsDeleted?.length ?? 0) > 0 || (delta.subTxsPut?.length ?? 0) > 0)) return false;
 		const activeCutoff = this._loadedActiveCutoff;
 		const budgetsPutByKey = /* @__PURE__ */ new Map();
 		for (const b of delta.budgetsPut) budgetsPutByKey.set(`${b.category_id}_${b.month}`, b);
@@ -18259,6 +18467,20 @@ var BudgetRepository = class {
 			for (const k of addedActivityKeys) nextSet.add(k);
 			this._activityHasTransactions = nextSet;
 		}
+		if (this._txCacheBudgetId === delta.budgetId && this._txCacheCutoff) {
+			for (const dt of txsDeleted) this._activeWindowTxsById.delete(dt.id);
+			for (const t of txsPut) if (t.deleted || t.date && t.date < this._txCacheCutoff) this._activeWindowTxsById.delete(t.id);
+			else this._activeWindowTxsById.set(t.id, t);
+			for (const st of subTxsPut) if (st.deleted) this._activeWindowSubtxsById.delete(st.id);
+			else {
+				const prevSub = this._activeWindowSubtxsById.get(st.id);
+				if (prevSub) this._activeWindowSubtxsById.set(st.id, {
+					...prevSub,
+					category_id: st.category_id ?? "",
+					deleted: Boolean(st.deleted)
+				});
+			}
+		}
 		log$3.metric("perf.delta_patch_ms", performance.now() - patchStart, {
 			budgetsPut: delta.budgetsPut.length,
 			metadataPut: delta.metadataPut.length,
@@ -18273,16 +18495,56 @@ var BudgetRepository = class {
 			this.refreshAllFromDB(this._pendingRefreshScopes);
 		}, delayMs);
 	}
+	async activateCompanionHydration() {
+		this._deferredWhileInactive = false;
+		if (this._loading || !this._loadedBudgetId) {
+			this._pendingRefreshScopes = {};
+			await this.refreshAllFromDB({
+				categories: true,
+				groups: true,
+				budgets: true,
+				metadata: true
+			}, { deferSecondaryScopes: true });
+			if (this._loading || !this._loadedBudgetId) {
+				this._pendingRefreshScopes = { full: true };
+				return;
+			}
+			if (this._deferredTxHydrationTimer) clearTimeout(this._deferredTxHydrationTimer);
+			this._deferredTxHydrationTimer = setTimeout(() => {
+				this._deferredTxHydrationTimer = null;
+				if (this.isCompanionViewActive()) this.refreshAllFromDB({
+					transactions: true,
+					scheduled: true
+				});
+				else {
+					this.mergeRefreshScopes({
+						transactions: true,
+						scheduled: true
+					});
+					this._deferredWhileInactive = true;
+				}
+			}, 0);
+			return;
+		}
+		await this.refreshAllFromDB(this._pendingRefreshScopes);
+	}
 	async initialize() {
+		await Promise.resolve();
 		if (emberSync.initPromise) await emberSync.initPromise;
-		this.refreshAllFromDB();
+		if (!this.isCompanionViewActive()) {
+			this._deferredWhileInactive = true;
+			log$3.debug("repository.init_deferred_until_activated");
+			return;
+		}
+		await this.activateCompanionHydration();
 	}
 	/**
 	* Manually re-query IndexedDB tables (or a requested subset of `scopes`) and update reactive state.
 	* Called when we receive a 'ynab-db-mutated' event, when a setting like projection horizon changes,
 	* or directly after ingestCatalogData commits its Dexie transaction.
 	*/
-	async refreshAllFromDB(scopes) {
+	async refreshAllFromDB(scopes, options) {
+		if (scopes !== this._pendingRefreshScopes) this._txCachePatchedPendingRefresh = false;
 		if (scopes) {
 			if (scopes !== this._pendingRefreshScopes) this.mergeRefreshScopes(scopes);
 		} else if (this._isRefreshing) this._pendingRefreshScopes.full = true;
@@ -18297,6 +18559,9 @@ var BudgetRepository = class {
 		this._isRefreshing = true;
 		const refreshStart = performance.now();
 		const isInitialLoad = this._loading;
+		const deferSecondaryScopes = Boolean(options?.deferSecondaryScopes);
+		const hadPatchedTxCache = this._txCachePatchedPendingRefresh;
+		this._txCachePatchedPendingRefresh = false;
 		const activeScopes = this._pendingRefreshScopes;
 		this._pendingRefreshScopes = {};
 		try {
@@ -18309,17 +18574,25 @@ var BudgetRepository = class {
 				log$3.debug("repository.refresh_skipped_no_budget_id");
 				return;
 			}
-			const isFullRefresh = !Boolean(activeScopes.full || activeScopes.categories || activeScopes.groups || activeScopes.budgets || activeScopes.metadata || activeScopes.transactions || activeScopes.scheduled) || Boolean(activeScopes.full) || isInitialLoad || this._loadedBudgetId !== activeBudgetId || this._loadedActiveCutoff !== activeCutoff;
+			const hasExplicitScope = Boolean(activeScopes.full || activeScopes.categories || activeScopes.groups || activeScopes.budgets || activeScopes.metadata || activeScopes.transactions || activeScopes.scheduled);
+			const isFullRefresh = !deferSecondaryScopes && (!hasExplicitScope || Boolean(activeScopes.full) || isInitialLoad || this._loadedBudgetId !== activeBudgetId || this._loadedActiveCutoff !== activeCutoff);
 			const needCats = isFullRefresh || Boolean(activeScopes.categories);
 			const needGroups = isFullRefresh || Boolean(activeScopes.groups);
 			const needBudgets = isFullRefresh || Boolean(activeScopes.budgets);
 			const needMetadata = isFullRefresh || Boolean(activeScopes.metadata);
-			const needTxRefresh = isFullRefresh || Boolean(activeScopes.transactions);
-			const needSchedRefresh = isFullRefresh || Boolean(activeScopes.scheduled);
+			const needTxRefresh = !deferSecondaryScopes && (isFullRefresh || Boolean(activeScopes.transactions));
+			const needSchedRefresh = !deferSecondaryScopes && (isFullRefresh || Boolean(activeScopes.scheduled));
+			const usePatchedMemoryTxCache = needTxRefresh && !isFullRefresh && hadPatchedTxCache && this._txCacheBudgetId === activeBudgetId && this._txCacheCutoff === activeCutoff;
 			if (this._loadedBudgetId !== activeBudgetId) {
 				this._historicalBudgetsCache = [];
 				this._historicalBudgetedTotals = {};
 				this._historicalOverspendingTotals = {};
+				if (this._txCacheBudgetId !== activeBudgetId) {
+					this._activeWindowTxsById.clear();
+					this._activeWindowSubtxsById.clear();
+					this._txCacheBudgetId = null;
+					this._txCacheCutoff = null;
+				}
 			}
 			const idbStart = performance.now();
 			let txLockWaitMs = 0;
@@ -18330,40 +18603,36 @@ var BudgetRepository = class {
 			if (needBudgets) readTables.push(db.monthly_budgets);
 			if (needMetadata) readTables.push(db.monthly_metadata);
 			if (needSchedRefresh) readTables.push(db.scheduled_transactions, db.scheduled_subtransactions);
-			if (needTxRefresh) readTables.push(db.transactions, db.subtransactions);
 			const candidateParentIdSet = /* @__PURE__ */ new Set();
-			const [rawCats, rawGroups, rawBudgets, rawMetadata, allQueueRows, schedTxs, schedSubtxs, activeWindowTxs, scopedSubtxs] = await db.transaction("r", readTables, async () => {
+			const collectSplitCandidateParentIds = (txRows, catRows) => {
+				const splitSubcatId = typeof emberSync.getSplitCategoryId === "function" ? emberSync.getSplitCategoryId(activeBudgetId) : null;
+				const knownCatIds = splitSubcatId === null && catRows.length > 0 ? new Set(catRows.map((c) => c.category_id)) : null;
+				const immediateIncomeId = splitSubcatId === null && typeof localStorage !== "undefined" ? localStorage.getItem(`ynab_immediate_income_category_id_${activeBudgetId}`) || localStorage.getItem("ynab_immediate_income_category_id") : null;
+				const deferredIncomeId = splitSubcatId === null && typeof localStorage !== "undefined" ? localStorage.getItem(`ynab_deferred_income_category_id_${activeBudgetId}`) || localStorage.getItem("ynab_deferred_income_category_id") : null;
+				for (const t of txRows) {
+					if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import") continue;
+					if (!t.category_id || (splitSubcatId !== null ? t.category_id === splitSubcatId : knownCatIds !== null ? !knownCatIds.has(t.category_id) && t.category_id !== immediateIncomeId && t.category_id !== deferredIncomeId : false)) {
+						candidateParentIdSet.add(t.id);
+						if (t.id.includes("_")) candidateParentIdSet.add(t.id.split("_")[0]);
+					}
+					if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
+						candidateParentIdSet.add(t.matched_transaction_id);
+						if (t.matched_transaction_id.includes("_")) candidateParentIdSet.add(t.matched_transaction_id.split("_")[0]);
+					}
+				}
+			};
+			const [rawCats, rawGroups, rawBudgets, rawMetadata, allQueueRows, schedTxs, schedSubtxs] = await db.transaction("r", readTables, async () => {
 				const txStart = performance.now();
 				txLockWaitMs = Math.max(0, txStart - idbStart);
-				const [rCats, rGroups, rBudgets, rMetadata, rQueueRows, rSchedTxs, rSchedSubtxs, rActiveWindowTxs] = await Promise.all([
+				const [rCats, rGroups, rBudgets, rMetadata, rQueueRows, rSchedTxs, rSchedSubtxs] = await Promise.all([
 					needCats ? db.categories.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._categories),
 					needGroups ? db.category_groups.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve(this._groups),
 					needBudgets ? db.monthly_budgets.where("[budget_id+month]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve(this._monthlyBudgets.filter((b) => b.month >= activeCutoff && !b._syntheticFutureRollover)),
 					needMetadata ? db.monthly_metadata.where("[budget_id+month]").between([activeBudgetId, ""], [activeBudgetId, "~"], true, true).toArray() : Promise.resolve(this._monthlyMetadataList.slice()),
 					typeof db.sync_queue.where === "function" ? db.sync_queue.where("budget_id").equals(activeBudgetId).toArray() : db.sync_queue.toArray(),
 					needSchedRefresh ? db.scheduled_transactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
-					needSchedRefresh ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([]),
-					needTxRefresh ? db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray() : Promise.resolve([])
+					needSchedRefresh ? db.scheduled_subtransactions.where("budget_id").equals(activeBudgetId).toArray() : Promise.resolve([])
 				]);
-				let rSubtxs = [];
-				if (needTxRefresh && rActiveWindowTxs.length > 0) {
-					const splitSubcatId = typeof emberSync.getSplitCategoryId === "function" ? emberSync.getSplitCategoryId(activeBudgetId) : null;
-					const knownCatIds = splitSubcatId === null && rCats.length > 0 ? new Set(rCats.map((c) => c.category_id)) : null;
-					const immediateIncomeId = splitSubcatId === null && typeof localStorage !== "undefined" ? localStorage.getItem(`ynab_immediate_income_category_id_${activeBudgetId}`) || localStorage.getItem("ynab_immediate_income_category_id") : null;
-					const deferredIncomeId = splitSubcatId === null && typeof localStorage !== "undefined" ? localStorage.getItem(`ynab_deferred_income_category_id_${activeBudgetId}`) || localStorage.getItem("ynab_deferred_income_category_id") : null;
-					for (const t of rActiveWindowTxs) {
-						if (t.deleted || t.is_pending || t.source === "matched_pending" || t.source === "matched_import") continue;
-						if (!t.category_id || (splitSubcatId !== null ? t.category_id === splitSubcatId : knownCatIds !== null ? !knownCatIds.has(t.category_id) && t.category_id !== immediateIncomeId && t.category_id !== deferredIncomeId : false)) {
-							candidateParentIdSet.add(t.id);
-							if (t.id.includes("_")) candidateParentIdSet.add(t.id.split("_")[0]);
-						}
-						if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
-							candidateParentIdSet.add(t.matched_transaction_id);
-							if (t.matched_transaction_id.includes("_")) candidateParentIdSet.add(t.matched_transaction_id.split("_")[0]);
-						}
-					}
-					if (candidateParentIdSet.size > 0) rSubtxs = await db.subtransactions.where("transaction_id").anyOf(Array.from(candidateParentIdSet)).toArray();
-				}
 				idbReadMs = performance.now() - txStart;
 				return [
 					rCats,
@@ -18372,11 +18641,38 @@ var BudgetRepository = class {
 					rMetadata,
 					rQueueRows,
 					rSchedTxs,
-					rSchedSubtxs,
-					rActiveWindowTxs,
-					rSubtxs
+					rSchedSubtxs
 				];
 			});
+			let activeWindowTxs = [];
+			let scopedSubtxs = [];
+			if (needTxRefresh) if (usePatchedMemoryTxCache) {
+				activeWindowTxs = Array.from(this._activeWindowTxsById.values());
+				if (activeWindowTxs.length > 0) {
+					collectSplitCandidateParentIds(activeWindowTxs, rawCats);
+					if (candidateParentIdSet.size > 0) scopedSubtxs = Array.from(this._activeWindowSubtxsById.values());
+				}
+			} else {
+				const txReadLockStart = performance.now();
+				[activeWindowTxs, scopedSubtxs] = await db.transaction("r", [db.transactions, db.subtransactions], async () => {
+					const txReadStart = performance.now();
+					txLockWaitMs += Math.max(0, txReadStart - txReadLockStart);
+					const rActiveWindowTxs = await db.transactions.where("[budget_id+date]").between([activeBudgetId, activeCutoff], [activeBudgetId, "9999-12-31"]).toArray();
+					let rSubtxs = [];
+					if (rActiveWindowTxs.length > 0) {
+						collectSplitCandidateParentIds(rActiveWindowTxs, rawCats);
+						if (candidateParentIdSet.size > 0) rSubtxs = await db.subtransactions.where("transaction_id").anyOf(Array.from(candidateParentIdSet)).toArray();
+					}
+					idbReadMs += performance.now() - txReadStart;
+					return [rActiveWindowTxs, rSubtxs];
+				});
+				this._activeWindowTxsById.clear();
+				for (const t of activeWindowTxs) if (!t.deleted) this._activeWindowTxsById.set(t.id, t);
+				this._activeWindowSubtxsById.clear();
+				for (const st of scopedSubtxs) if (!st.deleted && (!st.budget_id || st.budget_id === activeBudgetId)) this._activeWindowSubtxsById.set(st.id, st);
+				this._txCacheBudgetId = activeBudgetId;
+				this._txCacheCutoff = activeCutoff;
+			}
 			const rawQueue = allQueueRows.filter((item) => !item.budget_id || item.budget_id === activeBudgetId);
 			const currentActiveBudgetId = emberSync.activeBudgetId || emberSync.extractBudgetIdFromUrl() || "";
 			if (currentActiveBudgetId && currentActiveBudgetId !== activeBudgetId) return;
@@ -23708,17 +24004,6 @@ var root$8 = /* @__PURE__ */ from_html(`<div class="modal-overlay active ynab-u 
 function ActivityModal($$anchor, $$props) {
 	push($$props, true);
 	let modalHeight = prop($$props, "modalHeight", 15, 0);
-	let dialogRef = /* @__PURE__ */ state(null);
-	onMount(() => {
-		const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		tick().then(() => {
-			get(dialogRef)?.focus();
-		});
-		return () => {
-			const activeEl = document.activeElement;
-			if (previousFocus && previousFocus.isConnected && (!activeEl || activeEl === document.body || get(dialogRef)?.contains(activeEl))) previousFocus.focus();
-		};
-	});
 	var div = root$8();
 	var div_1 = child(div);
 	var div_2 = child(div_1);
@@ -23822,7 +24107,12 @@ function ActivityModal($$anchor, $$props) {
 		else $$render(alternate_1, -1);
 	});
 	reset(div_1);
-	bind_this(div_1, ($$value) => set(dialogRef, $$value), () => get(dialogRef));
+	action(div_1, ($$node, $$action_arg) => dialogFocusTrap?.($$node, $$action_arg), () => ({
+		trapTab: true,
+		restoreFocus: true,
+		autoFocus: true
+	}));
+	effect(() => bind_element_size(div_1, "clientHeight", modalHeight));
 	reset(div);
 	template_effect(($0) => {
 		set_style(div_1, `top: ${$$props.position.top ?? ""}px; left: ${$$props.position.left ?? ""}px; width: 520px;`);
@@ -23845,7 +24135,6 @@ function ActivityModal($$anchor, $$props) {
 	delegated("click", button, function(...$$args) {
 		$$props.onClose?.apply(this, $$args);
 	});
-	bind_element_size(div_1, "clientHeight", modalHeight);
 	append($$anchor, div);
 	pop();
 }
@@ -23855,7 +24144,7 @@ delegate(["click", "keydown"]);
 var root_2$6 = /* @__PURE__ */ from_html(`<span class="py-1 text-[11px] text-[var(--ynab-color-text-secondary)]">No active accounts loaded for this budget yet.</span>`);
 var root_5$4 = /* @__PURE__ */ from_html(`<span class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold" style="background-color: color-mix(in srgb, var(--ynab-color-warning) 16%, transparent); color: var(--ynab-color-warning);">Manual</span>`);
 var root_6$6 = /* @__PURE__ */ from_html(`<span class="shrink-0 text-[10px] font-medium text-[var(--ynab-color-text-secondary)]">Tracking</span>`);
-var root_4$4 = /* @__PURE__ */ from_html(`<label class="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-xs transition hover:bg-[var(--ynab-color-background)]"><span class="flex min-w-0 items-center gap-2"><input type="checkbox" class="cursor-pointer accent-[var(--ynab-color-accent)]"/> <span> </span></span> <!></label>`);
+var root_4$4 = /* @__PURE__ */ from_html(`<label><span class="flex min-w-0 items-center gap-2"><input type="checkbox" class="cursor-pointer accent-[var(--ynab-color-accent)] disabled:cursor-not-allowed"/> <span> </span></span> <!></label>`);
 var root_3$6 = /* @__PURE__ */ from_html(`<div class="flex max-h-40 flex-col gap-1 overflow-y-auto pr-1" role="group" aria-label="Default batch reconcile accounts"></div>`);
 var root_1$10 = /* @__PURE__ */ from_html(`<div class="flex flex-col gap-2 rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-surface)] p-2.5 select-none"><div class="flex flex-col gap-0.5"><span class="text-xs font-bold text-[var(--ynab-color-text-primary)]">Default Batch Accounts</span> <span class="text-[11px] text-[var(--ynab-color-text-secondary)]">Uncheck accounts you prefer to reconcile manually (e.g. Cash)</span></div> <!></div>`);
 var root_7$5 = /* @__PURE__ */ from_html(`<span class="font-medium text-[var(--ynab-color-accent)]"> </span>`);
@@ -23866,17 +24155,8 @@ function SettingsModal($$anchor, $$props) {
 	let telemetryStatus = /* @__PURE__ */ state(null);
 	let busyAction = /* @__PURE__ */ state(null);
 	let actionNote = /* @__PURE__ */ state("");
-	let dialogRef = /* @__PURE__ */ state(null);
 	onMount(() => {
 		if (reconcileStore.accountList.length === 0) reconcileStore.requestSummary();
-		const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		tick().then(() => {
-			get(dialogRef)?.focus();
-		});
-		return () => {
-			const activeEl = document.activeElement;
-			if (previousFocus && previousFocus.isConnected && (!activeEl || activeEl === document.body || get(dialogRef)?.contains(activeEl))) previousFocus.focus();
-		};
 	});
 	async function refreshTelemetryStatus() {
 		set(telemetryStatus, await telemetryService.getStatus(), true);
@@ -23902,7 +24182,7 @@ function SettingsModal($$anchor, $$props) {
 			const events = await telemetryService.exportEvents();
 			const payload = JSON.stringify({
 				exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
-				extVersion: "1.3.0",
+				extVersion: "1.3.1",
 				count: events.length,
 				events
 			}, null, 2);
@@ -24045,12 +24325,14 @@ function SettingsModal($$anchor, $$props) {
 			var div_13 = root_3$6();
 			each(div_13, 21, () => reconcileStore.configurableAccounts, (acc) => acc.accountId, ($$anchor, acc) => {
 				const included = /* @__PURE__ */ user_derived(() => !reconcileStore.isAccountExcludedByDefault(get(acc).accountId));
+				const canPersistDefault = /* @__PURE__ */ user_derived(() => Boolean(reconcileStore.budgetId));
 				var label_7 = root_4$4();
+				let classes;
 				var span_2 = child(label_7);
 				var input_7 = child(span_2);
 				remove_input_defaults(input_7);
 				var span_3 = sibling(input_7, 2);
-				let classes;
+				let classes_1;
 				var text = child(span_3, true);
 				reset(span_3);
 				reset(span_2);
@@ -24067,8 +24349,14 @@ function SettingsModal($$anchor, $$props) {
 				});
 				reset(label_7);
 				template_effect(() => {
+					classes = set_class(label_7, 1, "flex items-center justify-between gap-2 rounded px-1.5 py-1 text-xs transition hover:bg-[var(--ynab-color-background)]", null, classes, {
+						"cursor-pointer": get(canPersistDefault),
+						"cursor-not-allowed": !get(canPersistDefault),
+						"opacity-60": !get(canPersistDefault)
+					});
 					set_checked(input_7, get(included));
-					classes = set_class(span_3, 1, "truncate font-medium", null, classes, {
+					input_7.disabled = !get(canPersistDefault);
+					classes_1 = set_class(span_3, 1, "truncate font-medium", null, classes_1, {
 						"text-[var(--ynab-color-text-primary)]": get(included),
 						"text-[var(--ynab-color-text-secondary)]": !get(included)
 					});
@@ -24166,12 +24454,16 @@ function SettingsModal($$anchor, $$props) {
 	reset(a_2);
 	reset(div_23);
 	var span_10 = sibling(div_23, 2);
-	span_10.textContent = `v1.3.0`;
+	span_10.textContent = `v1.3.1`;
 	reset(div_22);
 	next(2);
 	reset(div_21);
 	reset(div_1);
-	bind_this(div_1, ($$value) => set(dialogRef, $$value), () => get(dialogRef));
+	action(div_1, ($$node, $$action_arg) => dialogFocusTrap?.($$node, $$action_arg), () => ({
+		trapTab: true,
+		restoreFocus: true,
+		autoFocus: true
+	}));
 	reset(div);
 	template_effect(() => {
 		set_checked(input, settingsService.rtaDisplay === "both");
@@ -24303,24 +24595,10 @@ var root_13$2 = /* @__PURE__ */ from_html(`<div class="flex animate-pulse flex-c
 var root_14$2 = /* @__PURE__ */ from_html(`<div class="flex flex-col items-center justify-center py-12 text-center"><p class="text-xs font-semibold text-[var(--ynab-color-text-secondary)]">No Inflow Transactions</p></div>`);
 var root_16$3 = /* @__PURE__ */ from_html(`<tr><td class="ynab-table-col user-data account-column"> </td><td class="ynab-table-col user-data date-column"> </td><td class="ynab-table-col user-data"> </td><td class="ynab-table-col user-data"> </td><td> </td></tr>`);
 var root_15$2 = /* @__PURE__ */ from_html(`<div class="ynab-table-wrapper" style="max-height: 220px !important; overflow-y: auto !important; overscroll-behavior: contain !important;"><table class="ynab-table ynab-table-5-col"><colgroup><col style="width: 20%;"/><col style="width: 20%;"/><col style="width: 20%;"/><col style="width: 20%;"/><col style="width: 20%;"/></colgroup><thead class="ynab-table-head"><tr class="ynab-table-row"><th class="ynab-table-col user-data">Account</th><th class="ynab-table-col user-data is-sorting">Date</th><th class="ynab-table-col user-data">Payee</th><th class="ynab-table-col user-data">Memo</th><th class="ynab-table-col user-data amount-column">Amount</th></tr></thead><tbody class="ynab-table-body"></tbody></table></div>`);
-var root_5$3 = /* @__PURE__ */ from_html(`<div role="dialog" aria-label="Ready to Assign breakdown" tabindex="-1" style="display: block !important; position: absolute !important;"><div class="rta-popup-inner" style="overflow: hidden; width: 100%;"><div class="rta-popup-wrapper"><div class="rta-popup-panel" style="width: 50%; flex-shrink: 0; box-sizing: border-box;"><div class="flex w-full flex-col space-y-3.5 text-left font-sans select-none"><div class="flex items-center justify-between border-b border-[var(--ynab-border-default)] pb-2.5"><span class="font-sans text-[11px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase">RTA Breakdown & Rollover</span> <button type="button" aria-label="Close breakdown" class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]"><!></button></div> <div class="flex flex-col space-y-3 text-xs text-[var(--ynab-color-text-secondary)]"><div class="flex items-center justify-between"><span class="relative pr-4 font-medium"> <!></span> <span class="font-mono font-bold text-[var(--ynab-color-text-primary)] tabular-nums"> </span></div> <!> <div class="flex items-center justify-between"><span class="font-medium">Assigned this month</span> <span class="font-mono font-bold text-[var(--ynab-color-text-primary)] tabular-nums"> </span></div> <!> <div class="flex items-center justify-between border-t border-[var(--ynab-border-default)] pt-1"><span class="relative pr-4 font-medium">Inflow this month <!></span> <!></div> <div class="flex items-center justify-between"><span class="font-medium">Assigned in future months</span> <span class="font-mono font-bold text-[var(--ynab-color-text-primary)] tabular-nums"> </span></div></div> <!></div></div> <div class="rta-popup-panel" style="width: 50%; flex-shrink: 0; box-sizing: border-box; display: flex; flex-direction: column; height: 100%;"><div class="flex h-full w-full flex-col text-left font-sans"><div class="flex items-center justify-between pb-2"><button type="button" class="flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-[11px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase transition hover:opacity-80"><!> Back</button> <button type="button" aria-label="Close breakdown" class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]"><!></button></div> <div class="flex-1 space-y-2 pr-1 text-xs" style="overflow: visible !important; max-height: none !important;"><!></div></div></div></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
+var root_5$3 = /* @__PURE__ */ from_html(`<div role="dialog" aria-modal="false" aria-label="Ready to Assign breakdown" tabindex="-1" style="display: block !important; position: absolute !important;"><div class="rta-popup-inner" style="overflow: hidden; width: 100%;"><div class="rta-popup-wrapper"><div class="rta-popup-panel" style="width: 50%; flex-shrink: 0; box-sizing: border-box;"><div class="flex w-full flex-col space-y-3.5 text-left font-sans select-none"><div class="flex items-center justify-between border-b border-[var(--ynab-border-default)] pb-2.5"><span class="font-sans text-[11px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase">RTA Breakdown & Rollover</span> <button type="button" aria-label="Close breakdown" class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]"><!></button></div> <div class="flex flex-col space-y-3 text-xs text-[var(--ynab-color-text-secondary)]"><div class="flex items-center justify-between"><span class="relative pr-4 font-medium"> <!></span> <span class="font-mono font-bold text-[var(--ynab-color-text-primary)] tabular-nums"> </span></div> <!> <div class="flex items-center justify-between"><span class="font-medium">Assigned this month</span> <span class="font-mono font-bold text-[var(--ynab-color-text-primary)] tabular-nums"> </span></div> <!> <div class="flex items-center justify-between border-t border-[var(--ynab-border-default)] pt-1"><span class="relative pr-4 font-medium">Inflow this month <!></span> <!></div> <div class="flex items-center justify-between"><span class="font-medium">Assigned in future months</span> <span class="font-mono font-bold text-[var(--ynab-color-text-primary)] tabular-nums"> </span></div></div> <!></div></div> <div class="rta-popup-panel" style="width: 50%; flex-shrink: 0; box-sizing: border-box; display: flex; flex-direction: column; height: 100%;"><div class="flex h-full w-full flex-col text-left font-sans"><div class="flex items-center justify-between pb-2"><button type="button" class="flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-[11px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase transition hover:opacity-80"><!> Back</button> <button type="button" aria-label="Close breakdown" class="cursor-pointer rounded-lg border border-[var(--ynab-border-default)] p-1 text-[var(--ynab-color-text-secondary)] transition hover:bg-[var(--ynab-color-surface)] hover:text-[var(--ynab-color-text-primary)]"><!></button></div> <div class="flex-1 space-y-2 pr-1 text-xs" style="overflow: visible !important; max-height: none !important;"><!></div></div></div></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
 var root$6 = /* @__PURE__ */ from_html(`<div class="relative flex w-full flex-col items-center px-2" data-rta-container=""><div class="budget-header-item budget-header-totals relative w-full"><div class="flex w-full items-stretch gap-1.5"><!> <!></div> <!></div></div>`);
 function ReadyToAssignBanner($$anchor, $$props) {
 	push($$props, true);
-	let dialogRef = /* @__PURE__ */ state(null);
-	user_effect(() => {
-		if (!$$props.isOpen) return;
-		const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		let cancelled = false;
-		tick().then(() => {
-			if (!cancelled) get(dialogRef)?.focus();
-		});
-		return () => {
-			cancelled = true;
-			const activeEl = document.activeElement;
-			if (previousFocus && previousFocus.isConnected && (!activeEl || activeEl === document.body || get(dialogRef)?.contains(activeEl))) previousFocus.focus();
-		};
-	});
 	var div = root$6();
 	var div_1 = child(div);
 	var div_2 = child(div_1);
@@ -24627,7 +24905,11 @@ function ReadyToAssignBanner($$anchor, $$props) {
 		reset(div_10);
 		next(2);
 		reset(div_9);
-		bind_this(div_9, ($$value) => set(dialogRef, $$value), () => get(dialogRef));
+		action(div_9, ($$node, $$action_arg) => dialogFocusTrap?.($$node, $$action_arg), () => ({
+			trapTab: false,
+			restoreFocus: true,
+			autoFocus: true
+		}));
 		template_effect(($0, $1, $2) => {
 			set_attribute(div_9, "id", `rta-popup-${$$props.mDate ?? ""}`);
 			set_class(div_9, 1, `ynab-multimonth-note-popover absolute ${$$props.showTransactions ? "showing-transactions" : ""}`);
@@ -27686,9 +27968,9 @@ var root_4 = /* @__PURE__ */ from_html(`<div class="ap-ext-update-banner flex it
 var root_5 = /* @__PURE__ */ from_html(`<col/> <col/> <col/> <col/>`, 1);
 var root_6 = /* @__PURE__ */ from_html(`<button type="button" aria-label="Clear search" class="absolute top-2.5 right-2 text-[var(--ynab-color-text-secondary)] hover:text-[var(--ynab-color-text-primary)]"><!></button>`);
 var root_8 = /* @__PURE__ */ from_html(`<span class="py-0.2 rounded border border-[color-mix(in_srgb,var(--ynab-color-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--ynab-color-accent)_18%,transparent)] px-1.5 text-[9px] font-extrabold tracking-wider text-[var(--ynab-color-accent)] uppercase shadow-sm">Current</span>`);
-var root_10 = /* @__PURE__ */ from_html(`<div class="modal ynab-assign-modal centered-popover absolute top-full z-30 mt-3.5 w-80 text-left font-sans select-none" role="dialog" aria-modal="true" style="display: block !important; position: absolute !important;"><div class="budget-breakdown-assign-money"><div class="modal-content"><div class="budget-breakdown-assign-money-controls"><button type="button" class="active"><svg class="ynab-new-icon" width="16" height="16"><use href="#icon_sprite_lightning"></use></svg> Auto</button> <button type="button">Cancel</button></div> <div class="inspector-quick-budget"><div class="option-groups"><div><button class="budget-inspector-button js-focus-on-start underfunded" type="button"><div>Underfunded</div> <div><strong class="user-data"><span> </span></strong></div></button></div> <div><button class="budget-inspector-button assigned-last month" type="button"><div>Assigned Last Month</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button spent-last month" type="button"><div>Spent Last Month</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button average-assigned" title="Feeling average? Fund all of your categories with your historical average assigned." type="button"><div>Average Assigned</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button average-spent" title="Assign your historical average spent. Though you're above average in my book." type="button"><div>Average Spent</div> <div><strong class="user-data"><span> </span></strong></div></button></div> <div><button class="budget-inspector-button set-available amount to zero" type="button"><div>Reset Available Amounts</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button reset-assigned amount" title="Reset all assigned amounts for this month, in case you want a do-over." type="button"><div>Reset Assigned Amounts</div> <div><strong class="user-data"><span> </span></strong></div></button></div></div></div></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none" style="left: 50%; transform: translateX(-50%); bottom: 100%; height: 0.9375rem; width: 1.875rem;"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
+var root_10 = /* @__PURE__ */ from_html(`<div class="modal ynab-assign-modal centered-popover absolute top-full z-30 mt-3.5 w-80 text-left font-sans select-none" role="dialog" aria-modal="false" tabindex="-1" style="display: block !important; position: absolute !important;"><div class="budget-breakdown-assign-money"><div class="modal-content"><div class="budget-breakdown-assign-money-controls"><button type="button" class="active"><svg class="ynab-new-icon" width="16" height="16"><use href="#icon_sprite_lightning"></use></svg> Auto</button> <button type="button">Cancel</button></div> <div class="inspector-quick-budget"><div class="option-groups"><div><button class="budget-inspector-button js-focus-on-start underfunded" type="button"><div>Underfunded</div> <div><strong class="user-data"><span> </span></strong></div></button></div> <div><button class="budget-inspector-button assigned-last month" type="button"><div>Assigned Last Month</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button spent-last month" type="button"><div>Spent Last Month</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button average-assigned" title="Feeling average? Fund all of your categories with your historical average assigned." type="button"><div>Average Assigned</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button average-spent" title="Assign your historical average spent. Though you're above average in my book." type="button"><div>Average Spent</div> <div><strong class="user-data"><span> </span></strong></div></button></div> <div><button class="budget-inspector-button set-available amount to zero" type="button"><div>Reset Available Amounts</div> <div><strong class="user-data"><span> </span></strong></div></button> <button class="budget-inspector-button reset-assigned amount" title="Reset all assigned amounts for this month, in case you want a do-over." type="button"><div>Reset Assigned Amounts</div> <div><strong class="user-data"><span> </span></strong></div></button></div></div></div></div></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none" style="left: 50%; transform: translateX(-50%); bottom: 100%; height: 0.9375rem; width: 1.875rem;"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
 var root_11 = /* @__PURE__ */ from_html(`<span class="note-indicator-dot"></span>`);
-var root_12 = /* @__PURE__ */ from_html(`<div class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none" role="dialog" aria-modal="true" style="display: block !important; position: absolute !important;"><div class="modal-content"><textarea class="ember-text-area ember-view user-data h-24 w-full resize-none rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] p-2.5 text-xs text-[var(--ynab-color-text-primary)] transition-colors focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[var(--ynab-color-accent)] focus-visible:outline-none" placeholder="Enter a note..."></textarea></div> <div class="modal-actions flex justify-end"><button class="ynab-button primary rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-xs font-semibold text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] transition-opacity hover:opacity-90" type="button">OK</button></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
+var root_12 = /* @__PURE__ */ from_html(`<div class="ynab-multimonth-note-popover absolute top-full z-30 mt-3.5 flex w-72 flex-col space-y-3.5 rounded-2xl border border-[var(--ynab-border-default)] bg-ynab-bg-popover/95 p-4 text-left font-sans shadow-2xl backdrop-blur-xl select-none" role="dialog" aria-modal="false" tabindex="-1" style="display: block !important; position: absolute !important;"><div class="modal-content"><textarea class="ember-text-area ember-view user-data h-24 w-full resize-none rounded-lg border border-[var(--ynab-border-default)] bg-[var(--ynab-color-background)] p-2.5 text-xs text-[var(--ynab-color-text-primary)] transition-colors focus:border-[var(--ynab-color-accent)] focus:ring-1 focus:ring-[var(--ynab-color-accent)] focus-visible:outline-none" placeholder="Enter a note..."></textarea></div> <div class="modal-actions flex justify-end"><button class="ynab-button primary rounded-lg bg-[var(--ynab-color-accent)] px-4 py-1.5 text-xs font-semibold text-[var(--buttonPrimaryLabel,var(--ynab-color-surface))] transition-opacity hover:opacity-90" type="button">OK</button></div> <svg class="modal-arrow" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M 0 100 L 50 0 L 100 100 L 0 100 Z"></path></svg></div>`);
 var root_9 = /* @__PURE__ */ from_html(`<!> <div class="month-header-icon-row"><div class="header-icon-wrapper"><button title="Auto-Assign" type="button"><!></button> <!></div> <div class="header-icon-wrapper"><button type="button"><!></button> <!> <!></div></div>`, 1);
 var root_7 = /* @__PURE__ */ from_html(`<th><div class="flex flex-col items-center space-y-2 py-0.5"><div class="flex items-center justify-center space-x-1.5"><span> </span> <!></div> <!></div></th>`);
 var root_14 = /* @__PURE__ */ from_html(`<div class="mt-1.5 w-full pr-2 text-right"><span class="currency text-sm font-bold text-[color:var(--labelHeading)] tabular-nums select-all"> </span></div>`);
@@ -30421,10 +30703,8 @@ function _page($$anchor, $$props) {
 			underfunded = groupTotals.underfunded;
 			reduce_overfunding = groupTotals.reduce_overfunding;
 			if (isGroupBudgeted(get(selectedGroupId), month)) {
-				const rtaVal = roundToCent(breakdown?.total ?? 0);
-				const rolloverVal = roundToCent(breakdown?.rolloverRta ?? 0);
-				rta_remaining = rtaVal >= 0 ? rtaVal : roundToCent(Math.max(0, roundToCent(groupTotals.currentlyAssigned + rtaVal)) - groupTotals.currentlyAssigned);
-				rollover_rta_remaining = rolloverVal >= 0 ? rolloverVal : roundToCent(Math.max(0, roundToCent(groupTotals.currentlyAssigned + rolloverVal)) - groupTotals.currentlyAssigned);
+				rta_remaining = computeGroupBudgetedRemainingRta(groupTotals.currentlyAssigned, breakdown?.total ?? 0).delta;
+				rollover_rta_remaining = computeGroupBudgetedRemainingRta(groupTotals.currentlyAssigned, breakdown?.rolloverRta ?? 0).delta;
 			}
 		}
 		return {
@@ -30629,12 +30909,11 @@ function _page($$anchor, $$props) {
 				const rtaAmount = roundToCent(option === "rta_remaining" ? breakdown?.total ?? 0 : breakdown?.rolloverRta ?? 0);
 				if (Math.abs(rtaAmount) < .005) return;
 				if (isGroupBudgeted(groupId, monthStr)) {
-					const currentlyAssigned = roundToCent(groupCats.reduce((sum, cat) => {
+					const { newTotalBudget, delta } = computeGroupBudgetedRemainingRta(roundToCent(groupCats.reduce((sum, cat) => {
 						const b = get(budgetLookupMap).get(`${cat.category_id}_${monthStr}`);
 						return sum + (b ? b.budgeted : 0);
-					}, 0));
-					const newTotalBudget = Math.max(0, roundToCent(currentlyAssigned + rtaAmount));
-					if (Math.abs(newTotalBudget - currentlyAssigned) < .005) return;
+					}, 0)), rtaAmount);
+					if (Math.abs(delta) < .005) return;
 					await applyGroupBudgetAndDistribute(groupId, monthStr, newTotalBudget, get(groups).find((g) => g.group_id === groupId)?.name || "Group");
 					return;
 				}
@@ -31186,6 +31465,11 @@ function _page($$anchor, $$props) {
 				reset(div_15);
 				next(2);
 				reset(div_14);
+				action(div_14, ($$node, $$action_arg) => dialogFocusTrap?.($$node, $$action_arg), () => ({
+					trapTab: false,
+					restoreFocus: true,
+					autoFocus: true
+				}));
 				template_effect(($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) => {
 					set_attribute(div_14, "id", `assign-modal-${mDate ?? ""}`);
 					set_attribute(div_14, "aria-label", `Auto-Assign for ${$0 ?? ""}`);
@@ -31273,6 +31557,11 @@ function _page($$anchor, $$props) {
 				reset(div_33);
 				next(2);
 				reset(div_31);
+				action(div_31, ($$node, $$action_arg) => dialogFocusTrap?.($$node, $$action_arg), () => ({
+					trapTab: false,
+					restoreFocus: true,
+					autoFocus: true
+				}));
 				template_effect(($0) => {
 					set_attribute(div_31, "id", `month-note-popup-${mDate ?? ""}`);
 					set_attribute(div_31, "aria-label", `Month note for ${$0 ?? ""}`);
@@ -33250,8 +33539,15 @@ function syncEditAccountModal() {
 	section.appendChild(label);
 	actionsEl.parentElement.insertBefore(section, actionsEl);
 	log$1.debug("edit_account_modal.injected", { accountId });
+	let lastPersistedExcluded = null;
+	let lastPersistedAt = 0;
 	const persistChoice = () => {
-		reconcileStore.setAccountExcludedByDefault(accountId, !checkbox.checked);
+		const excluded = !checkbox.checked;
+		const now = Date.now();
+		if (lastPersistedExcluded === excluded && now - lastPersistedAt < 250) return;
+		lastPersistedExcluded = excluded;
+		lastPersistedAt = now;
+		reconcileStore.setAccountExcludedByDefault(accountId, excluded);
 	};
 	const onSaveClick = () => {
 		if (saveBtn.disabled || saveBtn.getAttribute("aria-disabled") === "true") return;
@@ -33392,7 +33688,9 @@ function attachDomObservers() {
 	}
 	if (!modalObserver && document.body) {
 		modalObserver = new MutationObserver((mutations) => {
+			const apContainer = document.getElementById("ynab-advanced-plan-container");
 			for (const mutation of mutations) {
+				if (apContainer && apContainer.contains(mutation.target)) continue;
 				if (isExtensionManagedReconcileNode(mutation.target)) continue;
 				if (mutation.type === "attributes") {
 					if (mutation.target instanceof Element && mutation.target.matches(MODAL_CANDIDATE_SELECTOR)) {
@@ -33402,7 +33700,7 @@ function attachDomObservers() {
 					continue;
 				}
 				if (mutation.type === "childList") {
-					if ([...Array.from(mutation.addedNodes), ...Array.from(mutation.removedNodes)].some((n) => !isExtensionManagedReconcileNode(n) && nodeInvolvesModalOverlay(n))) {
+					if ([...Array.from(mutation.addedNodes), ...Array.from(mutation.removedNodes)].some((n) => (!apContainer || !apContainer.contains(n)) && !isExtensionManagedReconcileNode(n) && nodeInvolvesModalOverlay(n))) {
 						scheduleDomSync();
 						return;
 					}
@@ -33477,6 +33775,8 @@ var startedWithExtensionRuntime = typeof chrome !== "undefined" && Boolean(chrom
 var notifiedContextInvalidated = false;
 var navPollInterval = null;
 var navListenersAttached = false;
+var stopReconcileDomSync = null;
+var bootObserver = null;
 var handleVisibilityChange = () => {
 	if (!document.hidden) invoke();
 };
@@ -33495,6 +33795,16 @@ function cleanupExtensionLifecycle() {
 		bridgeListenerAttached = false;
 		window.removeEventListener("message", handleBridgeWindowMessage);
 	}
+	if (bootObserver) {
+		bootObserver.disconnect();
+		bootObserver = null;
+	}
+	if (stopReconcileDomSync) {
+		stopReconcileDomSync();
+		stopReconcileDomSync = null;
+	}
+	reconcileStore.destroy();
+	telemetryService.destroy();
 }
 function checkExtensionContextInvalidated() {
 	const hasRuntime = typeof chrome !== "undefined" && Boolean(chrome.runtime?.id);
@@ -33616,7 +33926,7 @@ function injectContentContainer() {
 		reconcileStore.initialize({ onDeactivateAdvancedPlan: () => {
 			if (document.getElementById(NAV_ID)?.classList.contains("active")) deactivateMultiMonth(false, false);
 		} });
-		startReconcileDomSync();
+		if (!stopReconcileDomSync) stopReconcileDomSync = startReconcileDomSync();
 	}
 }
 var boundDeactivationElements = /* @__PURE__ */ new WeakSet();
@@ -33929,12 +34239,19 @@ function attachBridgeListeners() {
 function runInit() {
 	telemetryService.installExtensionErrorListeners();
 	attachBridgeListeners();
-	if (!initExtension()) new MutationObserver((_mutations, obs) => {
-		if (initExtension()) obs.disconnect();
-	}).observe(document.documentElement, {
-		childList: true,
-		subtree: true
-	});
+	if (!initExtension()) {
+		bootObserver?.disconnect();
+		bootObserver = new MutationObserver((_mutations, obs) => {
+			if (initExtension()) {
+				obs.disconnect();
+				if (bootObserver === obs) bootObserver = null;
+			}
+		});
+		bootObserver.observe(document.documentElement, {
+			childList: true,
+			subtree: true
+		});
+	}
 }
 var ALLOWED_BRIDGE_MESSAGE_TYPES = new Set([
 	"PAGE_SCRIPT_READY",

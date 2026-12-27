@@ -6,6 +6,19 @@ The format follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html), k
 
 ---
 
+## [1.3.1] - 2026-12-26
+
+### Fixed
+- **SOC Live-Entity Scraping & Dexie Pre-Read Performance**: Filtered live Ember `collectionByEntityId` records via `shouldIncludeSocItem` (with YNAB `DateWithoutTime` normalization) before calling `.toServerObject()`, computed live-aware transaction/subtransaction counts, enabled async yielded transaction scraping above 1,500 records (including watermarked budgets and `fetch_budget_soc_ready`), and replaced wide `[minDate..maxDate]` Dexie range scans on transaction chunks with batched primary-key `bulkGet` lookups (`page_script.ts`, `emberSync.svelte.ts`).
+- **IndexedDB Cold-Boot Contention & Backfill Chunk Coalescing**: Deferred cold-boot `refreshAllFromDB()` while on native YNAB views until companion view activation (`bridgeBus` `ACTIVATED`), split first-paint budget grid reads from deferred 24-month transaction/subtransaction hydration, maintained incremental active-window transaction caches (`_activeWindowTxsById` / `_activeWindowSubtxsById`), coalesced intermediate `isBackfillChunk` notifications into a single final refresh, and enabled delta patching for small (`<= 50` row) `soc_reconcile` and `undo` writes (`budgetRepository.svelte.ts`, `emberSync.svelte.ts`).
+- **Fresh Start Watermark Isolation, Auth Headers & Bridge Payload Validation**: Cleared sibling `BackfillWatermark` and knowledge keys from `chrome.storage.local` (not just `localStorage`), awaited sibling eviction across all non-delta ingests including `bootstrap` with `scheduled_transactions`/`scheduled_subtransactions` cleanup, unified `hasValidAuthHeaders()` in `handleFetchBudget`, normalized `URL` instances in `XMLHttpRequest.prototype.open`, and added strict runtime type/length validation on `APPLY_NATIVE_BATCH_WRITE_ERROR` and string mutator payloads (`emberSync.svelte.ts`, `page_script.ts`).
+- **Group Remaining RTA Auto-Assign Math**: Added `computeGroupBudgetedRemainingRta` so group-budgeted categories with `currentlyAssigned <= 0` and negative RTA return `$0` instead of adding money and worsening negative RTA (`targetAndAutoAssignEngine.ts`, `+page.svelte`).
+- **Lifecycle Teardown, Modal Observer Scoping & Edit Account Double-Persist**: Wired `stopReconcileDomSync`, `reconcileStore.destroy`, `telemetryService.destroy`, and boot `MutationObserver` cleanup into `cleanupExtensionLifecycle()`, short-circuited `modalObserver` on mutations inside `#ynab-advanced-plan-container`, deduplicated Edit Account `chrome.storage.sync` persistence, and disabled default-account checkboxes when `budgetId` is empty (`content.ts`, `telemetry.ts`, `reconcileDom.svelte.ts`, `reconcileStore.svelte.ts`, `SettingsModal.svelte`).
+- **Accessibility, Portaled HUD Tokens & Shadow Token Parity**: Applied `use:dialogFocusTrap` to `SettingsModal`, `ActivityModal`, `ReadyToAssignBanner`, and the Auto-Assign / Month Note popovers, mirrored `--ynab-color-*` tokens onto `[data-ap-reconcile-hud="true"]` with native background fallback, scoped `role="status" aria-live="polite"` to the non-interactive HUD status text inside `role="region"`, and migrated remaining hardcoded `rgba(...)` shadow rules in `layout.css` to `--ynab-shadow-color` / `color-mix` (`SettingsModal.svelte`, `ActivityModal.svelte`, `ReadyToAssignBanner.svelte`, `ReconcileOverlayHost.svelte`, `+page.svelte`, `layout.css`).
+- **Weekly Telemetry Report Delta Filter**: Fixed `scripts/weekly-telemetry-report.mjs` to filter `bridge.xhr_catalog_ms` percentiles using `spec.deltaOnly` instead of dead `spec.filter`.
+
+---
+
 ## [1.3.0] - 2026-12-22
 
 ### Added
