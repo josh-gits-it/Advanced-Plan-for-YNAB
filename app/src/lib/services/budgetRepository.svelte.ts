@@ -17,6 +17,7 @@ import {
 	isGhostSyntheticBudgetRow
 } from '../utils/budgetHorizon';
 import { emberSync } from './emberSync.svelte';
+import { subscribeBridgeMessage } from './bridgeBus';
 import { createLogger } from './logger';
 import { settingsService } from './settingsService.svelte';
 import { roundToCent } from './targetAndAutoAssignEngine';
@@ -352,6 +353,14 @@ export interface DbMutationDelta {
 	}>;
 }
 
+export interface DbMutationTxPatch {
+	budgetId: string;
+	txsPut: Transaction[];
+	txsDeletedIds: string[];
+	subTxsPut: Subtransaction[];
+	subTxsDeletedIds: string[];
+}
+
 function applyBudgetDeltaToCollections(
 	budgetsMap: Map<string, MonthlyBudget>,
 	budgetsList: MonthlyBudget[],
@@ -685,6 +694,64 @@ class BudgetRepository {
 	private _historicalBudgetsCache: MonthlyBudget[] = [];
 	private _historicalBudgetedTotals: Record<string, number> = {};
 	private _historicalOverspendingTotals: Record<string, number> = {};
+	private _companionActivated = false;
+	private _deferredWhileInactive = false;
+	private _deferredTxHydrationTimer: ReturnType<typeof setTimeout> | null = null;
+	private _activeWindowTxsById = new Map<string, Transaction>();
+	private _activeWindowSubtxsById = new Map<string, Subtransaction>();
+	private _txCacheBudgetId: string | null = null;
+	private _txCacheCutoff: string | null = null;
+	private _txCachePatchedPendingRefresh = false;
+
+	public isCompanionViewActive(): boolean {
+		if (!this.isEmberSyncMode) return true;
+		if (typeof document !== 'undefined') {
+			const container = document.getElementById('ynab-advanced-plan-container');
+			if (container) {
+				return container.style.visibility === 'visible';
+			}
+		}
+		if (this._companionActivated) return true;
+		if (typeof window !== 'undefined' && window.location?.hash?.includes('advanced')) {
+			return true;
+		}
+		return false;
+	}
+
+	private applyTxPatchToMemoryCache(patch: DbMutationTxPatch): boolean {
+		if (
+			!patch ||
+			!patch.budgetId ||
+			this._txCacheBudgetId !== patch.budgetId ||
+			!this._txCacheCutoff
+		) {
+			return false;
+		}
+		const cutoff = this._txCacheCutoff;
+		for (const id of patch.txsDeletedIds) {
+			this._activeWindowTxsById.delete(id);
+		}
+		for (const tx of patch.txsPut) {
+			if (!tx?.id) continue;
+			if (tx.deleted || (tx.date && tx.date < cutoff)) {
+				this._activeWindowTxsById.delete(tx.id);
+			} else {
+				this._activeWindowTxsById.set(tx.id, tx);
+			}
+		}
+		for (const subId of patch.subTxsDeletedIds) {
+			this._activeWindowSubtxsById.delete(subId);
+		}
+		for (const st of patch.subTxsPut) {
+			if (!st?.id) continue;
+			if (st.deleted) {
+				this._activeWindowSubtxsById.delete(st.id);
+			} else {
+				this._activeWindowSubtxsById.set(st.id, st);
+			}
+		}
+		return true;
+	}
 
 	private refreshBudgetsByKeyView() {
 		this._monthlyBudgetsByKeyView = new ReadonlyMapView(this._budgetsByKey);
@@ -730,6 +797,10 @@ class BudgetRepository {
 			clearTimeout(this._hydrationTimer);
 			this._hydrationTimer = null;
 		}
+		if (this._deferredTxHydrationTimer) {
+			clearTimeout(this._deferredTxHydrationTimer);
+			this._deferredTxHydrationTimer = null;
+		}
 		this._isHydratingHistory = false;
 		this._hasHydratedHistoryForBudget = null;
 		this._loadedHistoricalMonths.clear();
@@ -738,6 +809,11 @@ class BudgetRepository {
 		this._historicalBudgetsCache = [];
 		this._historicalBudgetedTotals = {};
 		this._historicalOverspendingTotals = {};
+		this._activeWindowTxsById.clear();
+		this._activeWindowSubtxsById.clear();
+		this._txCacheBudgetId = null;
+		this._txCacheCutoff = null;
+		this._txCachePatchedPendingRefresh = false;
 		this._budgetIdxByKey.clear();
 		this._budgetsByKey.clear();
 		this.refreshBudgetsByKeyView();
@@ -773,10 +849,37 @@ class BudgetRepository {
 				scopes?: DbMutationScopes;
 				immediate?: boolean;
 				delta?: DbMutationDelta;
+				txPatch?: DbMutationTxPatch;
 			}>
 		).detail;
-		if (detail?.delta && this.applyCommittedDelta(detail.delta)) {
+		if (!this.isCompanionViewActive()) {
+			this._txCachePatchedPendingRefresh = false;
+			if (detail?.scopes) {
+				this.mergeRefreshScopes(detail.scopes);
+			} else {
+				this._pendingRefreshScopes.full = true;
+			}
+			this._deferredWhileInactive = true;
 			return;
+		}
+		if (detail?.delta && this.applyCommittedDelta(detail.delta)) {
+			if (detail.txPatch) {
+				this.applyTxPatchToMemoryCache(detail.txPatch);
+			}
+			return;
+		}
+		const hadPendingUnpatchedTxScope = Boolean(
+			this._pendingRefreshScopes.full ||
+			(this._pendingRefreshScopes.transactions && !this._txCachePatchedPendingRefresh)
+		);
+		if (detail?.txPatch && !hadPendingUnpatchedTxScope && !detail?.scopes?.full) {
+			if (this.applyTxPatchToMemoryCache(detail.txPatch)) {
+				this._txCachePatchedPendingRefresh = true;
+			} else {
+				this._txCachePatchedPendingRefresh = false;
+			}
+		} else if (!detail?.scopes || detail.scopes.full || detail.scopes.transactions) {
+			this._txCachePatchedPendingRefresh = false;
 		}
 		if (detail?.scopes) {
 			this.mergeRefreshScopes(detail.scopes);
@@ -792,7 +895,15 @@ class BudgetRepository {
 			if (import.meta.env.DEV) {
 				(window as unknown as { db?: typeof db }).db = db;
 			}
-			this.initialize();
+			subscribeBridgeMessage((detail) => {
+				if (detail?.type === 'ACTIVATED') {
+					this._companionActivated = true;
+					if (this._loading || this._deferredWhileInactive) {
+						void this.activateCompanionHydration();
+					}
+				}
+			});
+			void this.initialize();
 
 			// Listen for explicit DB mutation events from emberSync.
 			// Try zero-IDB incremental patching first for clean small deltas before falling back to refreshAllFromDB.
@@ -824,6 +935,14 @@ class BudgetRepository {
 			!this._loadedBudgetId ||
 			delta.budgetId !== this._loadedBudgetId ||
 			!this._loadedActiveCutoff
+		) {
+			return false;
+		}
+		if (
+			this._deferredTxHydrationTimer !== null &&
+			((delta.txsPut?.length ?? 0) > 0 ||
+				(delta.txsDeleted?.length ?? 0) > 0 ||
+				(delta.subTxsPut?.length ?? 0) > 0)
 		) {
 			return false;
 		}
@@ -1104,6 +1223,32 @@ class BudgetRepository {
 			for (const k of addedActivityKeys) nextSet.add(k);
 			this._activityHasTransactions = nextSet;
 		}
+		if (this._txCacheBudgetId === delta.budgetId && this._txCacheCutoff) {
+			for (const dt of txsDeleted) {
+				this._activeWindowTxsById.delete(dt.id);
+			}
+			for (const t of txsPut) {
+				if (t.deleted || (t.date && t.date < this._txCacheCutoff)) {
+					this._activeWindowTxsById.delete(t.id);
+				} else {
+					this._activeWindowTxsById.set(t.id, t);
+				}
+			}
+			for (const st of subTxsPut) {
+				if (st.deleted) {
+					this._activeWindowSubtxsById.delete(st.id);
+				} else {
+					const prevSub = this._activeWindowSubtxsById.get(st.id);
+					if (prevSub) {
+						this._activeWindowSubtxsById.set(st.id, {
+							...prevSub,
+							category_id: st.category_id ?? '',
+							deleted: Boolean(st.deleted)
+						});
+					}
+				}
+			}
+		}
 
 		log.metric('perf.delta_patch_ms', performance.now() - patchStart, {
 			budgetsPut: delta.budgetsPut.length,
@@ -1123,11 +1268,47 @@ class BudgetRepository {
 		}, delayMs);
 	}
 
+	public async activateCompanionHydration() {
+		this._deferredWhileInactive = false;
+		if (this._loading || !this._loadedBudgetId) {
+			this._pendingRefreshScopes = {};
+			await this.refreshAllFromDB(
+				{ categories: true, groups: true, budgets: true, metadata: true },
+				{ deferSecondaryScopes: true }
+			);
+			if (this._loading || !this._loadedBudgetId) {
+				this._pendingRefreshScopes = { full: true };
+				return;
+			}
+			if (this._deferredTxHydrationTimer) {
+				clearTimeout(this._deferredTxHydrationTimer);
+			}
+			this._deferredTxHydrationTimer = setTimeout(() => {
+				this._deferredTxHydrationTimer = null;
+				if (this.isCompanionViewActive()) {
+					void this.refreshAllFromDB({ transactions: true, scheduled: true });
+				} else {
+					this.mergeRefreshScopes({ transactions: true, scheduled: true });
+					this._deferredWhileInactive = true;
+				}
+			}, 0);
+			return;
+		}
+		await this.refreshAllFromDB(this._pendingRefreshScopes);
+	}
+
 	private async initialize() {
+		// Yield a microtask so ExtensionApp.svelte's setEmberSyncMode(true) and container setup settle first.
+		await Promise.resolve();
 		if (emberSync.initPromise) {
 			await emberSync.initPromise;
 		}
-		this.refreshAllFromDB();
+		if (!this.isCompanionViewActive()) {
+			this._deferredWhileInactive = true;
+			log.debug('repository.init_deferred_until_activated');
+			return;
+		}
+		await this.activateCompanionHydration();
 	}
 
 	/**
@@ -1135,7 +1316,10 @@ class BudgetRepository {
 	 * Called when we receive a 'ynab-db-mutated' event, when a setting like projection horizon changes,
 	 * or directly after ingestCatalogData commits its Dexie transaction.
 	 */
-	async refreshAllFromDB(scopes?: DbMutationScopes) {
+	async refreshAllFromDB(scopes?: DbMutationScopes, options?: { deferSecondaryScopes?: boolean }) {
+		if (scopes !== this._pendingRefreshScopes) {
+			this._txCachePatchedPendingRefresh = false;
+		}
 		if (scopes) {
 			if (scopes !== this._pendingRefreshScopes) {
 				this.mergeRefreshScopes(scopes);
@@ -1154,6 +1338,9 @@ class BudgetRepository {
 		this._isRefreshing = true;
 		const refreshStart = performance.now();
 		const isInitialLoad = this._loading;
+		const deferSecondaryScopes = Boolean(options?.deferSecondaryScopes);
+		const hadPatchedTxCache = this._txCachePatchedPendingRefresh;
+		this._txCachePatchedPendingRefresh = false;
 		const activeScopes = this._pendingRefreshScopes;
 		this._pendingRefreshScopes = {};
 		try {
@@ -1179,25 +1366,42 @@ class BudgetRepository {
 				activeScopes.scheduled
 			);
 			const isFullRefresh =
-				!hasExplicitScope ||
-				Boolean(activeScopes.full) ||
-				isInitialLoad ||
-				this._loadedBudgetId !== activeBudgetId ||
-				this._loadedActiveCutoff !== activeCutoff;
+				!deferSecondaryScopes &&
+				(!hasExplicitScope ||
+					Boolean(activeScopes.full) ||
+					isInitialLoad ||
+					this._loadedBudgetId !== activeBudgetId ||
+					this._loadedActiveCutoff !== activeCutoff);
 			const needCats = isFullRefresh || Boolean(activeScopes.categories);
 			const needGroups = isFullRefresh || Boolean(activeScopes.groups);
 			const needBudgets = isFullRefresh || Boolean(activeScopes.budgets);
 			const needMetadata = isFullRefresh || Boolean(activeScopes.metadata);
-			const needTxRefresh = isFullRefresh || Boolean(activeScopes.transactions);
-			const needSchedRefresh = isFullRefresh || Boolean(activeScopes.scheduled);
+			const needTxRefresh =
+				!deferSecondaryScopes && (isFullRefresh || Boolean(activeScopes.transactions));
+			const needSchedRefresh =
+				!deferSecondaryScopes && (isFullRefresh || Boolean(activeScopes.scheduled));
+			const usePatchedMemoryTxCache =
+				needTxRefresh &&
+				!isFullRefresh &&
+				hadPatchedTxCache &&
+				this._txCacheBudgetId === activeBudgetId &&
+				this._txCacheCutoff === activeCutoff;
 
 			if (this._loadedBudgetId !== activeBudgetId) {
 				this._historicalBudgetsCache = [];
 				this._historicalBudgetedTotals = {};
 				this._historicalOverspendingTotals = {};
+				if (this._txCacheBudgetId !== activeBudgetId) {
+					this._activeWindowTxsById.clear();
+					this._activeWindowSubtxsById.clear();
+					this._txCacheBudgetId = null;
+					this._txCacheCutoff = null;
+				}
 			}
 
-			// Batch all required reads into one 'r' transaction scoped strictly to activeBudgetId.
+			// Batch budget-grid reads into one lightweight 'r' transaction scoped strictly to activeBudgetId,
+			// decoupling 24m transactions/subtransactions into a separate 'r' transaction (or skipping IDB
+			// completely when _activeWindowTxsById was incrementally patched in memory).
 			const idbStart = performance.now();
 			let txLockWaitMs = 0;
 			let idbReadMs = 0;
@@ -1209,8 +1413,6 @@ class BudgetRepository {
 				| typeof db.sync_queue
 				| typeof db.scheduled_transactions
 				| typeof db.scheduled_subtransactions
-				| typeof db.transactions
-				| typeof db.subtransactions
 			> = [db.sync_queue];
 			if (needCats) readTables.push(db.categories);
 			if (needGroups) readTables.push(db.category_groups);
@@ -1219,151 +1421,172 @@ class BudgetRepository {
 			if (needSchedRefresh) {
 				readTables.push(db.scheduled_transactions, db.scheduled_subtransactions);
 			}
-			if (needTxRefresh) {
-				readTables.push(db.transactions, db.subtransactions);
-			}
 
 			const candidateParentIdSet = new Set<string>();
-			const [
-				rawCats,
-				rawGroups,
-				rawBudgets,
-				rawMetadata,
-				allQueueRows,
-				schedTxs,
-				schedSubtxs,
-				activeWindowTxs,
-				scopedSubtxs
-			] = await db.transaction('r', readTables, async () => {
-				const txStart = performance.now();
-				txLockWaitMs = Math.max(0, txStart - idbStart);
+			const collectSplitCandidateParentIds = (
+				txRows: Iterable<Transaction>,
+				catRows: readonly Category[]
+			) => {
+				const splitSubcatId =
+					typeof emberSync.getSplitCategoryId === 'function'
+						? emberSync.getSplitCategoryId(activeBudgetId)
+						: null;
+				const knownCatIds =
+					splitSubcatId === null && catRows.length > 0
+						? new Set(catRows.map((c) => c.category_id))
+						: null;
+				const immediateIncomeId =
+					splitSubcatId === null && typeof localStorage !== 'undefined'
+						? localStorage.getItem(`ynab_immediate_income_category_id_${activeBudgetId}`) ||
+							localStorage.getItem('ynab_immediate_income_category_id')
+						: null;
+				const deferredIncomeId =
+					splitSubcatId === null && typeof localStorage !== 'undefined'
+						? localStorage.getItem(`ynab_deferred_income_category_id_${activeBudgetId}`) ||
+							localStorage.getItem('ynab_deferred_income_category_id')
+						: null;
 
-				const [
-					rCats,
-					rGroups,
-					rBudgets,
-					rMetadata,
-					rQueueRows,
-					rSchedTxs,
-					rSchedSubtxs,
-					rActiveWindowTxs
-				] = await Promise.all([
-					needCats
-						? db.categories.where('budget_id').equals(activeBudgetId).toArray()
-						: Promise.resolve(this._categories),
-					needGroups
-						? db.category_groups.where('budget_id').equals(activeBudgetId).toArray()
-						: Promise.resolve(this._groups),
-					needBudgets
-						? db.monthly_budgets
-								.where('[budget_id+month]')
-								.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
-								.toArray()
-						: Promise.resolve(
-								this._monthlyBudgets.filter(
-									(b) =>
-										b.month >= activeCutoff &&
-										!(b as SyntheticMonthlyBudget)._syntheticFutureRollover
-								)
-							),
-					needMetadata
-						? db.monthly_metadata
-								.where('[budget_id+month]')
-								.between([activeBudgetId, ''], [activeBudgetId, '~'], true, true)
-								.toArray()
-						: Promise.resolve(this._monthlyMetadataList.slice()),
-					typeof db.sync_queue.where === 'function'
-						? db.sync_queue.where('budget_id').equals(activeBudgetId).toArray()
-						: db.sync_queue.toArray(),
-					needSchedRefresh
-						? db.scheduled_transactions.where('budget_id').equals(activeBudgetId).toArray()
-						: Promise.resolve([] as ScheduledTransactionEntry[]),
-					needSchedRefresh
-						? db.scheduled_subtransactions.where('budget_id').equals(activeBudgetId).toArray()
-						: Promise.resolve([] as Subtransaction[]),
-					needTxRefresh
-						? db.transactions
-								.where('[budget_id+date]')
-								.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
-								.toArray()
-						: Promise.resolve([] as Transaction[])
-				]);
-
-				let rSubtxs: Subtransaction[] = [];
-				if (needTxRefresh && rActiveWindowTxs.length > 0) {
-					const splitSubcatId =
-						typeof emberSync.getSplitCategoryId === 'function'
-							? emberSync.getSplitCategoryId(activeBudgetId)
-							: null;
-					const knownCatIds =
-						splitSubcatId === null && rCats.length > 0
-							? new Set(rCats.map((c) => c.category_id))
-							: null;
-					const immediateIncomeId =
-						splitSubcatId === null && typeof localStorage !== 'undefined'
-							? localStorage.getItem(`ynab_immediate_income_category_id_${activeBudgetId}`) ||
-								localStorage.getItem('ynab_immediate_income_category_id')
-							: null;
-					const deferredIncomeId =
-						splitSubcatId === null && typeof localStorage !== 'undefined'
-							? localStorage.getItem(`ynab_deferred_income_category_id_${activeBudgetId}`) ||
-								localStorage.getItem('ynab_deferred_income_category_id')
-							: null;
-
-					for (const t of rActiveWindowTxs) {
-						if (
-							t.deleted ||
-							t.is_pending ||
-							t.source === 'matched_pending' ||
-							t.source === 'matched_import'
-						) {
-							continue;
-						}
-						const isSplitCandidate =
-							!t.category_id ||
-							(splitSubcatId !== null
-								? t.category_id === splitSubcatId
-								: knownCatIds !== null
-									? !knownCatIds.has(t.category_id) &&
-										t.category_id !== immediateIncomeId &&
-										t.category_id !== deferredIncomeId
-									: false);
-						if (isSplitCandidate) {
-							candidateParentIdSet.add(t.id);
-							if (t.id.includes('_')) {
-								candidateParentIdSet.add(t.id.split('_')[0]);
-							}
-						}
-						if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
-							candidateParentIdSet.add(t.matched_transaction_id);
-							if (t.matched_transaction_id.includes('_')) {
-								candidateParentIdSet.add(t.matched_transaction_id.split('_')[0]);
-							}
+				for (const t of txRows) {
+					if (
+						t.deleted ||
+						t.is_pending ||
+						t.source === 'matched_pending' ||
+						t.source === 'matched_import'
+					) {
+						continue;
+					}
+					const isSplitCandidate =
+						!t.category_id ||
+						(splitSubcatId !== null
+							? t.category_id === splitSubcatId
+							: knownCatIds !== null
+								? !knownCatIds.has(t.category_id) &&
+									t.category_id !== immediateIncomeId &&
+									t.category_id !== deferredIncomeId
+								: false);
+					if (isSplitCandidate) {
+						candidateParentIdSet.add(t.id);
+						if (t.id.includes('_')) {
+							candidateParentIdSet.add(t.id.split('_')[0]);
 						}
 					}
-
-					if (candidateParentIdSet.size > 0) {
-						rSubtxs = await db.subtransactions
-							.where('transaction_id')
-							.anyOf(Array.from(candidateParentIdSet))
-							.toArray();
+					if (!t.category_id && !t.transfer_account_id && t.matched_transaction_id) {
+						candidateParentIdSet.add(t.matched_transaction_id);
+						if (t.matched_transaction_id.includes('_')) {
+							candidateParentIdSet.add(t.matched_transaction_id.split('_')[0]);
+						}
 					}
 				}
+			};
 
-				idbReadMs = performance.now() - txStart;
+			const [rawCats, rawGroups, rawBudgets, rawMetadata, allQueueRows, schedTxs, schedSubtxs] =
+				await db.transaction('r', readTables, async () => {
+					const txStart = performance.now();
+					txLockWaitMs = Math.max(0, txStart - idbStart);
 
-				return [
-					rCats,
-					rGroups,
-					rBudgets,
-					rMetadata,
-					rQueueRows,
-					rSchedTxs,
-					rSchedSubtxs,
-					rActiveWindowTxs,
-					rSubtxs
-				] as const;
-			});
+					const [rCats, rGroups, rBudgets, rMetadata, rQueueRows, rSchedTxs, rSchedSubtxs] =
+						await Promise.all([
+							needCats
+								? db.categories.where('budget_id').equals(activeBudgetId).toArray()
+								: Promise.resolve(this._categories),
+							needGroups
+								? db.category_groups.where('budget_id').equals(activeBudgetId).toArray()
+								: Promise.resolve(this._groups),
+							needBudgets
+								? db.monthly_budgets
+										.where('[budget_id+month]')
+										.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
+										.toArray()
+								: Promise.resolve(
+										this._monthlyBudgets.filter(
+											(b) =>
+												b.month >= activeCutoff &&
+												!(b as SyntheticMonthlyBudget)._syntheticFutureRollover
+										)
+									),
+							needMetadata
+								? db.monthly_metadata
+										.where('[budget_id+month]')
+										.between([activeBudgetId, ''], [activeBudgetId, '~'], true, true)
+										.toArray()
+								: Promise.resolve(this._monthlyMetadataList.slice()),
+							typeof db.sync_queue.where === 'function'
+								? db.sync_queue.where('budget_id').equals(activeBudgetId).toArray()
+								: db.sync_queue.toArray(),
+							needSchedRefresh
+								? db.scheduled_transactions.where('budget_id').equals(activeBudgetId).toArray()
+								: Promise.resolve([] as ScheduledTransactionEntry[]),
+							needSchedRefresh
+								? db.scheduled_subtransactions.where('budget_id').equals(activeBudgetId).toArray()
+								: Promise.resolve([] as Subtransaction[])
+						]);
+
+					idbReadMs = performance.now() - txStart;
+
+					return [
+						rCats,
+						rGroups,
+						rBudgets,
+						rMetadata,
+						rQueueRows,
+						rSchedTxs,
+						rSchedSubtxs
+					] as const;
+				});
+
+			let activeWindowTxs: Transaction[] = [];
+			let scopedSubtxs: Subtransaction[] = [];
+			if (needTxRefresh) {
+				if (usePatchedMemoryTxCache) {
+					activeWindowTxs = Array.from(this._activeWindowTxsById.values());
+					if (activeWindowTxs.length > 0) {
+						collectSplitCandidateParentIds(activeWindowTxs, rawCats);
+						if (candidateParentIdSet.size > 0) {
+							scopedSubtxs = Array.from(this._activeWindowSubtxsById.values());
+						}
+					}
+				} else {
+					const txReadLockStart = performance.now();
+					[activeWindowTxs, scopedSubtxs] = await db.transaction(
+						'r',
+						[db.transactions, db.subtransactions],
+						async () => {
+							const txReadStart = performance.now();
+							txLockWaitMs += Math.max(0, txReadStart - txReadLockStart);
+							const rActiveWindowTxs = await db.transactions
+								.where('[budget_id+date]')
+								.between([activeBudgetId, activeCutoff], [activeBudgetId, '9999-12-31'])
+								.toArray();
+							let rSubtxs: Subtransaction[] = [];
+							if (rActiveWindowTxs.length > 0) {
+								collectSplitCandidateParentIds(rActiveWindowTxs, rawCats);
+								if (candidateParentIdSet.size > 0) {
+									rSubtxs = await db.subtransactions
+										.where('transaction_id')
+										.anyOf(Array.from(candidateParentIdSet))
+										.toArray();
+								}
+							}
+							idbReadMs += performance.now() - txReadStart;
+							return [rActiveWindowTxs, rSubtxs] as const;
+						}
+					);
+					this._activeWindowTxsById.clear();
+					for (const t of activeWindowTxs) {
+						if (!t.deleted) {
+							this._activeWindowTxsById.set(t.id, t);
+						}
+					}
+					this._activeWindowSubtxsById.clear();
+					for (const st of scopedSubtxs) {
+						if (!st.deleted && (!st.budget_id || st.budget_id === activeBudgetId)) {
+							this._activeWindowSubtxsById.set(st.id, st);
+						}
+					}
+					this._txCacheBudgetId = activeBudgetId;
+					this._txCacheCutoff = activeCutoff;
+				}
+			}
 			const rawQueue = allQueueRows.filter(
 				(item) => !item.budget_id || item.budget_id === activeBudgetId
 			);

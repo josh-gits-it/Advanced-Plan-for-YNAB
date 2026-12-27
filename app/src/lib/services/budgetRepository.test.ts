@@ -1478,4 +1478,216 @@ describe('budgetRepository.applyCommittedDelta and refreshAllFromDB invariants',
 		expect(budgetRepository.monthlyBudgetedTotals['2026-12-01']).toBe(100);
 		expect(budgetRepository.monthlyOverspendingTotals['2026-12-01']).toBe(0);
 	});
+
+	it('defers IDB reads while companion view is hidden on native YNAB views and splits first-paint grid tables from deferred 24m tx hydration on activation', async () => {
+		const { db } = await import('../db');
+		const now = new Date();
+		const currMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+		const origDocument = (globalThis as { document?: unknown }).document;
+		const containerStub = { style: { visibility: 'hidden' } };
+		(globalThis as { document?: unknown }).document = {
+			getElementById: (id: string) => (id === 'ynab-advanced-plan-container' ? containerStub : null)
+		};
+
+		try {
+			budgetRepository.clearInMemoryState();
+			budgetRepository.isEmberSyncMode = true;
+			mockRepoTables.categories = [
+				{
+					category_id: 'cat-1',
+					budget_id: 'budget-A',
+					group_id: 'g-1',
+					name: 'Groceries',
+					hidden: false,
+					deleted: false
+				}
+			];
+			mockRepoTables.groups = [
+				{
+					group_id: 'g-1',
+					budget_id: 'budget-A',
+					name: 'Everyday',
+					hidden: false,
+					deleted: false
+				}
+			];
+			mockMonthlyBudgetsToArray.mockResolvedValue([
+				{
+					category_id: 'cat-1',
+					budget_id: 'budget-A',
+					month: currMonth,
+					budgeted: 400,
+					activity: -50,
+					balance: 350
+				}
+			]);
+			mockMetadataBetweenToArray.mockResolvedValue([
+				{
+					id: `budget-A_${currMonth}`,
+					budget_id: 'budget-A',
+					month: currMonth,
+					income: 1000,
+					to_be_budgeted: 600,
+					available_to_budget: 600,
+					budgeted: 400
+				}
+			]);
+			mockRepoTables.txRows = [
+				{
+					id: 'tx-deferred-1',
+					budget_id: 'budget-A',
+					category_id: 'cat-1',
+					date: currMonth,
+					amount: -50,
+					payee: 'Market',
+					memo: '',
+					deleted: false
+				}
+			];
+
+			mockMonthlyBudgetsWhere.mockClear();
+			vi.mocked(db.transactions.where).mockClear();
+
+			// While container is hidden on native YNAB view, ynab-db-mutated defers IDB queries
+			expect(budgetRepository.isCompanionViewActive()).toBe(false);
+			const handleMutated = (
+				budgetRepository as unknown as { handleDbMutated: (e: unknown) => void }
+			).handleDbMutated;
+			handleMutated({ detail: { scopes: { budgets: true, transactions: true }, immediate: true } });
+			await new Promise((r) => setTimeout(r, 25));
+			expect(mockMonthlyBudgetsWhere).not.toHaveBeenCalled();
+			expect(db.transactions.where).not.toHaveBeenCalled();
+
+			// When user opens Advanced Plan (container becomes visible + activateCompanionHydration):
+			// Phase 1 hydrates budget grid immediately (loading=false) BEFORE querying db.transactions
+			containerStub.style.visibility = 'visible';
+			expect(budgetRepository.isCompanionViewActive()).toBe(true);
+
+			await budgetRepository.activateCompanionHydration();
+			expect(budgetRepository.isLoading).toBe(false);
+			expect(budgetRepository.categories).toHaveLength(1);
+			expect(budgetRepository.monthlyBudgetsByKey.get(`cat-1_${currMonth}`)?.budgeted).toBe(400);
+			expect(db.transactions.where).not.toHaveBeenCalled();
+
+			// Phase 2 macrotask hydrates 24m transactions & scheduled transactions asynchronously
+			await new Promise((r) => setTimeout(r, 15));
+			expect(db.transactions.where).toHaveBeenCalledTimes(1);
+			expect(budgetRepository.activityHasTransactions.has(`cat-1_${currMonth}`)).toBe(true);
+		} finally {
+			budgetRepository.isEmberSyncMode = false;
+			if (origDocument === undefined) {
+				delete (globalThis as { document?: unknown }).document;
+			} else {
+				(globalThis as { document?: unknown }).document = origDocument;
+			}
+		}
+	});
+
+	it('applies incremental txPatch in memory to update uncategorizedTransactions and activityHasTransactions without re-scanning db.transactions', async () => {
+		const { db } = await import('../db');
+		const now = new Date();
+		const currMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+
+		budgetRepository.clearInMemoryState();
+		budgetRepository.isEmberSyncMode = false;
+		mockRepoTables.categories = [
+			{
+				category_id: 'cat-1',
+				budget_id: 'budget-A',
+				group_id: 'g-1',
+				name: 'Dining',
+				hidden: false,
+				deleted: false
+			}
+		];
+		mockRepoTables.groups = [
+			{
+				group_id: 'g-1',
+				budget_id: 'budget-A',
+				name: 'Everyday',
+				hidden: false,
+				deleted: false
+			}
+		];
+		mockMonthlyBudgetsToArray.mockResolvedValue([
+			{
+				category_id: 'cat-1',
+				budget_id: 'budget-A',
+				month: currMonth,
+				budgeted: 100,
+				activity: -30,
+				balance: 70
+			}
+		]);
+		mockRepoTables.txRows = [
+			{
+				id: 'tx-cat-1',
+				budget_id: 'budget-A',
+				category_id: 'cat-1',
+				date: currMonth,
+				amount: -30,
+				payee: 'Bistro',
+				memo: '',
+				deleted: false
+			}
+		];
+
+		await budgetRepository.refreshAllFromDB();
+		expect(budgetRepository.activityHasTransactions.has(`cat-1_${currMonth}`)).toBe(true);
+		expect(budgetRepository.uncategorizedTransactions).toHaveLength(0);
+
+		vi.mocked(db.transactions.where).mockClear();
+
+		// 1. New uncategorized transaction arrives via txPatch (applyCommittedDelta returns false,
+		// but memory tx cache patches in O(1) without querying db.transactions.where)
+		const handleMutated = (budgetRepository as unknown as { handleDbMutated: (e: unknown) => void })
+			.handleDbMutated;
+		handleMutated({
+			detail: {
+				scopes: { transactions: true },
+				immediate: true,
+				txPatch: {
+					budgetId: 'budget-A',
+					txsPut: [
+						{
+							id: 'tx-new-uncat',
+							budget_id: 'budget-A',
+							category_id: '',
+							date: currMonth,
+							amount: -45,
+							payee: 'Mystery Charge',
+							memo: '',
+							deleted: false
+						}
+					],
+					txsDeletedIds: [],
+					subTxsPut: [],
+					subTxsDeletedIds: []
+				}
+			}
+		});
+
+		await new Promise((r) => setTimeout(r, 25));
+		expect(db.transactions.where).not.toHaveBeenCalled();
+		expect(budgetRepository.uncategorizedTransactions.map((u) => u.id)).toEqual(['tx-new-uncat']);
+
+		// 2. Deleting tx-cat-1 via txPatch clears activityHasTransactions without querying db.transactions.where
+		handleMutated({
+			detail: {
+				scopes: { transactions: true },
+				immediate: true,
+				txPatch: {
+					budgetId: 'budget-A',
+					txsPut: [],
+					txsDeletedIds: ['tx-cat-1'],
+					subTxsPut: [],
+					subTxsDeletedIds: []
+				}
+			}
+		});
+
+		await new Promise((r) => setTimeout(r, 25));
+		expect(db.transactions.where).not.toHaveBeenCalled();
+		expect(budgetRepository.activityHasTransactions.has(`cat-1_${currMonth}`)).toBe(false);
+	});
 });
